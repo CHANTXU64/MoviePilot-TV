@@ -307,6 +307,16 @@ final class FeaturePermissionTests: XCTestCase {
       XCTAssertNotNil(task.seasonViewModel)
       XCTAssertFalse(task.isSeasonDataLoaded)
       model.applyFullDetail(try XCTUnwrap(task.fullDetail))
+      let contentReady = MediaDetailLoadingCover.isReady(
+        fullDetailLoaded: task.fullDetail != nil, usesLoadingTransition: true, wasPreloaded: false,
+        detailReady: task.isDetailReady, contentReady: model.isFirstRowReady)
+      XCTAssertFalse(contentReady)
+      XCTAssertFalse(MediaDetailLoadingCover.waitsForHeader(
+        contentPageLoading: !contentReady, hasAppliedDetail: model.hasAppliedFullDetail,
+        awaitingTarget: false, failed: task.isDetailFailed))
+      XCTAssertTrue(MediaDetailLoadingCover.waitsForHeader(
+        contentPageLoading: !contentReady, hasAppliedDetail: model.hasAppliedFullDetail,
+        awaitingTarget: true, failed: false))
       let updated = GlobalSettings(BACKEND_VERSION: "v3.4.0")
       if revokeEarly { api.settingsForTesting = updated }
       XCTAssertFalse(model.isFirstRowReady)

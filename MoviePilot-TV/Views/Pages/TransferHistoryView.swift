@@ -49,18 +49,28 @@ struct TransferHistoryView: View {
             }
           }
 
-          // 新增的搜索框和按钮
-          TextField("搜索整理记录", text: $localSearchText)
+          ShelfMenuPicker(
+            title: "整理状态",
+            selection: Binding(
+              get: { viewModel.statusFilter },
+              set: { applyFilter(.status($0)) }
+            ),
+            options: [
+              PickerOption(title: "全部状态", value: nil),
+              PickerOption(title: "成功", value: true),
+              PickerOption(title: "失败", value: false),
+            ]
+          )
+          .disabled(viewModel.isMutatingHistory)
+
+          TextField("搜索片名或路径", text: $localSearchText)
             .frame(width: 400)
             .focused($isSearchFieldFocused)
             .onChange(of: isSearchFieldFocused) { _, isFocused in
               guard isFocused else { return }
               activateHistoryRows()
             }
-            .onSubmit {
-              // 当用户提交输入时 (例如，移开焦点)，调用搜索方法
-              viewModel.search(with: localSearchText)
-            }
+            .onSubmit { applyFilter(.search) }
         }
       }
       .focusSection()
@@ -127,6 +137,7 @@ struct TransferHistoryView: View {
         }
       }
     }
+    .onAppear { localSearchText = viewModel.searchText }
     .task(id: isSelected) {
       await Self.runAutoRefresh(
         isSelected: isSelected,
@@ -349,6 +360,12 @@ struct TransferHistoryView: View {
         await fetchLatest()
       }
     }
+  }
+
+  private func applyFilter(_ change: TransferHistoryViewModel.FilterChange) {
+    guard !viewModel.isMutatingHistory else { return }
+    viewModel.search(with: localSearchText, change: change)
+    localSearchText = viewModel.searchText
   }
 
   private func restoreHistoryFocus() {

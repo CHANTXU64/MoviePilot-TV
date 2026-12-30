@@ -141,7 +141,7 @@ struct PagedResourceResultsView<Header: View>: View {
 
   private var resourceGrid: some View {
     VStack {
-      TorrentResultsGrid(items: search.rows) { row in card(row) }
+      TorrentResultsGrid(items: search.rows, alignment: .top) { row in card(row) }
     }
   }
 

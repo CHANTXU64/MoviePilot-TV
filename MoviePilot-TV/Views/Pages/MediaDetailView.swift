@@ -306,7 +306,7 @@ struct MediaDetailView: View {
   private var memoryOptimization = MemoryOptimizationSettings()
   /// 预加载任务：订阅状态、TMDB 识别、分季信息的唯一数据源
   @ObservedObject var preloadTask: MediaPreloadTask
-  /// 由 ContainerView 传入，当第二页首行内容就绪时回写 true，控制 Loading 遮罩显隐
+  /// 第二页首行就绪时回写，避免焦点提前进入尚在布局的内容区。
   @Binding var isContentReady: Bool
   let routeID: UUID
   /// 本页面实例创建时呈现的媒体身份。目标交接会重建详情子树：
@@ -350,9 +350,13 @@ struct MediaDetailView: View {
   /// 默认详情入口正在确认 TMDB 目标。来源页的共享预载可能已经带回来源分季数据；
   /// 头部订阅按钮要保持加载态，目标页重新加载分季时不能出现「加载完又加载」。
   let isAwaitingDetailTarget: Bool
-  /// 加载时保留可聚焦的按钮胶囊和内容占位，按钮操作等内容就绪后开放。
-  /// 就绪后按钮文案和可变内容淡入，标题位置随实际简介和元数据的高度调整。
-  let isEntryLoading: Bool
+  private let isContentPageLoading: Bool
+  /// 冷加载的主操作只等本页完整详情应用。分季与演职员只控制第二页的焦点。
+  private var isEntryLoading: Bool {
+    MediaDetailLoadingCover.waitsForHeader(
+      contentPageLoading: isContentPageLoading, hasAppliedDetail: viewModel.hasAppliedFullDetail,
+      awaitingTarget: isAwaitingDetailTarget, failed: preloadTask.isDetailFailed)
+  }
   /// 无障碍值用：详情加载失败后 isEntryLoading 仍为 true（没拿到完整详情），但画面已显示失败，不能再读「加载中」。
   private var isEntryStillLoading: Bool { isEntryLoading && !preloadTask.isDetailFailed }
   let entryStatusMessage: String?
@@ -528,7 +532,7 @@ struct MediaDetailView: View {
   /// 漏一个就会让焦点停在那两个按钮上时下移进不了第二页。
   /// 不用 `isHeroFocused` 判：它挂在不可聚焦的容器上，焦点离开后是否回落没有源码保证。
   private var locksContentPage: Bool {
-    !showContentPage && focusedButton == nil && focusedAuxiliaryHeader == nil
+    isContentPageLoading || (!showContentPage && focusedButton == nil && focusedAuxiliaryHeader == nil)
   }
 
   /// 标题插入和分类条的焦点转交会触发系统滚动。等本轮提交后只执行最后一次定位。
@@ -819,7 +823,7 @@ struct MediaDetailView: View {
     self.imageLifecycle = imageLifecycle
     self.initialEpisodeSeason = initialEpisodeSeason
     self.presentationStyle = presentationStyle
-    self.isEntryLoading = isEntryLoading
+    self.isContentPageLoading = isEntryLoading
     self.entryStatusMessage = entryStatusMessage
     self.onEntryFocusReady = onEntryFocusReady
     self.allowsRequests = allowsRequests
@@ -939,8 +943,7 @@ struct MediaDetailView: View {
                   .transition(.opacity)
               }
 
-              // 第二页等完整详情应用后再挂载：避免剧集行用卡片数据提前查询，
-              // 同时仍早于入口就绪，保留与首行准备并行的窗口。
+              // 第二页等完整详情应用后再挂载，避免剧集行用卡片数据提前查询。
               if viewModel.hasAppliedFullDetail {
                 // 至少已有一行时再挂载行容器：第一行到达（例如冷加载电影的演员行）直接显示，
                 // 避免第一页底部露出的那一截先空等前 40%；已有行后再晚到新行才触发让位和延迟淡入。
@@ -1925,7 +1928,7 @@ struct MediaDetailView: View {
         }
       } else if !detail.canDirectlySubscribe {
         // 组目录慢时仍可主动选季，不能在查询返回后把这次按下改成订阅。
-        guard detail.type == "电视剧" else { return }
+        guard detail.type == "电视剧", !isContentPageLoading else { return }
         // 在交接前固定分季行，焦点离开按钮和季卡接住焦点的回调顺序不固定。
         keepsSeasonShelf = true
         requestsSeasonFocus = true

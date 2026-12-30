@@ -525,6 +525,30 @@ final class ImageProxyEncodingTests: XCTestCase {
     }
   }
 
+  func testMediaServerCacheSwitchAndWarmIdentityFollowDisplayedSize() throws {
+    let service = fixtureClient
+    let snapshot = ImageProxyServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    service.baseURLForTesting = "https://moviepilot.local/mp"
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.6")
+    let raw = "https://emby.local/Items/abc/Images/Primary?tag=a+b&cache=false"
+    let item = MediaServerPlayItem(id: "abc", title: "电影", image: raw, server_type: .emby)
+    service.useImageCache = false
+    let disabled = try XCTUnwrap(item.imageURLs(cardPosterPixelWidth: 384, using: service).image)
+    XCTAssertNil(thumbnailQuery(disabled)["cache"])
+    XCTAssertNil(MPImageWarmer.warmKey(for: disabled, baseURL: service.baseURL))
+    service.useImageCache = true
+    let keys = try [384, 768, nil].map { width in
+      let url = try XCTUnwrap(item.imageURLs(cardPosterPixelWidth: width, using: service).image)
+      let query = thumbnailQuery(url)
+      XCTAssertEqual(query["imgurl"], raw)
+      XCTAssertEqual(query["cache"], "true")
+      XCTAssertEqual(query["maxWidth"], width.map(String.init))
+      return try XCTUnwrap(MPImageWarmer.warmKey(for: url, baseURL: service.baseURL))
+    }
+    XCTAssertEqual(Set(keys).count, 3)
+  }
+
   func testMediaServerCardPosterClampsThumbnailWidthToBackendRange() throws {
     let service = fixtureClient
     let snapshot = ImageProxyServiceSnapshot.capture(service: service)

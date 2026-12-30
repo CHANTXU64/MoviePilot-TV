@@ -718,6 +718,18 @@ enum TVAPIContractCatalog {
         ],
         coverage: [.urlProtocol, .unitDecoding],
         notes: ">= v3.2.10；next_start_index 从 v3.3.6 起才有，缺失时按 start_index + limit 推进"))
+      if version.supportsReading(MediaLibraryNameIndex.minimumVersion) {
+        operations.append(TVAPIOperationBuilder.get(
+          "/mediaserver/browse/index",
+          query: [
+            TVAPIParam.query("server", alwaysSent: true), TVAPIParam.query("library_id", alwaysSent: true),
+            TVAPIParam.query("item_type"), TVAPIParam.query("genre"), TVAPIParam.query("year", type: .integer),
+            TVAPIParam.query("played_filter"), TVAPIParam.query("keyword"),
+            TVAPIParam.query("sort_order", alwaysSent: true), TVAPIParam.query("refresh", type: .boolean),
+          ],
+          dependedResponse: [TVAPIFields.field("entries", .array, itemType: .object)],
+          coverage: [.urlProtocol, .unitDecoding]))
+      }
       operations.append(TVAPIOperationBuilder.get(
         "/mediaserver/filters",
         query: [TVAPIParam.query("server", alwaysSent: true), TVAPIParam.query("library_id", alwaysSent: true)],
@@ -1304,6 +1316,7 @@ enum TVAPIContractCatalog {
           TVAPIParam.query("page", alwaysSent: true, type: .integer),
           TVAPIParam.query("count", alwaysSent: true, type: .integer),
           TVAPIParam.query("title"),
+          TVAPIParam.query("status", type: .boolean),
         ],
         dependedResponse: [
           TVAPIFields.field("list", .array),

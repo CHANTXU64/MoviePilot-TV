@@ -10,6 +10,8 @@ struct MediaLibraryBrowseView: View {
   @StateObject private var viewModel: MediaLibraryBrowseViewModel
 
   @State private var searchText = ""
+  @State private var presentsIndex = false
+  @State private var focusAfterJump: String?
   @State private var focusOwnerID = UUID()
   /// 播放结束后等着写回起播那张卡的焦点。
   @State private var focusRestore = PlaybackFocusRestore<String>()
@@ -39,7 +41,8 @@ struct MediaLibraryBrowseView: View {
       failureReason: paginator.loadFailureReason,
       emptyText: viewModel.emptyText,
       onRetry: { paginator.startRetryAfterError() },
-      onLoadMore: { paginator.startLoadMoreOrRetryAfterError($0) },
+      onLoadMore: { if !paginator.needsContinuation { paginator.startLoadMoreOrRetryAfterError($0) } },
+      onContinueLoading: paginator.needsContinuation ? { _ = paginator.startLoadMoreOrRetryAfterError() } : nil,
       onFocused: { item, _ in viewModel.lastFocusedItemID = item.id },
       header: { header },
       card: { item, index, onFocus in
@@ -64,6 +67,13 @@ struct MediaLibraryBrowseView: View {
     )
     .background(GridPlaybackFocusReturn(
       restore: $focusRestore, focusedItemID: $focusedItemID, ownerID: focusOwnerID, itemIDs: itemIDs))
+    .background {
+      if !presentsIndex {
+        GridCardFocusRequest(target: $focusAfterJump, focusedItemID: $focusedItemID)
+      }
+    }
+    .modifier(MediaLibraryIndexPresentation(
+      apiService: apiService, viewModel: viewModel, isPresented: $presentsIndex, focusAfterJump: $focusAfterJump))
     .task { await viewModel.loadInitialData() }
     .task(id: LinkLoad(server: server, itemIDs: itemIDs)) {
       await viewModel.loadLibraryLinks(using: homeViewModel, on: server)
@@ -81,7 +91,9 @@ struct MediaLibraryBrowseView: View {
   @ViewBuilder
   private var header: some View {
     if viewModel.supportsFiltering {
-      MediaLibraryBrowseControls(viewModel: viewModel, searchText: $searchText, focusedControl: $focusedControl)
+      MediaLibraryBrowseControls(
+        viewModel: viewModel, searchText: $searchText, focusedControl: $focusedControl,
+        showIndex: { presentsIndex = true })
         // 控件的光晕会进入下方海报，页头画在网格上面。
         .zIndex(1)
     }
@@ -165,12 +177,13 @@ struct MediaLibraryGridCard: View, Equatable {
 /// 排序和筛选在左，搜索在最右，改了立即生效。打开页面时焦点落在最左边的「排序」上，内容读到后不移动。
 struct MediaLibraryBrowseControls: View {
   enum Control: Hashable {
-    case sort, direction, genre, year, watchState, reset, search
+    case sort, direction, index, earlier, genre, year, watchState, reset, search
   }
 
   @ObservedObject var viewModel: MediaLibraryBrowseViewModel
   @Binding var searchText: String
   let focusedControl: FocusState<Control?>.Binding
+  let showIndex: () -> Void
 
   private typealias Options = MediaLibraryBrowseOptions
 
@@ -193,6 +206,21 @@ struct MediaLibraryBrowseControls: View {
             systemImage: viewModel.options.isAscending ? AppSymbol.sortAscending : AppSymbol.sortDescending)
         }
         .focused(focusedControl, equals: .direction)
+
+        if viewModel.indexQuery != nil {
+          Button("首字母", action: showIndex)
+            .focused(focusedControl, equals: .index)
+        }
+        if viewModel.canLoadEarlier {
+          Menu {
+            Button("上一页") { viewModel.loadEarlier() }
+            Button("回到开头") { viewModel.loadEarlier(fromStart: true) }
+          } label: {
+            MenuButtonLabel(text: "向前浏览")
+          }
+          .menuStyle(.button)
+          .focused(focusedControl, equals: .earlier)
+        }
 
         if genreOptions.count > 1 || focusedControl.wrappedValue == .genre {
           ShelfMenuPicker(
@@ -262,5 +290,103 @@ struct MediaLibraryBrowseControls: View {
     let missing = viewModel.options.year.map { viewModel.filters.years.contains($0) ? [] : [$0] } ?? []
     return [PickerOption(title: "全部年份", value: nil)]
       + (missing + viewModel.filters.years).map { PickerOption(title: String($0), value: Optional($0)) }
+  }
+}
+
+/// 外部导航接管时一并取消定位和焦点交接，避免 Top Shelf 等待面板关闭。
+struct MediaLibraryIndexPresentation: ViewModifier {
+  let apiService: APIService
+  @ObservedObject var viewModel: MediaLibraryBrowseViewModel
+  @Binding var isPresented: Bool
+  @Binding var focusAfterJump: String?
+
+  func body(content: Content) -> some View {
+    content
+      .sheet(isPresented: $isPresented) {
+        if let query = viewModel.indexQuery {
+          MediaLibraryIndexSheet(viewModel: viewModel, query: query, isPresented: $isPresented) { id in
+            focusAfterJump = id
+            isPresented = false
+          }
+        }
+      }
+      .onChange(of: viewModel.indexQuery) { _, _ in reset() }
+      .onReceive(apiService.navigationResets) { _ in reset() }
+  }
+
+  private func reset() {
+    isPresented = false
+    focusAfterJump = nil
+  }
+}
+
+/// 只有点开时才请求全库索引，关闭面板即取消等待，不拖慢平时的分页浏览。
+private struct MediaLibraryIndexSheet: View {
+  let viewModel: MediaLibraryBrowseViewModel
+  let query: MediaServerBrowseQuery
+  @Binding var isPresented: Bool
+  let onJump: (String) -> Void
+
+  private enum Action: Equatable {
+    case load, refresh, jump(MediaLibraryNameIndex.Entry), idle
+  }
+
+  @State private var action = Action.load
+  @State private var entries: [MediaLibraryNameIndex.Entry] = []
+  @State private var failure: String?
+  @FocusState private var focusedLetter: String?
+
+  var body: some View {
+    SheetCompactPanel(width: 1060) {
+      Text("按首字母跳转").font(.title2.bold())
+      Text(viewModel.request.library.name).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+      VStack(spacing: 28) {
+        if !entries.isEmpty {
+          LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 24), count: 7), spacing: 24) {
+            ForEach(entries) { entry in
+              Button {
+                guard action == .idle else { return }
+                action = .jump(entry)
+              } label: {
+                Text(entry.letter).frame(maxWidth: .infinity)
+              }
+              .focused($focusedLetter, equals: entry.letter)
+              .accessibilityLabel(entry.letter == "#" ? "数字和其他" : entry.letter)
+            }
+          }
+          .focusSection()
+        }
+        if let failure {
+          SheetMessageBlock(message: failure, retry: { action = .refresh })
+        } else if action != .idle {
+          ProgressView(entries.isEmpty ? "正在读取索引" : "正在定位")
+        } else if entries.isEmpty {
+          Text("当前列表没有可跳转的首字母").foregroundStyle(.secondary)
+        }
+        Button("关闭") { isPresented = false }
+      }
+      .frame(maxWidth: .infinity)
+      .padding(.top, 32)
+    }
+    .task(id: action) {
+      guard action != .idle else { return }
+      failure = nil
+      do {
+        switch action {
+        case .load, .refresh:
+          entries = try await viewModel.loadIndex(for: query, refresh: action == .refresh).entries
+          focusedLetter = entries.first?.letter
+        case .jump(let entry):
+          let id = try await viewModel.jump(to: entry, in: query, isPresented: { isPresented })
+          onJump(id)
+          return
+        case .idle: return
+        }
+      } catch {
+        guard !Task.isCancelled else { return }
+        failure = APIError.readFailureText(error, fallback: "无法读取媒体库索引，请稍后重试。")
+      }
+      action = .idle
+    }
   }
 }

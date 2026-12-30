@@ -209,6 +209,35 @@ nonisolated struct MediaServerBrowseItem: Decodable, Equatable, Sendable {
   }
 }
 
+/// 名称索引按 MP 的拼音和原始分页位置生成。跳转时还要复核条目编号。
+nonisolated struct MediaLibraryNameIndex: Decodable, Sendable {
+  static let minimumVersion = "v3.3.6"
+
+  struct Entry: Decodable, Identifiable, Sendable, Equatable {
+    let letter: String
+    let offset: Int
+    let itemID: String
+    var id: String { letter }
+
+    private enum CodingKeys: String, CodingKey { case letter, offset, itemID = "item_id" }
+  }
+
+  let entries: [Entry]
+
+  private enum CodingKeys: String, CodingKey { case entries }
+
+  init(from decoder: Decoder) throws {
+    let fields = try decoder.container(keyedBy: CodingKeys.self)
+    let rows = try LossyDecodable<Entry>.decodeArray(in: fields, forKey: .entries)
+    var seen = Set<String>()
+    entries = rows.filter { entry in
+      entry.letter.utf8.count == 1 && "#ABCDEFGHIJKLMNOPQRSTUVWXYZ".contains(entry.letter)
+        && entry.itemID.nilIfBlank != nil && entry.offset >= 0 && entry.offset <= Int.max - 100
+        && seen.insert(entry.letter).inserted
+    }
+  }
+}
+
 /// 浏览媒体库的一页。
 nonisolated struct MediaServerBrowsePage: Decodable, Sendable {
   let items: [MediaServerBrowseItem]
@@ -310,6 +339,13 @@ nonisolated struct MediaServerBrowseQuery: Equatable, Sendable {
     params["played_filter"] = options.watchState?.rawValue
     params["keyword"] = keyword
     return params
+  }
+
+  func indexParams(refresh: Bool) -> [String: String?] {
+    var result = params
+    for key in ["sort_by", "start_index", "limit", "parent_id"] { result.removeValue(forKey: key) }
+    if refresh { result["refresh"] = "true" }
+    return result
   }
 }
 

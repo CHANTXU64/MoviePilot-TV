@@ -188,6 +188,7 @@ struct PosterGrid<Item: Identifiable, Header: View, Card: View>: View where Item
   let emptyText: String
   let onRetry: () -> Void
   let onLoadMore: (Item.ID?) -> Void
+  let onContinueLoading: (() -> Void)?
   let loadMoreThreshold: Int
   /// 关掉时聚焦卡片不触发预读和加载更多。
   let allowsRequests: Bool
@@ -217,6 +218,7 @@ struct PosterGrid<Item: Identifiable, Header: View, Card: View>: View where Item
     emptyText: String = "暂无数据",
     onRetry: @escaping () -> Void,
     onLoadMore: @escaping (Item.ID?) -> Void,
+    onContinueLoading: (() -> Void)? = nil,
     loadMoreThreshold: Int = 24,
     allowsRequests: Bool = true,
     showsItems: Bool = true,
@@ -235,6 +237,7 @@ struct PosterGrid<Item: Identifiable, Header: View, Card: View>: View where Item
     self.emptyText = emptyText
     self.onRetry = onRetry
     self.onLoadMore = onLoadMore
+    self.onContinueLoading = onContinueLoading
     self.loadMoreThreshold = loadMoreThreshold
     self.allowsRequests = allowsRequests
     self.showsItems = showsItems
@@ -279,7 +282,9 @@ struct PosterGrid<Item: Identifiable, Header: View, Card: View>: View where Item
           // 整页加载的转圈由 ScrollView 外层的 pageLoadingOverlay 居中显示。
           EmptyView()
         } else if items.isEmpty {
-          if hasError {
+          if let onContinueLoading {
+            Button("继续加载", action: onContinueLoading).focusSection()
+          } else if hasError {
             // 首屏加载失败没有卡片可触底，「加载更多」那条自动重试路径到不了这里。
             VStack(spacing: 12) {
               Text(failureReason ?? "加载失败")
@@ -339,11 +344,15 @@ struct PosterGrid<Item: Identifiable, Header: View, Card: View>: View where Item
           .padding(.top, Self.gridTopInset)
           .padding(.bottom, 20)
 
-          GridLastRowRedirector(
-            focusedItemID: $focusedItemID,
-            itemIDs: Array(currentItemIDs.prefix(retainedItemCount)),
-            columnCount: MediaCard.defaultGridColumns.count
-          )
+          if let onContinueLoading, retainedItemCount == items.count {
+            Button("继续加载", action: onContinueLoading).focusSection()
+          } else {
+            GridLastRowRedirector(
+              focusedItemID: $focusedItemID,
+              itemIDs: Array(currentItemIDs.prefix(retainedItemCount)),
+              columnCount: MediaCard.defaultGridColumns.count
+            )
+          }
 
           // 加载更多指示器
           if isLoadingMore && retainedItemCount == items.count {

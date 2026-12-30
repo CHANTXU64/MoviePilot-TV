@@ -1267,6 +1267,23 @@ class APIService: ObservableObject {
 
   // MARK: - Helpers
 
+  /// 列表先解码成可跨执行器传递的值，回到当前会话后才构造页面对象或写入缓存。
+  func decodeListResponse<T: Decodable & Sendable>(_ type: T.Type, from data: Data) async throws -> T {
+    let snapshot = sessionSnapshot()
+    let credential = session.credentialID
+    let result: Result<T, Error> = await Self.decodeListPayload(from: data)
+    try validateDecodedResponse(snapshot, credential: credential)
+    return try result.get()
+  }
+
+  @concurrent
+  private nonisolated static func decodeListPayload<T: Decodable & Sendable>(from data: Data) async -> Result<T, Error> {
+    Result {
+      try Task.checkCancellation()
+      return try decodeOrUnwrapSync(from: data)
+    }
+  }
+
   func decodeOrUnwrap<T: Decodable>(
     _ type: T.Type,
     from data: Data
@@ -1304,9 +1321,13 @@ class APIService: ObservableObject {
         try await beforeMediaPublicationForTesting?()
       }
     #endif
+    try validateDecodedResponse(snapshot, credential: credential)
+    return decoded
+  }
+
+  private func validateDecodedResponse(_ snapshot: APIServiceSessionSnapshot, credential: UUID) throws {
     try validateSessionSnapshot(snapshot)
     if session.ownership.pending, session.credentialID != credential { throw CancellationError() }
-    return decoded
   }
 
   /// 仅对 MediaInfo 热路径做后台解码，避免主线程解析大 JSON。
@@ -2464,7 +2485,8 @@ class APIService: ObservableObject {
   func fetchDownloading(clientName: String) async throws -> [DownloadingInfo] {
     let endpoint = try buildEndpoint(path: "/download/", params: ["name": clientName])
     let data = try await bearerRequest(endpoint: endpoint)
-    return try await decodeOrUnwrap([DownloadingInfo].self, from: data)
+    let snapshots = try await decodeListResponse([DownloadingInfo.Snapshot].self, from: data)
+    return snapshots.map(DownloadingInfo.init(snapshot:))
   }
 
   static let episodeTrialHistoryPageSize = 100
@@ -2549,10 +2571,11 @@ class APIService: ObservableObject {
   ///   - page: 分页页码。
   ///   - count: 每页数量。
   ///   - title: 按标题搜索的关键词。
-  func fetchTransferHistory(page: Int, count: Int, title: String?) async throws
+  ///   - status: 成功或失败，未指定时返回所有状态。
+  func fetchTransferHistory(page: Int, count: Int, title: String?, status: Bool? = nil) async throws
     -> TransferHistoryResponse
   {
-    try await transferHistoryPage(TransferHistoryResponse.self, page: page, count: count, title: title)
+    try await transferHistoryPage(TransferHistoryResponse.self, page: page, count: count, title: title, status: status)
   }
 
   /// 单集对应按剧名查这部剧的整理记录（`title` 同时匹配标题、源路径和目标路径），只要成功的一页。
@@ -4365,7 +4388,7 @@ class APIService: ObservableObject {
       let data = try await self.bearerRequest(semantics: forceRefresh ? .freshRead : .read, cachedRead: attempt) {
         "/subscribe/"
       }
-      return try await self.decodeOrUnwrap([Subscribe].self, from: data)
+      return try await self.decodeListResponse([Subscribe].self, from: data)
     }
   }
 
@@ -4627,6 +4650,10 @@ class APIService: ObservableObject {
     }
 
     var urlString = "\(baseURL)/api/v1/system/img/0?imgurl=\(encodedUrl)"
+
+    if useImageCache {
+      urlString += "&cache=true"
+    }
 
     if useCookies == true {
       urlString += "&use_cookies=true"
