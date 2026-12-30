@@ -9,6 +9,17 @@ nonisolated enum MediaDetailPresentationStyle: Hashable {
 
 /// 头部可用后，第二页仍按首行准备情况开放焦点。
 nonisolated enum MediaDetailLoadingCover {
+  enum ContentEntry { case loading, ready, unavailable }
+
+  /// 分季选卡和「其他信息」会把焦点交给第二页，图标、无障碍提示和按下动作共用这个状态。
+  static func contentEntry(
+    headerLoading: Bool, contentPageLoading: Bool, allowsRequests: Bool, failed: Bool
+  ) -> ContentEntry {
+    if failed { return .unavailable }
+    if headerLoading || contentPageLoading { return .loading }
+    return allowsRequests ? .ready : .unavailable
+  }
+
   static func waitsForHeader(
     contentPageLoading: Bool, hasAppliedDetail: Bool, awaitingTarget: Bool, failed: Bool
   ) -> Bool {

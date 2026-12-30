@@ -6,6 +6,7 @@ import SwiftUI
 /// 避免同一套逻辑抄三遍。行标题在第一行让位（`firstVisibleRow`）的规则也在这里统一处理。
 struct DetailMediaShelf: View {
   @EnvironmentObject private var apiService: APIService
+  @Environment(\.detailRowEntryID) private var entryID
   /// 行标题。
   let title: String
   /// 行标识，与 `MediaDetailView.firstVisibleRow` 比对，决定这一行是否显示自己那行标题。
@@ -117,6 +118,10 @@ struct DetailMediaShelf: View {
         .focusSection()
       }
       .focusLiftRow(cardImageSize: MediaCard.defaultPosterSize)
+      .onChange(of: entryID) { _, request in
+        guard request != nil else { return }
+        focusedId = DetailContentLayout.entryID(in: paginator.items, anchor: imageAnchorId)
+      }
       // 页面被推出或移除时停止还在等待的预载。
       .onDisappear {
         preloadDebounce?.cancel()

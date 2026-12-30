@@ -269,6 +269,7 @@ private struct EpisodeBrowser: View {
   /// 横排已采用的默认位置。顶部「继续播放」始终使用最新的观看进度。
   @State private var appliedHint: EpisodeRowHint?
   @FocusState private var focus: EpisodeRowFocus?
+  @Environment(\.detailRowEntryID) private var entryID
   @FocusState private var focusedSeason: Int?
   @FocusState private var focusedHeaderControl: EpisodeHeaderControl?
   /// 横排上报的浏览位置，绑定到对应的剧集组和页首集。
@@ -598,6 +599,10 @@ private struct EpisodeBrowser: View {
         .focusLiftRow(cardImageSize: EpisodeCardLayout.stillSize)
         // 让系统在进入本行时直接选择卡片。落地后再改焦点会触发第二次滚动，盖掉整行定位。
         .defaultFocus($focus, shelfEntryFocus(showsHeader: showsHeader), priority: .userInitiated)
+        .onChange(of: entryID) { _, request in
+          guard request != nil else { return }
+          focus = headerEntryEpisodeID.map { .episode($0) } ?? .status
+        }
       }
     }
     .task(id: allowsRequests && needsSeasonLookup

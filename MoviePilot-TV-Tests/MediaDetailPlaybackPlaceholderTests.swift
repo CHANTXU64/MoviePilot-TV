@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import SwiftUI
 import XCTest
@@ -133,6 +134,99 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
       XCTAssertTrue(first !== settled)
       XCTAssertGreaterThan(settled.frame.width, 150, "无订阅和搜索权限时应聚焦其他信息")
     }
+  }
+
+  func testOtherInfoKeepsFocusUntilCreditsCanReceiveIt() async throws {
+    try await checkOtherInfoEntry(.credits)
+  }
+
+  func testOtherInfoCanEnterRecommendationsWithoutCredits() async throws {
+    try await checkOtherInfoEntry(.recommendations)
+  }
+
+  func testOtherInfoCanEnterDiscussionStatusBeforeRecommendations() async throws {
+    try await checkOtherInfoEntry(.discussion)
+  }
+
+  func testOtherInfoCanEnterEpisodeRowWithoutSubscribePermission() async throws {
+    try await checkOtherInfoEntry(.episodes)
+  }
+
+  private enum FirstRow { case credits, recommendations, discussion, episodes }
+
+  private func checkOtherInfoEntry(_ row: FirstRow) async throws {
+    let service = makeService(version: "v3.3.10")
+    service.currentUserForTesting = Token(
+      access_token: "mp-token", token_type: "bearer", super_user: FlexibleBool(false),
+      permissions: ["discovery": true, "search": false, "subscribe": false], user_id: 1,
+      user_name: "viewer", avatar: nil)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.10")
+    service.accountData.setBool(row == .discussion, for: .doubanComments)
+    service.accountData.setBool(false, for: .doubanRecommendations)
+    let stub = DetailPlaceholderURLProtocol.stub
+    stub.configure {
+      $0.holdCredits = true
+      $0.hasRecommendation = row == .recommendations || row == .discussion
+      $0.cardResponse = #"[{"item_id":null,"subscribed":false}]"#
+    }
+    let media = MediaInfo(
+      tmdb_id: 1, source: "themoviedb", title: "其他信息", type: row == .episodes ? "电视剧" : "电影")
+    let entry = ImageNavigationEntry(route: .media(media))
+    let coordinator = ImageNavigationCoordinator(
+      apiService: service, initialEntry: entry, startsInitialMediaLoad: false)
+    coordinator.setStackForeground(true)
+    let task = MediaPreloadTask(partialMedia: media, apiService: service)
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    let presses = PassthroughSubject<Void, Never>()
+    var pressCount = 0
+    let host = UIHostingController(rootView: NavigationStack {
+      MediaDetailContainerView(
+        media: media, preloadTask: task, routeID: entry.id, imageLifecycle: coordinator.lifecycle(for: entry))
+        .buttonStyle(DetailHeaderPress(presses: presses, onPress: { pressCount += 1 }))
+    }
+    .environmentObject(coordinator)
+    .environmentObject(NotificationManager(manager: service.fixtureManager))
+    .environmentObject(MediaActionHandler(apiService: service))
+    .environmentObject(service)
+    .environment(\.scenePhase, .active))
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      stub.releaseCredits()
+      task.cancel()
+      coordinator.retire()
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+    let system = try XCTUnwrap(UIFocusSystem.focusSystem(for: window))
+    let appeared = await waitUntil { system.focusedItem != nil }
+    XCTAssertTrue(appeared)
+    task.fullDetail = media
+    task.isDetailReady = true
+    let waiting = await waitUntil { stub.hasHeldCredits && (system.focusedItem?.frame.width ?? 0) > 150 }
+    XCTAssertTrue(waiting)
+    let button = try XCTUnwrap(system.focusedItem)
+    presses.send()
+    XCTAssertEqual(pressCount, 1)
+    await settle()
+    XCTAssertTrue(system.focusedItem === button)
+    stub.releaseCredits()
+    await settle()
+    XCTAssertTrue(system.focusedItem === button, "首行就绪不能自动翻页")
+    presses.send()
+    XCTAssertEqual(pressCount, 2)
+    let entered = await waitUntil { system.focusedItem != nil && system.focusedItem !== button }
+    XCTAssertTrue(entered, "再次确认应进入 \(row)")
+    let width: CGFloat = switch row {
+    case .credits: PersonCard.imageSize.width
+    case .recommendations: MediaCard.defaultPosterSize.width
+    case .discussion: DoubanDiscussionCard.cardWidth
+    case .episodes: EpisodeCardLayout.stillSize.width
+    }
+    XCTAssertEqual(try XCTUnwrap(system.focusedItem).frame.width, width, accuracy: 1)
   }
 
   func testHeaderPrefersPlayableTargetAndSkipsMissingActions() {
@@ -2105,6 +2199,32 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
   }
 }
 
+/// 焦点留在同一按钮时，加载完成会换掉 action。每次按下都取当时的按钮配置。
+private struct DetailHeaderPress: PrimitiveButtonStyle {
+  let presses: PassthroughSubject<Void, Never>
+  let onPress: () -> Void
+
+  func makeBody(configuration: Configuration) -> some View {
+    Button { configuration.trigger() } label: {
+      configuration.label.background(Reader(presses: presses, action: {
+        onPress()
+        configuration.trigger()
+      }))
+    }
+    .buttonStyle(.automatic)
+  }
+
+  private struct Reader: View {
+    let presses: PassthroughSubject<Void, Never>
+    let action: () -> Void
+    @Environment(\.isFocused) private var focused
+
+    var body: some View {
+      Color.clear.onReceive(presses) { if focused { action() } }
+    }
+  }
+}
+
 private final class DetailPlaceholderStub: @unchecked Sendable {
   struct Scenario {
     var mediaServers = "[]"
@@ -2112,6 +2232,8 @@ private final class DetailPlaceholderStub: @unchecked Sendable {
     var cardResponse: String?
     var holdCardStatus = false
     var holdDetail = false
+    var holdCredits = false
+    var hasRecommendation = false
     var existsStatus = 200
     var existsResponse = #"{"success":true,"data":{"item":{}}}"#
     var playLinks: [String: String] = [:]
@@ -2123,12 +2245,19 @@ private final class DetailPlaceholderStub: @unchecked Sendable {
   private var recorded: [URL] = []
   private var cardBatches: [[[String: Any]]] = []
   private var held: (() -> Void)?
+  private var credits: (() -> Void)?
 
   func recordBatch(_ batch: [[String: Any]]) { lock.withLock { cardBatches.append(batch) } }
   func batches() -> [[[String: Any]]] { lock.withLock { cardBatches } }
 
   func hold(_ send: @escaping () -> Void) { lock.withLock { held = send } }
   var hasHeldCardStatus: Bool { lock.withLock { held != nil } }
+  func holdCredits(_ send: @escaping () -> Void) { lock.withLock { credits = send } }
+  var hasHeldCredits: Bool { lock.withLock { credits != nil } }
+  func releaseCredits() {
+    let send = lock.withLock { let work = credits; credits = nil; return work }
+    send?()
+  }
 
   func releaseCardStatus() {
     let send = lock.withLock { let work = held; held = nil; return work }
@@ -2142,6 +2271,7 @@ private final class DetailPlaceholderStub: @unchecked Sendable {
     recorded = []
     cardBatches = []
     held = nil
+    credits = nil
   }
 
   func configure(_ change: (inout Scenario) -> Void) {
@@ -2181,6 +2311,24 @@ private final class DetailPlaceholderURLProtocol: URLProtocol {
     }
     let scenario = Self.stub.record(url)
     if scenario.holdDetail && url.path == "/api/v1/media/1" { return }
+    if scenario.hasRecommendation && url.path.hasPrefix("/api/v1/tmdb/recommend/1/") {
+      let params = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+      respond(statusCode: 200, body: params?.first(where: { $0.name == "page" })?.value == "1"
+        ? #"[{"tmdb_id":2,"title":"推荐影片","type":"电影","source":"themoviedb"}]"# : "[]")
+      return
+    }
+    if scenario.holdCredits && url.path.hasPrefix("/api/v1/tmdb/credits/1/") {
+      let params = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+      guard params?.first(where: { $0.name == "page" })?.value == "1" else {
+        respond(statusCode: 200, body: "[]")
+        return
+      }
+      Self.stub.holdCredits {
+        self.respond(statusCode: 200, body: scenario.hasRecommendation
+          ? "[]" : #"[{"source":"themoviedb","id":"55","name":"演员"}]"#)
+      }
+      return
+    }
     if url.path == "/api/v1/system/setting/MediaServers" {
       if scenario.failsMediaServerConfig {
         respond(statusCode: 500, body: #"{"detail":"MediaServers unavailable"}"#)

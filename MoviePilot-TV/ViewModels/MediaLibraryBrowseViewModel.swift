@@ -30,6 +30,8 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
   private var pendingWatchIDs = Set<String>()
   private var watchStateTask: Task<Void, Never>?
   private var watchStateSettle: SharedResult<Void>?
+  /// 跳转位置独立于当前翻页游标。尚未加载的影片移出「未看」也可能改变目标页的边界。
+  private var unplayedRevision = 0
   /// 已经提前读过编号的卡片，和读的时候服务器怎么连；连接方式变了全部重读。
   private var linkedCards: (server: PlaybackServer, ids: Set<String>)?
   private var cancellables = Set<AnyCancellable>()
@@ -174,12 +176,16 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
     for attempt in 0...1 {
       await waitForWatchState()
       try checkCurrent()
+      let revision = unplayedRevision
       var pageQuery = query
       let offset = target.offset
       pageQuery.startIndex = request.library.readsWholePages ? offset - offset % query.limit : offset
       let page = try await apiService.browseMediaServer(pageQuery)
       try checkCurrent()
-      if let match = page.items.firstIndex(where: {
+      await waitForWatchState()
+      try checkCurrent()
+      // 即使旧回包仍以目标影片开头，写回后的下一页也可能已经前移。
+      if revision == unplayedRevision, let match = page.items.firstIndex(where: {
         $0.itemID == target.itemID && ($0.server == nil || $0.server == query.server.name)
       }),
         match == 0 || (request.library.readsWholePages && match < pageQuery.limit),
@@ -260,6 +266,7 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
   /// 写回可能晚于焦点移动，连续播放还可能在同一轮收到多个条目的通知。
   private func queueWatchStateRefresh(_ change: WatchStateChange) {
     guard !paginator.isRetired, change.serverName == nil || change.serverName == request.library.server.name else { return }
+    if options.watchState == .unplayed { unplayedRevision += 1 }
     if change == .unknown {
       if let lastFocusedItemID { pendingWatchIDs.insert(lastFocusedItemID) }
     } else {

@@ -311,9 +311,13 @@ final class FeaturePermissionTests: XCTestCase {
         fullDetailLoaded: task.fullDetail != nil, usesLoadingTransition: true, wasPreloaded: false,
         detailReady: task.isDetailReady, contentReady: model.isFirstRowReady)
       XCTAssertFalse(contentReady)
-      XCTAssertFalse(MediaDetailLoadingCover.waitsForHeader(
+      let headerLoading = MediaDetailLoadingCover.waitsForHeader(
         contentPageLoading: !contentReady, hasAppliedDetail: model.hasAppliedFullDetail,
-        awaitingTarget: false, failed: task.isDetailFailed))
+        awaitingTarget: false, failed: task.isDetailFailed)
+      XCTAssertFalse(headerLoading)
+      XCTAssertEqual(MediaDetailLoadingCover.contentEntry(
+        headerLoading: headerLoading, contentPageLoading: !contentReady,
+        allowsRequests: true, failed: task.isDetailFailed), .loading)
       XCTAssertTrue(MediaDetailLoadingCover.waitsForHeader(
         contentPageLoading: !contentReady, hasAppliedDetail: model.hasAppliedFullDetail,
         awaitingTarget: true, failed: false))
@@ -331,9 +335,12 @@ final class FeaturePermissionTests: XCTestCase {
       }
       XCTAssertNil(task.seasonViewModel)
       XCTAssertFalse(task.isSeasonDataLoaded)
-      XCTAssertTrue(MediaDetailLoadingCover.isReady(
+      let relatedReady = MediaDetailLoadingCover.isReady(
         fullDetailLoaded: task.fullDetail != nil, usesLoadingTransition: true, wasPreloaded: false,
-        detailReady: task.isDetailReady, contentReady: model.isFirstRowReady))
+        detailReady: task.isDetailReady, contentReady: model.isFirstRowReady)
+      XCTAssertTrue(relatedReady)
+      XCTAssertEqual(MediaDetailLoadingCover.contentEntry(
+        headerLoading: false, contentPageLoading: !relatedReady, allowsRequests: true, failed: false), .ready)
     }
   }
 

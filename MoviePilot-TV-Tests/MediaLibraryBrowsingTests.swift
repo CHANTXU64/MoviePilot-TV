@@ -1192,6 +1192,69 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     XCTAssertNil(model.paginator.items[95].watchText, "被新入库挤到相邻页的未看片不能误标已看")
   }
 
+  func testLetterJumpRechecksOffsetAfterUnplayedTitleMovesOut() async throws {
+    try await checkLetterJumpDuringWatchUpdate(wholePages: false, jumpReturnsFirst: false)
+  }
+
+  func testWholePageLetterJumpWaitsForDelayedWatchCheckBeforeReplacingGrid() async throws {
+    try await checkLetterJumpDuringWatchUpdate(wholePages: true, jumpReturnsFirst: true)
+  }
+
+  private func checkLetterJumpDuringWatchUpdate(wholePages: Bool, jumpReturnsFirst: Bool) async throws {
+    let service = makeService()
+    let finished = StubNumbers()
+    stub.handler = { path, query in
+      if path == "/browse/index" {
+        let offset = finished.contains(5) ? 95 : 96
+        return #"{"entries":[{"letter":"M","offset":\#(offset),"item_id":"96"}]}"#
+      }
+      guard path == "/browse" else { return #"{"success":true,"data":{}}"# }
+      let remaining = (0..<150).filter { !finished.contains($0) }
+      let start = Int(query["start_index"] ?? "") ?? 0
+      let limit = Int(query["limit"] ?? "") ?? 48
+      let offset = wholePages ? start / limit * limit : start
+      return Self.page(remaining.dropFirst(offset).prefix(limit), hasMore: offset + limit < remaining.count)
+    }
+    let model = MediaLibraryBrowseViewModel(
+      request: .init(library: try library(serverType: wholePages ? "mediavault" : "emby")), apiService: service)
+    model.select(sort: .name)
+    model.select(watchState: .unplayed)
+    try await waitUntil { model.paginator.items.count == 48 }
+    let query = try XCTUnwrap(model.indexQuery)
+    let index = try await model.loadIndex(for: query)
+    let entry = try XCTUnwrap(index.entries.first)
+    let pageGate = stub.holdNextBrowse()
+    let watchGate = jumpReturnsFirst ? stub.holdNextBrowse() : nil
+    defer {
+      pageGate.signal()
+      watchGate?.signal()
+    }
+    let jump = Task { try await model.jump(to: entry, in: query) }
+    try await waitUntil { self.stub.queries("/browse").last?["start_index"] == "96" }
+    finished.insert(5)
+    service.sessionScope.playbackCoordinator.watchStateUpdates.send(
+      WatchStateChange(tmdbID: 100, itemIDs: ["5"], serverName: "家里"))
+    if let watchGate {
+      try await waitUntil { self.stub.queries("/browse").last?["start_index"] == "0" }
+      pageGate.signal()
+      try await Task.sleep(for: .milliseconds(60))
+      XCTAssertNil(model.startingLetter)
+      XCTAssertEqual(model.paginator.items.first?.title, "片0")
+      watchGate.signal()
+    } else {
+      try await waitUntil { model.paginator.items[5].watchText == "已看" }
+      pageGate.signal()
+    }
+    let focused = try await jump.value
+    XCTAssertEqual(focused, model.paginator.items.first?.id)
+    XCTAssertEqual(model.startingLetter, "M")
+    XCTAssertEqual(stub.queries("/browse/index").map { $0["refresh"] }, [nil, "true"])
+    XCTAssertEqual(stub.queries("/browse").last?["start_index"], wholePages ? "48" : "95")
+    for _ in 0..<2 where model.paginator.hasMore { await model.paginator.loadMore() }
+    XCTAssertFalse(model.paginator.hasMore)
+    XCTAssertEqual(model.paginator.items.map(\.title), (96..<150).map { "片\($0)" })
+  }
+
   func testNextPageReturningBeforeWatchStateCheckDoesNotSkipBoundaryTitle() async throws {
     let service = makeService()
     let model = MediaLibraryBrowseViewModel(request: MediaLibraryBrowseRequest(library: try library()), apiService: service)
