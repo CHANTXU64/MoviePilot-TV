@@ -1044,13 +1044,16 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     XCTAssertNil(model.startSeasonAction(season: target, isSubscribed: false) { true })
     await gate.waitForWaiter()
     XCTAssertTrue(model.isSeasonSubscribing(3))
+    XCTAssertTrue(model.isSeasonFullyAvailable(3))
+    model.seasonsNotExisted = [3: 1]
+    XCTAssertFalse(model.isSeasonFullyAvailable(3))
     await gate.open()
     await first.value
     let form = try XCTUnwrap(model.sheetSubscribe)
     XCTAssertEqual(form.season, 3)
     XCTAssertEqual(form.mediaid, "tmdb:1234")
     XCTAssertNil(form.episode_group)
-    XCTAssertEqual(form.best_version_full, 1)
+    XCTAssertEqual(form.best_version_full, 1, "复查订阅期间更新的入库状态不改变按下时的全集洗版意图")
     XCTAssertFalse(model.isSeasonSubscribing(3))
     model.sheetSubscribe = nil
     let subscription = Subscribe(id: 92, name: "第三季", type: "电视剧", season: 3, tmdbid: 1234)

@@ -1999,47 +1999,62 @@ struct MediaDetailView: View {
     }
   }
 
-  private func handleHeaderSubscribe(isSubscribed: Bool) {
-    let source = navigationCoordinator.sourceToken()
-    Task { @MainActor in
+  /// 打开表单就会创建订阅。查重期间到达的入库结果只能影响下一次按下。
+  @discardableResult
+  static func startHeaderSubscribeAction(
+    viewModel: MediaDetailViewModel, isSubscribed: Bool,
+    isCurrent: @escaping @MainActor () -> Bool,
+    showUnsubscribeConfirm: @escaping @MainActor () -> Void,
+    startSubscribe: @escaping @MainActor (Subscribe) -> Void
+  ) -> Task<Void, Never> {
+    let request = isSubscribed ? nil : viewModel.buildSubscribeRequest()
+    return Task { @MainActor in
       await Self.performHeaderSubscribeAction(
         isSubscribed: isSubscribed,
         refreshSubscribedState: {
           let didRefresh = await viewModel.refreshSubscriptionStatus()
-          guard didRefresh, navigationCoordinator.isCurrent(source) else { return nil }
+          guard didRefresh, isCurrent() else { return nil }
           return viewModel.isSubscribed
         },
-        showUnsubscribeConfirm: {
-          Task { @MainActor in
-            do {
-              let confirmation = try await viewModel.prepareHeaderUnsubscribeConfirmation()
-              guard navigationCoordinator.isCurrent(source) else { return }
-              if let confirmation {
-                unsubscribeConfirmation = confirmation
-                showUnsubscribeConfirm = true
-              } else {
-                notificationManager.show(
-                  message: SubscriptionCancelConfirmation.unresolvedMessage(
-                    for: viewModel.detail, access: apiService.accessPolicy),
-                  type: .error
-                )
-              }
-            } catch is CancellationError {
-              return
-            } catch {
-              guard navigationCoordinator.isCurrent(source) else { return }
+        showUnsubscribeConfirm: showUnsubscribeConfirm,
+        startSubscribe: { if let request { startSubscribe(request) } }
+      )
+    }
+  }
+
+  private func handleHeaderSubscribe(isSubscribed: Bool) {
+    let source = navigationCoordinator.sourceToken()
+    Self.startHeaderSubscribeAction(
+      viewModel: viewModel, isSubscribed: isSubscribed,
+      isCurrent: { navigationCoordinator.isCurrent(source) },
+      showUnsubscribeConfirm: {
+        Task { @MainActor in
+          do {
+            let confirmation = try await viewModel.prepareHeaderUnsubscribeConfirmation()
+            guard navigationCoordinator.isCurrent(source) else { return }
+            if let confirmation {
+              unsubscribeConfirmation = confirmation
+              showUnsubscribeConfirm = true
+            } else {
               notificationManager.show(
-                message: SubscriptionCancelConfirmation.failureMessage,
+                message: SubscriptionCancelConfirmation.unresolvedMessage(
+                  for: viewModel.detail, access: apiService.accessPolicy),
                 type: .error
               )
             }
+          } catch is CancellationError {
+            return
+          } catch {
+            guard navigationCoordinator.isCurrent(source) else { return }
+            notificationManager.show(
+              message: SubscriptionCancelConfirmation.failureMessage,
+              type: .error
+            )
           }
-        },
-        startSubscribe: {
-          sheetSubscribe = viewModel.buildSubscribeRequest()
         }
-      )
-    }
+      },
+      startSubscribe: { sheetSubscribe = $0 }
+    )
   }
 
   private static let entryCaptionLineHeight = UIFont.preferredFont(forTextStyle: .caption1).lineHeight

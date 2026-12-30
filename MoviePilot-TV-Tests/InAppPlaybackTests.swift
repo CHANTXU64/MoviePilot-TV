@@ -33453,7 +33453,40 @@ extension PlaybackCoordinatorTests {
         XCTAssertEqual(model.inAppPlaybackTarget, original)
         XCTAssertEqual(api.sessionScope.mediaCardStatuses.cachedValue(for: key)?.item?.itemID, "old")
       }
+      XCTAssertTrue(model.offersMovieUpgrade, "替换成功或仅暂时不可读时都保留入库结论")
+      XCTAssertEqual(model.buildSubscribeRequest().addRequest.best_version, 1)
     }
+  }
+
+  func testRejectedMovieCardWithoutReplacementWithdrawsUpgrade() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let (_, api, _) = mpPlayback(version: "v3.4.0")
+    let detail = MediaInfo(tmdb_id: 100, source: "themoviedb", title: "电影", type: "电影")
+    let key = try XCTUnwrap(MediaStatusQuery(detail))
+    let stub = PlaybackURLProtocol.stub
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    stub.configure {
+      $0.mediaDetails["/api/v1/media/status"] = #"[{"item_id":"old","server":"mp"}]"#
+      $0.browse["mp|detail|old"] = Self.mpMovie
+      $0.browseStatus["mp|detail|old"] = 404
+      $0.browseGates["mp|detail|old"] = gate
+    }
+    _ = try await api.mediaCardStatus(for: key)
+    let model = MediaDetailViewModel(detail: detail, apiService: api, allowsLibraryJump: false)
+    defer { model.cancelForPop() }
+    model.applyFullDetail(detail)
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertTrue(model.offersMovieUpgrade)
+    gate.signal()
+    await model.waitForSeriesProgressForTesting()
+    XCTAssertTrue(stub.requests().contains { $0.url.path == "/api/v1/mediaserver/exists" })
+    XCTAssertNil(api.sessionScope.mediaCardStatuses.cachedValue(for: key))
+    XCTAssertNil(model.inAppPlaybackTarget)
+    XCTAssertFalse(model.offersMovieUpgrade)
+    let request = model.buildSubscribeRequest().addRequest
+    XCTAssertNil(request.best_version)
+    XCTAssertNil(request.best_version_full)
   }
 
   func testCardRecheckLocatesReplacementAmongMultipleServers() async throws {

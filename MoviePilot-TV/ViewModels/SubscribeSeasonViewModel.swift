@@ -709,6 +709,7 @@ class SubscribeSeasonViewModel: ObservableObject {
     let snapshot = apiService.sessionSnapshot()
     let group = effectiveEpisodeGroup
     let heldByTrial = isSeasonHeldByEpisodeTrial(number)
+    let fullyAvailable = isSeasonFullyAvailable(number)
     return Task { @MainActor in
       defer { subscribingSeasons.remove(number) }
       await Self.performSeasonPrimaryAction(
@@ -723,7 +724,7 @@ class SubscribeSeasonViewModel: ObservableObject {
           return isSeasonSubscribed(seasonNumber)
         },
         showUnsubscribeConfirm: { requestUnsubscribe(season: $0) },
-        prepareSubscription: { prepareSubscription(seasonNumber: $0) })
+        prepareSubscription: { prepareSubscription(seasonNumber: $0, fullyAvailable: fullyAvailable) })
     }
   }
 
@@ -732,10 +733,10 @@ class SubscribeSeasonViewModel: ObservableObject {
     isSeasonAvailabilityLoaded && (seasonsNotExisted[seasonNumber] ?? 0) == 0
   }
 
-  func prepareSubscription(seasonNumber: Int) {
+  func prepareSubscription(seasonNumber: Int, fullyAvailable: Bool? = nil) {
     guard apiService?.accessPolicy.canSubscribe(to: "电视剧") == true else { return }
     // 已完整入库的季显式全集洗版；其他情况不传洗版字段，让后端应用默认配置。
-    let isFullyAvailable = isSeasonFullyAvailable(seasonNumber)
+    let isFullyAvailable = fullyAvailable ?? isSeasonFullyAvailable(seasonNumber)
 
     self.sheetSubscribe = Subscribe(
       id: nil,
