@@ -5,7 +5,7 @@ struct SubscribeSeasonView: View {
   @EnvironmentObject private var apiService: APIService
   @StateObject private var viewModel: SubscribeSeasonViewModel
   @ObservedObject var imageLifecycle: PageImageLifecycle
-  /// 能收藏单季的本地剧集条目，查到之前为 nil。
+  /// 能收藏单季的媒体库剧集条目，查到之前为 nil。
   @State private var favoriteSeries: FavoriteTarget?
   private let seriesSource: SubscribeSeasonRequest.FavoriteSeries
 
@@ -156,7 +156,7 @@ struct SubscribeSeasonContentView: View {
   var seasonEntry: Binding<Bool>?
   var hostsSubscriptionActions = true
   var allowsEpisodeGroupRequests = true
-  /// 能收藏单季的本地剧集条目。
+  /// 能收藏单季的媒体库剧集条目。
   var favoriteSeries: FavoriteTarget?
   var onSeasonTap: ((TmdbSeason) -> Void)? = nil
   var onMoreTapped: (() -> Void)? = nil

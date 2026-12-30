@@ -1747,7 +1747,7 @@ struct MediaDetailView: View {
       }
     }
     // 按钮行一直都在，收藏状态还没读到、按钮没显示时也由它读取。
-    .task(id: favoriteRequest) {
+    .task(id: favoriteRequest?.requestID) {
       guard let target = favoriteRequest else { return }
       await apiService.sessionScope.favorites.refresh(target)
     }

@@ -205,7 +205,8 @@ final class MediaFavoritesViewModel: ObservableObject {
       for (target, requestedAt) in seen { favorites.markListed(target, requestedAt: requestedAt) }
       position.seenIDs = Set(seen.keys)
       position.consumed = end
-      if fresh != paginator.items || hasMore != paginator.hasMore || paginator.hasError {
+      let unchanged = fresh.elementsEqual(paginator.items) { $0 == $1 && $0.target.requestID == $1.target.requestID }
+      if !unchanged || hasMore != paginator.hasMore || paginator.hasError {
         replaceItems(with: fresh, hasMore: hasMore)
       }
     } catch is CancellationError {
@@ -248,9 +249,9 @@ final class MediaFavoritesViewModel: ObservableObject {
 
   // MARK: - 单季和单集
 
-  func detail(of target: FavoriteTarget) async throws -> MoviePilotMediaItem {
+  func detail(of target: FavoriteTarget, forNavigation: Bool = false) async throws -> MoviePilotMediaItem {
     guard !paginator.isRetired else { throw CancellationError() }
-    let detail = try await favorites.detail(of: target)
+    let detail = try await favorites.detail(of: target, forNavigation: forNavigation)
     guard !paginator.isRetired else { throw CancellationError() }
     return detail
   }

@@ -166,7 +166,7 @@ struct MediaFavoritesView: View {
     Task {
       let season: MoviePilotMediaItem
       do {
-        season = try await viewModel.detail(of: item.target)
+        season = try await viewModel.detail(of: item.target, forNavigation: true)
       } catch is CancellationError {
         return
       } catch {
@@ -257,7 +257,7 @@ private struct FavoriteItemCard: View {
 
   private var title: String {
     switch item.kind {
-    case .season: [seriesName, item.title].compactMap { $0 }.joined(separator: " ")
+    case .season: item.seasonTitle(seriesName: seriesName)
     case .episode: item.cardTitle
     default: item.title
     }
@@ -274,9 +274,10 @@ private struct FavoriteItemCard: View {
       action: action,
       onFocus: onFocus
     )
-    .task(id: item.id) {
+    .task(id: item.target.requestID) {
       guard item.kind == .season else { return }
-      seriesName = try? await viewModel.detail(of: item.target).series_name?.nilIfBlank
+      let name = try? await viewModel.detail(of: item.target).series_name?.nilIfBlank
+      if !Task.isCancelled { seriesName = name }
     }
     .accessibilityValue(item.watchText ?? "")
     .compositingGroup()

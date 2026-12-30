@@ -979,7 +979,7 @@ private struct MediaSectionView: View {
     .accessibilityHint(action.accessibilityHint)
     .compositingGroup()
     .contextMenu {
-      MediaFavoriteMenuButton(card: LibraryCardFocus(item: item, server: server, origin: origin))
+      MediaFavoriteMenuButton(card: LibraryCardFocus(item: item, server: server, origin: origin), continuing: true)
       // 按下做的那一种不再重复列出。
       if action != .detail && navigationCoordinator.canViewDetails {
         Button {

@@ -9,8 +9,9 @@ extension MediaFavorites {
     /// 按下后写入的状态；nil 表示这次按下只重新读取。
     var target: Bool?
 
-    func menuTitle(saving: Bool) -> String {
-      isLoading ? (saving ? "正在保存" : "读取收藏状态中") : title
+    func menuTitle(saving: Bool, episode: Bool = false) -> String {
+      if isLoading { return saving ? "正在保存" : "读取收藏状态中" }
+      return episode && target == false ? "取消收藏这一集" : title
     }
   }
 
@@ -19,6 +20,7 @@ extension MediaFavorites {
     of itemID: FavoriteTarget, target: String = "", listed: Bool? = nil, librarySeason: Int? = nil,
     allowsRemovingMissing: Bool = false
   ) -> Presentation? {
+    guard canPresent(itemID) else { return nil }
     let season = librarySeason.map { $0 == 0 ? "特别篇" : "第 \($0) 季" }
     let title = "收藏" + (season ?? target)
     let isLoading = isSaving(itemID)
@@ -67,15 +69,17 @@ struct ChildFavoriteButton: View {
   @State private var resolved: (child: FavoriteChild, result: FavoriteChild.Resolved)?
 
   var body: some View {
+    let request = favorites.canPresent(child.series) ? child : nil
     VStack(spacing: 0) {
-      if let resolved, resolved.child == child, favorites.status(of: child.series) != .missing {
+      if let resolved, resolved.child == request, favorites.status(of: child.series) != .missing {
         SheetFavoriteButton(
           favorites: favorites, itemID: resolved.result.target, target: child.episode == nil ? "这一季" : "这一集",
           librarySeason: resolved.result.librarySeason, refreshesOnAppear: false)
-          .id(resolved.result.target)
+          .id(resolved.result.target.requestID)
       }
     }
-    .task(id: child) {
+    .task(id: request) {
+      guard let child = request else { resolved = nil; return }
       let target = await favorites.resolve(child)
       guard !Task.isCancelled else { return }
       guard let item = target else { resolved = nil; return }
@@ -83,7 +87,7 @@ struct ChildFavoriteButton: View {
       await favorites.refresh(item.target)
       // 服务器删除并重新入库后，原编号可能已失效。在当前面板内重新定位一次。
       guard !Task.isCancelled, favorites.status(of: item.target) == .missing, child.episode?.file == nil,
-        let replacement = await favorites.resolve(child), !Task.isCancelled, replacement.target != item.target
+        let replacement = await favorites.resolve(child), !Task.isCancelled, replacement.target.requestID != item.target.requestID
       else { return }
       resolved = (child, replacement)
       await favorites.refresh(replacement.target)
@@ -126,9 +130,9 @@ struct SheetFavoriteButton: View {
           .fixedSize(horizontal: false, vertical: true)
       }
     }
-    .task(id: itemID) {
+    .task(id: favorites.canPresent(itemID) ? itemID.requestID : nil) {
       problem = nil
-      if refreshesOnAppear { await favorites.refresh(itemID) }
+      if refreshesOnAppear, favorites.canPresent(itemID) { await favorites.refresh(itemID) }
     }
   }
 }
@@ -159,20 +163,23 @@ struct MediaFavoriteMenuButton: View {
   @EnvironmentObject private var apiService: APIService
   @EnvironmentObject private var notifications: NotificationManager
   let card: LibraryCardFocus
+  var continuing = false
 
   var body: some View {
     if let target = card.favoriteTarget(using: apiService) {
       let favorites = apiService.sessionScope.favorites
-      if let action = favorites.presentation(of: target, listed: card.favoriteFlag) {
+      let snapshot = card.item.favoriteSnapshot(continuing: continuing)
+      let episode = snapshot.playbackKind == .episode
+      if let action = favorites.presentation(of: target, target: episode ? "这一集" : "", listed: card.favoriteFlag) {
         Button {
           Task {
-            guard card.favoriteTarget(using: apiService) == target else { return }
-            if let problem = await favorites.perform(action, on: target, card: card.item) {
+            guard card.favoriteTarget(using: apiService)?.requestID == target.requestID else { return }
+            if let problem = await favorites.perform(action, on: target, card: snapshot) {
               notifications.show(message: problem, type: .error)
             }
           }
         } label: {
-          Label(action.menuTitle(saving: favorites.isSaving(target)), systemImage: action.systemImage)
+          Label(action.menuTitle(saving: favorites.isSaving(target), episode: episode), systemImage: action.systemImage)
         }
         .disabled(action.isLoading)
       }

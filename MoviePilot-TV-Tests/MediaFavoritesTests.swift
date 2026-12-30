@@ -154,6 +154,84 @@ final class MediaFavoritesTests: XCTestCase {
     XCTAssertFalse(service.canFavorite(local("e2")))
   }
 
+  func testContinueWatchingSavesAnEpisodeAndOnlyUsesYearSubtitlesForSnapshots() async throws {
+    let service = makeService()
+    let catalog = try await service.sessionScope.playbackCoordinator.playbackServerCatalog()
+    let server = try XCTUnwrap(catalog.server(named: "家里"))
+    let favorites = service.sessionScope.favorites
+    for (id, type, subtitle) in [("e1", "电视剧", "S01E01"), ("m1", "电影", "2026")] {
+      let card = try JSONDecoder().decode(MediaServerPlayItem.self, from: Data("""
+        {"item_id":"\(id)","type":"\(type)","server_type":"emby","title":"测试","subtitle":"\(subtitle)","favorite":false}
+        """.utf8))
+      let target = try XCTUnwrap(card.favoriteTarget(on: server.name)?.bound(to: server))
+      let snapshot = card.favoriteSnapshot(continuing: true)
+      let episode = snapshot.playbackKind == .episode
+      XCTAssertNil(card.favoriteSnapshot(continuing: false).item_type)
+      let action = try XCTUnwrap(favorites.presentation(of: target, target: episode ? "这一集" : "", listed: false))
+      XCTAssertEqual(action.menuTitle(saving: false, episode: episode), id == "e1" ? "收藏这一集" : "收藏")
+      let problem = await favorites.perform(action, on: target, card: snapshot)
+      XCTAssertNil(problem)
+      let body = try XCTUnwrap(backend.requests("/favorite").last?.body)
+      XCTAssertEqual(body["year"] as? String, id == "e1" ? nil : "2026")
+      if id == "e1" {
+        XCTAssertEqual(body["item_type"] as? String, "Episode")
+        XCTAssertEqual(favorites.presentation(of: target)?.menuTitle(saving: false, episode: true), "取消收藏这一集")
+      }
+    }
+  }
+
+  func testChildCardResolvesOnlyItsOwnParentEvenWhenPlaybackIsOff() async throws {
+    let service = makeService(playback: false)
+    backend.episodeLists = [2: [.init("e3", 3, 203)]]
+    let catalog = try await service.sessionScope.playbackCoordinator.playbackServerCatalog()
+    let owner = try XCTUnwrap(catalog.server(named: "家里"))
+    for id in ["s1-2", "e3"] {
+      var route = MediaInfo(tmdb_id: 10, source: "themoviedb", title: "分季剧", type: "电视剧")
+      route.libraryCardServer = owner.name
+      route.libraryCardDestination = owner.destination
+      route.librarySeriesHint = .child(id)
+      let model = MediaDetailViewModel(detail: route, apiService: service, allowsLibraryJump: false)
+      defer { model.cancelForPop() }
+      model.applyFullDetail(route)
+      let pending = model.favoriteSeriesSource
+      await model.waitForMediaServerCheckForTesting()
+      let target = try XCTUnwrap(model.favoriteTarget)
+      XCTAssertEqual(target.itemID, "s1")
+      XCTAssertEqual(target.destination, owner.destination)
+      XCTAssertEqual(model.favoriteSeriesSource, .known(target))
+      XCTAssertNil(model.inAppPlaybackTarget)
+      let other = MediaInfo(tmdb_id: 11, source: "themoviedb", title: "同名剧", type: "电视剧")
+      let wrong = await service.sessionScope.favorites.favoriteSeries(for: other, source: pending)
+      XCTAssertNil(wrong)
+    }
+    XCTAssertTrue(backend.requests("/detail").allSatisfy { $0.query["server"] == "家里" })
+  }
+
+  func testUnconfirmedParentIsNotReadAgainWhenExpandingTheShow() async throws {
+    let service = makeService(playback: false)
+    backend.episodeLists = [2: [.init("e3", 3, 203)]]
+    let catalog = try await service.sessionScope.playbackCoordinator.playbackServerCatalog()
+    let owner = try XCTUnwrap(catalog.server(named: "家里"))
+    var route = MediaInfo(tmdb_id: 11, source: "themoviedb", title: "同名剧", type: "电视剧")
+    route.libraryCardServer = owner.name
+    route.libraryCardDestination = owner.destination
+    route.librarySeriesHint = .child("e3")
+    let model = MediaDetailViewModel(detail: route, apiService: service, allowsLibraryJump: false)
+    defer { model.cancelForPop() }
+    let gate = backend.holdNext("/detail")
+    defer { gate.signal() }
+    model.applyFullDetail(route)
+    try await waitUntil { self.backend.requests("/detail").count == 1 }
+    guard case .lookup(_, let child) = model.favoriteSeriesSource else { return XCTFail("反查中应允许展开页跟随") }
+    XCTAssertEqual(child?.itemID, "e3")
+    gate.signal()
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertEqual(model.favoriteSeriesSource, .known(nil))
+    let result = await service.sessionScope.favorites.favoriteSeries(for: route, source: model.favoriteSeriesSource)
+    XCTAssertNil(result)
+    XCTAssertEqual(backend.requests("/detail").compactMap { $0.query["itemid"] }, ["e3", "s1"])
+  }
+
   func testServerSpecificSeasonEpisodeAndDetailReads() async throws {
     let service = makeService()
     let model = try await makeModel(service)
@@ -248,12 +326,14 @@ final class MediaFavoritesTests: XCTestCase {
     let second = FavoriteChild(series: show, season: 2)
     let season = await favorites.resolve(second)?.target
     let stale = try XCTUnwrap(season)
+    XCTAssertNotNil(favorites.presentation(of: stale))
     backend.host = "two.invalid"
     let newCatalog = try await coordinator.playbackServerCatalog(forceRefresh: true, waitForConnections: false)
     let next = try XCTUnwrap(newCatalog.server(named: "家里"))
     XCTAssertNotEqual(next.destination, owner.destination)
     XCTAssertNil(model.favoriteTarget)
     XCTAssertEqual(favorites.status(of: show), .unknown)
+    XCTAssertNil(favorites.presentation(of: stale))
     let removed = await favorites.resolve(second)?.target
     XCTAssertNil(removed)
     for item in [stale, show] {
@@ -266,6 +346,9 @@ final class MediaFavoritesTests: XCTestCase {
     let updated = try XCTUnwrap(FavoriteTarget(server: "家里", itemID: "s1")?.bound(to: next))
     let result = await favorites.resolve(FavoriteChild(series: updated, season: 2))?.target
     XCTAssertEqual(result?.destination, next.destination)
+    XCTAssertEqual(result?.key, stale.key)
+    XCTAssertNotEqual(result?.requestID, stale.requestID)
+    XCTAssertNotEqual(second, FavoriteChild(series: updated, season: 2))
     XCTAssertEqual(backend.requests("/seasons").count, 2)
   }
 
@@ -670,6 +753,14 @@ final class MediaFavoritesTests: XCTestCase {
     XCTAssertEqual(backend.favorites, ["group-1", "s1-4"])
     XCTAssertEqual(backend.requests("/season-episodes").compactMap { $0.query["season"] }.sorted(), ["1", "4"])
     XCTAssertEqual(Set(backend.requests("/detail").compactMap { $0.query["itemid"] }), ["another", "group-1"])
+  }
+
+  func testGroupedSeasonChecksLaterFilesWhenTheFirstDetailDoesNotConfirmItsEpisode() async throws {
+    let service = makeService(playback: false)
+    backend.episodeLists = [1: [], 4: [.init("unconfirmed", 1, 0), .init("confirmed", 2, 162)]]
+    let result = await service.sessionScope.favorites.resolve(try fourthSeason(in: service))
+    XCTAssertEqual(result?.target, local("s1-4"))
+    XCTAssertEqual(backend.requests("/detail").compactMap { $0.query["itemid"] }, ["unconfirmed", "confirmed"])
   }
 
   func testGroupedEpisodeWithPlaybackOffDoesNotRequireTheDefaultSeasonToBeAvailable() async throws {
@@ -1143,6 +1234,75 @@ final class MediaFavoritesTests: XCTestCase {
     } catch let error as APIError {
       XCTAssertTrue(error.isNotFound)
     }
+  }
+
+  func testFavoriteDetailsLimitConcurrentRequestsAndGiveNavigationPriority() async throws {
+    let service = makeService()
+    let model = try await makeModel(service)
+    let favorites = service.sessionScope.favorites
+    backend.episodeLists = [1: (1...7).map { .init("e\($0)", $0, 100 + $0) }]
+    var gates: [DispatchSemaphore] = []
+    var jobs: [Task<MoviePilotMediaItem, Error>] = []
+    defer {
+      for gate in gates { gate.signal() }
+      for job in jobs { job.cancel() }
+    }
+    for number in 1...7 {
+      if number <= 4 { gates.append(backend.holdNext("/detail")) }
+      let target = local("e\(number)")
+      jobs.append(Task { try await model.detail(of: target, forNavigation: number == 7) })
+      if number <= 4 {
+        try await waitUntil { self.backend.requests("/detail").count == number }
+      } else {
+        try await waitUntil { favorites.queuedDetailReads == number - 4 }
+      }
+    }
+    XCTAssertEqual(backend.requests("/detail").count, 4)
+    // e6 已在后台排队，点击后应沿用同一次读取，并领先于仍在等待的请求。
+    let release = gates[0]
+    Task { @MainActor in release.signal() }
+    let opened = try await model.detail(of: local("e6"), forNavigation: true)
+    XCTAssertEqual(opened.item_id, "e6")
+    try await waitUntil { self.backend.requests("/detail").count == 7 }
+    XCTAssertEqual(backend.requests("/detail").suffix(3).compactMap { $0.query["itemid"] }, ["e6", "e7", "e5"])
+    for gate in gates.dropFirst() { gate.signal() }
+    for job in jobs { _ = try await job.value }
+  }
+
+  func testSeasonNavigationReusesCardDetailUntilItsParentGoesMissing() async throws {
+    let service = makeService()
+    let model = try await makeModel(service)
+    let row = try JSONDecoder().decode(MediaFavorite.self, from: Data("""
+      {"server":"MoviePilot Local","item_id":"s1-2","item_type":"Season","title":"测试剧 第 2 季"}
+      """.utf8))
+    let display = try await model.detail(of: row.target)
+    XCTAssertEqual(row.seasonTitle(seriesName: display.series_name), "测试剧 第 2 季")
+    backend.detailOverride = #"{"item_id":"s1-2","item_type":"Season","title":"第二季","series_id":"s2","series_name":"新剧名"}"#
+    for _ in 0..<2 {
+      let cached = try await model.detail(of: row.target, forNavigation: true)
+      XCTAssertEqual(cached.series_id, "s1")
+    }
+    XCTAssertEqual(backend.requests("/detail").count, 1)
+    backend.missing = ["s1"]
+    await service.sessionScope.favorites.refresh(local("s1"))
+    let current = try await model.detail(of: row.target, forNavigation: true)
+    XCTAssertEqual(current.series_id, "s2")
+    let next = try await model.detail(of: row.target, forNavigation: true)
+    XCTAssertEqual(next.series_id, "s2")
+    XCTAssertEqual(backend.requests("/detail").count, 2)
+  }
+
+  func testUnavailableFavoriteCannotStayInTheReadingState() async throws {
+    let service = makeService()
+    let favorites = service.sessionScope.favorites
+    let target = local("s1-2")
+    XCTAssertTrue(favorites.presentation(of: target)?.isLoading == true)
+    await favorites.refresh(target)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.10")
+    XCTAssertNil(favorites.presentation(of: target))
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0")
+    await favorites.refresh(target)
+    XCTAssertEqual(favorites.presentation(of: target)?.target, true)
   }
 
   func testFavoriteDetailDoesNotMaskStatusChangesAndExpiresAfterTwelveHours() async throws {
@@ -1688,6 +1848,8 @@ private final class FavoritesBackend: @unchecked Sendable {
       switch request.path {
       case "/api/v1/system/setting/MediaServers":
         return (200, #"{"value":[{"name":"家里","type":"emby","enabled":true,"config":{"host":"\#(state.host)"}}]}"#)
+      case "/exists":
+        return (200, #"{"success":true,"data":{"item":{"id":"localSeries","server":"MoviePilot Local"}}}"#)
       case "/clients":
         if !state.hasLocalAccess { return (200, #"[{"name":"家里","type":"emby"}]"#) }
         return (200, #"[{"name":"家里","type":"\#(state.serverType)"},{"name":"MoviePilot Local","type":"local"}]"#)

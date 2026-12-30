@@ -9,11 +9,22 @@ nonisolated struct FavoriteTarget: Hashable, Codable, Sendable {
   private(set) var destination: PlaybackServer.Destination?
   private enum CodingKeys: String, CodingKey { case server, itemID, serverType }
 
-  static func == (lhs: Self, rhs: Self) -> Bool { lhs.server == rhs.server && lhs.itemID == rhs.itemID }
-  func hash(into hasher: inout Hasher) {
-    hasher.combine(server)
-    hasher.combine(itemID)
+  struct Key: Hashable, Sendable {
+    let server: String
+    let itemID: String
   }
+
+  /// 服务器改指其他实例后，即使 MP 收藏键相同，也必须重新加载新实例的按钮。
+  struct RequestID: Hashable, Sendable {
+    let key: Key
+    let destination: PlaybackServer.Destination?
+    let type: MediaServerType?
+  }
+
+  var key: Key { Key(server: server, itemID: itemID) }
+  var requestID: RequestID { RequestID(key: key, destination: destination, type: serverType) }
+  static func == (lhs: Self, rhs: Self) -> Bool { lhs.key == rhs.key }
+  func hash(into hasher: inout Hasher) { hasher.combine(key) }
 
   var gridID: String { "\(server.utf8.count):\(server)\(itemID)" }
   var isLocal: Bool { server == PlaybackServer.localName }
@@ -53,6 +64,12 @@ nonisolated struct FavoriteTarget: Hashable, Codable, Sendable {
 }
 
 extension MediaServerPlayItem {
+  var favoriteYear: String? {
+    if let year = year?.nilIfBlank { return year }
+    guard let text = subtitle?.nilIfBlank, text.utf8.count == 4, text.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+    return text
+  }
+
   func favoriteTarget(on server: String) -> FavoriteTarget? {
     guard !isCollection, self.server == nil || self.server == server else { return nil }
     return FavoriteTarget(server: server, itemID: item_id?.value.nilIfBlank ?? raw_id?.value, serverType: serverType)
@@ -122,6 +139,11 @@ nonisolated struct MediaFavorite: Decodable, Identifiable, Equatable, Sendable {
     return [subtitle, title.nilIfBlank].compactMap { $0 }.joined(separator: " · ")
   }
 
+  func seasonTitle(seriesName: String?) -> String {
+    guard let name = seriesName?.nilIfBlank, !title.hasPrefix(name) else { return title }
+    return [name, title.nilIfBlank].compactMap { $0 }.joined(separator: " ")
+  }
+
   var watchText: String? { MediaServerBrowseItem.watchText(played: played, unplayedCount: unplayedCount) }
 }
 
@@ -157,6 +179,11 @@ nonisolated struct FavoriteChild: Equatable, Sendable {
   let season: Int
   var episode: Episode?
   var groupSeason: GroupSeason?
+
+  static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.series.requestID == rhs.series.requestID && lhs.season == rhs.season
+      && lhs.episode == rhs.episode && lhs.groupSeason == rhs.groupSeason
+  }
 
   func selecting(_ file: EpisodeFileCandidate?) -> Self {
     var child = self
@@ -242,7 +269,7 @@ extension APIService {
       server: target.server, item_id: target.itemID, favorite: favorite,
       title: field(snapshot?.title, limit: 500), server_type: field(snapshot?.serverType?.rawValue, limit: 40),
       item_type: field(snapshot?.item_type, limit: 40), media_type: field(snapshot?.type, limit: 40),
-      year: field(snapshot?.year, limit: 16), use_cookies: snapshot?.use_cookies?.value))
+      year: field(snapshot?.favoriteYear, limit: 16), use_cookies: snapshot?.use_cookies?.value))
     try await withVerifiedMutation(requiring: .mediaFavorite) {
       guard canFavorite(target) else { throw BackendChanged.server }
       let data = try await bearerRequest(

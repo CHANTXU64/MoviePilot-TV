@@ -532,6 +532,7 @@ class APIService: ObservableObject {
       mediaServerConfigCache.invalidateAll()
       activeSessionScope?.invalidateCardStatuses()
       if !supportsLocalMediaServer { activeSessionScope?.retireLocalMediaServer() }
+      else { activeSessionScope?.favorites.availabilityChanged() }
       localMediaServerChanges.send()
     }
   }

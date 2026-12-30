@@ -100,7 +100,7 @@ nonisolated struct MediaLibrary: Identifiable, Hashable, Sendable {
   let info: MediaServerLibrary
 
   /// 设置里的开关、顺序和浏览条件都按它保存。
-  // 沿用原本地收藏卡片的偏好键，切换或重排服务器不改变用户保存的开关和位置。
+  // 收藏卡片的偏好键固定，切换或重排服务器不改变开关和位置。
   var id: String { "\(isFavorites ? PlaybackServer.localName : server.name)|\(info.id)" }
   var name: String { info.name.nilIfBlank ?? "未命名的媒体库" }
   var isFavorites: Bool { info.isFavorites }

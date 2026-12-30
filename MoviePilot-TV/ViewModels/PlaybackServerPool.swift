@@ -1379,7 +1379,8 @@ nonisolated struct PlaybackServerCatalog: Equatable, Sendable {
   func origin(forOwner owner: String?) -> LibraryItemOrigin {
     let source: PlaybackServer?
     if let owner { source = server(named: owner) }
-    else { source = playable.first.flatMap { itemIDPolicy(on: $0.name) == .single ? $0 : nil } }
+    else if playable.count == 1, let only = playable.first, itemIDPolicy(on: only.name) == .single { source = only }
+    else { source = nil }
     return source.map { .server($0.destination) } ?? .unconfirmed
   }
 

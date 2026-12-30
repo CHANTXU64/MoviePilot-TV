@@ -37,7 +37,7 @@ nonisolated enum AppSymbol {
   static let details = "info.circle"
   /// 订阅：订阅后会自动下载、可以观看，用加号表示「加进来」。爱心只表示收藏。
   static let subscribe = "plus.circle"
-  /// 收藏本地媒体库里的影片、季和单集。
+  /// 收藏媒体库里的影片、季和单集。
   static let favorite = "heart"
   static let favorited = "heart.fill"
   static let unfavorite = "heart.slash"

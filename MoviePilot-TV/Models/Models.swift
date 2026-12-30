@@ -634,6 +634,11 @@ nonisolated struct MediaInfo: Codable, Identifiable, Hashable {
   /// 上面这张卡片带来的「跳转媒体库」快照（只在本机导航时带着，不编码、不参与身份比较）。
   var libraryJumpSnapshot: LibraryJumpSnapshot? = nil
   /// 单集打开整剧时不能沿用单集的编号，但仍要记住卡片来自哪台服务器。只在本机导航时携带。
+  enum LibrarySeriesHint: Sendable {
+    case confirmed(String)
+    case child(String)
+  }
+  var librarySeriesHint: LibrarySeriesHint? = nil
   var libraryCardServer: String? = nil
   var libraryCardDestination: PlaybackServer.Destination? = nil
   /// 共享映射指定的 TMDB 季号，交给目标详情的剧集行选季。只在本机导航时携带。
@@ -1663,7 +1668,15 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
   let year: String?
 
   /// 最近添加可区分整剧、季和单集。继续观看没有 item_type 时，电视剧按单集处理。
-  let item_type: String?
+  private(set) var item_type: String?
+
+  /// MP 继续观看的电视剧条目指向单集，最近添加的同样字段不一定有这个含义。
+  func favoriteSnapshot(continuing: Bool) -> Self {
+    guard continuing, playbackKind == .unspecifiedTV else { return self }
+    var snapshot = self
+    snapshot.item_type = "Episode"
+    return snapshot
+  }
 
   enum PlaybackKind { case movie, series, season, episode, unspecifiedTV }
 
@@ -2899,7 +2912,7 @@ struct SubscribeSeasonRequest: Hashable, Codable {
   /// 收藏单季要用的媒体库剧集条目。
   enum FavoriteSeries: Hashable, Codable {
     /// 页面自己查入库情况。
-    case lookup(sourceSeason: Int? = nil)
+    case lookup(sourceSeason: Int? = nil, child: FavoriteTarget? = nil)
     /// 详情页已经有结论，nil 表示不能收藏。
     case known(FavoriteTarget?)
 

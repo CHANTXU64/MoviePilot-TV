@@ -415,6 +415,62 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     XCTAssertFalse(model.showsPlayButtonPlaceholder)
   }
 
+  func testUnpinnedFavoriteRechecksAfterReplacementAndRemovalWithPlaybackOff() async throws {
+    UserDefaults.standard.set(false, forKey: PlaybackPreferences.inAppPlaybackKey)
+    let service = makeService(version: "v3.4.0")
+    let show = MediaInfo(tmdb_id: 1, source: "themoviedb", title: "换服", type: "电视剧")
+    let stub = DetailPlaceholderURLProtocol.stub
+    stub.configure {
+      $0.mediaServers = Self.embyServerJSON
+      $0.existsResponse = Self.existsJSON(itemID: "old", server: "Emby")
+    }
+    let coordinator = service.sessionScope.playbackCoordinator
+    _ = try await coordinator.playbackServerCatalog(waitForConnections: false)
+    let model = MediaDetailViewModel(detail: show, apiService: service, allowsLibraryJump: false)
+    defer { model.cancelForPop() }
+    model.applyFullDetail(show)
+    await model.waitForMediaServerCheckForTesting()
+    let original = try XCTUnwrap(model.favoriteTarget)
+    XCTAssertEqual(original.itemID, "old")
+    let changed = Self.embyServerJSON.replacingOccurrences(of: "127.0.0.1:1", with: "127.0.0.1:2")
+    for (config, server, id) in [(changed, "Emby", "new"), (Self.plexServerJSON, "Plex", "123")] {
+      stub.configure {
+        $0.mediaServers = config
+        $0.existsResponse = Self.existsJSON(itemID: id, server: server)
+      }
+      let catalog = try await coordinator.playbackServerCatalog(forceRefresh: true, waitForConnections: false)
+      await model.waitForMediaServerCheckForTesting()
+      let current = try XCTUnwrap(model.favoriteTarget)
+      XCTAssertEqual(current.server, server)
+      XCTAssertEqual(current.itemID, id)
+      XCTAssertNotEqual(current.destination, original.destination)
+      XCTAssertEqual(current.destination, catalog.server(named: server)?.destination)
+      XCTAssertEqual(model.favoriteSeriesSource.target?.requestID, current.requestID)
+      XCTAssertNil(model.inAppPlaybackTarget)
+    }
+    XCTAssertEqual(stub.requests().filter { $0.path.hasSuffix("/mediaserver/exists") }.count, 3)
+  }
+
+  func testSinglePlayableOwnerCanDisproveItsFavoriteWhenStrictMatchingIsRequired() async throws {
+    let service = makeService(version: "v3.4.0")
+    let stub = DetailPlaceholderURLProtocol.stub
+    stub.configure {
+      $0.mediaServers = #"[{"name":"Emby","type":"emby","enabled":true},{"name":"不可播","type":" ","enabled":true}]"#
+      $0.cardResponse = #"[{"item_id":null,"subscribed":false}]"#
+      $0.existsResponse = Self.existsJSON(itemID: "gone", server: "Emby")
+    }
+    let catalog = try await service.sessionScope.playbackCoordinator.playbackServerCatalog()
+    XCTAssertEqual(catalog.playable.map(\.name), ["Emby"])
+    XCTAssertTrue(catalog.requiresStrictMatch)
+    let detail = movie(title: "文件已删除")
+    let model = makeViewModel(detail: detail, apiService: service)
+    model.applyFullDetail(detail)
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertTrue(stub.requests().contains { $0.path.hasSuffix("/mediaserver/detail") })
+    XCTAssertNil(model.favoriteTarget)
+    XCTAssertNil(model.inAppPlaybackTarget)
+  }
+
   func testMappingRechecksOnlyMatchingSourceMisses() async throws {
     let service = makeService(version: "v3.3.10")
     let source = MediaInfo(douban_id: "1234", source: "douban", title: "来源", type: "电视剧", season: 2)
@@ -439,6 +495,28 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     await model.waitForMediaServerCheckForTesting()
     XCTAssertNotNil(model.inAppPlaybackTarget, "映射补齐后，已打开的来源详情也应重新核对播放")
     XCTAssertEqual(scope.mediaCardStatuses.cachedValue(for: key)?.item?.itemID, "mapped")
+    XCTAssertEqual(stub.requests().filter { $0.path.hasSuffix("/mediaserver/exists") }.count, 1)
+  }
+
+  func testLateMappingFindsFavoriteWithoutStartingPlayback() async throws {
+    UserDefaults.standard.set(false, forKey: PlaybackPreferences.inAppPlaybackKey)
+    let service = makeService(version: "v3.4.0")
+    let source = MediaInfo(douban_id: "1234", source: "douban", title: "来源", type: "电视剧", season: 2)
+    let stub = DetailPlaceholderURLProtocol.stub
+    stub.configure {
+      $0.mediaServers = Self.embyServerJSON
+      $0.cardResponse = #"[{"item_id":null,"subscribed":false}]"#
+    }
+    let model = MediaDetailViewModel(detail: source, apiService: service, allowsLibraryJump: false)
+    viewModels.append(model)
+    model.applyFullDetail(source)
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertNil(model.favoriteTarget)
+    stub.configure { $0.cardResponse = #"[{"item_id":"mapped","server":"Emby","subscribed":false}]"# }
+    _ = try await service.fetchMediaMapping(identity: try XCTUnwrap(source.identity), type: "电视剧", season: 2)
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertEqual(model.favoriteTarget?.itemID, "mapped")
+    XCTAssertNil(model.inAppPlaybackTarget)
     XCTAssertEqual(stub.requests().filter { $0.path.hasSuffix("/mediaserver/exists") }.count, 1)
   }
 

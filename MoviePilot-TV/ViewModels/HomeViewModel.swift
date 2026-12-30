@@ -926,6 +926,8 @@ class HomeViewModel: ObservableObject {
       if item.playbackKind == .movie {
         target.libraryJumpSnapshot = libraryJumpSnapshot(
           for: item, server: server, confirmedByNavigation: result.isConfirmedByItem)
+      } else {
+        target.librarySeriesHint = seriesHint(item, server: server, result: result)
       }
       return target
     } catch is CancellationError {
@@ -978,7 +980,9 @@ class HomeViewModel: ObservableObject {
       target.libraryCardServer = server
       target.libraryCardDestination = destination
       // 单季和单集的编号都不能用来收藏整剧。
-      if item.playbackKind != .episode && item.playbackKind != .season {
+      if item.playbackKind == .episode || item.playbackKind == .season {
+        target.librarySeriesHint = seriesHint(item, server: server, result: resolved)
+      } else {
         if let file = playback?.serverFile, let destination {
           target.libraryItemHint = MediaServerItemRef(itemID: file.itemID, server: file.server, origin: .server(destination))
         }
@@ -992,6 +996,13 @@ class HomeViewModel: ObservableObject {
       handler.showTMDBNotFoundAlert = true
       return nil
     }
+  }
+
+  private func seriesHint(
+    _ item: MediaServerPlayItem, server: String, result: LibraryCardResolver.Result
+  ) -> MediaInfo.LibrarySeriesHint? {
+    if let id = result.seriesItemID?.nilIfBlank { return .confirmed(id) }
+    return item.favoriteTarget(on: server).map { .child($0.itemID) }
   }
 
   func libraryPlaybackTarget(

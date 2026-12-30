@@ -165,29 +165,14 @@ final class SessionScope {
 
   /// 同一会话的日历和面板共用两个扫描名额。缓存命中和跟随同一请求的调用者不排队。
   static let subscriptionFileLimit = 2
-  private var subscriptionFileScans: [SharedResult<Void>] = []
+  private let subscriptionFileScans = SessionReadQueue<Never>(limit: subscriptionFileLimit)
 
   #if TESTING
-    var queuedSubscriptionFileScans: Int { max(0, subscriptionFileScans.count - Self.subscriptionFileLimit) }
+    var queuedSubscriptionFileScans: Int { subscriptionFileScans.queuedCount }
   #endif
 
-  func withSubscriptionFileScan(_ scan: () async throws -> Set<Int>) async throws -> Set<Int> {
-    let limit = Self.subscriptionFileLimit
-    let turn = SharedResult<Void>()
-    // 前两个位置持有名额。用户打开的面板排在后台补查之前，不打断已经开始的扫描。
-    let position = SessionOperation.isBackground ? subscriptionFileScans.count : min(limit, subscriptionFileScans.count)
-    subscriptionFileScans.insert(turn, at: position)
-    defer {
-      if let index = subscriptionFileScans.firstIndex(where: { $0 === turn }) {
-        subscriptionFileScans.remove(at: index)
-        if index < limit && subscriptionFileScans.count >= limit {
-          subscriptionFileScans[limit - 1].complete(with: .success(()))
-        }
-      }
-    }
-    if position >= limit { try await turn.wait().get() }
-    try Task.checkCancellation()
-    return try await scan()
+  func withSubscriptionFileScan(_ scan: @MainActor () async throws -> Set<Int>) async throws -> Set<Int> {
+    try await subscriptionFileScans.run(background: SessionOperation.isBackground, scan)
   }
 
   /// 用户列表和已安装的插件，用来标出订阅是谁加的，存 10 分钟。
@@ -293,6 +278,7 @@ final class SessionScope {
   func backendChanged(from old: BackendVersion, to new: BackendVersion, siteSourceChanged: Bool) {
     if old.readable != new.readable {
       if !new.supportsReading(APIService.favoritesMinimumVersion) { favorites.removeAll() }
+      else { favorites.availabilityChanged() }
       invalidateCardStatuses()
     }
     if siteSourceChanged { searchableSites.invalidateAll() }
@@ -350,5 +336,41 @@ final class SessionScope {
     mediaPreloader.tearDown()
     playbackCoordinator.tearDown()
     episodeTrial.tearDown()
+  }
+}
+
+/// 同类请求共享并发名额。由调用方在缓存合并后进入队列。
+@MainActor
+final class SessionReadQueue<Key: Equatable> {
+  nonisolated deinit {}
+  private let limit: Int
+  private var turns: [(key: Key?, ready: SharedResult<Void>)] = []
+  var queuedCount: Int { max(0, turns.count - limit) }
+
+  init(limit: Int) { self.limit = max(1, limit) }
+
+  /// 用户操作跟随已经排队的同一次读取时，将它提前，不打断正在执行的请求。
+  func prioritize(_ key: Key) {
+    guard let index = turns.dropFirst(limit).firstIndex(where: { $0.key == key }), index > limit else { return }
+    let pending = turns.remove(at: index)
+    turns.insert(pending, at: limit)
+  }
+
+  func run<T>(key: Key? = nil, background: Bool, _ operation: @MainActor () async throws -> T) async throws -> T {
+    let turn = SharedResult<Void>()
+    // 用户打开的面板排在后台补查之前，不打断已开始的请求。
+    let position = background ? turns.count : min(limit, turns.count)
+    turns.insert((key, turn), at: position)
+    defer {
+      if let index = turns.firstIndex(where: { $0.ready === turn }) {
+        turns.remove(at: index)
+        if index < limit && turns.count >= limit {
+          turns[limit - 1].ready.complete(with: .success(()))
+        }
+      }
+    }
+    if position >= limit { try await turn.wait().get() }
+    try Task.checkCancellation()
+    return try await operation()
   }
 }
