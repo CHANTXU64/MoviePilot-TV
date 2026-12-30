@@ -9,7 +9,7 @@ nonisolated final class BluRayPlaybackTests: XCTestCase {}
 
 @MainActor
 extension BluRayPlaybackTests {
-  func testDiscEpisodeOpensSecondPlaylistFromFolderWithAetherEngine() async throws {
+  static func sampleDiscFiles() throws -> [String: DiscEntry] {
     // 复用项目的双节目合成盘。以下四段是该固定 UDF 样本的文件区间，不解析用户的光盘镜像。
     let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "disc-selection", withExtension: "deflate"))
     let image = try XCTUnwrap(NSData(contentsOf: url)).decompressed(using: .zlib) as Data
@@ -23,6 +23,11 @@ extension BluRayPlaybackTests {
         name: (path as NSString).lastPathComponent, size: Int64(count))
       files[path] = DiscEntry(file: file, bytes: image.subdata(in: offset..<(offset + count)))
     }
+    return files
+  }
+
+  func testDiscEpisodeOpensSecondPlaylistFromFolderWithAetherEngine() async throws {
+    var files = try Self.sampleDiscFiles()
     let snapshot = DiscSnapshot(files: files, lifetime: DiscLifetime()) { _, _ in throw DiscError.interrupted }
     let directory = MoviePilotDiscDirectoryReader(snapshot)
     defer { directory.close() }
@@ -592,7 +597,7 @@ extension BluRayPlaybackTests {
     ] { XCTAssertNil(try record(input).root) }
   }
 
-  private func clipInfo(end: Int = 45000) -> Data {
+  static func clipInfo(start: Int = 0, end: Int = 45000) -> Data {
     // 单个 STC，主视频的四个访问点位于第 0、1、2、3 个包。
     var data = Data(repeating: 0, count: 120)
     func word(_ at: Int, _ value: Int) {
@@ -604,13 +609,14 @@ extension BluRayPlaybackTests {
     word(32, 22)
     data[37] = 1
     data[42] = 1
+    word(50, start)
     word(54, end)
     word(64, 52)
     data[71] = 1
     data[72] = 0x10
     data[73] = 0x11
     word(74, 4)
-    let times = [0, 22500, 45000, 67500].filter { $0 < end }
+    let times = [0, 22500, 45000, 67500].map { $0 + start }.filter { $0 < end }
     data[79] = UInt8(times.count)
     word(80, 14)
     word(84, 12)
@@ -628,7 +634,7 @@ extension BluRayPlaybackTests {
       files["bdmv/stream/\(clip)"] = .init(file: .init(storage: "local", path: "/movie/BDMV/STREAM/\(clip)",
         type: "file", name: clip, size: 192 * 4, fileid: revision))
       if id != omitInfo {
-        let bytes = clipInfo(end: end)
+        let bytes = Self.clipInfo(end: end)
         files["bdmv/clipinf/\(info)"] = .init(file: .init(storage: "local", path: "/movie/BDMV/CLIPINF/\(info)",
           type: "file", name: info, size: Int64(bytes.count)), bytes: bytes, evidence: DiscClipEvidence(bytes, size: 192 * 4))
       }
@@ -652,7 +658,7 @@ extension BluRayPlaybackTests {
     ])
     XCTAssertThrowsError(try disc.validate(repeated)) { XCTAssertEqual($0 as? DiscError, .cuts) }
     XCTAssertNoThrow(try snapshot(ids: ["00001"], end: 90000).validate(repeated))
-    let tail = try XCTUnwrap(DiscClipEvidence(clipInfo(end: 90000), size: 192 * 4))
+    let tail = try XCTUnwrap(DiscClipEvidence(Self.clipInfo(end: 90000), size: 192 * 4))
     for start: UInt64 in [0, 69000] {
       let part = DiscClipInfo(clipID: "00001", inTicks: start, outTicks: 88125, stcID: 0, connectionCondition: 1)
       XCTAssertTrue(tail.covers(part, allowingCuts: true))

@@ -292,22 +292,6 @@ extension PlaybackPlan {
   func prepareStream(
     using read: PlaybackProgressRead, for transition: PlaybackTransition = .resume
   ) async throws -> PreparedPlayback {
-    if case .item = transition.operation, !findDisc, !fromDiscQueue, let recentAlternative {
-      var alternate = self
-      alternate.selection = recentAlternative
-      do {
-        var prepared = try await alternate.openSelectedFile(using: read, for: transition)
-        prepared.discExpectation = discExpectation
-        return prepared
-      } catch is CancellationError { throw CancellationError() }
-      catch {
-        try read.scope.check()
-        try connection.validateForReading()
-        // 临时首选已经不可用，保留这次按正常顺序打开原版本的机会。
-        if case APIError.httpStatus(let code, _, _) = error, code == 401 || code == 403 { throw error }
-        if error is DiscError, !DiscError.allowsServerFallback(error) { throw error }
-      }
-    }
     var plan = self
     var refreshed = false
     while true {
@@ -329,6 +313,7 @@ extension PlaybackPlan {
         try read.scope.check()
         refreshed = true
         plan.selection = changed.selection
+        plan.recentAlternative = nil
       }
     }
   }
@@ -336,7 +321,12 @@ extension PlaybackPlan {
   private func openSelectedFile(
     using read: PlaybackProgressRead, for transition: PlaybackTransition
   ) async throws -> PreparedPlayback {
-    if let disc = try await prepareDiscIfNeeded(using: read, for: transition) { return disc }
+    // 本机续播指向特定的原盘时间轴，优先于服务器的分段进度。找不到时仍按服务器进度选段。
+    var disc: DiscPreparation = .server(nil)
+    if resumesLocalDisc {
+      disc = try await prepareDiscIfNeeded(using: read, for: transition)
+      if case .ready(let playback) = disc { return playback }
+    }
     var version = selection.version
     // 自动换版时主条目的估算片长可能属于失败版本，选段和计算起点都只用目标文件自己的片长。
     if case .retry = transition.operation { version.fallbackDuration = nil }
@@ -355,7 +345,7 @@ extension PlaybackPlan {
         throw PlaybackError.notFound
       }
     }
-    if case .resume(let scope) = transition.start, !version.isExtra {
+    if case .resume(let scope) = transition.start, !version.isExtra, !findDisc {
       let merged = read.mergingProgress(into: item, on: connection, versionItemID: version.source.itemID)
       item = merged.item
       if item.hasMultipleParts {
@@ -371,16 +361,54 @@ extension PlaybackPlan {
         }
       }
     }
+    // 自动读盘偏好和备用版本只属于首段，不应抢走后续段的续播。
+    if partIndex == 0, case .item = transition.operation, !findDisc, !fromDiscQueue, let recentAlternative {
+      var alternate = self
+      alternate.selection = recentAlternative
+      alternate.recentAlternative = nil
+      do {
+        return try await alternate.openSelectedFile(using: read, for: transition)
+      } catch is CancellationError { throw CancellationError() }
+      catch {
+        try read.scope.check()
+        try connection.validateForReading()
+        // 临时首选已经不可用，保留这次按正常顺序打开原版本的机会。
+        if case APIError.httpStatus(let code, _, _) = error, code == 401 || code == 403 { throw error }
+        if error is DiscError, !DiscError.allowsServerFallback(error) { throw error }
+      }
+    }
+    if partIndex == 0, !resumesLocalDisc {
+      disc = try await prepareDiscIfNeeded(using: read, for: transition)
+    }
+    let attempt: DiscAttempt?
+    switch disc {
+    case .ready(let playback): return playback
+    case .server(let fallback): attempt = fallback
+    }
     let stream = try await read.scope.run {
       try groupEvidence?.check()
       if partIndex > 0 {
         let file = item.parts[partIndex].streamItem
-        if let target {
-          let versions = try await connection.playbackVersions(for: file, isPlayback: true)
-          try read.scope.check()
-          return try await versions.reopen(target.file).prepareStream(reopening: target.file)
+        do {
+          if let target {
+            let versions = try await connection.playbackVersions(for: file, isPlayback: true)
+            try read.scope.check()
+            return try await versions.reopen(target.file).prepareStream(reopening: target.file)
+          }
+          return try await connection.prepareStream(for: file, version: .automatic)
+        } catch is MoviePilotServerConnection.FolderStreamUnavailable {
+          // 该文件不是主版本，不能用主版本的目录和候选列表恢复。
+          throw PlaybackError.server("当前分段的媒体流不可用")
         }
-        return try await connection.prepareStream(for: file, version: .automatic)
+      }
+      if let attempt {
+        var stream: PreparedStream
+        do { stream = try await selection.openFile(reopening: target?.file ?? version.identity) }
+        catch is MoviePilotServerConnection.FolderStreamUnavailable {
+          throw MoviePilotServerConnection.FolderStreamUnavailable(triedDirectory: attempt.triedDirectory)
+        }
+        stream.applyDiscFallback(attempt, on: connection)
+        return stream
       }
       if let target { return try await selection.prepareStream(reopening: target.file) }
       return try await selection.openFile()

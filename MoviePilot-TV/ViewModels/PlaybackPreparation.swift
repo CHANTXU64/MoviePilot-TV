@@ -23,12 +23,12 @@ struct PlaybackPlan: Sendable {
     fallback: PlaybackSwitch.Recovery, start: PlaybackStart) async throws -> PreparedPlayback {
     try read.scope.check()
     let version = selection.version
-    guard !findDisc, !version.item.hasMultipleParts, !fromDiscQueue, version.source.isBluRayFolder else {
+    guard !findDisc, version.canRecoverFirstFile, !fromDiscQueue, version.source.isBluRayFolder else {
       throw DiscError.missing
     }
     do {
       guard read.scope.apiService?.canOfferDiscSearch == true else { throw DiscError.unavailable }
-      guard !triedDirectory, var disc = try await prepareDiscIfNeeded(using: read, for: transition, recovering: true)
+      guard !triedDirectory, case .ready(var disc) = try await prepareDiscIfNeeded(using: read, for: transition, recovering: true)
       else { throw DiscError.missing }
       read.scope.rememberDiscRecovery(version, on: connection)
       disc.discExpectation = discExpectation

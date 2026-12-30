@@ -80,6 +80,9 @@ extension DiscError {
 }
 
 extension PlaybackVersion {
+  /// 分段电影只有首段代表所选版本。分段剧集仍按原文件播放，不能据此推断盘内集号。
+  var canRecoverFirstFile: Bool { !item.hasMultipleParts || item.kind == .movie }
+
   /// 偏好中的旧编号可能已经失效，只有实际命中用户选择才放宽等待时间。
   func boundsDiscLookup(for transition: PlaybackTransition = .resume) -> Bool {
     guard source.isBluRayFolder, choice.reason != .manual, choice.reason != .remembered else { return false }
@@ -109,7 +112,7 @@ extension PlaybackVersion {
   /// 盘号限制可用范围。片名里的分卷词和剪辑标记只影响优先级，两个层级都沿用连接的选版顺序。
   private func discCandidates(matching editions: [DiscEdition]) -> (preferred: Set<String>, all: Set<String>) {
     var preferred = Set<String>(), all = Set<String>()
-    guard !item.hasMultipleParts, !editions.isEmpty else { return (preferred, all) }
+    guard canRecoverFirstFile, !editions.isEmpty else { return (preferred, all) }
     let unique = PlaybackVersionPolicy.UniqueIDs(sources)
     for (_, other, role) in PlaybackVersionPolicy.playable(sources) {
       guard role != .extra, other.versionHint != .extra, unique[other.id] != nil else { continue }
@@ -162,29 +165,32 @@ extension PlaybackPlan {
     return reporting
   }
 
-  func prepareDiscIfNeeded(using read: PlaybackProgressRead, for transition: PlaybackTransition, recovering: Bool = false) async throws -> PreparedPlayback? {
+  /// 读盘失败只决定是否允许回退。服务器文件要在确定续播分段后才能打开。
+  enum DiscPreparation {
+    case ready(PreparedPlayback)
+    case server(DiscAttempt?)
+  }
+
+  var resumesLocalDisc: Bool { resumeDirectory || resumeDiscWithOriginal }
+
+  func prepareDiscIfNeeded(using read: PlaybackProgressRead, for transition: PlaybackTransition, recovering: Bool = false) async throws -> DiscPreparation {
     let version = selection.version
     if let local = connection as? DiscLibraryConnection, case .item = transition.operation {
       guard let inventory = fromDiscQueue ? local.queue?.inventory : local.inventory else { throw DiscError.changed }
       let disc = try await read.scope.discPicker.whileReading {
         try await MoviePilotDiscLocator.open(inventory, episode: episode, connection: local, scope: read.scope, fromQueue: fromDiscQueue)
       }
-      return try await open(disc, read: read, transition: transition, forceIndependent: true)
+      return .ready(try await open(disc, read: read, transition: transition, forceIndependent: true))
     }
-    guard version.item.kind == .movie || version.item.kind == .episode else { return nil }
+    guard version.item.kind == .movie || version.item.kind == .episode else { return .server(nil) }
     if case .restore(let previous) = transition.operation {
-      guard let disc = previous.disc else {
-        // 原来播的是普通文件或已回退的同版流，不能趁回切重新找盘。
-        guard let attempt = previous.discAttempt else { return nil }
-        var stream = try await selection.openFile(reopening: previous.file)
-        stream.applyDiscFallback(attempt, on: connection)
-        return discPlayback(stream, read: read, transition: transition)
-      }
+      // 原来播的是普通文件或已回退的同版流，不能趁回切重新找盘。
+      guard let disc = previous.disc else { return .server(previous.discAttempt) }
       try await disc.recheck()
-      return try await open(disc, read: read, transition: transition, forceIndependent: previous.discAttempt?.independent == true)
+      return .ready(try await open(disc, read: read, transition: transition, forceIndependent: previous.discAttempt?.independent == true))
     }
     // 用户明确选回普通文件时只打开这份文件。下次从详情页正常播放仍可使用选盘记忆。
-    if !findDisc, case .manual = version.preference, !version.source.isBluRayFolder, !fromDiscQueue { return nil }
+    if !findDisc, case .manual = version.preference, !version.source.isBluRayFolder, !fromDiscQueue { return .server(nil) }
     let host: DiscPicker.Host = switch transition.operation {
     case .restart: .interruption
     default: .player
@@ -197,16 +203,15 @@ extension PlaybackPlan {
         && queued.episode.episodeNumber != version.item.episodeNumber
     } ?? false
     // 原流优先与进度是否按盘隔离无关。之前已确认的整盘续播仍须打开原时间轴。
-    if !recovering, !findDisc, !resumeDiscWithOriginal, !laterEpisode, episode?.discProgram == nil,
-      version.source.isBluRayFolder, version.source.isDirectlyPlayable, !resumeDirectory,
+    let automatic = !findDisc && !resumesLocalDisc && !laterEpisode && episode?.discProgram == nil
+    if !recovering, automatic, version.source.isBluRayFolder, version.source.isDirectlyPlayable,
       version.source.supportsDirectPlay != false, version.item.hasFile {
       if version.isSeparateDisc, !version.item.hasMultipleParts {
         await DiscWatchProgress.checkBinding(on: connection, scope: read.scope)
         try read.scope.check()
       }
-      guard read.scope.prefersDisc(version, on: connection) else { return nil }
+      guard read.scope.prefersDisc(version, on: connection) else { return .server(nil) }
     }
-    let automatic = !findDisc && !resumeDiscWithOriginal && !resumeDirectory && !laterEpisode && episode?.discProgram == nil
     let bounded = automatic && version.boundsDiscLookup(for: transition)
     let mode: DiscInteraction = bounded || fromDiscQueue ? .silent : recovering ? .afterFailure : .normal
     do {
@@ -215,8 +220,10 @@ extension PlaybackPlan {
           try await self.resolveDisc(version, using: read, for: transition, host: host, recovering: recovering)
         }
       }
-      guard version.source.isBluRayFolder || findDisc || resumeDiscWithOriginal else { return try await load() }
-      return try await read.scope.discPicker.whileReading {
+      guard version.source.isBluRayFolder || findDisc || resumeDiscWithOriginal else {
+        return try await load().map(DiscPreparation.ready) ?? .server(nil)
+      }
+      let prepared = try await read.scope.discPicker.whileReading {
         guard bounded else { return try await load() }
         let result: Result<PreparedPlayback?, Error>? = await PlaybackMetadataLookup.withinTimeout(.seconds(5)) {
           do { return .success(try await load()) }
@@ -226,21 +233,16 @@ extension PlaybackPlan {
         guard let result else { throw DiscError.probeTimeout }
         return try result.get()
       }
+      return prepared.map(DiscPreparation.ready) ?? .server(nil)
     } catch is CancellationError { throw CancellationError() }
     catch {
       try read.scope.check()
       try connection.validateForReading()
       guard !recovering, !findDisc, !fromDiscQueue, episode?.discProgram == nil,
-        !version.item.hasMultipleParts, version.source.isDirectlyPlayable,
+        version.canRecoverFirstFile, version.source.isDirectlyPlayable,
         DiscError.allowsServerFallback(error) else { throw error }
-      guard version.source.isBluRayFolder else { return nil }
-      var stream: PreparedStream
-      do { stream = try await selection.openFile(reopening: version.identity) }
-      catch is MoviePilotServerConnection.FolderStreamUnavailable {
-        throw MoviePilotServerConnection.FolderStreamUnavailable(triedDirectory: true)
-      }
-      stream.applyDiscFallback(DiscAttempt(independent: false, fallbackReason: DiscError.sanitized(error)), on: connection)
-      return discPlayback(stream, read: read, transition: transition)
+      guard version.source.isBluRayFolder else { return .server(nil) }
+      return .server(DiscAttempt(independent: false, fallbackReason: DiscError.sanitized(error)))
     }
   }
 
@@ -296,8 +298,6 @@ extension PlaybackPlan {
       if recovering, miss.confirmedAbsent, version.choice.reason == .remembered, let id = version.uniqueSourceID {
         read.scope.versionStore.forget(id, for: ServerFileRef(server: connection.serverName, itemID: version.item.id))
       }
-      guard !recovering, !findDisc, version.uniqueSourceID != nil || version.sources.count == 1 else { throw miss.reason }
-      if version.item.hasMultipleParts { return nil }
       throw miss.reason
     }
     if resumeDiscWithOriginal, version.source.isBluRayFolder {
@@ -328,7 +328,6 @@ extension PlaybackPlan {
     var result = PreparedPlayback(connection: connection, stream: stream, episode: episode, moviePilot: moviePilot,
       transition: transition, read: read)
     result.workTMDBID = workTMDBID
-    if stream.discAttempt?.readsDirectory != true { result.pick = pick }
     if !result.isTemporary, case .resume = transition.start {
       result.item = read.applying(to: result.item, on: connection, versionItemID: stream.source.itemID)
     }
