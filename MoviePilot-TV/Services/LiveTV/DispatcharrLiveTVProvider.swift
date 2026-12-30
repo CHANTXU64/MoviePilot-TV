@@ -97,8 +97,10 @@ struct DispatcharrLiveTVRecorder: LiveTVRecorder {
   let client: DispatcharrClient
   let accountData: @MainActor () -> AccountDataScope
 
-  private var watchPositions: DispatcharrWatchPositions {
-    DispatcharrWatchPositions(account: accountData(), server: client.baseURL.absoluteString)
+  /// Dispatcharr 没有地方按人记看到哪里，所以按 MoviePilot 账号存在本机。
+  private var watchPositions: LocalWatchPositions {
+    LocalWatchPositions(
+      account: accountData(), server: client.baseURL.absoluteString, storage: .liveTVRecordingPositions)
   }
 
   func recordings() async throws -> [LiveTVRecording] { try await loadRecordings().map(\.recording) }
@@ -225,7 +227,7 @@ struct DispatcharrLiveTVRecorder: LiveTVRecorder {
       connection: LiveTVFileConnection(
         serverName: "Dispatcharr", server: client.baseURL, file: item,
         url: try client.url("api/channels/recordings/\(recording.id)/file/"), headers: client.authorizationHeaders,
-        container: "mkv", recordProgress: positions.record),
+        container: "mkv", recordProgress: { positions.record($0) }),
       item: item)
   }
 

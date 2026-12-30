@@ -317,7 +317,7 @@ final class AccountPreferenceMigrationTests: XCTestCase {
     XCTAssertTrue(other.record(progress("13", 220)))
     XCTAssertFalse(dvr.record(progress("13", .nan)))
     XCTAssertEqual(dvr.all["13"]?.seconds, 300)
-    dvr.removeAll(except: ["12"])
+    dvr.remove("13")
     XCTAssertNil(dvr.all["13"])
     XCTAssertEqual(other.all["13"]?.seconds, 220)
     XCTAssertTrue(dvr.record(progress("12", 1900, completed: true)))
