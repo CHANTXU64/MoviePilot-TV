@@ -61,6 +61,8 @@ nonisolated enum AppSymbol {
   static let scanLogin = "qrcode"
   static let delete = "trash"
   static let retry = "arrow.clockwise"
+  static let watched = "checkmark.circle.fill"
+  static let unwatched = "checkmark.circle"
   static let save = "checkmark"
   static let searchSubtitles = "captions.bubble"
   static let reorganize = "folder.badge.gearshape"

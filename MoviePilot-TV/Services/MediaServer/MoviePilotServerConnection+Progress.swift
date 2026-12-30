@@ -209,12 +209,8 @@ private extension MoviePilotServerConnection.ProgressReports {
   }
 
   func markPlayed(authorization: UUID) async throws {
-    struct Played: Encodable {
-      let server, item_id: String
-      let played: Bool
-    }
     let result: ApiResponse<Bool> = try await write(
-      "/mediaserver/played", body: Played(server: client.server.name, item_id: itemID, played: true),
+      "/mediaserver/played", body: MediaPlayedRequest(server: client.server.name, item_id: itemID, played: true),
       authorization: authorization)
     guard result.success == true, result.data == true else { throw APIError.invalidResponse("已看状态未确认") }
   }

@@ -68,11 +68,14 @@ extension MediaFavorites {
 struct ChildFavoriteButton: View {
   let favorites: MediaFavorites
   let child: FavoriteChild
+  var watchMarks: ManualWatchMarks?
   @State private var resolved: (child: FavoriteChild, result: FavoriteChild.Resolved, lookupFailed: Bool)?
 
   var body: some View {
-    let request = favorites.canPresent(child.series) ? child : nil
-    VStack(spacing: 0) {
+    let canFavorite = favorites.canPresent(child.series)
+    let canMark = watchMarks?.bound(.init(item: child.series, kind: .series)) != nil
+    let request = canFavorite || canMark ? child : nil
+    VStack(spacing: 20) {
       if let resolved, resolved.child == request, favorites.status(of: child.series) != .missing {
         let item = resolved.result.target
         let replacing = !resolved.lookupFailed && child.episode?.file == nil && favorites.status(of: item) == .missing
@@ -92,15 +95,19 @@ struct ChildFavoriteButton: View {
             guard !Task.isCancelled else { return }
             self.resolved = (child, replacement, favorites.status(of: replacement.target) == .missing)
           }
+        if let watchMarks, !replacing, !resolved.lookupFailed, favorites.status(of: item) != .missing,
+          let target = WatchMarkTarget.child(child, resolved: resolved.result) {
+          WatchMarkButton(marks: watchMarks, target: target)
+        }
       }
     }
     .task(id: request) {
       guard let child = request else { resolved = nil; return }
-      let target = await favorites.resolve(child)
+      let target = canFavorite ? await favorites.resolve(child) : await watchMarks?.resolveWithoutFavorites(child)
       guard !Task.isCancelled else { return }
       guard let item = target else { resolved = nil; return }
       resolved = (child, item, false)
-      await favorites.refresh(item.target)
+      if canFavorite { await favorites.refresh(item.target) }
     }
   }
 }

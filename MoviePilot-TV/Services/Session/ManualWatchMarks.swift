@@ -1,0 +1,337 @@
+import Foundation
+import Observation
+
+nonisolated struct MediaPlayedRequest: Encodable {
+  let server, item_id: String
+  let played: Bool
+}
+
+/// 单次操作只属于一个媒体库条目。多版本可共用一个条目，媒体源 ID 不能代替条目 ID。
+nonisolated struct WatchMarkTarget: Equatable {
+  typealias Kind = MediaServerPlayItem.PlaybackKind
+  var item: FavoriteTarget
+  let kind: Kind
+  var primaryItem: String?
+  var parent: String?
+  var season: Int?
+  var episode: Int?
+  var tmdbID: Int?
+  var expectedWork: LibraryItemExpectation?
+  var grouped = false
+  var requiresEpisodeID = false
+  var continuing = false
+  var cardTitle: String?
+  var cardYear: String?
+  var fromCard = false
+
+  static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.item.requestID == rhs.item.requestID && lhs.kind == rhs.kind && lhs.parent == rhs.parent
+      && lhs.primaryItem == rhs.primaryItem && lhs.expectedWork == rhs.expectedWork
+      && lhs.season == rhs.season && lhs.episode == rhs.episode && lhs.tmdbID == rhs.tmdbID && lhs.grouped == rhs.grouped
+      && lhs.requiresEpisodeID == rhs.requiresEpisodeID && lhs.continuing == rhs.continuing
+      && lhs.fromCard == rhs.fromCard && lhs.cardTitle == rhs.cardTitle && lhs.cardYear == rhs.cardYear
+  }
+
+  static func file(
+    _ ref: ServerFileRef, destination: PlaybackServer.Destination, versionItemID: String? = nil, media: MediaInfo
+  ) -> Self? {
+    guard let item = FavoriteTarget(server: ref.server, itemID: versionItemID?.nilIfBlank ?? ref.itemID,
+      destination: destination) else { return nil }
+    return Self(item: item, kind: .movie, primaryItem: ref.itemID, tmdbID: MediaIdentifier.validNumericIdentifier(media.tmdb_id),
+      expectedWork: LibraryItemExpectation(media: media))
+  }
+
+  static func episode(_ file: EpisodeFileCandidate, versionItemID: String?) -> Self? {
+    guard !file.isManualOnly, file.coverage.count <= 1,
+      let owner = file.ownerID,
+      let item = FavoriteTarget(server: file.id.server, itemID: versionItemID?.nilIfBlank ?? file.id.itemID,
+        destination: file.destination) else { return nil }
+    if !file.confirmed {
+      guard let match = file.match, match.permitsNumberPlayback, match.episodeGroup == nil,
+        match.hasNoContraryEvidence, !match.numberingConflict, match.season == file.item.seasonNumber,
+        match.episode == file.item.episodeNumber else { return nil }
+    }
+    return episode(item, parent: owner, recorded: file.item, expectedID: file.episode, primaryItem: file.id.itemID)
+  }
+
+  /// 关闭内置播放时沿用季目录中核实的原条目，不能把第一次读取到的详情当成用户的选择。
+  static func child(_ child: FavoriteChild, resolved: FavoriteChild.Resolved) -> Self? {
+    guard let episode = child.episode else {
+      if child.groupSeason != nil && resolved.librarySeason == nil { return nil }
+      return Self(item: resolved.target, kind: .season, parent: child.series.itemID,
+        season: resolved.librarySeason ?? child.season, grouped: child.groupSeason != nil)
+    }
+    guard case .episode(let parent, let judgement) = resolved.target.childCheck,
+      let recorded = judgement.file, let id = judgement.tmdbEpisodeID, judgement.coverage.ids.count <= 1,
+      id == episode.id, resolved.target.server == child.series.server,
+      parent == (resolved.target.serverType?.playbackItemID(child.series.itemID) ?? child.series.itemID)
+    else { return nil }
+    return Self.episode(resolved.target, parent: parent, recorded: recorded, expectedID: id)
+  }
+
+  private static func episode(
+    _ item: FavoriteTarget, parent: String, recorded: ServerMediaItem, expectedID: Int, primaryItem: String? = nil
+  ) -> Self? {
+    // MP 详情缺少结束集号，无法确认合并文件仍覆盖所选的集。
+    guard recorded.episodeNumberEnd == nil || recorded.episodeNumberEnd == recorded.episodeNumber,
+      recorded.tmdbEpisodeID == nil || recorded.tmdbEpisodeID == expectedID,
+      recorded.tmdbEpisodeID != nil || (recorded.seasonNumber != nil && recorded.episodeNumber != nil)
+    else { return nil }
+    return Self(item: item, kind: .episode, primaryItem: primaryItem, parent: parent, season: recorded.seasonNumber,
+      episode: recorded.episodeNumber, tmdbID: expectedID, requiresEpisodeID: recorded.tmdbEpisodeID != nil)
+  }
+
+  @MainActor static func card(_ card: LibraryCardFocus, continuing: Bool) -> Self? {
+    let row = card.item.favoriteSnapshot(continuing: continuing)
+    guard let origin = card.origin, row.discHomeCard == nil, row.localDisc == nil,
+      row.server == nil || row.server == card.server, let kind = row.playbackKind,
+      let item = FavoriteTarget(server: card.server, itemID: row.playbackItemID, serverType: row.serverType,
+        destination: origin) else { return nil }
+    var target = Self(item: item, kind: kind, parent: row.browseSeriesID, season: row.browseSeason,
+      episode: row.browseEpisode, continuing: continuing, cardTitle: row.title.nilIfBlank, fromCard: true)
+    if kind == .movie || kind == .series { target.cardYear = row.favoriteYear }
+    // Plex 最近添加把季集信息拼在剧名后；浏览接口直接给剧名和结构化编号。
+    if row.serverType == .plex, !continuing, row.item_id == nil {
+      if kind == .series {
+        target.cardTitle = LibraryRecognitionInput(row).title.nilIfBlank
+      } else if kind == .season, let match = row.title.wholeMatch(of: /(.+) 第([0-9]+)季/) {
+        target.cardTitle = String(match.1)
+        target.season = Int(match.2)
+      } else if kind == .episode, let match = row.title.wholeMatch(of: /(.+) 第([0-9]+)季 第([0-9]+)集/) {
+        target.cardTitle = String(match.1)
+        target.season = Int(match.2)
+        target.episode = Int(match.3)
+      }
+    }
+    // 首页没有结构化集号。只认 MP 明确给出的 S02E03、S2:3 或 S2:E3，其他格式交给确认框。
+    if kind == .episode, target.season == nil, target.episode == nil,
+      let numbers = row.subtitle?.firstMatch(of: /(?:^| · )S([0-9]+)(?:E|:E?)([0-9]+)(?:$| - )/) {
+      target.season = Int(numbers.1)
+      target.episode = Int(numbers.2)
+    }
+    return target
+  }
+}
+
+/// MP 返回的真实条目和成员绑定一起构成确认时的快照。未知观看状态不能当成未看。
+nonisolated struct WatchMarkPreview: Equatable {
+  struct Detail: Decodable, Equatable {
+    let item_id, item_type, title: String
+    let played: Bool
+    let server, server_type, series_id, season_id, series_name: String?
+    let tmdb_id, imdb_id, douban_id, tvdb_id: String?
+    let season_number, episode_number, episode_count, unplayed_count: Int?
+    let resume_position_ms: Double?
+    let year: FlexibleString?
+
+    /// 同播放入口一样优先核对作品主身份。缺少主身份时仍须排除其他来源的反证。
+    func matchesWork(_ expected: LibraryItemExpectation, strict: Bool) -> Bool {
+      let ids = ["tmdb": tmdb_id, "imdb": imdb_id, "douban": douban_id, "tvdb": tvdb_id]
+      let item = ServerMediaItem(id: item_id, kind: kind == .movie ? .movie : .series,
+        externalIDs: ExternalMediaID.normalizedTable(ids.compactMapValues { $0 }))
+      return expected.accepts(item, strict: strict)
+    }
+
+    func matchesCard(_ target: WatchMarkTarget) -> Bool {
+      guard target.fromCard else { return true }
+      if let expected = target.cardYear, let actual = year?.value.nilIfBlank, expected != actual { return false }
+      guard let listed = target.cardTitle, listed != "None", let name = title.nilIfBlank else { return true }
+      if kind == .movie || kind == .series { return name == listed }
+      // 卡片可能显示剧名或单集名。缺少可比剧名时由用户核对最新标题与季集。
+      guard let series = series_name?.nilIfBlank else { return true }
+      return listed == name || listed == series
+    }
+
+    var kind: WatchMarkTarget.Kind? {
+      switch item_type.lowercased() {
+      case "movie": .movie
+      case "series", "show": .series
+      case "season": .season
+      case "episode": .episode
+      default: nil
+      }
+    }
+  }
+
+  let target: WatchMarkTarget
+  let detail: Detail
+  let account: EmbyAccountBinding?
+
+  var isBatch: Bool { detail.kind == .series || detail.kind == .season }
+  /// 部分服务器不返回未看集数，仍应允许直接重置整季或整剧。
+  var offersReset: Bool { !detail.played && (isBatch || target.continuing || (detail.resume_position_ms ?? 0) > 0) }
+  var requiresConfirmation: Bool {
+    if isBatch || offersReset { return true }
+    if let work = target.expectedWork, work.externalIDs.isEmpty || !detail.matchesWork(work, strict: true) { return true }
+    // 卡片没有稳定的外部编号，单集和无法核对标题、年份的电影都先展示最新详情。
+    return target.fromCard && (detail.kind != .movie || target.cardTitle == nil || detail.title.nilIfBlank == nil
+      || target.cardYear == nil || detail.year?.value.nilIfBlank == nil)
+  }
+  var change: WatchStateChange {
+    let ids = [target.item.itemID, target.primaryItem, detail.series_id, detail.season_id, target.parent].compactMap { $0 }
+    let workID = detail.kind == .movie || detail.kind == .series ? target.tmdbID : nil
+    return WatchStateChange(tmdbID: workID, itemIDs: Set(ids.map { target.item.serverType?.playbackItemID($0) ?? $0 }),
+      serverName: target.item.server)
+  }
+}
+
+extension APIService {
+  var canUseWatchMarks: Bool {
+    isValid && backendVersion.confirmedSupports(ManualWatchMarks.minimumVersion) && playbackAvailability.canReadMediaRows
+  }
+}
+
+/// 手动操作始终走 MP 的成员接口。确认期间服务器、账号或条目有变化时只能重新选择。
+@MainActor @Observable
+final class ManualWatchMarks {
+  nonisolated deinit {}
+  nonisolated static let minimumVersion = "v3.2.16"
+  @ObservationIgnored private weak var api: APIService?
+  @ObservationIgnored private let session: APIServiceSessionSnapshot
+  private var pending = Set<FavoriteTarget.RequestID>()
+
+  init(api: APIService) {
+    self.api = api
+    session = api.sessionSnapshot()
+  }
+
+  var coordinator: PlaybackCoordinator? {
+    guard let api, api.isSessionUnchanged(from: session) else { return nil }
+    return api.sessionScope.playbackCoordinator
+  }
+
+  func bound(_ target: WatchMarkTarget?) -> WatchMarkTarget? {
+    guard let api, let target, api.canUseWatchMarks,
+      let catalog = coordinator?.favoriteCatalog, catalog.enabledServerNames.filter({ $0 == target.item.server }).count == 1,
+      let server = catalog.server(named: target.item.server), server.isEnabled,
+      let item = target.item.bound(to: server), let type = item.serverType,
+      [.emby, .jellyfin, .plex, .local].contains(type),
+      !item.isLocal || (api.supportsLocalMediaServer && api.backendVersion.confirmedSupports(APIService.localMediaServerMinimumVersion)),
+      item.itemID.range(of: #"^[A-Za-z0-9][A-Za-z0-9_-]*$"#, options: .regularExpression) != nil,
+      type != .plex || MediaServerType.plexRatingKey(item.itemID) != nil
+    else { return nil }
+    var bound = target
+    bound.item = item
+    bound.parent = target.parent.map(server.playbackItemID)
+    return bound
+  }
+
+  func isSaving(_ target: WatchMarkTarget) -> Bool { pending.contains(target.item.requestID) }
+
+  private func account(_ item: FavoriteTarget, api: APIService) async throws -> EmbyAccountBinding? {
+    guard !item.isLocal else { return nil }
+    let rows = try await api.fetchMediaServerBindings().filter { $0.server == item.server }
+    guard rows.count == 1, let row = rows.first, row.serverType == item.serverType?.rawValue,
+      row.binding.status == .bound, row.binding.isReadable else {
+      throw APIError.requestRejected("请先在 MoviePilot 中绑定或重新绑定“\(item.server)”的个人账号")
+    }
+    return row.binding
+  }
+
+  /// 旧版 MP 无收藏接口。停用播放后，只为打开的单集读取当前季，不能替用户在多份文件中任选。
+  func resolveWithoutFavorites(_ child: FavoriteChild) async -> FavoriteChild.Resolved? {
+    guard let episode = child.episode else { return await seasonWithoutFavorites(child) }
+    guard let api, !api.canUseFavorites, child.season >= 0, episode.groupID == nil, episode.file == nil,
+      let list = episode.listing, list.filter({ $0.tmdbEpisodeID == episode.id }).count == 1,
+      let series = bound(.init(item: child.series, kind: .series)),
+      let server = coordinator?.favoriteCatalog?.server(named: series.item.server),
+      let files = try? await api.libraryEpisodes(series.item, season: child.season, on: server,
+        allowed: { self.bound(series) == series }), !Task.isCancelled, bound(series) == series
+    else { return nil }
+    let rows = list.map { TmdbEpisode(id: $0.tmdbEpisodeID, episodeNumber: $0.episodeNumber,
+      seasonNumber: $0.seasonNumber, name: $0.name, airDate: $0.airDate) }
+    let index = ServerEpisodeIndex(serverName: server.name, hasSeries: true, episodes: files,
+      lists: [.init(episodeGroup: nil, season: child.season): rows], permitsNumberPlayback: true)
+    let candidates = index.candidates(for: episode.id, series: episode.seriesID, on: server)
+    guard candidates.count == 1, let file = candidates.first, WatchMarkTarget.episode(file, versionItemID: nil) != nil,
+      var target = series.item.child(file.id.itemID) else { return nil }
+    target.childCheck = .episode(series: series.item.itemID, judgement: .init(file: file.item, tmdbEpisodeID: episode.id))
+    return .init(target: target)
+  }
+
+  func resolveSeason(_ child: FavoriteChild) async -> WatchMarkTarget? {
+    guard let api, child.episode == nil, bound(.init(item: child.series, kind: .series)) != nil else { return nil }
+    let favorites = api.sessionScope.favorites
+    let result = favorites.canPresent(child.series) ? await favorites.resolve(child) : await seasonWithoutFavorites(child)
+    guard let result, !Task.isCancelled else { return nil }
+    return bound(.child(child, resolved: result))
+  }
+
+  /// 能读分季、尚无收藏入口的 MP 版本也能标记普通季。自定义分季须等完整匹配结果。
+  func seasonWithoutFavorites(_ child: FavoriteChild) async -> FavoriteChild.Resolved? {
+    guard let api, !api.canUseFavorites, child.episode == nil, child.groupSeason == nil, child.season >= 0,
+      let series = bound(.init(item: child.series, kind: .series)) else { return nil }
+    let ids = try? await api.librarySeasonIDs(series.item) { self.bound(series) == series }
+    guard let item = series.item.child(ids?[child.season]) else { return nil }
+    return .init(target: item)
+  }
+
+  func read(_ target: WatchMarkTarget, verifying: Bool = false) async throws -> WatchMarkPreview {
+    guard let api, let target = bound(target), let destination = target.item.destination,
+      let coordinator else { throw CancellationError() }
+    let item = target.item
+    await coordinator.waitForReports(beforeMarking: destination)
+    try Task.checkCancellation()
+    guard bound(target) == target else { throw CancellationError() }
+    // 打开面板时先核对账号；确认写入时先读条目，最后再核对绑定，避免等待详情期间发生换绑。
+    var binding = verifying ? nil : try await account(item, api: api)
+    let data = try await api.bearerRequest(semantics: .freshRead) {
+      guard self.bound(target) == target else { throw CancellationError() }
+      return try api.buildEndpoint(path: "/mediaserver/detail", params: ["server": item.server, "itemid": item.itemID])
+    }
+    let detail = try await api.decodeOrUnwrap(WatchMarkPreview.Detail.self, from: data)
+    try Task.checkCancellation()
+    guard bound(target) == target else { throw CancellationError() }
+    guard let type = item.serverType, type.playbackItemID(detail.item_id) == item.itemID,
+      detail.server == nil || detail.server == item.server,
+      detail.server_type == nil || detail.server_type?.lowercased() == type.rawValue,
+      let kind = detail.kind, kind == target.kind || (target.kind == .unspecifiedTV && kind != .movie),
+      detail.matchesCard(target),
+      target.expectedWork.map({ detail.matchesWork($0, strict: false) }) ?? true,
+      target.expectedWork != nil || target.tmdbID == nil || (!target.requiresEpisodeID && detail.tmdb_id?.nilIfBlank == nil)
+        || detail.tmdb_id.flatMap(Int.init) == target.tmdbID,
+      target.parent == nil || detail.series_id.map(type.playbackItemID) == target.parent,
+      target.season == nil || detail.season_number == target.season,
+      target.episode == nil || detail.episode_number == target.episode
+    else { throw APIError.requestRejected("媒体库条目已变化，请重新选择") }
+    if verifying {
+      binding = try await account(item, api: api)
+      guard bound(target) == target else { throw CancellationError() }
+    }
+    return WatchMarkPreview(target: target, detail: detail, account: binding)
+  }
+
+  /// 一次明确的操作只发一次 POST。服务器回执中的 false 表示成功取消已看。
+  func save(_ preview: WatchMarkPreview, played: Bool) async throws {
+    let target = preview.target
+    let item = target.item
+    guard let api, let coordinator, let destination = item.destination,
+      bound(target) == target else { throw CancellationError() }
+    // 整剧、整季和单集即使 ID 不同，也会改写同一批集。核对和写入期间不并发修改同一媒体库。
+    guard !pending.contains(where: { $0.key.server == item.server }) else {
+      throw APIError.requestRejected("该媒体库正在保存观看状态，请稍后再操作")
+    }
+    pending.insert(item.requestID)
+    defer { pending.remove(item.requestID) }
+    let requirement = MutationRequirement.watchMark(local: item.isLocal)
+    try await api.withVerifiedMutation(requiring: requirement) {
+      let fresh = try await self.read(target, verifying: true)
+      guard fresh == preview else { throw APIError.requestRejected("账号、条目或观看状态已变化，请重新确认") }
+      let body = try JSONEncoder().encode(MediaPlayedRequest(server: item.server, item_id: item.itemID, played: played))
+      var write: UUID?
+      defer { if let write { coordinator.finishWatchMark(write) } }
+      let data = try await api.bearerRequest(
+        semantics: .mutation(method: "POST"), body: body, timeoutInterval: 20, requiring: requirement
+      ) {
+        guard self.bound(target) == target else { throw CancellationError() }
+        guard write == nil else { throw CancellationError() }
+        write = try coordinator.beginWatchMark(preview.change, on: destination)
+        return "/mediaserver/played"
+      }
+      let result = try JSONDecoder().decode(ApiResponse<Bool>.self, from: data)
+      guard result.success == true, result.data == played else {
+        throw APIError.invalidResponse("观看状态写入未获确认")
+      }
+    }
+  }
+}

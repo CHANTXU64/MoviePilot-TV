@@ -553,6 +553,8 @@ enum TVAPIContractCatalog {
   }
 
   private static func mediaOperations(backendVersion: String?, edition: MoviePilotEdition) -> [TVAPIOperation] {
+    let watchFields = BackendVersion(backendVersion).confirmedSupports(ManualWatchMarks.minimumVersion)
+      ? [TVAPIFields.field("played", .boolean), TVAPIFields.field("item_type", .string)] : []
     let favoriteFields = BackendVersion(backendVersion).supportsReading(APIService.favoritesMinimumVersion)
       ? [TVAPIFields.field("favorite", .boolean), TVAPIFields.field("server", .string), TVAPIFields.field("year", .flexibleString)] : []
     return [
@@ -626,7 +628,7 @@ enum TVAPIContractCatalog {
       TVAPIOperationBuilder.get(
         "/mediaserver/latest",
         query: [TVAPIParam.query("server", alwaysSent: true)],
-        dependedResponse: favoriteFields,
+        dependedResponse: favoriteFields + watchFields,
         coverage: read
       ),
       TVAPIOperationBuilder.get(
@@ -635,7 +637,7 @@ enum TVAPIContractCatalog {
           TVAPIParam.query("server", alwaysSent: true),
           TVAPIParam.query("count", alwaysSent: true, type: .integer),
         ],
-        dependedResponse: [TVAPIFields.field("percent", .number)] + favoriteFields,
+        dependedResponse: [TVAPIFields.field("percent", .number)] + favoriteFields + watchFields,
         coverage: read
       ),
       TVAPIOperationBuilder.get(
@@ -671,7 +673,7 @@ enum TVAPIContractCatalog {
   private static func playbackOperations(backendVersion: String?) -> [TVAPIOperation] {
     let version = BackendVersion(backendVersion)
     var operations: [TVAPIOperation] = []
-    if version.confirmedSupports(EmbyAccountBinding.minimumVersion) {
+    if version.confirmedSupports(ManualWatchMarks.minimumVersion) {
       operations.append(TVAPIOperationBuilder.get(
         "/mediaserver/account-bindings",
         requiredResponse: [
@@ -738,28 +740,46 @@ enum TVAPIContractCatalog {
         ],
         coverage: [.urlProtocol, .unitDecoding]))
     }
-    if version.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) {
-      let target = [TVAPIParam.query("itemid", alwaysSent: true), TVAPIParam.query("server", alwaysSent: true)]
-      let required = [TVAPIFields.field("title", .string, required: true)]
-      let browse = [
-        TVAPIFields.field("item_id", .string), TVAPIFields.field("item_type", .string),
-        TVAPIFields.field("server", .string), TVAPIFields.field("server_type", .string),
-        TVAPIFields.field("season_id", .string), TVAPIFields.field("series_id", .string),
-        TVAPIFields.field("season_number", .integer), TVAPIFields.field("episode_number", .integer),
-        TVAPIFields.field("premiere_date", .string), TVAPIFields.field("series_name", .string),
-        TVAPIFields.field("overview", .string), TVAPIFields.field("rating", .number),
-        TVAPIFields.field("duration_ms", .integer), TVAPIFields.field("resume_position_ms", .integer),
-        TVAPIFields.field("played", .boolean),
-      ]
+    let target = [TVAPIParam.query("itemid", alwaysSent: true), TVAPIParam.query("server", alwaysSent: true)]
+    let required = [TVAPIFields.field("title", .string, required: true)]
+    let browse = [
+      TVAPIFields.field("item_id", .string), TVAPIFields.field("item_type", .string),
+      TVAPIFields.field("server", .string), TVAPIFields.field("server_type", .string),
+      TVAPIFields.field("season_id", .string), TVAPIFields.field("series_id", .string),
+      TVAPIFields.field("season_number", .integer), TVAPIFields.field("episode_number", .integer),
+      TVAPIFields.field("premiere_date", .string), TVAPIFields.field("series_name", .string),
+      TVAPIFields.field("overview", .string), TVAPIFields.field("rating", .number),
+      TVAPIFields.field("duration_ms", .integer), TVAPIFields.field("resume_position_ms", .integer),
+      TVAPIFields.field("played", .boolean),
+    ]
+    let file = [TVAPIFields.field("server", .string, required: true), TVAPIFields.field("item_id", .string, required: true)]
+    if version.confirmedSupports(ManualWatchMarks.minimumVersion)
+      || version.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) {
+      operations.append(TVAPIOperationBuilder.get(
+        "/mediaserver/seasons", query: target, requiredResponse: required,
+        dependedResponse: browse, coverage: [.urlProtocol, .unitDecoding]))
+      operations.append(TVAPIOperationBuilder.get(
+        "/mediaserver/season-episodes", query: target + [
+          TVAPIParam.query("season_id"), TVAPIParam.query("season", type: .integer),
+        ], requiredResponse: required, dependedResponse: browse, coverage: [.urlProtocol, .unitDecoding]))
       operations.append(TVAPIOperationBuilder.get(
         "/mediaserver/detail", query: target, requiredResponse: required,
         dependedResponse: browse + [
+          TVAPIFields.field("year", .flexibleString),
+          TVAPIFields.field("episode_count", .integer), TVAPIFields.field("unplayed_count", .integer),
           TVAPIFields.field("tmdb_id", .string), TVAPIFields.field("tvdb_id", .string),
           TVAPIFields.field("imdb_id", .string), TVAPIFields.field("douban_id", .string),
           TVAPIFields.field("official_rating", .string), TVAPIFields.field("can_play", .boolean),
           TVAPIFields.field("part_count", .integer), TVAPIFields.field("parts", .array, itemType: .object),
           TVAPIFields.field("media_sources", .array, itemType: .object), TVAPIFields.field("chapters", .array, itemType: .object),
         ], coverage: [.urlProtocol, .unitDecoding]))
+    }
+    if version.confirmedSupports(ManualWatchMarks.minimumVersion) {
+      operations.append(TVAPIOperationBuilder.mutation(
+        "POST", "/mediaserver/played", body: file + [TVAPIFields.field("played", .boolean, required: true)],
+        coverage: [.urlProtocol, .unitDecoding]))
+    }
+    if version.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) {
       operations.append(TVAPIOperationBuilder.get(
         "/mediaserver/stream-info", query: target + [TVAPIParam.query("media_source_id")],
         requiredResponse: [TVAPIFields.field("item_id", .string, required: true),
@@ -781,17 +801,9 @@ enum TVAPIContractCatalog {
         "/mediaserver/chapter-image", query: target + [TVAPIParam.query("index", alwaysSent: true, type: .integer)],
         response: .image, coverage: [.unitDecoding]))
       operations.append(TVAPIOperationBuilder.get(
-        "/mediaserver/seasons", query: target, requiredResponse: required,
-        dependedResponse: browse, coverage: [.urlProtocol, .unitDecoding]))
-      operations.append(TVAPIOperationBuilder.get(
-        "/mediaserver/season-episodes", query: target + [
-          TVAPIParam.query("season_id"), TVAPIParam.query("season", type: .integer),
-        ], requiredResponse: required, dependedResponse: browse, coverage: [.urlProtocol, .unitDecoding]))
-      operations.append(TVAPIOperationBuilder.get(
         "/mediaserver/clients",
         dependedResponse: [TVAPIFields.field("name", .string), TVAPIFields.field("type", .string)],
         coverage: [.urlProtocol, .unitDecoding]))
-      let file = [TVAPIFields.field("server", .string, required: true), TVAPIFields.field("item_id", .string, required: true)]
       operations.append(TVAPIOperationBuilder.mutation(
         "POST", "/mediaserver/progress", body: file + [
           TVAPIFields.field("media_source_id", .string), TVAPIFields.field("play_session_id", .string, alwaysSent: true),
@@ -805,9 +817,6 @@ enum TVAPIContractCatalog {
           TVAPIFields.field("reported", .boolean), TVAPIFields.field("needs_account_bind", .boolean),
           TVAPIFields.field("play_session_id", .string),
         ], coverage: [.urlProtocol, .unitDecoding]))
-      operations.append(TVAPIOperationBuilder.mutation(
-        "POST", "/mediaserver/played", body: file + [TVAPIFields.field("played", .boolean, required: true)],
-        coverage: [.urlProtocol, .unitDecoding]))
     }
     if version.supportsReading(APIService.favoritesMinimumVersion) {
       let server = TVAPIParam.query("server", alwaysSent: true)

@@ -1090,6 +1090,77 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     XCTAssertFalse(model.paginator.items.contains { ["5", "20"].contains($0.item_id?.value) }, "重新读取后才消失")
   }
 
+  func testMarkingUnwatchedAndUndoInPlayedFilterPreserveFocusAndPagination() async throws {
+    let service = makeService()
+    let model = MediaLibraryBrowseViewModel(request: .init(library: try library()), apiService: service)
+    let changed = StubNumbers()
+    stub.handler = { path, query in
+      guard path == "/browse" else { return #"{"success":true,"data":{}}"# }
+      let remaining = (0..<100).filter { !changed.contains($0) }
+      let start = Int(query["start_index"] ?? "") ?? 0
+      let limit = Int(query["limit"] ?? "") ?? 48
+      return Self.page(remaining.dropFirst(start).prefix(limit), played: Set(remaining),
+        hasMore: start + limit < remaining.count, total: remaining.count)
+    }
+    model.select(watchState: .played)
+    await model.loadInitialData()
+    try await waitUntil { model.paginator.items.count == 48 }
+    let initial = model.paginator.items.map(\.id)
+    model.lastFocusedItemID = initial[5]
+    let updates = service.sessionScope.playbackCoordinator.watchStateUpdates
+    func update(_ number: Int) {
+      updates.send(WatchStateChange(tmdbID: nil, itemIDs: [String(number)], serverName: "家里"))
+    }
+    changed.insert(5)
+    update(5)
+    try await waitUntil { model.paginator.items[5].played == false }
+    XCTAssertNil(model.paginator.items[5].watchText)
+    changed.remove(5)
+    update(5)
+    try await waitUntil { model.paginator.items[5].played == true }
+    // MP 已经移除第 14 项，但手动标记的响应还在路上。分页不能按旧偏移量读走下一页。
+    let coordinator = service.sessionScope.playbackCoordinator
+    let write = try coordinator.beginWatchMark(.init(tmdbID: nil, itemIDs: ["14"], serverName: "家里"),
+      on: server().destination)
+    changed.insert(14)
+    let count = stub.queries("/browse").count
+    let loading = Task { await model.paginator.loadMore() }
+    try await Task.sleep(for: .milliseconds(60))
+    XCTAssertEqual(stub.queries("/browse").count, count)
+    XCTAssertEqual(model.paginator.items.map(\.id), initial)
+    coordinator.finishWatchMark(write)
+    await loading.value
+    try await waitUntil { model.paginator.items[14].played == false }
+    XCTAssertEqual(model.lastFocusedItemID, initial[5])
+    XCTAssertEqual(model.paginator.items.prefix(initial.count).map(\.id), initial)
+    await model.paginator.loadMore()
+    XCTAssertEqual(model.paginator.items.map(\.title), (0..<100).map { "片\($0)" })
+  }
+
+  func testPlayedPageDoesNotSkipBoundaryWhenMembershipCheckFails() async throws {
+    let service = makeService()
+    let model = MediaLibraryBrowseViewModel(request: .init(library: try library()), apiService: service)
+    let changed = StubNumbers()
+    stub.handler = { path, query in
+      guard path == "/browse" else { return #"{"success":true,"data":{}}"# }
+      let remaining = (0..<100).filter { !changed.contains($0) }
+      let start = Int(query["start_index"] ?? "") ?? 0
+      let limit = Int(query["limit"] ?? "") ?? 48
+      if changed.contains(14), start == 0 { return nil }
+      return Self.page(remaining.dropFirst(start).prefix(limit), played: Set(remaining),
+        hasMore: start + limit < remaining.count, total: remaining.count)
+    }
+    model.select(watchState: .played)
+    await model.loadInitialData()
+    try await waitUntil { model.paginator.items.count == 48 }
+    changed.insert(14)
+    service.sessionScope.playbackCoordinator.watchStateUpdates.send(
+      WatchStateChange(tmdbID: nil, itemIDs: ["14"], serverName: "家里"))
+    await model.paginator.loadMore()
+    await model.paginator.loadMore()
+    XCTAssertEqual(model.paginator.items.map(\.title), (0..<100).map { "片\($0)" })
+  }
+
   func testTitlePushedToTheNextPageIsNotMarkedAsPlayed() async throws {
     let service = makeService()
     let model = MediaLibraryBrowseViewModel(request: MediaLibraryBrowseRequest(library: try library()), apiService: service)
@@ -2106,6 +2177,7 @@ private final class StubNumbers: @unchecked Sendable {
   private let lock = NSLock()
   private var values = Set<Int>()
   func insert(_ value: Int) { lock.withLock { _ = values.insert(value) } }
+  func remove(_ value: Int) { lock.withLock { _ = values.remove(value) } }
   func contains(_ value: Int) -> Bool { lock.withLock { values.contains(value) } }
 }
 

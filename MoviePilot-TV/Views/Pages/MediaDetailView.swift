@@ -448,7 +448,7 @@ struct MediaDetailView: View {
   /// 播放返回都不该把焦点写到这些按钮上。但判断「焦点是否还在头部按钮上」时必须算上它们，
   /// 否则焦点停在这些按钮上时第二页会被误锁。
   enum AuxiliaryHeaderField {
-    case playbackOptions, favorite, discSearch, tmdb, douban, source, library
+    case playbackOptions, favorite, watchMark, discSearch, tmdb, douban, source, library
   }
   @FocusState private var focusedAuxiliaryHeader: AuxiliaryHeaderField?
   @Environment(\.playbackFocusHandoff) private var playbackFocusHandoff
@@ -1365,6 +1365,7 @@ struct MediaDetailView: View {
         header: viewModel.moviePlayDecision?.target.movieFile,
         loadFiles: { await viewModel.movieFileOptions(onUpdate: $0) },
         setPreferred: viewModel.movieFilePreferenceWriter,
+        watchMarks: apiService.sessionScope.watchMarks,
         searchDisc: movieSearch(for:),
         onPlay: { choice in
           let snapshot = apiService.sessionSnapshot()
@@ -1761,6 +1762,12 @@ struct MediaDetailView: View {
           if canSubscribeMedia { heroActionButton(play: false) }
         }
         favoriteButton
+        if let target = viewModel.watchMarkTarget {
+          WatchMarkButton(marks: apiService.sessionScope.watchMarks, target: target, compact: true,
+            disabled: !allowsRequests || isEntryLoading)
+            .focused($focusedAuxiliaryHeader, equals: .watchMark)
+            .transition(.opacity)
+        }
         if !showsHeaderPlay, let movieSearch {
           DiscSearchButton(search: movieSearch, compact: true)
             .focused($focusedAuxiliaryHeader, equals: .discSearch)
@@ -1769,6 +1776,10 @@ struct MediaDetailView: View {
       }
     }
     // 按钮行一直都在，收藏状态还没读到、按钮没显示时也由它读取。
+    .task(id: pageRequestsAllowed && scenePhase == .active ? viewModel.watchMarkOwnerRequest?.requestID : nil) {
+      guard pageRequestsAllowed, scenePhase == .active else { return }
+      await viewModel.prepareWatchMarkOwner()
+    }
     .task(id: favoriteRequest?.requestID) {
       guard let target = favoriteRequest else { return }
       await apiService.sessionScope.favorites.refresh(target)
@@ -2545,7 +2556,7 @@ struct MediaDetailView: View {
           loadsImages: true,
           seasonEntry: $requestsSeasonFocus,
           hostsSubscriptionActions: false,
-          favoriteSeries: viewModel.favoriteTarget,
+          favoriteSeries: viewModel.favoriteTarget ?? viewModel.watchMarkTarget?.item,
           onSeasonTap: { season in
             let request = SubscribeSeasonRequest(
               mediaInfo: viewModel.detail,

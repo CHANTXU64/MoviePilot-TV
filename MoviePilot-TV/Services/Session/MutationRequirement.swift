@@ -53,6 +53,7 @@ nonisolated enum MutationRequirement: Sendable, Equatable {
   case transfer(reflink: Bool, storage: Bool)
   case fork
   case mediaFavorite
+  case watchMark(local: Bool)
 
   @MainActor
   func requiresVersion(for user: Token?) -> Bool {
@@ -118,6 +119,9 @@ nonisolated enum MutationRequirement: Sendable, Equatable {
       if storage && original.supportsReading(minimum) != current.confirmedSupports(minimum) {
         throw BackendChanged.transferStorage
       }
+    case .watchMark(let local):
+      guard current.confirmedSupports(local ? APIService.localMediaServerMinimumVersion : ManualWatchMarks.minimumVersion)
+      else { throw BackendChanged.server }
     case .mediaFavorite:
       guard current.confirmedSupports(APIService.favoritesMinimumVersion) else { throw BackendChanged.server }
     case .fixed, .fork, .createSubscription: break

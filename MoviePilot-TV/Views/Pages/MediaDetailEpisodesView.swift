@@ -60,6 +60,7 @@ struct MediaDetailEpisodesView: View {
       defaultSeasons: defaultSeasons,
       onDefaultSeasonsLoaded: onDefaultSeasonsLoaded,
       seriesSource: seriesSource,
+      hasSeasonPanel: subscriptionSeasons != nil,
       showDefaultSeasons: showDefaultSeasons,
       onSeasonChange: onSeasonChange,
       onCannotReportSeasonChange: onCannotReportSeasonChange
@@ -164,7 +165,7 @@ private enum EpisodeRowFocus: Hashable {
 
 /// 行头右侧的控件。
 private enum EpisodeHeaderControl: Hashable {
-  case page, seasonRetry, availabilityRetry, group, expand
+  case page, seasonRetry, availabilityRetry, seasonMark, group, expand
 }
 
 /// 集行行头的焦点入口规则。
@@ -254,6 +255,8 @@ private struct EpisodeBrowser: View {
   var defaultSeasons: [TmdbSeason]? = nil
   var onDefaultSeasonsLoaded: (([TmdbSeason]) -> Void)? = nil
   var seriesSource = SubscribeSeasonRequest.FavoriteSeries.known(nil)
+  var hasSeasonPanel = false
+  @State private var resolvedSeason: (child: FavoriteChild, target: WatchMarkTarget)?
   /// 切回默认分季（不选剧集组）：`panelRequest` 指的是默认顺序里的集，选着剧集组时先切回来。
   var showDefaultSeasons: (() -> Void)? = nil
   /// 当前季变化时通知外面（详情页用它重新解析豆瓣条目）。
@@ -522,7 +525,7 @@ private struct EpisodeBrowser: View {
   /// 行头右边是否真有可聚焦控件；条件与行头渲染共用，门禁和画面不会不一致。
   private var hasFocusableHeaderControls: Bool {
     showsEpisodePagePicker || showsSupplementalSeasonRetry || showsAvailabilityRetry
-      || groupMenu?.isVisible == true || showsExpandButton
+      || groupMenu?.isVisible == true || showsExpandButton || seasonMarkTarget != nil
   }
 
   private var showsEpisodePagePicker: Bool {
@@ -578,6 +581,7 @@ private struct EpisodeBrowser: View {
   var body: some View {
     let session = apiService.sessionSnapshot()
     let requestedSeason = seasonNumber
+    let markRequest = seasonMarkRequest
     // 选着自定义剧集组时 seasonNumber 是组内序号，不是豆瓣季号：这时报 nil（详情页会忽略），
     // 切回默认编排时 nil → 真实季号会再触发一次，即使季号数字没变也不会漏报。
     let reportedSeason = groupID == nil ? requestedSeason : nil
@@ -604,6 +608,14 @@ private struct EpisodeBrowser: View {
           focus = headerEntryEpisodeID.map { .episode($0) } ?? .status
         }
       }
+    }
+    .task(id: markRequest) {
+      guard let markRequest else { resolvedSeason = nil; return }
+      let target = await SessionOperation.$isBackground.withValue(true) {
+        await apiService.sessionScope.watchMarks.resolveSeason(markRequest)
+      }
+      guard !Task.isCancelled, canPublish(session) else { return }
+      resolvedSeason = target.map { (markRequest, $0) }
     }
     .task(id: allowsRequests && needsSeasonLookup
       ? SeasonRequest(groupID: groupID, retry: group.seasonRetry, session: session) : nil) {
@@ -763,11 +775,33 @@ private struct EpisodeBrowser: View {
 
   // MARK: 行头
 
+  private var seasonMarkRequest: FavoriteChild? {
+    guard allowsRequests, !hasSeasonPanel || seasons.count == 1,
+      let number = seasonNumber, let season = seasons.first(where: { $0.season_number == number }),
+      let series = seriesSource.target,
+      apiService.sessionScope.watchMarks.bound(.init(item: series, kind: .series)) != nil else { return nil }
+    return .season(season, series: series, media: media, group: groupID, seasons: seasons)
+  }
+
+  private var seasonMarkTarget: WatchMarkTarget? {
+    guard let resolvedSeason, resolvedSeason.child == seasonMarkRequest else { return nil }
+    return apiService.sessionScope.watchMarks.bound(resolvedSeason.target)
+  }
+
+  @ViewBuilder
+  private var seasonMarkButton: some View {
+    if let target = seasonMarkTarget {
+      SeasonWatchMarkButton(marks: apiService.sessionScope.watchMarks, target: target)
+        .focused($focusedHeaderControl, equals: .seasonMark)
+    }
+  }
+
   private var shelfHeader: some View {
     HStack(spacing: 20) {
       shelfSeasonSelector
       Spacer(minLength: 0)
       HStack(spacing: 20) {
+        seasonMarkButton
         episodePagePicker
           .focused($focusedHeaderControl, equals: .page)
         supplementalSeasonRetry
@@ -801,6 +835,7 @@ private struct EpisodeBrowser: View {
       HStack(spacing: 20) {
         gridSeasonSelector
           .frame(maxWidth: .infinity, alignment: .leading)
+        seasonMarkButton
         episodePagePicker
         supplementalSeasonRetry
         availabilityRetry
@@ -1351,7 +1386,8 @@ private struct EpisodeBrowser: View {
         try await coordinator.setRemembered(file, context: context, episode: episode, remember: !file.remembered)
       },
       onAction: { performPanelAction($0, on: episode, entry: entry, choice: $1) },
-      favorites: apiService.sessionScope.favorites, favoriteChild: episodeFavorite(for: episode)
+      favorites: apiService.sessionScope.favorites, watchMarks: apiService.sessionScope.watchMarks,
+      favoriteChild: episodeFavorite(for: episode)
     )
     .id(apiService.sessionSnapshot())
     .task(id: pollsTrial ? request?.key : nil) {

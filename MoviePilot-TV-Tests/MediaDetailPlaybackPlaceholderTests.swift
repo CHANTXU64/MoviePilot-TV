@@ -509,6 +509,52 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     XCTAssertFalse(model.showsPlayButtonPlaceholder)
   }
 
+  func testManualWatchUsesLookupBeforeFavoritesWhenPlaybackOff() async throws {
+    UserDefaults.standard.set(false, forKey: PlaybackPreferences.inAppPlaybackKey)
+    let service = makeService(version: "v3.3.9")
+    let show = MediaInfo(tmdb_id: 1, source: "themoviedb", title: "入库剧", type: "电视剧")
+    let stub = DetailPlaceholderURLProtocol.stub
+    stub.configure {
+      $0.mediaServers = Self.embyServerJSON
+      $0.existsResponse = Self.existsJSON(itemID: "show", server: "Emby")
+    }
+    let model = MediaDetailViewModel(detail: show, apiService: service, allowsLibraryJump: false)
+    defer { model.cancelForPop() }
+    model.applyFullDetail(show)
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertNil(model.inAppPlaybackTarget)
+    XCTAssertNil(model.favoriteTarget)
+    XCTAssertFalse(stub.requests().contains { $0.path.hasSuffix("/setting/MediaServers") })
+    await model.prepareWatchMarkOwner()
+    let mark = try XCTUnwrap(service.sessionScope.watchMarks.bound(model.watchMarkTarget))
+    XCTAssertEqual(mark.item.itemID, "show")
+    XCTAssertEqual(mark.item.server, "Emby")
+    XCTAssertEqual(mark.kind, .series)
+    XCTAssertEqual(model.favoriteSeriesSource.target?.requestID, mark.item.requestID)
+  }
+
+  func testManualWatchUnconfirmedOlderCardRequiresSameLibraryItem() async throws {
+    UserDefaults.standard.set(false, forKey: PlaybackPreferences.inAppPlaybackKey)
+    let show = MediaInfo(tmdb_id: 1, source: "themoviedb", title: "剧集", type: "电视剧")
+    for id in ["e1", "other"] {
+      let service = makeService(version: "v3.3.9")
+      let stub = DetailPlaceholderURLProtocol.stub
+      stub.configure {
+        $0.mediaServers = Self.embyServerJSON
+        $0.existsResponse = Self.existsJSON(itemID: id, server: "Emby")
+      }
+      _ = try await service.sessionScope.playbackCoordinator.playbackServerCatalog(waitForConnections: false)
+      let model = MediaDetailViewModel(detail: show, apiService: service,
+        libraryJumpSnapshot: embySnapshot(confirmedByNavigation: false), allowsLibraryJump: false)
+      defer { model.cancelForPop() }
+      model.applyFullDetail(show)
+      await model.waitForMediaServerCheckForTesting()
+      XCTAssertNil(model.favoriteTarget)
+      XCTAssertEqual(model.watchMarkTarget?.item.itemID, id == "e1" ? id : nil)
+      XCTAssertEqual(model.favoriteSeriesSource.target?.itemID, id == "e1" ? id : nil)
+    }
+  }
+
   func testUnpinnedFavoriteRechecksAfterReplacementAndRemovalWithPlaybackOff() async throws {
     UserDefaults.standard.set(false, forKey: PlaybackPreferences.inAppPlaybackKey)
     let service = makeService(version: "v3.4.0")

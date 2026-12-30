@@ -22,7 +22,7 @@ final class MediaFavoritesTests: XCTestCase {
 
   private func makeService(
     admin: Bool = false, version: String? = "v3.4.0", edition: String? = nil, playback: Bool? = nil,
-    defaults: UserDefaults? = nil, userID: Int = 31
+    defaults: UserDefaults? = nil, userID: Int = 31, subscribe: Bool = true
   ) -> APIService {
     let service = defaults.map { APIService.testingInstance(defaults: $0) } ?? APIService.isolatedTestingInstance()
     if let playback {
@@ -34,7 +34,7 @@ final class MediaFavoritesTests: XCTestCase {
     service.tokenForTesting = "favorites-token"
     service.currentUserForTesting = Token(
       access_token: "favorites-token", token_type: "bearer", super_user: FlexibleBool(admin),
-      permissions: ["discovery": true, "subscribe": true], user_id: userID, user_name: "favorites", avatar: nil)
+      permissions: ["discovery": true, "subscribe": subscribe], user_id: userID, user_name: "favorites", avatar: nil)
     service.settingsForTesting = GlobalSettings(BACKEND_VERSION: version, APP_EDITION: edition)
     for id in [AccountPreferenceID.mediaLibraryVisibility, .mediaLibraryOrder] {
       service.accountData.setData(nil, for: id)
@@ -59,6 +59,481 @@ final class MediaFavoritesTests: XCTestCase {
   private func waitUntil(_ condition: () -> Bool, line: UInt = #line) async throws {
     for _ in 0..<400 where !condition() { try await Task.sleep(for: .milliseconds(10)) }
     XCTAssertTrue(condition(), line: line)
+  }
+
+  // MARK: - 手动观看状态
+
+  func testManualWatchMarkVersionAndLibraryBoundaries() async throws {
+    for version in [nil, "dev", "v3.2.15", "v3.2.16", "v3.3.0", "v3.4.0"] {
+      let api = makeService(admin: true, version: version)
+      let catalog = try await api.sessionScope.playbackCoordinator.playbackServerCatalog(waitForConnections: false)
+      let server = try XCTUnwrap(catalog.server(named: "家里"))
+      let marks = api.sessionScope.watchMarks
+      let item = try XCTUnwrap(FavoriteTarget(server: "家里", itemID: "a-31_2", destination: server.destination))
+      let target = WatchMarkTarget(item: item, kind: .movie)
+      XCTAssertEqual(marks.bound(target) != nil, ["v3.2.16", "v3.3.0", "v3.4.0"].contains(version ?? ""))
+      XCTAssertNil(marks.bound(.init(item: try XCTUnwrap(item.child("a/31")), kind: .movie)))
+      XCTAssertEqual(marks.bound(.init(item: local("m1"), kind: .movie)) != nil, version == "v3.4.0")
+    }
+    let lite = makeService(edition: "lite")
+    _ = try await makeModel(lite)
+    XCTAssertNil(lite.sessionScope.watchMarks.bound(.init(item: local("m1"), kind: .movie)))
+    XCTAssertTrue(backend.requests("/played").isEmpty)
+  }
+
+  func testManualSeasonMarkWithoutFavoritesUsesOnlyConfirmedServerSeason() async throws {
+    let api = makeService(admin: true, version: "v3.2.16")
+    let coordinator = api.sessionScope.playbackCoordinator
+    _ = try await coordinator.playbackServerCatalog(waitForConnections: false)
+    let card = LibraryJumpSnapshot(server: "家里", serverType: .emby, itemID: "s1", appLink: nil, isConfirmedByNavigation: true)
+    let model = MediaDetailViewModel(detail: MediaInfo(tmdb_id: 10, title: "测试", type: "电视剧"),
+      apiService: api, libraryJumpSnapshot: card)
+    XCTAssertNil(model.favoriteTarget)
+    let source = try XCTUnwrap(model.favoriteSeriesSource.target)
+    let marks = api.sessionScope.watchMarks
+    let child = FavoriteChild(series: source, season: 2)
+    let result = await marks.seasonWithoutFavorites(child)
+    XCTAssertEqual(result?.target.itemID, "s1-2")
+    XCTAssertTrue(backend.requests("/favorites/status").isEmpty)
+    backend.seasonsOverride = #"[{"item_id":"other","season_number":2,"series_id":"s2"}]"#
+    let wrongParent = await marks.seasonWithoutFavorites(child)
+    XCTAssertNil(wrongParent)
+    XCTAssertTrue(backend.requests("/played").isEmpty)
+  }
+
+  func testManualEpisodeOnOlderMemberServerWithoutPlaybackOrFavorites() async throws {
+    let api = makeService(version: "v3.3.2", playback: false)
+    let catalog = try await api.sessionScope.playbackCoordinator.playbackServerCatalog(waitForConnections: false)
+    let server = try XCTUnwrap(catalog.server(named: "家里"))
+    let series = try XCTUnwrap(FavoriteTarget(server: "家里", itemID: "s1", destination: server.destination))
+    let marks = api.sessionScope.watchMarks
+    let child = episodeChild(series)
+    let matched = await marks.resolveWithoutFavorites(child)
+    let target = try XCTUnwrap(WatchMarkTarget.child(child, resolved: try XCTUnwrap(matched)))
+    XCTAssertEqual(target.item.itemID, "s1-2-3")
+    XCTAssertEqual(target.tmdbID, 203)
+    backend.markBindings = #"[{"server":"家里","server_type":"emby","status":"bound","remote_username":"viewer"}]"#
+    backend.detailOverride = """
+      {"item_id":"s1-2-3","item_type":"Episode","title":"第三集","series_id":"s1","played":false,
+       "season_number":2,"episode_number":3,"tmdb_id":"203"}
+      """
+    let preview = try await marks.read(target)
+    try await marks.save(preview, played: true)
+    XCTAssertEqual(backend.requests("/played").count, 1)
+    XCTAssertEqual(backend.requests("/season-episodes").count, 1)
+    XCTAssertTrue(backend.requests("/favorites/status").isEmpty)
+  }
+
+  func testManualMarkUsesSelectedEpisodeAndVersionItemAndRejectsChangedOwner() async throws {
+    let api = makeService(admin: true)
+    let coordinator = api.sessionScope.playbackCoordinator
+    let catalog = try await coordinator.playbackServerCatalog(waitForConnections: false)
+    let server = try XCTUnwrap(catalog.server(named: "家里"))
+    let marks = api.sessionScope.watchMarks
+    let file = ServerMediaItem(id: "E03", kind: .episode, seasonNumber: 2, episodeNumber: 3,
+      externalIDs: ["tmdb": "203"], seriesID: "s1")
+    let index = ServerEpisodeIndex(serverName: server.name, hasSeries: true, episodes: [file])
+    let selected = try XCTUnwrap(index.candidates(for: 203, series: 10, on: server).first)
+    let target = try XCTUnwrap(WatchMarkTarget.episode(selected, versionItemID: "E03-alt"))
+    backend.markBindings = #"[{"server":"家里","server_type":"emby","status":"bound","remote_username":"viewer"}]"#
+    backend.detailOverride = """
+      {"item_id":"E03-alt","item_type":"Episode","title":"第三集","played":false,
+       "series_id":"s1","season_number":2,"episode_number":3,"tmdb_id":"203"}
+      """
+    let preview = try await marks.read(target)
+    XCTAssertEqual(preview.change.itemIDs, ["E03", "E03-alt", "s1"])
+    try await marks.save(preview, played: true)
+    XCTAssertEqual(backend.requests("/played").first?.body?["item_id"] as? String, "E03-alt")
+    XCTAssertEqual(backend.requests("/played").first?.body?["server"] as? String, "家里")
+    backend.host = "changed.invalid"
+    _ = try await coordinator.playbackServerCatalog(forceRefresh: true, waitForConnections: false)
+    do { try await marks.save(preview, played: true); XCTFail("旧确认不能写入新服务器") } catch {}
+    XCTAssertEqual(backend.requests("/played").count, 1)
+  }
+
+  func testManualEpisodeWithoutPlaybackRejectsReusedIDBeforeFirstPreview() async throws {
+    let api = makeService(playback: false)
+    _ = try await makeModel(api)
+    backend.markBindings = #"[{"server":"家里","server_type":"emby","status":"bound","remote_username":"viewer"}]"#
+    for series in [local("s1"), try XCTUnwrap(FavoriteTarget(server: "家里", itemID: "s1"))] {
+      backend.detailOverride = nil
+      let child = episodeChild(series)
+      let resolved = await api.sessionScope.favorites.resolve(child)
+      let target = try XCTUnwrap(WatchMarkTarget.child(child, resolved: try XCTUnwrap(resolved)))
+      XCTAssertEqual(target.tmdbID, 203)
+      XCTAssertEqual(target.season, 2)
+      XCTAssertEqual(target.episode, 3)
+      for (season, number, tmdb) in [(2, 3, 999), (2, 4, 203), (1, 3, 203)] {
+        backend.detailOverride = """
+          {"item_id":"s1-2-3","item_type":"Episode","title":"条目被替换","series_id":"s1","played":false,
+           "season_number":\(season),"episode_number":\(number),"tmdb_id":"\(tmdb)"}
+          """
+        do { _ = try await api.sessionScope.watchMarks.read(target); XCTFail("初始目标已变") }
+        catch APIError.requestRejected {}
+      }
+    }
+    XCTAssertTrue(backend.requests("/played").isEmpty)
+  }
+
+  func testManualNumberMatchChecksSeriesNumbersAndAnyReturnedEpisodeID() async throws {
+    let api = makeService()
+    let catalog = try await api.sessionScope.playbackCoordinator.playbackServerCatalog(waitForConnections: false)
+    let server = try XCTUnwrap(catalog.server(named: "家里"))
+    let file = ServerMediaItem(id: "e3", kind: .episode, seasonNumber: 2, episodeNumber: 3, seriesID: "s1")
+    let index = ServerEpisodeIndex(serverName: server.name, hasSeries: true, episodes: [file],
+      lists: [.init(episodeGroup: nil, season: 2): [TmdbEpisode(id: 203, episodeNumber: 3, seasonNumber: 2)]],
+      permitsNumberPlayback: true)
+    let selected = try XCTUnwrap(index.candidates(for: 203, series: 10, on: server).first)
+    XCTAssertFalse(selected.confirmed)
+    let target = try XCTUnwrap(WatchMarkTarget.episode(selected, versionItemID: nil))
+    let marks = api.sessionScope.watchMarks
+    backend.markBindings = #"[{"server":"家里","server_type":"emby","status":"bound","remote_username":"viewer"}]"#
+    let good = """
+      {"item_id":"e3","item_type":"Episode","title":"第三集","played":false,"series_id":"s1",
+       "season_number":2,"episode_number":3,"tmdb_id":null}
+      """
+    for wrong in [good.replacingOccurrences(of: "null", with: #""999""#),
+      good.replacingOccurrences(of: "s1", with: "s2"), good.replacingOccurrences(of: ":3,", with: ":4,")] {
+      backend.detailOverride = wrong
+      do { _ = try await marks.read(target); XCTFail("应拒绝矛盾证据") } catch APIError.requestRejected {}
+    }
+    backend.detailOverride = good
+    let preview = try await marks.read(target)
+    try await marks.save(preview, played: true)
+    XCTAssertEqual(backend.requests("/played").count, 1)
+    XCTAssertEqual(backend.requests("/played").first?.body?["item_id"] as? String, "e3")
+  }
+
+  func testManualWriteHoldsPlaybackAndWatchReadersThroughReceiptOrFailure() async throws {
+    let api = makeService(playback: true)
+    _ = try await makeModel(api)
+    let coordinator = api.sessionScope.playbackCoordinator
+    let marks = api.sessionScope.watchMarks
+    backend.detailOverride = #"{"item_id":"m1","item_type":"Movie","title":"测试","played":false}"#
+    let preview = try await marks.read(.init(item: local("m1"), kind: .movie))
+    var updates = 0
+    let token = coordinator.watchStateUpdates.sink { if $0.isManualMark { updates += 1 } }
+    defer { token.cancel() }
+    for attempt in 1...2 {
+      if attempt == 2 { backend.writeOverride = #"{"success":true,"data":false}"# }
+      let hold = backend.holdNext("/played")
+      let saving = Task { try await marks.save(preview, played: true) }
+      try await waitUntil { self.backend.requests("/played").count == attempt }
+      var playbackUpdate: Int?
+      var readerUpdate: Int?
+      coordinator.play(media: nil) {
+        playbackUpdate = updates
+        return nil
+      }
+      let reader = Task {
+        await coordinator.waitForPendingWatchState()
+        readerUpdate = updates
+      }
+      try await Task.sleep(for: .milliseconds(50))
+      XCTAssertNil(playbackUpdate)
+      XCTAssertNil(readerUpdate)
+      hold.signal()
+      do { try await saving.value; XCTAssertEqual(attempt, 1) }
+      catch { XCTAssertEqual(attempt, 2) }
+      await reader.value
+      try await waitUntil { playbackUpdate != nil }
+      XCTAssertEqual(playbackUpdate, attempt)
+      XCTAssertEqual(readerUpdate, attempt)
+    }
+  }
+
+  func testManualParentAndChildWritesCannotOverlapOnOneServer() async throws {
+    let api = makeService()
+    _ = try await makeModel(api)
+    let marks = api.sessionScope.watchMarks
+    backend.detailOverride = """
+      {"item_id":"s2","item_type":"Season","title":"第二季","played":false,"season_number":2,"series_id":"s1"}
+      """
+    let season = try await marks.read(.init(item: local("s2"), kind: .season, parent: "s1", season: 2))
+    backend.detailOverride = #"{"item_id":"s1","item_type":"Series","title":"整剧","played":false}"#
+    let show = try await marks.read(.init(item: local("s1"), kind: .series))
+    let hold = backend.holdNext("/played")
+    let saving = Task { try await marks.save(show, played: true) }
+    try await waitUntil { self.backend.requests("/played").count == 1 }
+    let reads = backend.requests("/detail").count
+    do { try await marks.save(season, played: false); XCTFail("整剧尚未写完") } catch APIError.requestRejected {}
+    XCTAssertEqual(backend.requests("/detail").count, reads)
+    hold.signal()
+    try await saving.value
+    XCTAssertEqual(backend.requests("/played").count, 1)
+  }
+
+  func testManualCardsRejectReusedMovieAndEpisodeIDs() async throws {
+    let api = makeService()
+    let catalog = try await api.sessionScope.playbackCoordinator.playbackServerCatalog(waitForConnections: false)
+    let server = try XCTUnwrap(catalog.server(named: PlaybackServer.localName))
+    let marks = api.sessionScope.watchMarks
+    func target(_ row: MediaServerPlayItem, continuing: Bool) throws -> WatchMarkTarget {
+      let card = LibraryCardFocus(item: row, server: server.name, origin: server.destination)
+      return try XCTUnwrap(WatchMarkTarget.card(card, continuing: continuing))
+    }
+    let movie = try target(.init(id: "m1", title: "旧片", subtitle: "2025", type: "电影",
+      server_type: .local, item_id: "m1"), continuing: false)
+    for (title, year) in [("其他片", 2025), ("旧片", 2020)] {
+      backend.detailOverride = """
+        {"item_id":"m1","item_type":"Movie","title":"\(title)","year":\(year),"played":false}
+        """
+      do { _ = try await marks.read(movie); XCTFail("不能按旧卡片改写新条目") } catch APIError.requestRejected {}
+    }
+    backend.detailOverride = #"{"item_id":"m1","item_type":"Movie","title":"旧片","played":false}"#
+    let uncertain = try await marks.read(movie)
+    XCTAssertTrue(uncertain.requiresConfirmation)
+    for subtitle in ["S2:3 - 集名", "S2:E3 - 集名", "剧名 · S02E03"] {
+      let episode = try target(.init(id: "e1", title: "剧名", subtitle: subtitle, type: "电视剧",
+        server_type: .local, item_id: "e1"), continuing: true)
+      XCTAssertEqual(episode.season, 2)
+      XCTAssertEqual(episode.episode, 3)
+      backend.detailOverride = """
+        {"item_id":"e1","item_type":"Episode","title":"第四集","series_name":"剧名",
+         "season_number":2,"episode_number":4,"played":false}
+        """
+      do { _ = try await marks.read(episode); XCTFail("集号不一致") } catch APIError.requestRejected {}
+    }
+    XCTAssertTrue(backend.requests("/played").isEmpty)
+  }
+
+  func testManualMovieVerifiesOtherIDsAndConfirmsUnknownIdentity() async throws {
+    let api = makeService()
+    _ = try await makeModel(api)
+    let media = MediaInfo(tmdb_id: 31, douban_id: "1234", imdb_id: "tt1234567", source: "themoviedb", title: "原片", type: "电影")
+    let card = LibraryJumpSnapshot(server: PlaybackServer.localName, serverType: .local, itemID: "m1",
+      appLink: nil, isConfirmedByNavigation: true)
+    let model = MediaDetailViewModel(detail: media, apiService: api, libraryJumpSnapshot: card)
+    let target = try XCTUnwrap(model.watchMarkTarget)
+    let marks = api.sessionScope.watchMarks
+    for field in [#""douban_id":"9999""#, #""imdb_id":"tt9999999""#] {
+      backend.detailOverride = """
+        {"item_id":"m1","item_type":"Movie","title":"另一部","played":false,\(field)}
+        """
+      do { _ = try await marks.read(target); XCTFail("不能忽略其他来源反证") } catch APIError.requestRejected {}
+    }
+    backend.detailOverride = #"{"item_id":"m1","item_type":"Movie","title":"无编号","year":2025,"played":false}"#
+    let unknown = try await marks.read(target)
+    XCTAssertTrue(unknown.requiresConfirmation)
+    XCTAssertTrue(unknown.confirmation.contains("无编号"))
+    XCTAssertTrue(unknown.confirmation.contains("2025"))
+    XCTAssertTrue(backend.requests("/played").isEmpty)
+  }
+
+  func testManualPlexLatestDisplaySuffixIsCheckedAsSeasonAndEpisode() async throws {
+    backend.serverType = "plex"
+    let api = makeService()
+    let catalog = try await api.sessionScope.playbackCoordinator.playbackServerCatalog(waitForConnections: false)
+    let server = try XCTUnwrap(catalog.server(named: "家里"))
+    backend.markBindings = #"[{"server":"家里","server_type":"plex","status":"bound","remote_username":"viewer"}]"#
+    for (type, suffix, season, episode) in [("Series", "共3季", nil, nil), ("Season", "第2季", 2, nil),
+      ("Episode", "第2季 第3集", 2, 3)] as [(String, String, Int?, Int?)] {
+      let row = MediaServerPlayItem(id: "/library/metadata/51", title: "剧名 " + suffix, type: "电视剧",
+        server_type: .plex, item_type: type)
+      let card = LibraryCardFocus(item: row, server: server.name, origin: server.destination)
+      let target = try XCTUnwrap(WatchMarkTarget.card(card, continuing: false))
+      XCTAssertEqual(target.cardTitle, "剧名")
+      XCTAssertEqual(target.season, season)
+      XCTAssertEqual(target.episode, episode)
+      backend.detailOverride = """
+        {"item_id":"51","item_type":"\(type)","title":"剧名","series_name":"剧名",
+         "season_number":2,"episode_number":3,"played":false}
+        """
+      let preview = try await api.sessionScope.watchMarks.read(target)
+      XCTAssertTrue(preview.requiresConfirmation)
+    }
+  }
+
+  func testManualResetForPartialMovieEpisodeAndShowWithoutCounts() async throws {
+    let api = makeService()
+    _ = try await makeModel(api)
+    let marks = api.sessionScope.watchMarks
+    for kind in [WatchMarkTarget.Kind.movie, .episode, .season, .series] {
+      let batch = kind == .series || kind == .season
+      let type = kind == .series ? "Series" : kind == .season ? "Season" : kind == .episode ? "Episode" : "Movie"
+      backend.detailOverride = """
+        {"item_id":"item","item_type":"\(type)","title":"测试","played":false,"resume_position_ms":\(batch ? 0 : 30000)}
+        """
+      let preview = try await marks.read(.init(item: local("item"), kind: kind))
+      XCTAssertTrue(preview.requiresConfirmation)
+      XCTAssertTrue(preview.offersReset)
+      try await marks.save(preview, played: false)
+      XCTAssertEqual(backend.requests("/played").last?.body?["played"] as? Bool, false)
+    }
+    backend.detailOverride = #"{"item_id":"m1","item_type":"Movie","title":"继续观看","played":false}"#
+    let preview = try await marks.read(.init(item: local("m1"), kind: .movie, continuing: true))
+    XCTAssertTrue(preview.offersReset)
+  }
+
+  func testManualSeasonControlWithoutSubscriptionResolvesAndConfirms() async throws {
+    let api = makeService(playback: false, subscribe: false)
+    _ = try await makeModel(api)
+    XCTAssertFalse(api.accessPolicy.canSubscribe)
+    let marks = api.sessionScope.watchMarks
+    let media = MediaInfo(tmdb_id: 10, title: "测试", type: "电视剧")
+    let card = LibraryJumpSnapshot(server: PlaybackServer.localName, serverType: .local, itemID: "s1",
+      appLink: nil, isConfirmedByNavigation: true)
+    let model = MediaDetailViewModel(detail: media, apiService: api, libraryJumpSnapshot: card)
+    let season = try JSONDecoder().decode(TmdbSeason.self, from: Data(#"{"season_number":2}"#.utf8))
+    let child = try XCTUnwrap(FavoriteChild.season(season, series: model.favoriteSeriesSource.target,
+      media: media, group: nil, seasons: [season]))
+    let resolved = await marks.resolveSeason(child)
+    let target = try XCTUnwrap(resolved)
+    XCTAssertEqual(target.item.itemID, "s1-2")
+    XCTAssertEqual(target.season, 2)
+    backend.detailOverride = """
+      {"item_id":"s1-2","title":"第二季","series_id":"s1","item_type":"Season","season_number":2,"played":false}
+      """
+    let presses = PassthroughSubject<Void, Never>()
+    let button = SeasonWatchMarkButton(marks: marks, target: target).buttonStyle(SheetPress(presses: presses))
+    let host = UIHostingController(rootView: button)
+    let window = try show(host)
+    defer { window.close() }
+    try await waitUntil { window.focus.focusedItem != nil }
+    presses.send()
+    try await waitUntil { host.presentedViewController != nil }
+    XCTAssertTrue(backend.requests("/played").isEmpty)
+    host.dismiss(animated: false)
+  }
+
+  func testManualSeriesButtonShowsConfirmationBeforeAnyWrite() async throws {
+    let api = makeService()
+    _ = try await makeModel(api)
+    backend.detailOverride = """
+      {"item_id":"s1","item_type":"Series","title":"分季剧","played":false,"episode_count":12,"unplayed_count":4}
+      """
+    let item = WatchMarkTarget(item: local("s1"), kind: .series)
+    let marks = api.sessionScope.watchMarks
+    let preview = try await marks.read(item)
+    XCTAssertTrue(preview.offersReset)
+    XCTAssertTrue(preview.confirmation.contains("12 集"))
+    XCTAssertTrue(preview.confirmation.contains("清除续播进度"))
+    let presses = PassthroughSubject<Void, Never>()
+    let button = WatchMarkButton(marks: marks, target: item, compact: true)
+      .buttonStyle(SheetPress(presses: presses))
+    let host = UIHostingController(rootView: button)
+    let window = try show(host)
+    defer { window.close() }
+    try await waitUntil { window.focus.focusedItem != nil && self.backend.requests("/detail").count >= 2 }
+    presses.send()
+    try await waitUntil { host.presentedViewController != nil }
+    XCTAssertTrue(backend.requests("/played").isEmpty)
+    host.dismiss(animated: false)
+  }
+
+  func testManualCardKindAndMovieHeaderUseLibraryIdentity() async throws {
+    let api = makeService()
+    let catalog = try await api.sessionScope.playbackCoordinator.playbackServerCatalog(waitForConnections: false)
+    let server = try XCTUnwrap(catalog.server(named: PlaybackServer.localName))
+    let media = MediaServerPlayItem(id: "rendering", title: "追剧", type: "电视剧", server_type: .local,
+      item_id: FlexibleString("e21"))
+    let card = LibraryCardFocus(item: media, server: server.name, origin: server.destination)
+    XCTAssertEqual(WatchMarkTarget.card(card, continuing: true)?.kind, .episode)
+    XCTAssertEqual(WatchMarkTarget.card(card, continuing: true)?.item.itemID, "e21")
+    XCTAssertEqual(WatchMarkTarget.card(card, continuing: false)?.kind, .unspecifiedTV)
+    let jump = LibraryJumpSnapshot(server: server.name, serverType: .local, itemID: "m1", appLink: nil,
+      isConfirmedByNavigation: true)
+    let model = MediaDetailViewModel(detail: MediaInfo(tmdb_id: 31, title: "测试", type: "电影"),
+      apiService: api, libraryJumpSnapshot: jump)
+    let target = try XCTUnwrap(model.watchMarkTarget)
+    XCTAssertEqual(target.item.itemID, "m1")
+    XCTAssertEqual(target.kind, .movie)
+    let presses = PassthroughSubject<Void, Never>()
+    backend.detailOverride = #"{"item_id":"m1","item_type":"Movie","title":"测试","played":true,"tmdb_id":"31"}"#
+    let button = WatchMarkButton(marks: api.sessionScope.watchMarks, target: target, compact: true)
+      .buttonStyle(SheetPress(presses: presses))
+    let window = try show(UIHostingController(rootView: button))
+    defer { window.close() }
+    try await waitUntil { window.focus.focusedItem != nil && !self.backend.requests("/detail").isEmpty }
+    try await Task.sleep(for: .milliseconds(100))
+    presses.send()
+    presses.send()
+    try await waitUntil { !self.backend.requests("/played").isEmpty }
+    XCTAssertEqual(backend.requests("/played").count, 1)
+    XCTAssertEqual(backend.requests("/played").first?.body?["played"] as? Bool, false)
+    XCTAssertEqual(backend.requests("/played").first?.body?["item_id"] as? String, "m1")
+  }
+
+  func testManualMarksUseSingleParentIDAndAcceptUnwatchedReceipt() async throws {
+    let api = makeService()
+    _ = try await makeModel(api)
+    let marks = api.sessionScope.watchMarks
+    let target = WatchMarkTarget(item: local("season2"), kind: .season, parent: "s1", season: 2)
+    var changes = [WatchStateChange]()
+    let token = api.sessionScope.playbackCoordinator.watchStateUpdates.sink { changes.append($0) }
+    defer { token.cancel() }
+    for value in [true, false] {
+      backend.detailOverride = """
+        {"success":true,"data":{"item_id":"season2","title":"第二季","series_id":"s1","item_type":"Season",
+        "season_number":2,"episode_count":12,"played":\(!value)}}
+        """
+      let preview = try await marks.read(target)
+      XCTAssertTrue(preview.requiresConfirmation)
+      try await marks.save(preview, played: value)
+      let body = try XCTUnwrap(backend.requests("/played").last?.body)
+      XCTAssertEqual(Set(body.keys), ["server", "item_id", "played"])
+      XCTAssertEqual(body["server"] as? String, PlaybackServer.localName)
+      XCTAssertEqual(body["item_id"] as? String, "season2")
+      XCTAssertEqual(body["played"] as? Bool, value)
+      XCTAssertEqual(changes.last?.itemIDs, ["season2", "s1"])
+      XCTAssertEqual(changes.last?.serverName, PlaybackServer.localName)
+    }
+    XCTAssertEqual(backend.requests("/played").count, 2)
+    XCTAssertEqual(changes.count, 2)
+    XCTAssertTrue(backend.requests("/season-episodes").isEmpty)
+    XCTAssertTrue(backend.requests("/account-bindings").isEmpty)
+  }
+
+  func testManualMarkRefusesChangedScopeAndUnknownResults() async throws {
+    let api = makeService()
+    _ = try await makeModel(api)
+    let marks = api.sessionScope.watchMarks
+    let target = WatchMarkTarget(item: local("s1"), kind: .series)
+    let show = #"{"item_id":"s1","title":"剧","item_type":"Series","episode_count":10,"played":false}"#
+    backend.detailOverride = show
+    let preview = try await marks.read(target)
+    for changed in [show.replacingOccurrences(of: "10", with: "12"),
+      show.replacingOccurrences(of: "false", with: "true"),
+      show.replacingOccurrences(of: "false", with: "null"),
+      show.replacingOccurrences(of: "Series", with: "Season")] {
+      backend.detailOverride = changed
+      do { try await marks.save(preview, played: true); XCTFail("不应接受过期确认") } catch {}
+    }
+    XCTAssertTrue(backend.requests("/played").isEmpty)
+    backend.detailOverride = show
+    for receipt in [#"{"success":true,"data":false}"#, #"{"success":false,"data":true}"#, #"{"success":true}"#, "{}"] {
+      backend.writeOverride = receipt
+      do { try await marks.save(preview, played: true); XCTFail(receipt) } catch {}
+    }
+    XCTAssertEqual(backend.requests("/played").count, 4)
+  }
+
+  func testManualMarkPlexBindingAndReentry() async throws {
+    backend.serverType = "plex"
+    let api = makeService(edition: "lite")
+    _ = try await makeModel(api)
+    let marks = api.sessionScope.watchMarks
+    let target = WatchMarkTarget(item: try XCTUnwrap(FavoriteTarget(server: "家里", itemID: "/library/metadata/51")), kind: .episode)
+    backend.detailOverride = #"{"item_id":"51","item_type":"Episode","title":"第 1 集","series_id":"31","played":false}"#
+    let binding = #"[{"server":"家里","server_type":"plex","status":"bound","remote_username":"viewer","updated_at":1}]"#
+    backend.markBindings = binding
+    let preview = try await marks.read(target)
+    XCTAssertFalse(preview.requiresConfirmation)
+    for changed in ["[]", binding.replacingOccurrences(of: "viewer", with: "another"),
+      binding.replacingOccurrences(of: "bound", with: "invalid"), binding.replacingOccurrences(of: ":1", with: ":2")] {
+      backend.markBindings = changed
+      do { try await marks.save(preview, played: true); XCTFail(changed) } catch {}
+    }
+    XCTAssertTrue(backend.requests("/played").isEmpty)
+    backend.markBindings = binding
+    let hold = backend.holdNext("/played")
+    let saving = Task { try await marks.save(preview, played: true) }
+    try await waitUntil { !self.backend.requests("/played").isEmpty }
+    do { try await marks.save(preview, played: true); XCTFail("不应重复写入") } catch {}
+    hold.signal()
+    try await saving.value
+    XCTAssertEqual(backend.requests("/played").count, 1)
+    XCTAssertEqual(backend.requests("/played").first?.body?["item_id"] as? String, "51")
   }
 
   // MARK: - 接口
@@ -323,6 +798,8 @@ final class MediaFavoritesTests: XCTestCase {
       let selected = try XCTUnwrap(index.candidates(for: 203, series: 10, on: server).first)
       let child = episodeChild(show).selecting(selected)
       let resolved = await favorites.resolve(child)
+      XCTAssertNil(WatchMarkTarget.episode(selected, versionItemID: nil))
+      XCTAssertNil(WatchMarkTarget.child(child, resolved: try XCTUnwrap(resolved)))
       let target = try XCTUnwrap(resolved?.target)
       XCTAssertEqual(target.itemID, id)
       try await favorites.set(true, for: target)
@@ -377,6 +854,8 @@ final class MediaFavoritesTests: XCTestCase {
         let favorites = service.sessionScope.favorites
         let resolved = await favorites.resolve(child)
         let target = try XCTUnwrap(resolved?.target, label)
+        XCTAssertNil(WatchMarkTarget.episode(selected, versionItemID: nil), label)
+        XCTAssertNil(WatchMarkTarget.child(child, resolved: try XCTUnwrap(resolved)), label)
         XCTAssertEqual(target.itemID, "both", label)
         try await favorites.set(true, for: target)
         XCTAssertEqual(backend.favorites, ["both"], label)
@@ -2163,6 +2642,7 @@ private final class FavoritesBackend: @unchecked Sendable {
     var listOverride: String?
     var detailOverride: String?
     var seasonsOverride: String?
+    var markBindings: String?
     var writeOverride: String?
     var failedWriteID: String?
     var recorded: [Recorded] = []
@@ -2193,6 +2673,7 @@ private final class FavoritesBackend: @unchecked Sendable {
   var detailOverride: String? { get { self[\.detailOverride] } set { self[\.detailOverride] = newValue } }
   var seasonsOverride: String? { get { self[\.seasonsOverride] } set { self[\.seasonsOverride] = newValue } }
   var failedWriteID: String? { get { self[\.failedWriteID] } set { self[\.failedWriteID] = newValue } }
+  var markBindings: String? { get { self[\.markBindings] } set { self[\.markBindings] = newValue } }
   var writeOverride: String? { get { self[\.writeOverride] } set { self[\.writeOverride] = newValue } }
 
   func requests(_ path: String) -> [Recorded] { self[\.recorded].filter { $0.path == path } }
@@ -2251,6 +2732,12 @@ private final class FavoritesBackend: @unchecked Sendable {
         let id = query["item_id"] ?? ""
         if query["server"] == "MoviePilot Local", state.missing.contains(id) { return (404, #"{"detail":"媒体条目不存在"}"#) }
         return (200, #"{"success":true,"data":\#(state.favorites.contains(id))}"#)
+      case "/account-bindings" where state.markBindings != nil:
+        return (200, state.markBindings ?? "[]")
+      case "/played":
+        if let receipt = state.writeOverride { return (200, receipt) }
+        guard let target = request.body?["played"] as? Bool else { return (422, "{}") }
+        return (200, #"{"success":true,"data":\#(target)}"#)
       case "/favorite":
         if let receipt = state.writeOverride { return (200, receipt) }
         guard let id = request.body?["item_id"] as? String, let target = request.body?["favorite"] as? Bool else {

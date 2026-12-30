@@ -41,6 +41,7 @@ final class SessionScope {
   let playbackCoordinator: PlaybackCoordinator
   let libraryRecognition = LibraryRecognitionHistory()
   let favorites: MediaFavorites
+  let watchMarks: ManualWatchMarks
   private(set) var episodeTrial: EpisodeTrialService
 
   // MARK: - 短暂内存缓存 (提升二级页面和分季组件流畅度)
@@ -201,6 +202,7 @@ final class SessionScope {
     mediaStatusBatcher = MediaStatusBatcher(service: apiService)
     imageWarmer = MPImageWarmer(apiService: apiService)
     favorites = MediaFavorites(apiService: apiService)
+    watchMarks = ManualWatchMarks(api: apiService)
     mediaPreloader = MediaPreloader(apiService: apiService)
     #if TESTING
       let playback = apiService.makePlaybackCoordinatorForTesting?(apiService) ?? PlaybackCoordinator(apiService: apiService)

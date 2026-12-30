@@ -496,9 +496,7 @@ final class MediaFavorites {
       if status(of: target) != .missing, let item = try await checkDetail(target, api: api).item(),
         store.episode(for: key) == id, item.kind == .episode, item.seriesID == series.itemID, item.seasonNumber == key.season,
         ServerEpisodeIndex.recheck(item, recorded: nil, tmdbEpisodeID: key.tmdbEpisode) == .same {
-        if !series.isLocal {
-          target.childCheck = .episode(series: series.itemID, judgement: .init(file: item, tmdbEpisodeID: key.tmdbEpisode))
-        }
+        target.childCheck = .episode(series: series.itemID, judgement: .init(file: item, tmdbEpisodeID: key.tmdbEpisode))
         return FileMatch(target: target, seasonID: item.episodeSeasonID, confirmed: true)
       }
     } catch let error as APIError where error.isNotFound {}
@@ -618,7 +616,7 @@ final class MediaFavorites {
     let coverage = file.item.isEpisodeSummary
       ? EpisodeCoverage(ids: file.coverage, firstID: file.firstCoveredID) : EpisodeCoverage()
     let judgement = EpisodeFileJudgement(file: file.item, tmdbEpisodeID: file.episode, coverage: coverage)
-    if !series.isLocal { target.childCheck = .episode(series: series.itemID, judgement: judgement) }
+    target.childCheck = .episode(series: series.itemID, judgement: judgement)
     let seasonID = file.item.episodeSeasonID.map(server.playbackItemID)
     if file.confirmed { return FileMatch(target: target, seasonID: seasonID, confirmed: true) }
     // 合并文件不一定允许快捷起播。只接受索引明确覆盖的集，随后再比对当前文件的实际范围。

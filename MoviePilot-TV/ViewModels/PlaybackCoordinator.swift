@@ -12,6 +12,7 @@ nonisolated struct WatchStateChange: Equatable, Sendable {
   let itemIDs: Set<String>
   /// 条目编号只在所属服务器上有效。回到前台时没有确定的服务器。
   let serverName: String?
+  var isManualMark = false
 
   init(tmdbID: Int?, itemIDs: Set<String>, serverName: String? = nil) {
     self.tmdbID = tmdbID
@@ -571,6 +572,9 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   private var watchStateRefreshTask: Task<Void, Never>?
   /// 当前这轮进度写回尚未发完 `watchStateUpdates` 时，供浏览分页等调用方等待。
   private var watchStateSettle: SharedResult<Void>?
+  /// 手动写入可能与播放器退出后的刷新重叠。两个等待条件独立，不能提前放行起播或分页。
+  private var manualWatchMarks: [UUID: WatchStateChange] = [:]
+  private var manualWatchSettle: SharedResult<Void>?
   /// 结束了、还没发出 `watchStateUpdates` 的播放（见 `refreshWatchStateAfterReports`）。
   private var pendingWatchStateChanges: [WatchStateChange] = []
   /// App 进过后台、还没重读观看进度（见 `refreshWatchStateAfterReturningToForeground`）。
@@ -730,6 +734,39 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     }
   }
 
+  /// 刚退出播放器时，迟到的 Stop 和自动完播不能覆盖用户手动选择的状态。
+  func waitForReports(beforeMarking destination: PlaybackServer.Destination) async {
+    if reporter.hasReports(for: destination) { await reporter.waitForQueued() }
+  }
+
+  /// 在发出 POST 的同一轮主线程操作里登记。MP 本地库写入时会清除已有的续播会话。
+  func beginWatchMark(_ original: WatchStateChange, on destination: PlaybackServer.Destination) throws -> UUID {
+    guard case .idle = phase, !reporter.hasReports(for: destination) else {
+      throw APIError.requestRejected("正在播放或保存播放进度，请稍后再操作")
+    }
+    let id = UUID()
+    var change = original
+    change.isManualMark = true
+    manualWatchMarks[id] = change
+    if manualWatchSettle == nil { manualWatchSettle = SharedResult<Void>() }
+    watchStateChanging.send(change)
+    return id
+  }
+
+  func finishWatchMark(_ id: UUID) {
+    guard let change = manualWatchMarks.removeValue(forKey: id) else { return }
+    // 即使回执丢失，服务器也可能已成功。先通知筛选列表核对成员，再放行等待中的请求。
+    invalidateItemDetails()
+    publishWatchStateChanges([change])
+    if manualWatchMarks.isEmpty { finishManualWatchSettle() }
+  }
+
+  private func finishManualWatchSettle() {
+    let settle = manualWatchSettle
+    manualWatchSettle = nil
+    settle?.complete(with: .success(()))
+  }
+
   func invalidateItemDetails() {
     scope.items.invalidateDetails()
   }
@@ -857,9 +894,16 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       return
     }
     // 等待媒体服务器时，同账号换票仍能沿用准备结果。换账号或权限变化后作用域失效，旧结果不能接管播放器。
+    let pendingMark = manualWatchSettle
     let task = Task { [weak self] in
       let decided: Result<PlaybackTarget?, Error>
-      do { decided = .success(try await decide()) } catch { decided = .failure(error) }
+      do {
+        if let pendingMark {
+          _ = try await pendingMark.wait()
+          guard self?.scope.canContinue == true else { throw CancellationError() }
+        }
+        decided = .success(try await decide())
+      } catch { decided = .failure(error) }
       guard case .success(let target?) = decided else {
         guard let self, !Task.isCancelled else { return }
         if case .failure(let error) = decided, !(error is CancellationError), self.scope.isActive {
@@ -873,7 +917,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       do {
         guard let self else { return }
         outcome = .success(try await self.withPlaybackAccess {
-          let request = prewarmRequest ?? self.prewarm.request(for: target, requested: requested, enabled: false)
+          let request = (pendingMark == nil ? prewarmRequest : nil)
+            ?? self.prewarm.request(for: target, requested: requested, enabled: false)
           return try await self.prepare(target, media: media, prewarm: request, discRequest: discRequest, localDisc: localDisc)
         })
       } catch {
@@ -985,8 +1030,9 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   /// 等当前正在排队的进度写回发出 `watchStateUpdates`；调用方被取消时立刻返回，不影响写回任务本身。
   func waitForPendingWatchState() async {
-    guard let settle = watchStateSettle, !Task.isCancelled else { return }
-    _ = try? await settle.wait()
+    while let settle = manualWatchSettle ?? watchStateSettle, !Task.isCancelled {
+      _ = try? await settle.wait()
+    }
   }
 
   private func finishWatchStateSettle(_ settle: SharedResult<Void>) {
@@ -1099,6 +1145,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     watchStateRefreshTask?.cancel()
     watchStateRefreshTask = nil
     if let settle = watchStateSettle { finishWatchStateSettle(settle) }
+    manualWatchMarks.removeAll()
+    finishManualWatchSettle()
     pendingWatchStateChanges = []
     switch phase {
     case .resolving(let task), .resolvingFailureLink(_, let task): task.cancel()

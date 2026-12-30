@@ -1775,7 +1775,7 @@ final class OpenAPIContractCatalogIntegrityTests: XCTestCase {
     let bindings = "GET /mediaserver/account-bindings"
     let clients = "GET /mediaserver/clients"
     let cases: [(String?, [String])] = [
-      (nil, []), ("dev", []), ("v3.2.16", []), ("v3.3.0", [bindings]),
+      (nil, []), ("dev", []), ("v3.2.15", []), ("v3.2.16", [bindings]), ("v3.3.0", [bindings]),
       ("v3.3.1", [bindings]), ("v3.3.2", [bindings, clients]), ("v3.3.7", [bindings, clients]),
     ]
     for (version, expected) in cases {
@@ -1798,12 +1798,16 @@ final class OpenAPIContractCatalogIntegrityTests: XCTestCase {
     }
   }
 
-  func testPlaybackWritesFollowTheTVStreamingVersionGate() throws {
+  func testManualMarksPrecedeStreamingProgressReports() throws {
     let writes = ["POST /mediaserver/progress", "POST /mediaserver/played"]
-    for version in [nil, "dev", "v3.3.1", "v3.3.2", "v3.3.7"] {
+    let reads = ["GET /mediaserver/seasons", "GET /mediaserver/season-episodes", "GET /mediaserver/detail"]
+    let early = TVAPIContractCatalog.operations(backendVersion: "v3.2.16").map(\.operationID)
+    XCTAssertTrue(Set(reads).isSubset(of: early))
+    for version in [nil, "dev", "v3.2.15", "v3.2.16", "v3.3.1", "v3.3.2", "v3.3.7"] {
       let entries = TVAPIContractCatalog.operations(backendVersion: version).filter { writes.contains($0.operationID) }
       guard version == "v3.3.2" || version == "v3.3.7" else {
-        XCTAssertTrue(entries.isEmpty, version ?? "nil")
+        let expected = version == "v3.2.16" || version == "v3.3.1" ? [writes[1]] : []
+        XCTAssertEqual(entries.map(\.operationID), expected, version ?? "nil")
         continue
       }
       XCTAssertEqual(Set(entries.map(\.operationID)), Set(writes))
