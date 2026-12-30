@@ -234,7 +234,8 @@ final class DiscLibraryConnection: MediaServerConnection {
       if let resume = inventory.resume {
         guard let store = DiscWatchProgress.positions(on: self, scope: scope),
           store.server == resume.partition, let position = store.all[resume.key],
-          position.context?.discBookmark == resume.bookmark, position.fraction != nil else { throw DiscError.changed }
+          DiscHomeBookmark.current(resume.bookmark, key: resume.key, position: position, in: store) != nil
+        else { throw DiscError.changed }
       }
     }
     let item = inventory.work.item(for: episode?.episode)

@@ -1318,11 +1318,18 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         var cards = DiscWatchProgress.cards(remote: remote, verified: verified, positions: records,
           server: store.server, type: type)
         // 仅在同一账号、同一绑定仍有效且单项核对暂时失败时保留旧卡。404、撤权和已清除的位置不保留。
-        for card in previous where !pending.isEmpty {
-          guard let context = card.localDisc, context.partition == store.server, pending.contains(context.itemID),
-            records.contains(where: { $0.context == context }),
-            !cards.contains(where: { $0.id == card.id || $0.playbackItemID(for: type) == context.itemID }) else { continue }
-          cards.append(card)
+        guard !pending.isEmpty, !previous.isEmpty else { return cards }
+        let positions = store.all
+        for card in previous {
+          guard let context = card.localDisc, context.partition == store.server, pending.contains(context.itemID) else { continue }
+          let position: LocalWatchPositions.Position?
+          if context.discBookmark != nil {
+            guard self.scope.apiService?.canReadLocalDisc == true else { continue }
+            position = DiscHomeBookmark.movie(for: context, in: store, positions: positions)?.position
+          } else {
+            position = positions.values.first { $0.context == context }
+          }
+          if let position { DiscWatchProgress.merge(position, into: &cards, type: type, fallback: card) }
         }
         return cards
       }

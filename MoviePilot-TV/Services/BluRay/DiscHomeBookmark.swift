@@ -76,14 +76,32 @@ nonisolated struct DiscHomeBookmark: Codable, Sendable {
     return try JSONDecoder().decode(Self.self, from: bytes)
   }
 
-  @MainActor static func movie(for context: LocalWatchPositions.Context, in store: LocalWatchPositions) throws -> DiscInventory {
-    guard let data = context.discBookmark, context.partition == store.server,
-      let secret = store.account.decoded(Data.self, for: .bluRayBookmarkKey), secret.count == 32,
-      let key = store.all.first(where: { $0.value.context == context })?.key,
-      let record = try? decode(data, secret: secret, partition: store.server, key: key),
-      record.work.season == nil, record.episodeID == nil,
-      LibraryRecognitionHistory.digest([context.identity, "playlist", record.timeline]) == key else { throw DiscError.changed }
-    return record.inventory(partition: store.server, key: key, data: data)
+  /// 同一节目每次保存的密文都可能不同。旧卡和现存书签必须在同一分区、同一进度键下指向同一节目。
+  @MainActor static func current(_ bookmark: Data, key: String, position: LocalWatchPositions.Position,
+    in store: LocalWatchPositions) -> Self? {
+    guard let context = position.context, context.partition == store.server, position.fraction != nil,
+      let data = context.discBookmark, let secret = store.account.decoded(Data.self, for: .bluRayBookmarkKey),
+      secret.count == 32, let record = try? decode(data, secret: secret, partition: store.server, key: key),
+      LibraryRecognitionHistory.digest([context.identity, "playlist", record.timeline]) == key else { return nil }
+    if data != bookmark {
+      guard let prior = try? decode(bookmark, secret: secret, partition: store.server, key: key),
+        prior.work.identity == record.work.identity, prior.episodeID == record.episodeID,
+        prior.entry.root == record.entry.root, prior.playlist == record.playlist, prior.timeline == record.timeline
+      else { return nil }
+    }
+    return record
+  }
+
+  @MainActor static func movie(for context: LocalWatchPositions.Context, in store: LocalWatchPositions,
+    positions: [String: LocalWatchPositions.Position]) -> (inventory: DiscInventory, position: LocalWatchPositions.Position)? {
+    guard let bookmark = context.discBookmark, context.partition == store.server else { return nil }
+    for (key, position) in positions {
+      guard let saved = position.context, saved.itemID == context.itemID, saved.identity == context.identity,
+        let data = saved.discBookmark, let record = current(bookmark, key: key, position: position, in: store),
+        record.work.season == nil, record.episodeID == nil else { continue }
+      return (record.inventory(partition: store.server, key: key, data: data), position)
+    }
+    return nil
   }
 
   @MainActor static func cards(in store: LocalWatchPositions, limit: Int) -> [MediaServerPlayItem] {

@@ -100,7 +100,9 @@ enum PlaybackPreparation {
         throw DiscError.changed
       }
       if localDisc.discBookmark != nil, target.movieFile?.pick == nil {
-        savedInventory = try DiscHomeBookmark.movie(for: localDisc, in: store)
+        guard let saved = DiscHomeBookmark.movie(for: localDisc, in: store, positions: store.all)
+        else { throw DiscError.changed }
+        savedInventory = saved.inventory
       }
     } else { current = requested }
     let type = requested.kind == .movie ? "电影" : "电视剧"

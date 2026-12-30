@@ -103,22 +103,30 @@ nonisolated struct DiscWatchProgress: Sendable {
     var result = remote
     var used = Set<String>()
     for position in positions {
-      guard let context = position.context, context.partition == server, let fraction = position.fraction,
+      guard let context = position.context, context.partition == server, position.fraction != nil,
         let item = verified.first(where: { $0.kind == .movie && $0.id == context.itemID && identity(of: $0) == context.identity }),
         let title = item.name?.nilIfBlank, shouldDisplay(position, for: item), used.insert(item.id).inserted else { continue }
-      let index = result.firstIndex { $0.playbackKind == .movie && $0.playbackItemID(for: type) == item.id }
-      let original = index.map { result[$0] }
-      if let original, original.localDisc == nil, (original.percent ?? 0) > 0,
-        context.independent != true || (item.lastPlayedAt == nil && item.discMetadata.hasOrdinarySource) { continue }
-      // 已有卡片保留后端原始字段和 SwiftUI 身份，尤其是只有 server_id + item_id 的卡。
-      var card = original ?? MediaServerPlayItem(id: item.id, title: title, type: "电影", server_type: type,
-        item_id: FlexibleString(item.id), item_type: "Movie")
-      card.percent = fraction * 100
-      card.localDisc = context
-      if let index { result[index] = card }
-      else if !result.contains(where: { $0.id == card.id }) { result.append(card) }
+      merge(position, into: &result, type: type, preferRemote: item.lastPlayedAt == nil && item.discMetadata.hasOrdinarySource,
+        fallback: MediaServerPlayItem(id: item.id, title: title, type: "电影", server_type: type,
+          item_id: FlexibleString(item.id), item_type: "Movie"))
     }
     return result
+  }
+
+  /// 已有卡片保留服务器返回的字段、顺序和焦点身份。进度同步的版本始终优先用服务器的续播点。
+  @MainActor static func merge(_ position: LocalWatchPositions.Position, into cards: inout [MediaServerPlayItem],
+    type: MediaServerType, preferRemote: Bool = false, fallback: @autoclosure () -> MediaServerPlayItem) {
+    guard let context = position.context, let fraction = position.fraction else { return }
+    let index = cards.firstIndex { $0.playbackItemID(for: type) == context.itemID }
+    var card = index.map { cards[$0] } ?? fallback()
+    guard card.playbackKind == .movie else { return }
+    if index != nil, card.localDisc != nil || ((card.percent ?? 0) > 0 && (context.independent != true || preferRemote)) {
+      return
+    }
+    card.percent = fraction * 100
+    card.localDisc = context
+    if let index { cards[index] = card }
+    else if !cards.contains(where: { $0.id == card.id }) { cards.append(card) }
   }
 
   @MainActor static func make(for stream: PreparedStream, on connection: any MediaServerConnection,

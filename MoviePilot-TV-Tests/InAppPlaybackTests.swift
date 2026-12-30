@@ -36700,6 +36700,30 @@ extension PlaybackCoordinatorTests {
     await app.resolveTaskForTesting?.value
     XCTAssertEqual(app.session?.startSeconds, 960, app.failure?.message ?? "")
     XCTAssertEqual(app.session?.playback.stream.discAttempt?.local?.key, local.key)
+    let resumed = try XCTUnwrap(app.session)
+    let replayed = try XCTUnwrap(resumed.playback.stream.discAttempt?.local)
+    replayed.save(1200, duration: 7200, on: resumed.connection, scope: scope)
+    app.endCurrentSession()
+    // 首页还没刷新，点的仍是上一次生成的卡片。
+    app.play(target, localDisc: card)
+    await app.resolveTaskForTesting?.value
+    XCTAssertEqual(app.session?.startSeconds, 1200, app.failure?.message ?? "")
+    XCTAssertEqual(app.session?.playback.stream.discAttempt?.local?.key, local.key)
+    app.endCurrentSession()
+    PlaybackURLProtocol.stub.configure { $0.browseStatus["mp|detail|42"] = 502 }
+    await home.refreshContinueWatching()
+    XCTAssertEqual(home.continueWatching.map(\.id), [serverID])
+    XCTAssertEqual(home.continueWatching.first?.localDisc, replayed.context)
+    XCTAssertEqual(home.continueWatching.first?.percent ?? 0, 1200.0 / 7200 * 100, accuracy: 0.01)
+    PlaybackURLProtocol.stub.configure {
+      $0.browseStatus["mp|detail|42"] = nil
+      $0.browse["mp|detail|42"] = Self.mpMovieWithoutProgress.replacingOccurrences(
+        of: #""media_sources":"#, with: #""resume_position_ms":3600000,"media_sources":"#)
+      $0.browse["mp|playing"] = #"[{"server_id":"srv","item_id":"42","title":"电影","type":"电影","server_type":"jellyfin","percent":50}]"#
+    }
+    await home.refreshContinueWatching()
+    XCTAssertNil(home.continueWatching.first?.localDisc)
+    XCTAssertEqual(home.continueWatching.first?.percent, 50)
     XCTAssertTrue(streams.selected.isEmpty)
     XCTAssertTrue(transferHistoryQueries().isEmpty)
     let saved = try XCTUnwrap(api.accountData.data(for: .localWatchPositions))
@@ -36760,6 +36784,11 @@ extension PlaybackCoordinatorTests {
     let progress = try XCTUnwrap(api.accountData.data(for: .localWatchPositions))
     XCTAssertNil(progress.range(of: Data(root.utf8)))
     let local = try DiscLibraryConnection(scope: app.serverPoolForTesting.scope, inventory: inventory)
+    _ = try await local.plan(for: nil)
+    let updated = try saveHomeDisc(store, media: media, root: root, playlist: "00007.mpls",
+      seconds: 1500, at: now.addingTimeInterval(0.5))
+    XCTAssertEqual(key, updated)
+    XCTAssertNotEqual(inventory.resume?.bookmark, store.all[key]?.context?.discBookmark)
     _ = try await local.plan(for: nil)
     XCTAssertTrue(store.record(.init(itemID: key, completed: true, positionSeconds: 3600, durationSeconds: 3600,
       playedAt: now.addingTimeInterval(1))))
@@ -36941,6 +36970,15 @@ extension PlaybackCoordinatorTests {
     }
     await home.refreshContinueWatching()
     XCTAssertEqual(home.continueWatching.map(\.id), ids)
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|playing"] = #"[{"server_id":"srv","item_id":"42","title":"新标题","type":"电影","server_type":"jellyfin"}]"#
+    }
+    await home.refreshContinueWatching()
+    let pending = try XCTUnwrap(home.continueWatching.first)
+    XCTAssertEqual(home.continueWatching.count, 1)
+    XCTAssertEqual(pending.title, "新标题")
+    XCTAssertEqual(pending.localDisc, context, "同条目的远端卡片没有进度，详情核对失败不能丢掉已知的原盘")
+    XCTAssertEqual(pending.percent ?? 0, 480.0 / 7200 * 100, accuracy: 0.01)
     PlaybackURLProtocol.stub.configure { $0.browseStatus["mp|detail|42"] = 404 }
     await home.refreshContinueWatching()
     XCTAssertTrue(home.continueWatching.compactMap(\.localDisc).isEmpty)
