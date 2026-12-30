@@ -73,6 +73,7 @@ nonisolated final class MPStorageTransfer: NSObject, URLSessionDataDelegate, @un
   struct Video: Sendable {
     let start: Int64
     let revision: DiscRevision
+    var continuesWindow = false
     let receive: @Sendable (Data, URLSessionDataTask) -> Bool
   }
 

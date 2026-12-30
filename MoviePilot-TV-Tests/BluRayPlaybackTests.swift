@@ -803,6 +803,7 @@ extension BluRayPlaybackTests {
     var starts = [Int64]()
     let reader = MPStorageRangeReader(size: 4, revision: DiscRevision(), lifetime: DiscLifetime(), failure: failure) { video in
       starts.append(video.start)
+      XCTAssertFalse(video.continuesWindow)
       let task = URLSession.shared.dataTask(with: URL(string: "https://mp.invalid")!)
       defer { task.cancel() }
       switch starts.count {
@@ -906,6 +907,31 @@ extension BluRayPlaybackTests {
     catch { XCTAssertTrue(error is CancellationError) }
   }
 
+  func testWindowContinuationRequiresCurrentFileCredentialAndStrongValidator() throws {
+    let file = DiscFileItem(storage: "local", path: "/library/00001.m2ts", type: "file",
+      name: "00001.m2ts", size: 16, modify_time: 12)
+    let owner = UUID(), reader = UUID()
+    let start = ContinuousClock.now
+    let url = try XCTUnwrap(URL(string: "https://mp.invalid/api/v1/storage/download"))
+    for tag in [nil, "W/\"weak\"", "\"strong\""] {
+      let revision = DiscRevision()
+      var headers = ["Last-Modified": "Sun, 06 Nov 1994 08:49:37 GMT"]
+      headers["ETag"] = tag
+      try revision.accept(XCTUnwrap(HTTPURLResponse(url: url, statusCode: 206, httpVersion: nil, headerFields: headers)))
+      let check = DiscAccess.VideoCheck(file: file, revision: revision, owner: owner, reader: reader, time: start)
+      let video = MPStorageTransfer.Video(start: 8, revision: revision, continuesWindow: true) { _, _ in true }
+      XCTAssertEqual(check.permits(file, video: video, owner: owner, reader: reader, now: start + .seconds(9)), tag == "\"strong\"")
+      XCTAssertFalse(check.permits(file, video: video, owner: owner, reader: reader, now: start + .seconds(10)))
+      XCTAssertFalse(check.permits(file, video: video, owner: UUID(), reader: reader))
+      XCTAssertFalse(check.permits(file, video: video, owner: owner, reader: UUID()))
+      var changed = file
+      changed.fileid = "replacement"
+      XCTAssertFalse(check.permits(changed, video: video, owner: owner, reader: reader))
+      let retry = MPStorageTransfer.Video(start: 8, revision: revision) { _, _ in true }
+      XCTAssertFalse(check.permits(file, video: retry, owner: owner, reader: reader))
+    }
+  }
+
   func testRangeRetainsInFlightPrefixAndRecoversAfterRepeatedProgress() async throws {
     let unit = 1024 * 1024
     let failure = DiscReadFailure()
@@ -916,6 +942,7 @@ extension BluRayPlaybackTests {
       starts.append(video.start)
       let task = URLSession.shared.dataTask(with: URL(string: "https://mp.invalid")!)
       defer { task.cancel() }
+      XCTAssertEqual(video.continuesWindow, video.start == Int64(8 * unit))
       if video.start == 0 {
         XCTAssertFalse(video.receive(Data(repeating: 0, count: 9 * unit), task))
         throw URLError(.cancelled)

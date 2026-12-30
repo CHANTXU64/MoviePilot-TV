@@ -114,6 +114,23 @@ extension APIService {
 final class DiscAccess {
   nonisolated let lifetime = DiscLifetime()
   private weak var api: APIService?
+  private weak var owner: APIService?
+  private var lastVideoCheck: VideoCheck?
+
+  /// 仅复用上次完整核对的同片段。续取不会延长有效期，响应仍须通过 If-Range 和版本校验。
+  struct VideoCheck {
+    let file: DiscFileItem
+    let revision: DiscRevision
+    let owner, reader: UUID
+    let time: ContinuousClock.Instant
+
+    func permits(_ file: DiscFileItem, video: MPStorageTransfer.Video, owner: UUID, reader: UUID,
+      now: ContinuousClock.Instant = .now) -> Bool {
+      video.continuesWindow && video.start > 0 && video.revision === revision && revision.ifRange != nil
+        && file.sameFile(as: self.file) && self.owner == owner && self.reader == reader
+        && time.duration(to: now) < .seconds(10)
+    }
+  }
   private let checkOwner: @MainActor () throws -> Void
   private var subscriptions = Set<AnyCancellable>()
   private let authorization: @MainActor () -> DiscAuthorization
@@ -137,6 +154,7 @@ final class DiscAccess {
     proxy: AdminSessionProxy?, libraries: Set<DiscPath> = [], settings: DiscSettings,
     verify: @escaping @MainActor () throws -> Void) {
     self.api = api
+    self.owner = owner
     self.libraries = libraries
     self.settings = settings
     delegated = proxy != nil
@@ -203,6 +221,7 @@ final class DiscAccess {
       lifetime.suspendDelivery(false)
       renewal.complete(with: .success(()))
     case .waiting:
+      lastVideoCheck = nil
       guard renewal == nil else { return }
       lifetime.suspendDelivery(true)
       renewal = SharedResult<Void>()
@@ -389,10 +408,20 @@ final class DiscAccess {
     let service = try await checked(file.path)
     do {
       let result = try await service.readDiscFile(file, video: video) { renewed in
+        guard let owner = self.owner else { throw DiscError.scope }
+        let member = owner.session.credentialID
+        let reader = service.session.credentialID
+        if let video, !renewed, self.lastVideoCheck?.permits(file, video: video, owner: member, reader: reader) == true {
+          _ = try self.currentService(file.path)
+          return
+        }
+        if video != nil { self.lastVideoCheck = nil }
         if renewed || video != nil { try await self.confirmLibrary(path) }
-        // 每次开流对比快照，避免具有旧 ETag 的同路径文件被替换。
         if renewed || self.delegated || video != nil || file.name.lowercased().hasSuffix(".nfo") { try await self.confirmFile(file) }
         _ = try await self.checked(file.path)
+        if let video, owner.session.credentialID == member, service.session.credentialID == reader {
+          self.lastVideoCheck = VideoCheck(file: file, revision: video.revision, owner: member, reader: reader, time: .now)
+        }
       }
       _ = try await checked(file.path)
       return result

@@ -3014,7 +3014,7 @@ extension AccountSwitchingTests {
     }
   }
 
-  private func playableMemberDisc(_ manager: SessionManager) async throws -> BluRayDisc {
+  private func playableMemberDisc(_ manager: SessionManager, stream: Data? = nil) async throws -> BluRayDisc {
     let (app, _, connection) = try await memberPlayback(manager)
     let scope = app.serverPoolForTesting.scope
     await stub.respond("/Users/personal/Items/42", json: #"{"Id":"42","Name":"Film","Type":"Movie","ProviderIds":{"Tmdb":"42"}}"#)
@@ -3026,7 +3026,7 @@ extension AccountSwitchingTests {
     for (folder, name, data) in [
       ("PLAYLIST/", "00001.mpls", try XCTUnwrap(sample["bdmv/playlist/00001.mpls"]?.bytes)),
       ("CLIPINF/", "00001.clpi", BluRayPlaybackTests.clipInfo(start: 63_000, end: 63_000 + 24 * 45_000)),
-      ("STREAM/", "00001.m2ts", try XCTUnwrap(sample["bdmv/stream/00001.m2ts"]?.bytes)),
+      ("STREAM/", "00001.m2ts", try XCTUnwrap(stream ?? sample["bdmv/stream/00001.m2ts"]?.bytes)),
       ("", "index.bdmv", Data("INDX".utf8) + Data(count: 36)),
       ("", "MovieObject.bdmv", Data("MOBJ".utf8) + Data(count: 36))
     ] {
@@ -3055,6 +3055,50 @@ extension AccountSwitchingTests {
     }.value
     let sample = try XCTUnwrap(BluRayPlaybackTests.sampleDiscFiles()["bdmv/stream/00001.m2ts"]?.bytes)
     XCTAssertEqual(result, sample.subdata(in: offset..<(offset + 188)), "\(String(describing: directory.failure.error))")
+  }
+
+  func testMemberDiscFullWindowContinuesWithOneValidationAndSeekChecksAgain() async throws {
+    let manager = launch()
+    defer { manager.current.invalidate() }
+    let sample = try XCTUnwrap(BluRayPlaybackTests.sampleDiscFiles()["bdmv/stream/00001.m2ts"]?.bytes)
+    var data = Data()
+    for _ in 0..<24 { data.append(sample) }
+    let disc = try await playableMemberDisc(manager, stream: data)
+    let directory = disc.makeReader()
+    defer { directory.close() }
+    let reader = try XCTUnwrap(directory.openDiscFile("BDMV/STREAM/00001.m2ts") as? MPStorageRangeReader)
+    let start = await stub.calls(under: "/storage/").count
+    let bytes = await Task.detached {
+      var bytes = Data()
+      var buffer = [UInt8](repeating: 0, count: 1024 * 1024)
+      while true {
+        let count = buffer.withUnsafeMutableBufferPointer { reader.read($0.baseAddress, size: Int32($0.count)) }
+        if count <= 0 { break }
+        bytes.append(contentsOf: buffer.prefix(Int(count)))
+      }
+      return bytes
+    }.value
+    XCTAssertNil(directory.failure.error)
+    XCTAssertEqual(bytes, data)
+    let requests = await stub.calls(under: "/storage/").dropFirst(start)
+    XCTAssertEqual(requests.filter { $0.hasSuffix("/directories") }.count, 1)
+    XCTAssertEqual(requests.filter { $0.hasSuffix("/agent/list") }.count, 1)
+    XCTAssertEqual(requests.filter { $0.hasSuffix("/download") }.count, 2)
+    let ifRange = await stub.header(named: "If-Range", forPath: "/api/v1/storage/download")
+    let range = await stub.header(named: "Range", forPath: "/api/v1/storage/download")
+    XCTAssertEqual(ifRange, "\"disc-1\"")
+    XCTAssertEqual(range, "bytes=8388608-")
+    // 跳回已退窗的位置。媒体库已移除时必须终止，不能再发起视频请求。
+    await stub.respond("/storage/directories", json: "[]")
+    let count = await Task.detached {
+      var byte: UInt8 = 0
+      _ = reader.seek(offset: 0, whence: SEEK_SET)
+      return reader.read(&byte, size: 1)
+    }.value
+    XCTAssertEqual(count, -1)
+    XCTAssertTrue(disc.revoked)
+    let last = await stub.calls(under: "/storage/").dropFirst(start + requests.count)
+    XCTAssertEqual(Array(last), ["GET /api/v1/storage/directories"])
   }
 
   func testMemberDiscVersionRefreshFailurePreservesAuthorizedReaderButNotNewAccess() async throws {

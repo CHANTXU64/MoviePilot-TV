@@ -80,6 +80,7 @@ nonisolated final class MPStorageRangeReader: IOReader, @unchecked Sendable {
   private var retries = 0
   private var deliveredSinceRetry = 0
   private var stoppedAtWindow = false
+  private var continuesWindow = false
 
   init(size: Int64, revision: DiscRevision, lifetime: DiscLifetime, failure: DiscReadFailure, load: @escaping Load) {
     self.size = size
@@ -108,6 +109,7 @@ nonisolated final class MPStorageRangeReader: IOReader, @unchecked Sendable {
     retries = 0
     deliveredSinceRetry = 0
     stoppedAtWindow = false
+    continuesWindow = false
     condition.broadcast()
   }
 
@@ -128,9 +130,10 @@ nonisolated final class MPStorageRangeReader: IOReader, @unchecked Sendable {
   private func start() {
     let id = generation
     let retry = retries
-    let video = MPStorageTransfer.Video(start: end, revision: revision) { [weak self] bytes, task in
+    let video = MPStorageTransfer.Video(start: end, revision: revision, continuesWindow: continuesWindow) { [weak self] bytes, task in
       self?.append(bytes, task: task, id: id) == true
     }
+    continuesWindow = false
     worker = Task { @MainActor [weak self, load] in
       do {
         if retry > 0 { try await Task.sleep(for: DiscError.retryDelay(retry)) }
@@ -163,6 +166,7 @@ nonisolated final class MPStorageRangeReader: IOReader, @unchecked Sendable {
       }
       if count < bytes.count {
         stoppedAtWindow = true
+        continuesWindow = true
         suspended = nil
         condition.broadcast()
         return false
@@ -188,8 +192,9 @@ nonisolated final class MPStorageRangeReader: IOReader, @unchecked Sendable {
       suspended = nil
       defer { stoppedAtWindow = false; condition.broadcast() }
       if let error {
-        if let url = error as? URLError, end < size,
-          (stoppedAtWindow && url.code == .cancelled) || (paused && url.code == .timedOut) { return }
+        if stoppedAtWindow, end < size, (error as? URLError)?.code == .cancelled { return }
+        continuesWindow = false
+        if paused, end < size, (error as? URLError)?.code == .timedOut { return }
         if end == size, DiscError.transientNetwork(error) { return }
         let cause = DiscError.sanitized(error)
         // 复核文件和读取数据共用一段恢复时间。缓冲中的数据仍可播放，撤权和文件变化立即失败。
@@ -211,6 +216,7 @@ nonisolated final class MPStorageRangeReader: IOReader, @unchecked Sendable {
       if whence & ~0x20000 == 0x10000 { return size }
       guard let next = DiscSeek.target(delta, whence, position: position, size: size) else { return -1 }
       guard next != position else { return position }
+      continuesWindow = false
       position = next
       if next < offset || next > end { reset() }
       else { trim() }
