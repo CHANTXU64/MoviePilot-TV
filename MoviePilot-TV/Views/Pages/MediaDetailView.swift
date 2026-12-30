@@ -1117,7 +1117,7 @@ struct MediaDetailView: View {
     .ignoresSafeArea()
     .onDisappear {
       rowScroll.reset()
-      singleSeasonAction?.cancel()
+      cancelHeaderSubscriptionActions()
       requestsSeasonFocus = false
       tmdbJumpTask?.cancel()
       handleRouteRemovalIfNeeded()
@@ -1214,8 +1214,7 @@ struct MediaDetailView: View {
       if value != .subscribe {
         if value != nil { keepsSeasonShelf = false }
         requestsSeasonFocus = false
-        singleSeasonAction?.cancel()
-        singleSeasonAction = nil
+        cancelHeaderSubscriptionActions()
       }
       if value != nil {
         onEntryFocusReady()
@@ -1330,6 +1329,7 @@ struct MediaDetailView: View {
       Text(confirmation.message)
     }
     .onReceive(apiService.navigationResets) { _ in
+      cancelHeaderSubscriptionActions()
       subscriptionHandler.cancelPresentation()
       subscriptionHandler = SubscriptionHandler(apiService: apiService)
       sheetSubscribe = nil
@@ -2009,16 +2009,26 @@ struct MediaDetailView: View {
     }
   }
 
+  private func cancelHeaderSubscriptionActions() {
+    singleSeasonAction?.cancel()
+    singleSeasonAction = nil
+    viewModel.cancelHeaderSubscription()
+  }
+
   private func handleHeaderSubscribe(isSubscribed: Bool) {
-    guard sheetSubscribe == nil, !showUnsubscribeConfirm else { return }
     let source = navigationCoordinator.sourceToken()
+    let isCurrent = { @MainActor in
+      !Task.isCancelled && navigationCoordinator.isCurrent(source) && focusedButton == .subscribe
+        && sheetSubscribe == nil && !showUnsubscribeConfirm && !showsPlaybackOptions && selectedDoubanDiscussion == nil
+    }
+    guard isCurrent() else { return }
     Self.startHeaderSubscribeAction(
       viewModel: viewModel, isSubscribed: isSubscribed,
-      isCurrent: { navigationCoordinator.isCurrent(source) && sheetSubscribe == nil && !showUnsubscribeConfirm },
+      isCurrent: isCurrent,
       showUnsubscribeConfirm: {
         do {
           let confirmation = try await viewModel.prepareHeaderUnsubscribeConfirmation()
-          guard !Task.isCancelled, navigationCoordinator.isCurrent(source), viewModel.isSubscribed else { return }
+          guard isCurrent(), viewModel.isSubscribed else { return }
           if let confirmation {
             unsubscribeConfirmation = confirmation
             showUnsubscribeConfirm = true
@@ -2032,7 +2042,7 @@ struct MediaDetailView: View {
         } catch is CancellationError {
           return
         } catch {
-          guard !Task.isCancelled, navigationCoordinator.isCurrent(source) else { return }
+          guard isCurrent() else { return }
           notificationManager.show(message: SubscriptionCancelConfirmation.failureMessage, type: .error)
         }
       },

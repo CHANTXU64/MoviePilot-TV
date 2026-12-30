@@ -6254,14 +6254,20 @@ final class PlaybackCoordinatorTests: XCTestCase {
     backendVersion = "v3.4.0"
     for missing in [false, true] {
       let service = makeService()
+      // 先从乙服选出播放文件，再让甲服核对原条目，独立验证收藏归属。
+      let releaseOriginal = holdMovieSearch(Self.lan)
       let model = makeMovieDetailViewModel(service)
       defer { model.cancelForPop() }
-      if missing {
-        PlaybackURLProtocol.stub.configure {
-          $0.providerSearch["\(Self.lan)|tmdb.222"] = ""
-          $0.items["\(Self.lan)|a1"] = nil
-          $0.items["\(Self.lan)|a2"] = nil
+      do {
+        defer { releaseOriginal() }
+        if missing {
+          PlaybackURLProtocol.stub.configure {
+            $0.providerSearch["\(Self.lan)|tmdb.222"] = ""
+            $0.items["\(Self.lan)|a1"] = nil
+            $0.items["\(Self.lan)|a2"] = nil
+          }
         }
+        try await waitUntil { model.moviePlayDecision != nil }
       }
       await model.waitForMediaServerCheckForTesting()
       await model.waitForSeriesProgressForTesting()
@@ -33492,6 +33498,38 @@ extension PlaybackCoordinatorTests {
         XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/mediaserver/exists") })
       }
     }
+  }
+
+  func testOlderMovieProgressCannotUndoSubscriptionRefresh() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let (coordinator, api, _) = mpPlayback(version: "v3.4.0")
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServerExists = #"{"success":true,"data":{"item":{"id":"42","server":"mp"}}}"#
+      $0.browseGates["mp|detail|42"] = gate
+    }
+    let detail = MediaInfo(tmdb_id: 100, source: "themoviedb", title: "电影", type: "电影")
+    let model = MediaDetailViewModel(detail: detail, apiService: api, allowsLibraryJump: false)
+    defer { model.cancelForPop() }
+    model.applyFullDetail(detail)
+    await model.waitForMediaServerCheckForTesting()
+    try await waitUntil { self.mpReads.contains { self.mpQuery($0)["itemid"] == "42" } }
+    XCTAssertTrue(model.offersMovieUpgrade)
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServerExists = #"{"success":true,"data":{"item":{}}}"#
+      $0.browseGates["mp|detail|42"] = nil
+    }
+    await model.refreshMovieLibraryForSubscription()?.value
+    XCTAssertFalse(model.offersMovieUpgrade)
+    XCTAssertNil(model.moviePlayDecision, "静默查库不等播放进度")
+    gate.signal()
+    await model.waitForSeriesProgressForTesting()
+    XCTAssertNotNil(model.moviePlayDecision, "迟到的进度仍可更新播放入口")
+    XCTAssertNil(model.buildSubscribeRequest().addRequest.best_version, "旧进度不能恢复已撤回的洗版")
+    coordinator.watchStateUpdates.send(.unknown)
+    await model.waitForSeriesProgressForTesting()
+    XCTAssertTrue(model.offersMovieUpgrade, "下一轮重新核实的文件仍可确认入库")
   }
 
   func testSingleMovieLookupWithdrawsUpgradeOnlyOnConfirmedDeletion() async throws {

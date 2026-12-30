@@ -182,6 +182,8 @@ class MediaDetailViewModel: ObservableObject {
   private var subscriptionObservation: AnyCancellable?
   /// 最近核对的条目。服务器已否定时也保留编号，避免回前台从尚未同步的记录恢复洗版。
   private var movieLibraryItem: MediaServerItemRef?
+  /// 静默查库成功前已开始的进度读取仍可发布续播点，但不能凭旧文件恢复洗版。
+  private var supersededMovieProgressID: UUID?
   /// 订阅按钮已经停转。之后重查入库不再转圈，查到新结果直接换字。
   private var hasSettledMovieButton = false
   private var seriesProgressTask: Task<PlaybackTarget?, Never>?
@@ -737,6 +739,12 @@ class MediaDetailViewModel: ObservableObject {
     setMovieLibraryPresence(candidate != nil)
   }
 
+  private func confirmMovieFromProgress(_ item: MediaServerItemRef?, loadID: UUID) {
+    guard detail.type == "电影", loadID != supersededMovieProgressID else { return }
+    if let item { movieLibraryItem = item }
+    setMovieLibraryPresence(true)
+  }
+
   private func matchesMovieLibraryItem(_ item: MediaServerItemRef) -> Bool {
     guard let current = movieLibraryItem, current.server == item.server else { return false }
     guard let catalog = apiService.sessionScope.playbackCoordinator.favoriteCatalog else { return current == item }
@@ -771,6 +779,7 @@ class MediaDetailViewModel: ObservableObject {
         let result = try await self.lookupLibraryItem(.subscription, offersPlayback: false, snapshot: snapshot)
         try self.apiService.validateSessionSnapshot(snapshot)
         guard self.detail.identity == identity, self.apiService.accessPolicy.canSubscribe(to: "电影") else { return }
+        self.supersededMovieProgressID = self.seriesProgressLoadID
         self.recordMovieLibraryItem(result.item, refreshing: true)
       } catch is CancellationError {
         return
@@ -2330,7 +2339,7 @@ class MediaDetailViewModel: ObservableObject {
   /// 转场中 SwiftUI 还会重绘这一页 `PresentationTransitionRetention.duration` 那么久，
   /// 出栈时落下的状态会在退场画面里闪一下。
   func cancelForPop() {
-    headerSubscriptionTask?.cancel()
+    cancelHeaderSubscription()
     subscriptionObservation = nil
     movieLibraryRefresh?.cancel()
     movieLibraryRefresh = nil
@@ -2660,11 +2669,12 @@ class MediaDetailViewModel: ObservableObject {
       }
       if let replacement = target?.libraryItemRef,
         replacement.itemID != libraryRef.itemID || replacement.server != libraryRef.server {
-        acceptLibraryReplacement(replacement)
+        recordMovieLibraryItem(replacement)
+        acceptFavoriteReplacement(replacement)
       } else if missing {
         rejectMovieLibraryItem(libraryRef)
         if let owner = libraryRef.server, catalog.playableServer(named: owner) != nil {
-          acceptLibraryReplacement(nil)
+          acceptFavoriteReplacement(nil)
         }
       }
       installPlaybackTarget(target)
@@ -2783,7 +2793,7 @@ class MediaDetailViewModel: ObservableObject {
         if self.detail.type == "电视剧" { self.episodePlayback = EpisodePlaybackSource(libraryItem: ref) }
         if let ref {
           rejectedMovie = nil
-          self.recordMovieLibraryItem(ref)
+          self.confirmMovieFromProgress(ref, loadID: id)
           let next = PlaybackTarget.libraryItem(
             itemID: ref.itemID, expected: LibraryItemExpectation(media: self.detail), owner: ref.server, origin: ref.origin)
           if self.inAppPlaybackTarget != nil { self.installPlaybackTarget(next) }
@@ -2797,7 +2807,7 @@ class MediaDetailViewModel: ObservableObject {
       }
       if resolved == nil && (locating || cardHit != nil) {
         if !Task.isCancelled && self.apiService.isSessionUnchanged(from: snapshot) {
-          if self.detail.type != "电影" || rejectedMovie != nil { self.acceptLibraryReplacement(nil) }
+          if self.detail.type != "电影" || rejectedMovie != nil { self.acceptFavoriteReplacement(nil) }
           self.installPlaybackTarget(nil)
         }
         return nil
@@ -2868,7 +2878,9 @@ class MediaDetailViewModel: ObservableObject {
         }
       }
     }, onReplacement: { [weak self] replacement in
-      if isCurrent() { self?.acceptLibraryReplacement(replacement) }
+      guard let self, isCurrent() else { return }
+      self.confirmMovieFromProgress(replacement, loadID: loadID)
+      self.acceptFavoriteReplacement(replacement)
     }, onDecision: { [weak self] choice in
       guard let self, isCurrent(), self.inAppPlaybackTarget == target, !self.headerSelectionFrozen else { return false }
       self.moviePlayDecision = choice
@@ -2877,8 +2889,7 @@ class MediaDetailViewModel: ObservableObject {
       return true
     })
     if isCurrent(), decision != nil || movieDiscSearchTarget != nil {
-      if movieLibraryItem == nil { movieLibraryItem = target.libraryItemRef }
-      setMovieLibraryPresence(true)
+      confirmMovieFromProgress(movieLibraryItem ?? target.libraryItemRef, loadID: loadID)
     }
     if missing { return nil }
     guard !Task.isCancelled, isCurrent(), inAppPlaybackTarget == target else { return target }
@@ -3165,7 +3176,7 @@ class MediaDetailViewModel: ObservableObject {
         prefetched = (lists, reads)
       }
     }
-    if let replacement = continuation?.replacement, isCurrent() { acceptLibraryReplacement(replacement) }
+    if let replacement = continuation?.replacement, isCurrent() { acceptFavoriteReplacement(replacement) }
     let read = tmdbContext == nil
       ? await coordinator.seriesProgress(for: target, context: context, onMissing: { missing = true }) : continuation?.progress
     if let progress = read, isCurrent(), !incompleteProgressSources.contains(progress.destination),
@@ -3468,14 +3479,21 @@ class MediaDetailViewModel: ObservableObject {
 
   /// 查重和准备取消确认共用一次按下。同步占用，避免连续按下分别打开两个表单。
   func startHeaderSubscription(_ action: @escaping @MainActor () async -> Void) -> Task<Void, Never>? {
-    guard !isPopped, !isUnsubscribing, headerSubscriptionTask == nil else { return nil }
+    guard !isPopped, !isUnsubscribing else { return nil }
+    if let active = headerSubscriptionTask, !active.isCancelled { return nil }
     let task = Task { @MainActor in
-      defer { self.headerSubscriptionTask = nil }
+      // 取消时已让出按钮，退出时不能再清掉下一次按下的任务。
+      defer { if !Task.isCancelled { self.headerSubscriptionTask = nil } }
       guard !Task.isCancelled else { return }
       await action()
     }
     headerSubscriptionTask = task
     return task
+  }
+
+  func cancelHeaderSubscription() {
+    headerSubscriptionTask?.cancel()
+    headerSubscriptionTask = nil
   }
 
   /// 上一次取消订阅失败的具体原因。跳转被拒绝时要让用户去改服务器地址或反向代理，
@@ -3504,8 +3522,7 @@ class MediaDetailViewModel: ObservableObject {
   private let cardFavoriteDestination: PlaybackServer.Destination?
 
   /// 仅替换查库中被明确否定的编号。播放首选、续播点和服务器响应顺序不决定收藏归属。
-  private func acceptLibraryReplacement(_ item: MediaServerItemRef?) {
-    if let item { recordMovieLibraryItem(item) }
+  private func acceptFavoriteReplacement(_ item: MediaServerItemRef?) {
     guard needsFavoriteLookup, routeMedia.libraryCardServer == nil else { return }
     updateLibraryFavorite(item, catalog: apiService.sessionScope.playbackCoordinator.favoriteCatalog)
   }

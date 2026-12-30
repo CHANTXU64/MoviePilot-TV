@@ -2376,6 +2376,98 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     XCTAssertEqual(form?.addRequest.best_version, 1)
   }
 
+  func testMovieHeaderAbandonsHeldCheckOnFocusLossAndNavigationReset() async throws {
+    let service = makeService()
+    let media = movie(title: "离开订阅按钮")
+    let preload = MediaPreloadTask(partialMedia: media, apiService: service)
+    preload.fullDetail = media
+    preload.isSubscribed = false
+    preload.isDetailReady = true
+    let entry = ImageNavigationEntry(route: .media(media))
+    let navigation = ImageNavigationCoordinator(
+      apiService: service, initialEntry: entry, startsInitialMediaLoad: false)
+    navigation.setStackForeground(true)
+    let presses = PassthroughSubject<Void, Never>()
+    let detail = MediaDetailView(
+      apiService: service, detail: media, preloadTask: preload, isContentReady: .constant(true),
+      routeID: entry.id, pageMediaID: media.id, imageLifecycle: navigation.lifecycle(for: entry))
+    let host = UIHostingController(rootView: detail
+      .buttonStyle(DetailHeaderPress(presses: presses, onPress: {}))
+      .environmentObject(navigation)
+      .environmentObject(NotificationManager(manager: service.fixtureManager))
+      .environmentObject(MediaActionHandler(apiService: service))
+      .environmentObject(service)
+      .environment(\.scenePhase, .active))
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    let stub = DetailPlaceholderURLProtocol.stub
+    defer {
+      stub.release(.subscription)
+      preload.cancel()
+      navigation.retire()
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+    let system = try XCTUnwrap(UIFocusSystem.focusSystem(for: window))
+    let ready = await waitUntil { system.focusedItem != nil && preload.hasFinishedDirectSubscriptionCheck }
+    XCTAssertTrue(ready)
+    await settle()
+    let button = try XCTUnwrap(system.focusedItem)
+    stub.configure { $0.holdSubscription = true }
+    var results = 0
+    let observer = preload.$isSubscribed.dropFirst().sink { _ in results += 1 }
+    defer { observer.cancel() }
+    for reset in [false, true] {
+      presses.send()
+      let started = await waitUntil { stub.isHeld(.subscription) }
+      guard started else { return XCTFail("重新聚焦后应能立即发起查重") }
+      if reset {
+        NotificationCenter.default.post(name: .imageNavigationPresentationWillReset, object: service)
+      } else {
+        let modal = UIHostingController(rootView: Button("其他操作") {})
+        modal.modalPresentationStyle = .overFullScreen
+        host.present(modal, animated: false)
+        let left = await waitUntil { system.focusedItem != nil && system.focusedItem !== button }
+        XCTAssertTrue(left)
+        await settle()
+        modal.dismiss(animated: false)
+        let returned = await waitUntil { system.focusedItem === button && host.presentedViewController == nil }
+        XCTAssertTrue(returned)
+      }
+      stub.release(.subscription)
+      await settle()
+      XCTAssertEqual(results, 0, "失效的查重不应在回到原按钮后发布结果")
+      XCTAssertNil(host.presentedViewController)
+    }
+  }
+
+  func testCancelledHeaderPreparationCannotReleaseNewAction() async throws {
+    let model = makeViewModel(detail: movie(title: "取消确认"), apiService: makeService())
+    var resume: CheckedContinuation<Void, Never>?
+    let first = try XCTUnwrap(model.startHeaderSubscription {
+      await withCheckedContinuation { resume = $0 }
+    })
+    let waiting = await waitUntil { resume != nil }
+    XCTAssertTrue(waiting)
+    model.cancelHeaderSubscription()
+    var finish: CheckedContinuation<Void, Never>?
+    let second = model.startHeaderSubscription {
+      await withCheckedContinuation { finish = $0 }
+    }
+    resume?.resume()
+    await first.value
+    let running = await waitUntil { finish != nil }
+    XCTAssertTrue(running)
+    XCTAssertNil(model.startHeaderSubscription { XCTFail("旧任务退出不能让第三次按下插队") })
+    finish?.resume()
+    await second?.value
+    XCTAssertTrue(first.isCancelled)
+  }
+
   func testCancelledHeaderCheckReleasesButtonWithoutPresentingForm() async throws {
     let detail = movie(title: "查重取消")
     let service = makeService()
@@ -2395,12 +2487,12 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     let held = await waitUntil { stub.isHeld(.subscription) }
     XCTAssertTrue(held)
     first.cancel()
+    let second = press()
+    XCTAssertNotNil(second, "取消查重后立即返回按钮，不必等旧请求释放")
+    model.cancelForPop()
     stub.release(.subscription)
     await first.value
-    XCTAssertEqual(forms, 0)
-    let second = try XCTUnwrap(press())
-    model.cancelForPop()
-    await second.value
+    await second?.value
     XCTAssertEqual(forms, 0)
     XCTAssertNil(press())
   }
