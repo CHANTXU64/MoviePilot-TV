@@ -68,7 +68,7 @@ struct MediaServerPosterCard: View {
         viewModel.loadPosterFallback(for: item, server: server)
       }
     )
-    .task(id: focus) { await focus?.prepareFavorite(using: apiService) }
+    .prepareFocusedFavorite(focus, using: apiService)
     .task(id: focus) {
       guard let focus else { return }
       await viewModel.focusCard(focus.item, server: focus.server, origin: focus.origin)

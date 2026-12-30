@@ -284,6 +284,66 @@ final class MediaFavoritesTests: XCTestCase {
     XCTAssertTrue(backend.requests("/season-episodes").isEmpty, "面板没有选到合适的文件时不能改用同号集")
   }
 
+  func testCombinedEpisodeChecksDirectRangeBeforeResolvingAndSaving() async throws {
+    let key = PlaybackPreferences.moviePilotOnlyKey
+    let saved = UserDefaults.standard.object(forKey: key)
+    UserDefaults.standard.set(false, forKey: key)
+    defer { UserDefaults.standard.set(saved, forKey: key) }
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [FavoritesURLProtocol.self]
+    let session = URLSession(configuration: config)
+    defer { session.invalidateAndCancel() }
+    let api = makeService(admin: true, playback: true)
+    let coordinator = api.sessionScope.playbackCoordinator
+    let favorites = api.sessionScope.favorites
+    let url = try XCTUnwrap(URL(string: "https://favorites-tests.local"))
+    let client = EmbyClient(baseURL: url, apiKey: "key", deviceID: "device", session: session)
+    coordinator.serverPoolForTesting.connectionOverrideForTesting = { _ in
+      EmbyServerConnection(serverName: "家里", client: client, userID: "u1")
+    }
+    backend.directItems = []
+    let catalog = try await coordinator.playbackServerCatalog()
+    let server = try XCTUnwrap(catalog.server(named: "家里"))
+    XCTAssertEqual(server.access, .embyDirect)
+    let show = try XCTUnwrap(FavoriteTarget(server: server.name, itemID: "s1")?.bound(to: server))
+    let list = [TmdbEpisode(id: 202, episodeNumber: 2, seasonNumber: 2), TmdbEpisode(id: 203, episodeNumber: 3, seasonNumber: 2)]
+    func row(_ id: String, numbered: Bool, last: Int = 3) -> String {
+      let ids = numbered ? #"{"Tmdb":"202"}"# : "{}"
+      return """
+        {"Id":"\(id)","Name":"合并集","Type":"Episode","SeriesId":"s1","ParentIndexNumber":2,
+         "IndexNumber":2,"IndexNumberEnd":\(last),"ProviderIds":\(ids)}
+        """
+    }
+    for (id, numbered) in [("by-number", false), ("by-id", true)] {
+      let original = row(id, numbered: numbered)
+      backend.directItems = [original]
+      let item = try JSONDecoder().decode(EmbyItem.self, from: Data(original.utf8)).serverItem()
+      let index = ServerEpisodeIndex(serverName: server.name, hasSeries: true, episodes: [item],
+        lists: [.init(episodeGroup: nil, season: 2): list], permitsNumberPlayback: true)
+      let selected = try XCTUnwrap(index.candidates(for: 203, series: 10, on: server).first)
+      let child = episodeChild(show).selecting(selected)
+      let resolved = await favorites.resolve(child)
+      let target = try XCTUnwrap(resolved?.target)
+      XCTAssertEqual(target.itemID, id)
+      try await favorites.set(true, for: target)
+      XCTAssertEqual(backend.favorites, [id])
+      try await favorites.set(false, for: target)
+      let add = try XCTUnwrap(favorites.presentation(of: target))
+      backend.failingPaths = ["/Users/u1/Items"]
+      let failure = await favorites.perform(add, on: target)
+      XCTAssertNotNil(failure)
+      XCTAssertEqual(favorites.status(of: target), .known(false))
+      backend.failingPaths = []
+      backend.directItems = [row(id, numbered: numbered, last: 2)]
+      let changed = await favorites.perform(add, on: target)
+      XCTAssertNotNil(changed)
+      XCTAssertEqual(favorites.status(of: target), .missing)
+      XCTAssertTrue(backend.favorites.isEmpty)
+    }
+    XCTAssertTrue(backend.requests("/detail").isEmpty, "MP 详情缺少合并文件的结束集号")
+    XCTAssertEqual(backend.requests("/favorite").count, 4)
+  }
+
   func testPlexEpisodeUsesOneKeyForPanelListAndRemoval() async throws {
     backend.serverType = "plex"
     let service = makeService(edition: "lite")
@@ -345,6 +405,27 @@ final class MediaFavoritesTests: XCTestCase {
       XCTAssertTrue(model.paginator.items.isEmpty)
       XCTAssertEqual(favorites.status(of: target), .known(false))
     }
+  }
+
+  func testPlexPathAddedAfterOpeningAStaleSeasonDoesNotBypassValidation() async throws {
+    backend.serverType = "plex"
+    backend.seasonsOverride = #"[{"item_id":"123","season_number":2}]"#
+    let api = makeService(playback: false)
+    let favorites = api.sessionScope.favorites
+    let series = try XCTUnwrap(FavoriteTarget(server: "家里", itemID: "99", serverType: .plex))
+    let resolved = await favorites.resolve(FavoriteChild(series: series, season: 2))
+    let old = try XCTUnwrap(resolved?.target)
+    await favorites.refresh(old)
+    let action = try XCTUnwrap(favorites.presentation(of: old))
+    XCTAssertEqual(action.target, true)
+    backend.favorites = ["/library/metadata/123"]
+    backend.seasonsOverride = #"[{"item_id":"456","season_number":2}]"#
+    let problem = await favorites.perform(action, on: old)
+    XCTAssertNotNil(problem)
+    XCTAssertEqual(favorites.status(of: old), .missing)
+    XCTAssertEqual(backend.requests("/seasons").count, 2)
+    XCTAssertTrue(backend.requests("/favorite").isEmpty)
+    XCTAssertEqual(backend.favorites, ["/library/metadata/123"])
   }
 
   func testPlexRemovalClearsBothKeysButStopsOnPartialFailure() async throws {
@@ -556,6 +637,43 @@ final class MediaFavoritesTests: XCTestCase {
     XCTAssertEqual(model.paginator.items.map(\.target.server), ["家里"])
     XCTAssertEqual(backend.requests("/favorites").compactMap { $0.query["page"] }, ["1", "2"])
     XCTAssertFalse(model.paginator.hasMore)
+  }
+
+  func testFocusedCardRechecksAChangedFlagWithoutRestartingPlaybackFocus() async throws {
+    for type in [MediaServerType.plex, .emby] {
+      backend.reset()
+      backend.serverType = type.rawValue
+      let api = makeService(edition: "lite")
+      let catalog = try await api.sessionScope.playbackCoordinator.playbackServerCatalog()
+      let server = try XCTUnwrap(catalog.server(named: "家里"))
+      let favorites = api.sessionScope.favorites
+      func card(_ flag: Bool?) -> LibraryCardFocus {
+        let item = MediaServerPlayItem(id: "123", title: "电影", type: "电影", server_type: type, favorite: flag)
+        return LibraryCardFocus(item: item, server: server.name, origin: server.destination)
+      }
+      let first = card(true)
+      let updated = card(type == .plex ? false : nil)
+      let target = try XCTUnwrap(first.favoriteTarget(using: api))
+      var prewarms = 0
+      func content(_ focus: LibraryCardFocus) -> some View {
+        Color.clear.prepareFocusedFavorite(focus, using: api)
+          .task(id: focus) { prewarms += 1 }
+      }
+      let host = UIHostingController(rootView: content(first))
+      let window = try show(host)
+      defer { window.close() }
+      try await waitUntil { prewarms == 1 }
+      XCTAssertTrue(backend.requests("/favorites/status").isEmpty)
+      XCTAssertEqual(favorites.presentation(of: target, listed: true)?.target, false)
+      favorites.reconcileCard(updated.item.favorite, for: target, requestedAt: .now)
+      host.rootView = content(updated)
+      try await waitUntil { favorites.status(of: target) == .known(false) }
+      let action = try XCTUnwrap(favorites.presentation(of: target, listed: updated.item.favorite))
+      XCTAssertFalse(action.isLoading)
+      XCTAssertEqual(action.target, true)
+      XCTAssertEqual(backend.requests("/favorites/status").count, type == .plex ? 2 : 1)
+      XCTAssertEqual(prewarms, 1)
+    }
   }
 
   func testMissingFavoriteFlagChecksOnlyTheFocusedCardAndNeverWritesOnReadFailure() async throws {
@@ -1231,16 +1349,26 @@ final class MediaFavoritesTests: XCTestCase {
     XCTAssertEqual(backend.requests("/detail").filter { $0.query["itemid"] == "old" }.count, 1)
   }
 
-  private func showChildButton(_ child: FavoriteChild, favorites: MediaFavorites) throws -> () -> Void {
+  private func show(_ controller: UIViewController) throws -> (focus: UIFocusSystem, close: () -> Void) {
     let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
     let previous = scene.windows.first(where: \.isKeyWindow)
     let window = UIWindow(windowScene: scene)
-    window.rootViewController = UIHostingController(rootView: ChildFavoriteButton(favorites: favorites, child: child))
+    window.rootViewController = controller
     window.makeKeyAndVisible()
-    return {
+    return (try XCTUnwrap(UIFocusSystem.focusSystem(for: window)), {
       window.isHidden = true
       window.rootViewController = nil
       previous?.makeKey()
+    })
+  }
+
+  /// 这个面板只有一个按钮，初次获焦时还在加载。每次按下都触发当时的配置。
+  private struct SheetPress: PrimitiveButtonStyle {
+    let presses: PassthroughSubject<Void, Never>
+    func makeBody(configuration: Configuration) -> some View {
+      Button { configuration.trigger() } label: { configuration.label }
+        .buttonStyle(.automatic)
+        .onReceive(presses) { configuration.trigger() }
     }
   }
 
@@ -1253,18 +1381,37 @@ final class MediaFavoritesTests: XCTestCase {
     let old = try XCTUnwrap(first?.target)
     backend.missing = [old.itemID]
     backend.seasonsOverride = #"[{"item_id":"replacement","season_number":2,"series_id":"s1"}]"#
-    let close = try showChildButton(child, favorites: favorites)
-    defer { close() }
-    try await waitUntil { favorites.status(of: old) == .known(false) }
+    let presses = PassthroughSubject<Void, Never>()
+    var height: CGFloat = 0
+    let button = ChildFavoriteButton(favorites: favorites, child: child)
+      .buttonStyle(SheetPress(presses: presses))
+      .frame(width: 550)
+      .fixedSize(horizontal: false, vertical: true)
+      .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { height = $0 }
+    let window = try show(UIHostingController(rootView: button))
+    defer { window.close() }
+    try await waitUntil { favorites.status(of: old) == .known(false) && window.focus.focusedItem != nil && height > 0 }
+    try await Task.sleep(for: .milliseconds(100))
+    let previousFocus = try XCTUnwrap(window.focus.focusedItem)
+    let buttonHeight = height
     XCTAssertEqual(backend.requests("/seasons").count, 1, "重开面板继续复用映射")
-    let problem = await favorites.perform(try XCTUnwrap(favorites.presentation(of: old)), on: old)
-    XCTAssertNotNil(problem)
+    let waiting = backend.holdNext("/favorites/status")
+    defer { waiting.signal() }
+    presses.send()
     let replacement = try XCTUnwrap(series.child("replacement"))
+    try await waitUntil { self.backend.requests("/favorites/status").count == 2 }
+    XCTAssertEqual(favorites.status(of: old), .missing)
+    XCTAssertEqual(backend.requests("/favorites/status").last?.query["item_id"], replacement.itemID)
+    try await waitUntil { height > buttonHeight }
+    XCTAssertTrue(window.focus.focusedItem === previousFocus, "重新定位时按钮保留焦点")
+    waiting.signal()
     try await waitUntil { favorites.status(of: replacement) == .known(false) }
+    try await Task.sleep(for: .milliseconds(250))
+    XCTAssertTrue(window.focus.focusedItem === previousFocus, "切换到新编号时焦点不跳")
+    XCTAssertGreaterThan(height, buttonHeight, "新按钮下方仍显示未收藏的提示")
     XCTAssertTrue(backend.requests("/favorite").isEmpty)
-    let updated = await favorites.resolve(child)
-    XCTAssertEqual(updated?.target, replacement)
-    try await favorites.set(true, for: XCTUnwrap(updated?.target))
+    presses.send()
+    try await waitUntil { favorites.status(of: replacement) == .known(true) && height == buttonHeight }
     XCTAssertEqual(backend.favorites, ["replacement"])
   }
 
@@ -1329,8 +1476,8 @@ final class MediaFavoritesTests: XCTestCase {
     XCTAssertEqual(first?.target, local("s1-2"))
     backend.missing = ["s1-2"]
     backend.seasonsOverride = #"[{"item_id":"replacement","season_number":2}]"#
-    let close = try showChildButton(child, favorites: favorites)
-    defer { close() }
+    let window = try show(UIHostingController(rootView: ChildFavoriteButton(favorites: favorites, child: child)))
+    defer { window.close() }
     let updated = local("replacement")
     try await waitUntil { favorites.status(of: updated) == .known(false) }
     XCTAssertEqual(favorites.status(of: local("s1-2")), .missing)
@@ -1955,6 +2102,7 @@ private final class FavoritesBackend: @unchecked Sendable {
   private struct State {
     var hasLocalAccess = true
     var host = "one.invalid"
+    var directItems: [String]?
     var serverType = "emby"
     var detailEpisodeID = "203"
     var episodeLists: [Int: [Episode]]?
@@ -1982,6 +2130,7 @@ private final class FavoritesBackend: @unchecked Sendable {
   /// 按收藏时间倒序。
   var favorites: [String] { get { self[\.favorites] } set { self[\.favorites] = newValue } }
   var host: String { get { self[\.host] } set { self[\.host] = newValue } }
+  var directItems: [String]? { get { self[\.directItems] } set { self[\.directItems] = newValue } }
   var serverType: String { get { self[\.serverType] } set { self[\.serverType] = newValue } }
   var detailEpisodeID: String { get { self[\.detailEpisodeID] } set { self[\.detailEpisodeID] = newValue } }
   var episodeLists: [Int: [Episode]]? { get { self[\.episodeLists] } set { self[\.episodeLists] = newValue } }
@@ -2021,7 +2170,12 @@ private final class FavoritesBackend: @unchecked Sendable {
       let query = request.query
       switch request.path {
       case "/api/v1/system/setting/MediaServers":
+        if state.directItems != nil {
+          return (200, #"{"value":[{"name":"家里","type":"emby","enabled":true,"config":{"host":"https://favorites-tests.local","apikey":"key"}}]}"#)
+        }
         return (200, #"{"value":[{"name":"家里","type":"emby","enabled":true,"config":{"host":"\#(state.host)"}}]}"#)
+      case "/Users/u1/Items":
+        return (200, #"{"Items":[\#((state.directItems ?? []).joined(separator: ","))]}"#)
       case "/exists":
         return (200, #"{"success":true,"data":{"item":{"id":"localSeries","server":"MoviePilot Local"}}}"#)
       case "/clients":

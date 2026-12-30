@@ -198,11 +198,30 @@ final class MediaFavorites {
 
   struct ChildChanged: Error {}
 
-  private func matchesEpisode(
-    _ fresh: ServerMediaItem, seriesID: String, tmdbID: Int, recorded: ServerMediaItem
-  ) -> Bool {
-    fresh.kind == .episode && (fresh.seriesID == nil || fresh.seriesID == seriesID)
-      && ServerEpisodeIndex.recheck(fresh.usingListing(recorded), recorded: recorded, tmdbEpisodeID: tmdbID) == .same
+  private func checkedEpisode(
+    _ target: FavoriteTarget, seriesID: String, tmdbID: Int, recorded: ServerMediaItem,
+    api: APIService, beforeSaving: Bool
+  ) async throws -> ServerMediaItem? {
+    let fresh: ServerMediaItem?
+    if recorded.episodeNumberEnd != nil {
+      // MP 详情不提供结束集号。直连文件的范围只能回原服务器核对，不能把旧范围补给新文件。
+      let coordinator = api.sessionScope.playbackCoordinator
+      guard let server = coordinator.favoriteCatalog?.server(named: target.server),
+        server.destination == target.destination, api.canFavorite(target) else { throw CancellationError() }
+      guard server.access == .embyDirect,
+        let items = await coordinator.libraryCardItems(server: server, itemIDs: [target.itemID])
+      else { throw APIError.serverMessage("暂时无法核对文件的集号范围，请稍后重试") }
+      guard let file = items[target.itemID], file.hasFile else { return nil }
+      fresh = file
+    } else if beforeSaving {
+      fresh = try await api.fetchFavoriteDetail(target).item()
+    } else {
+      fresh = try await checkDetail(target, api: api).item()
+    }
+    guard let fresh, fresh.kind == .episode, fresh.seriesID == nil || fresh.seriesID == seriesID,
+      ServerEpisodeIndex.recheck(fresh.usingListing(recorded), recorded: recorded, tmdbEpisodeID: tmdbID) == .same
+    else { return nil }
+    return fresh
   }
 
   /// 外部库的收藏状态只说明 MP 里有没有记录。写入前核对面板上的原目标，不能静默改投其他文件。
@@ -215,10 +234,9 @@ final class MediaFavorites {
         let ids = try await api.fetchFavoriteSeasons(series)
         guard ids[number] == target.itemID else { throw ChildChanged() }
       case .episode(let seriesID, let tmdbID, let recorded):
-        let detail = try await api.fetchFavoriteDetail(target)
-        guard let fresh = detail.item(),
-          matchesEpisode(fresh, seriesID: seriesID, tmdbID: tmdbID, recorded: recorded)
-        else { throw ChildChanged() }
+        guard try await checkedEpisode(
+          target, seriesID: seriesID, tmdbID: tmdbID, recorded: recorded, api: api, beforeSaving: true
+        ) != nil else { throw ChildChanged() }
       }
     } catch let error as APIError where error.isNotFound {
       throw ChildChanged()
@@ -596,12 +614,13 @@ final class MediaFavorites {
     }
     let seasonID = file.item.episodeSeasonID.map(server.playbackItemID)
     if file.confirmed { return FileMatch(target: target, seasonID: seasonID, confirmed: true) }
-    // 仅按编号命中的浏览摘要没有单集外部编号，详情补回的编号不能指向另一集。
+    // 合并文件不一定允许快捷起播。只接受索引明确覆盖的集，随后再比对当前文件的实际范围。
+    let covered = file.item.episodeNumberEnd != nil && file.coverage.contains(file.episode)
     guard let match = file.match, match.hasNoContraryEvidence, !match.numberingConflict,
-      match.acceptsCardPlayback || fromGroupPanel else { return nil }
-    guard let fresh = try await checkDetail(target, api: api).item(),
-      matchesEpisode(fresh, seriesID: series.itemID, tmdbID: file.episode, recorded: file.item)
-    else { return nil }
+      match.acceptsCardPlayback || fromGroupPanel || covered else { return nil }
+    guard let fresh = try await checkedEpisode(
+      target, seriesID: series.itemID, tmdbID: file.episode, recorded: file.item, api: api, beforeSaving: false
+    ) else { return nil }
     return FileMatch(target: target, seasonID: seasonID ?? fresh.episodeSeasonID.map(server.playbackItemID),
       confirmed: fresh.tmdbEpisodeID == file.episode)
   }

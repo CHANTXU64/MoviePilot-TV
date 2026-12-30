@@ -286,7 +286,11 @@ extension APIService {
         // 新增统一用数字，已有路径收藏时不重复添加。取消前先查实两种键，逐个核对写入回执。
         let hasPath = try await favoriteStatus(target, itemID: path)
         if favorite {
-          if hasPath { return }
+          if hasPath {
+            // 不新增重复记录，仍须确认面板上选中的季或文件没有变化。
+            try await beforeWrite()
+            return
+          }
         } else {
           let hasNumber = try await favoriteStatus(target, itemID: target.itemID)
           ids = hasNumber ? [target.itemID] : []

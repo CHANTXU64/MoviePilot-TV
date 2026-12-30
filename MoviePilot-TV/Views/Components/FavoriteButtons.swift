@@ -68,25 +68,29 @@ extension MediaFavorites {
 struct ChildFavoriteButton: View {
   let favorites: MediaFavorites
   let child: FavoriteChild
-  @State private var resolved: (child: FavoriteChild, result: FavoriteChild.Resolved)?
+  @State private var resolved: (child: FavoriteChild, result: FavoriteChild.Resolved, lookupFailed: Bool)?
 
   var body: some View {
     let request = favorites.canPresent(child.series) ? child : nil
     VStack(spacing: 0) {
       if let resolved, resolved.child == request, favorites.status(of: child.series) != .missing {
         let item = resolved.result.target
+        let replacing = !resolved.lookupFailed && child.episode?.file == nil && favorites.status(of: item) == .missing
+        // 同一季或集重新定位时保留按钮、焦点和操作提示。切换到别的文件时上面的 child 判断会撤下旧按钮。
         SheetFavoriteButton(
           favorites: favorites, itemID: item, target: child.episode == nil ? "这一季" : "这一集",
-          librarySeason: resolved.result.librarySeason, refreshesOnAppear: false)
-          .id(item.requestID)
-          .task(id: favorites.status(of: item) == .missing) {
+          librarySeason: resolved.result.librarySeason, refreshesOnAppear: false, replacing: replacing)
+          .task(id: replacing ? item.requestID : nil) {
             // 本地库读状态、外部库写入前都可能发现旧编号失效。只更新按钮，不替用户重试或切换选中的文件。
-            guard favorites.status(of: item) == .missing, child.episode?.file == nil,
-              let replacement = await favorites.resolve(child), !Task.isCancelled,
-              replacement.target.requestID != item.requestID else { return }
+            guard replacing else { return }
+            guard let replacement = await favorites.resolve(child), replacement.target.requestID != item.requestID else {
+              if !Task.isCancelled { self.resolved?.lookupFailed = true }
+              return
+            }
+            guard !Task.isCancelled else { return }
             await favorites.refresh(replacement.target)
             guard !Task.isCancelled else { return }
-            self.resolved = (child, replacement)
+            self.resolved = (child, replacement, favorites.status(of: replacement.target) == .missing)
           }
       }
     }
@@ -95,7 +99,7 @@ struct ChildFavoriteButton: View {
       let target = await favorites.resolve(child)
       guard !Task.isCancelled else { return }
       guard let item = target else { resolved = nil; return }
-      resolved = (child, item)
+      resolved = (child, item, false)
       await favorites.refresh(item.target)
     }
   }
@@ -109,6 +113,7 @@ struct SheetFavoriteButton: View {
   let target: String
   var librarySeason: Int?
   var refreshesOnAppear = true
+  var replacing = false
   var allowsRemovingMissing = false
   /// 需要默认聚焦时传入。
   var focus: FocusState<Bool>.Binding? = nil
@@ -118,11 +123,14 @@ struct SheetFavoriteButton: View {
   var body: some View {
     // 条目不在媒体库时容器仍保留，下次打开面板还会重新读取。
     VStack(alignment: .leading, spacing: 12) {
-      if let presentation = favorites.presentation(
-        of: itemID, target: target, librarySeason: librarySeason, allowsRemovingMissing: allowsRemovingMissing) {
+      if let presentation = replacing
+        ? MediaFavorites.Presentation(title: "", systemImage: AppSymbol.favorite, isLoading: true)
+        : favorites.presentation(
+          of: itemID, target: target, librarySeason: librarySeason, allowsRemovingMissing: allowsRemovingMissing) {
         SheetActionButton(
           title: presentation.title, systemImage: presentation.systemImage,
-          loadingTitle: favorites.isSaving(itemID) ? "正在保存" : "正在读取收藏状态", isLoading: presentation.isLoading,
+          loadingTitle: replacing ? "正在重新查找" : (favorites.isSaving(itemID) ? "正在保存" : "正在读取收藏状态"),
+          isLoading: presentation.isLoading,
           focus: focus
         ) {
           problem = nil
@@ -136,10 +144,24 @@ struct SheetFavoriteButton: View {
           .fixedSize(horizontal: false, vertical: true)
       }
     }
-    .task(id: favorites.canPresent(itemID) ? itemID.requestID : nil) {
+    .task(id: refreshesOnAppear && favorites.canPresent(itemID) ? itemID.requestID : nil) {
+      guard refreshesOnAppear else { return }
       problem = nil
-      if refreshesOnAppear, favorites.canPresent(itemID) { await favorites.refresh(itemID) }
+      if favorites.canPresent(itemID) { await favorites.refresh(itemID) }
     }
+  }
+}
+
+/// 播放预热只关注卡片身份，收藏补查还要响应同一卡片的标记变化。
+private struct FocusedFavoriteRequest: Equatable {
+  let card: LibraryCardFocus
+  let flag: Bool?
+}
+
+extension View {
+  func prepareFocusedFavorite(_ focus: LibraryCardFocus?, using apiService: APIService) -> some View {
+    let request = focus.map { FocusedFavoriteRequest(card: $0, flag: $0.item.favorite) }
+    return task(id: request) { await focus?.prepareFavorite(using: apiService) }
   }
 }
 
