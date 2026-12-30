@@ -187,7 +187,6 @@ extension APIService {
     let favorites = sessionScope.favorites
     for item in rows {
       let target = item.favoriteTarget(on: server)
-      guard target?.itemID == (item.item_id?.value.nilIfBlank ?? item.raw_id?.value) else { continue }
       favorites.reconcileCard(item.favorite, for: target, requestedAt: requestedAt)
     }
   }
@@ -238,7 +237,6 @@ extension APIService {
       for row in page.items where row.server == nil || row.server == query.server.name {
         let target = FavoriteTarget(server: query.server.name, itemID: row.itemID, serverType: row.serverType,
           destination: query.server.destination)
-        guard target?.itemID == row.itemID else { continue }
         sessionScope.favorites.reconcileCard(row.favorite, for: target, requestedAt: requestedAt)
       }
     }

@@ -1,6 +1,6 @@
 import Foundation
 
-/// MP 按当前账号、服务器配置名和服务器条目编号保存收藏。只有显示和焦点使用 gridID。
+/// TV 按服务器和条目共享收藏状态。MP 可以为同一个 Plex 条目保存两种收藏编号。
 nonisolated struct FavoriteTarget: Hashable, Codable, Sendable {
   let server: String
   let itemID: String
@@ -8,6 +8,13 @@ nonisolated struct FavoriteTarget: Hashable, Codable, Sendable {
   /// MP 的收藏键只有配置名和条目编号。目录里的实例仅用于本次会话的归属核对。
   private(set) var destination: PlaybackServer.Destination?
   private enum CodingKeys: String, CodingKey { case server, itemID, serverType }
+
+  /// 面板实际选中的季或文件，只供新增收藏前核对，不参与收藏键和持久化。
+  indirect enum ChildCheck: Sendable {
+    case season(series: String, number: Int)
+    case episode(series: String, tmdbID: Int, recorded: ServerMediaItem)
+  }
+  var childCheck: ChildCheck?
 
   struct Key: Hashable, Sendable {
     let server: String
@@ -28,6 +35,17 @@ nonisolated struct FavoriteTarget: Hashable, Codable, Sendable {
 
   var gridID: String { "\(server.utf8.count):\(server)\(itemID)" }
   var isLocal: Bool { server == PlaybackServer.localName }
+
+  /// MP 最近添加和续播用路径，浏览和详情用数字。收藏列表补齐详情后不再保留原始键。
+  var plexFavoritePath: String? {
+    guard serverType == .plex, let key = MediaServerType.plexRatingKey(itemID) else { return nil }
+    return "/library/metadata/" + key
+  }
+
+  /// 卡片只回填当前编号的状态，false 不能排除另一种编号已收藏。
+  func cardFlag(_ value: Bool?) -> Bool? {
+    value == false && plexFavoritePath != nil ? nil : value
+  }
 
   init?(
     server: String?, itemID: String?, serverType: MediaServerType? = nil,
@@ -246,12 +264,47 @@ extension APIService {
   }
 
   func fetchFavoriteStatus(_ target: FavoriteTarget) async throws -> Bool {
+    if try await favoriteStatus(target, itemID: target.itemID) { return true }
+    guard let path = target.plexFavoritePath else { return false }
+    return try await favoriteStatus(target, itemID: path)
+  }
+
+  private func favoriteStatus(_ target: FavoriteTarget, itemID: String) async throws -> Bool {
     let data = try await favoriteData(
-      "/mediaserver/favorites/status", target: target, params: ["item_id": target.itemID])
+      "/mediaserver/favorites/status", target: target, params: ["item_id": itemID])
     return try await decodeOrUnwrap(Bool.self, from: data)
   }
 
-  func setFavorite(_ favorite: Bool, for target: FavoriteTarget, card: MediaServerPlayItem? = nil) async throws {
+  func setFavorite(
+    _ favorite: Bool, for target: FavoriteTarget, card: MediaServerPlayItem? = nil,
+    beforeWrite: () async throws -> Void
+  ) async throws {
+    try await withVerifiedMutation(requiring: .mediaFavorite) {
+      guard canFavorite(target) else { throw BackendChanged.server }
+      var ids = [target.itemID]
+      if let path = target.plexFavoritePath {
+        // 新增统一用数字，已有路径收藏时不重复添加。取消前先查实两种键，逐个核对写入回执。
+        let hasPath = try await favoriteStatus(target, itemID: path)
+        if favorite {
+          if hasPath { return }
+        } else {
+          let hasNumber = try await favoriteStatus(target, itemID: target.itemID)
+          ids = hasNumber ? [target.itemID] : []
+          if hasPath { ids.append(path) }
+        }
+      }
+      for id in ids {
+        try await beforeWrite()
+        try Task.checkCancellation()
+        guard canFavorite(target) else { throw BackendChanged.server }
+        try await writeFavorite(favorite, for: target, itemID: id, card: card)
+      }
+    }
+  }
+
+  private func writeFavorite(
+    _ favorite: Bool, for target: FavoriteTarget, itemID: String, card: MediaServerPlayItem?
+  ) async throws {
     struct Request: Encodable {
       let server: String
       let item_id: String
@@ -266,22 +319,19 @@ extension APIService {
       return text
     }
     let body = try JSONEncoder().encode(Request(
-      server: target.server, item_id: target.itemID, favorite: favorite,
+      server: target.server, item_id: itemID, favorite: favorite,
       title: field(snapshot?.title, limit: 500), server_type: field(snapshot?.serverType?.rawValue, limit: 40),
       item_type: field(snapshot?.item_type, limit: 40), media_type: field(snapshot?.type, limit: 40),
       year: field(snapshot?.favoriteYear, limit: 16), use_cookies: snapshot?.use_cookies?.value))
-    try await withVerifiedMutation(requiring: .mediaFavorite) {
-      guard canFavorite(target) else { throw BackendChanged.server }
-      let data = try await bearerRequest(
-        endpoint: "/mediaserver/favorite", semantics: .mutation(method: "POST"), body: body,
-        requiring: .mediaFavorite)
-      let response = try JSONDecoder().decode(ApiResponse<Bool>.self, from: data)
-      if response.success == false {
-        throw APIError.serverMessage(response.localizedMessage ?? (favorite ? "收藏失败" : "取消收藏失败"))
-      }
-      guard response.success == true, response.data == favorite else {
-        throw APIError.invalidResponse("收藏操作的回执无法确认")
-      }
+    let data = try await bearerRequest(
+      endpoint: "/mediaserver/favorite", semantics: .mutation(method: "POST"), body: body,
+      requiring: .mediaFavorite)
+    let response = try JSONDecoder().decode(ApiResponse<Bool>.self, from: data)
+    if response.success == false {
+      throw APIError.serverMessage(response.localizedMessage ?? (favorite ? "收藏失败" : "取消收藏失败"))
+    }
+    guard response.success == true, response.data == favorite else {
+      throw APIError.invalidResponse("收藏操作的回执无法确认")
     }
   }
 

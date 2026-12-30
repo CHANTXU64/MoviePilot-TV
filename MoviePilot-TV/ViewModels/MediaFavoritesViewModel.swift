@@ -62,9 +62,12 @@ final class MediaFavoritesViewModel: ObservableObject {
           let removals = position.removals
           let batch = try await apiService.fetchFavorites(page: page, count: Self.pageSize)
           guard !Task.isCancelled, position.generation == generation else { throw CancellationError() }
-          // 尚未上屏的条目也可能被取消。重读前移后的这一页，不能只过滤卡片而跳过下一条。
+          // 删除已显示的条目可能让下一张卡移到上一页。无法确定服务端在删除前还是删除后取数，
+          // 位置变化或回包与较新的收藏状态冲突时，都从当前已消费的位置重新取。
           let favorites = apiService.sessionScope.favorites
-          if batch.items.contains(where: { favorites.conflictsWithList($0.target, listed: true, requestedAt: batch.requestedAt) }) {
+          if position.removals != removals || batch.items.contains(where: {
+            favorites.conflictsWithList($0.target, listed: true, requestedAt: batch.requestedAt)
+          }) {
             page = position.consumed / Self.pageSize + 1
             continue
           }
@@ -74,7 +77,7 @@ final class MediaFavoritesViewModel: ObservableObject {
             continue
           }
           position.requestedAt = batch.requestedAt
-          position.consumed = max(0, page * Self.pageSize - (position.removals - removals))
+          position.consumed = page * Self.pageSize
           return PaginatedBatch(items: batch.items, total: batch.isFull ? nil : cursor.offset + batch.items.count)
         }
       },

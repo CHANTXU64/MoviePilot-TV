@@ -79,7 +79,8 @@ final class MediaFavorites {
 
   private func record(_ status: Status, for target: FavoriteTarget, at time: ContinuousClock.Instant) {
     // 列表只带配置名时保留同一条目已核实的实例。
-    let owner = target.destination == nil ? statuses[target.key]?.target ?? target : target
+    var owner = target.destination == nil ? statuses[target.key]?.target ?? target : target
+    owner.childCheck = nil
     statuses[target.key] = Reading(target: owner, status: status, time: time)
   }
 
@@ -102,7 +103,7 @@ final class MediaFavorites {
     case .success(let isFavorite):
       publish(.known(isFavorite), for: target, requestedAt: read.started)
     case .failure(let error):
-      if (error as? APIError)?.isNotFound == true {
+      if target.isLocal, (error as? APIError)?.isNotFound == true {
         publish(.missing, for: target, requestedAt: read.started)
         await forgetMissing(target, api: apiService)
         return
@@ -127,7 +128,12 @@ final class MediaFavorites {
 
   /// 列表回包只更新已经读取过的条目。请求发出后确认的详情或写入优先，旧卡片不能倒灌。
   func reconcileCard(_ favorite: Bool?, for target: FavoriteTarget?, requestedAt: ContinuousClock.Instant) {
-    guard let favorite, let target, statuses[target.key] != nil || statusReads.hasWaiters(for: target) else { return }
+    guard var target else { return }
+    if let server = apiService?.sessionScope.playbackCoordinator.favoriteCatalog?.server(named: target.server) {
+      guard let bound = target.bound(to: server) else { return }
+      target = bound
+    }
+    guard let favorite = target.cardFlag(favorite), statuses[target.key] != nil || statusReads.hasWaiters(for: target) else { return }
     publish(.known(favorite), for: target, requestedAt: requestedAt)
   }
 
@@ -139,11 +145,20 @@ final class MediaFavorites {
     saving[target] = operation
     let session = apiService.sessionSnapshot()
     do {
-      try await apiService.setFavorite(isFavorite, for: target, card: card)
+      try await apiService.setFavorite(isFavorite, for: target, card: card) {
+        if isFavorite { try await self.validateChild(target, api: apiService) }
+        guard self.saving[target] == operation else { throw CancellationError() }
+      }
     } catch {
       guard saving[target] == operation else { throw CancellationError() }
       saving[target] = nil
       guard apiService.isSessionUnchanged(from: session), apiService.canFavorite(target) else { throw CancellationError() }
+      if error is ChildChanged {
+        statusReads.invalidate(target)
+        record(.missing, for: target, at: .now)
+        await forgetMissing(target, api: apiService)
+        throw error
+      }
       if !(error is CancellationError) {
         Logger.warning("修改收藏失败: \(APIError.diagnosticCategory(error))")
         statusReads.invalidate(target)
@@ -180,6 +195,35 @@ final class MediaFavorites {
   }
 
   // MARK: - 单季和单集
+
+  struct ChildChanged: Error {}
+
+  private func matchesEpisode(
+    _ fresh: ServerMediaItem, seriesID: String, tmdbID: Int, recorded: ServerMediaItem
+  ) -> Bool {
+    fresh.kind == .episode && (fresh.seriesID == nil || fresh.seriesID == seriesID)
+      && ServerEpisodeIndex.recheck(fresh.usingListing(recorded), recorded: recorded, tmdbEpisodeID: tmdbID) == .same
+  }
+
+  /// 外部库的收藏状态只说明 MP 里有没有记录。写入前核对面板上的原目标，不能静默改投其他文件。
+  private func validateChild(_ target: FavoriteTarget, api: APIService) async throws {
+    guard !target.isLocal, let check = target.childCheck else { return }
+    do {
+      switch check {
+      case .season(let seriesID, let number):
+        guard let series = target.child(seriesID) else { throw ChildChanged() }
+        let ids = try await api.fetchFavoriteSeasons(series)
+        guard ids[number] == target.itemID else { throw ChildChanged() }
+      case .episode(let seriesID, let tmdbID, let recorded):
+        let detail = try await api.fetchFavoriteDetail(target)
+        guard let fresh = detail.item(),
+          matchesEpisode(fresh, seriesID: seriesID, tmdbID: tmdbID, recorded: recorded)
+        else { throw ChildChanged() }
+      }
+    } catch let error as APIError where error.isNotFound {
+      throw ChildChanged()
+    }
+  }
 
   /// 收藏页的卡片和面板只复用展示信息，播放与收藏状态另行核对。
   func detail(of target: FavoriteTarget, forNavigation: Bool = false) async throws -> MoviePilotMediaItem {
@@ -289,7 +333,7 @@ final class MediaFavorites {
       else { catalog = try await coordinator.playbackServerCatalog(waitForConnections: false) }
       guard let server = catalog.server(named: child.series.server), server.isEnabled,
         let series = child.series.bound(to: server), apiService.canListFavorite(series) else { return nil }
-      let target: FavoriteTarget?
+      var target: FavoriteTarget?
       var librarySeason: Int?
       if let episode = child.episode {
         target = try await resolveEpisode(episode, season: child.season, series: series, server: server, api: apiService)
@@ -300,7 +344,9 @@ final class MediaFavorites {
             series: series, server: server, api: apiService) else { return nil }
           librarySeason = number
         }
-        target = series.child(ids[librarySeason ?? child.season])
+        let number = librarySeason ?? child.season
+        target = series.child(ids[number])
+        if !series.isLocal { target?.childCheck = .season(series: series.itemID, number: number) }
       }
       guard let target, !Task.isCancelled, apiService.canListFavorite(series), status(of: series) != .missing else { return nil }
       return FavoriteChild.Resolved(target: target, librarySeason: librarySeason)
@@ -422,11 +468,14 @@ final class MediaFavorites {
   private func cachedMatch(
     _ key: FavoriteMappingStore.Episode, series: FavoriteTarget, store: FavoriteMappingStore, api: APIService
   ) async throws -> FileMatch? {
-    guard let id = store.episode(for: key), let target = series.child(id) else { return nil }
+    guard let id = store.episode(for: key), var target = series.child(id) else { return nil }
     do {
       if status(of: target) != .missing, let item = try await checkDetail(target, api: api).item(),
         store.episode(for: key) == id, item.kind == .episode, item.seriesID == series.itemID, item.seasonNumber == key.season,
         ServerEpisodeIndex.recheck(item, recorded: nil, tmdbEpisodeID: key.tmdbEpisode) == .same {
+        if !series.isLocal {
+          target.childCheck = .episode(series: series.itemID, tmdbID: key.tmdbEpisode, recorded: item)
+        }
         return FileMatch(target: target, seasonID: item.episodeSeasonID, confirmed: true)
       }
     } catch let error as APIError where error.isNotFound {}
@@ -541,15 +590,17 @@ final class MediaFavorites {
     _ file: EpisodeFileCandidate, fromGroupPanel: Bool, series: FavoriteTarget, server: PlaybackServer, api: APIService
   ) async throws -> FileMatch? {
     guard file.belongsToFavoriteSeries(series, on: server),
-      !file.isManualOnly, let target = series.child(file.id.itemID) else { return nil }
+      !file.isManualOnly, var target = series.child(file.id.itemID) else { return nil }
+    if !series.isLocal {
+      target.childCheck = .episode(series: series.itemID, tmdbID: file.episode, recorded: file.item)
+    }
     let seasonID = file.item.episodeSeasonID.map(server.playbackItemID)
     if file.confirmed { return FileMatch(target: target, seasonID: seasonID, confirmed: true) }
     // 仅按编号命中的浏览摘要没有单集外部编号，详情补回的编号不能指向另一集。
     guard let match = file.match, match.hasNoContraryEvidence, !match.numberingConflict,
       match.acceptsCardPlayback || fromGroupPanel else { return nil }
-    guard let fresh = try await checkDetail(target, api: api).item(), fresh.kind == .episode,
-      fresh.seriesID == nil || fresh.seriesID == series.itemID,
-      ServerEpisodeIndex.recheck(fresh.usingListing(file.item), recorded: file.item, tmdbEpisodeID: file.episode) == .same
+    guard let fresh = try await checkDetail(target, api: api).item(),
+      matchesEpisode(fresh, seriesID: series.itemID, tmdbID: file.episode, recorded: file.item)
     else { return nil }
     return FileMatch(target: target, seasonID: seasonID ?? fresh.episodeSeasonID.map(server.playbackItemID),
       confirmed: fresh.tmdbEpisodeID == file.episode)

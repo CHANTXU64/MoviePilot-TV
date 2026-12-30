@@ -25,7 +25,7 @@ extension MediaFavorites {
     let title = "收藏" + (season ?? target)
     let isLoading = isSaving(itemID)
     let status = status(of: itemID)
-    switch status == .unknown ? listed.map(Status.known) ?? status : status {
+    switch status == .unknown ? itemID.cardFlag(listed).map(Status.known) ?? status : status {
     case .missing:
       guard allowsRemovingMissing else { return nil }
       return Presentation(title: "取消收藏", systemImage: AppSymbol.favorited, isLoading: isLoading, target: false)
@@ -53,6 +53,8 @@ extension MediaFavorites {
       return nil
     } catch is CancellationError {
       return nil
+    } catch is ChildChanged {
+      return "媒体库条目已变化，未收藏，请重新确认"
     } catch {
       return Self.failureText(error, isFavorite: target)
     }
@@ -72,10 +74,20 @@ struct ChildFavoriteButton: View {
     let request = favorites.canPresent(child.series) ? child : nil
     VStack(spacing: 0) {
       if let resolved, resolved.child == request, favorites.status(of: child.series) != .missing {
+        let item = resolved.result.target
         SheetFavoriteButton(
-          favorites: favorites, itemID: resolved.result.target, target: child.episode == nil ? "这一季" : "这一集",
+          favorites: favorites, itemID: item, target: child.episode == nil ? "这一季" : "这一集",
           librarySeason: resolved.result.librarySeason, refreshesOnAppear: false)
-          .id(resolved.result.target.requestID)
+          .id(item.requestID)
+          .task(id: favorites.status(of: item) == .missing) {
+            // 本地库读状态、外部库写入前都可能发现旧编号失效。只更新按钮，不替用户重试或切换选中的文件。
+            guard favorites.status(of: item) == .missing, child.episode?.file == nil,
+              let replacement = await favorites.resolve(child), !Task.isCancelled,
+              replacement.target.requestID != item.requestID else { return }
+            await favorites.refresh(replacement.target)
+            guard !Task.isCancelled else { return }
+            self.resolved = (child, replacement)
+          }
       }
     }
     .task(id: request) {
@@ -85,12 +97,6 @@ struct ChildFavoriteButton: View {
       guard let item = target else { resolved = nil; return }
       resolved = (child, item)
       await favorites.refresh(item.target)
-      // 服务器删除并重新入库后，原编号可能已失效。在当前面板内重新定位一次。
-      guard !Task.isCancelled, favorites.status(of: item.target) == .missing, child.episode?.file == nil,
-        let replacement = await favorites.resolve(child), !Task.isCancelled, replacement.target.requestID != item.target.requestID
-      else { return }
-      resolved = (child, replacement)
-      await favorites.refresh(replacement.target)
     }
   }
 }
@@ -137,14 +143,8 @@ struct SheetFavoriteButton: View {
   }
 }
 
-/// 卡片已有收藏标记时直接使用，缺失时只为聚焦项核对。Plex 最近添加有时用路径代替数字编号。
+/// 仅在卡片标记不能确定收藏状态时，为聚焦项核对。
 extension LibraryCardFocus {
-  var favoriteFlag: Bool? {
-    if item.serverType == .plex, let id = item.item_id?.value ?? item.raw_id?.value,
-      MediaServerType.plexRatingKey(id) != id { return nil }
-    return item.favorite
-  }
-
   func favoriteTarget(using service: APIService) -> FavoriteTarget? {
     guard let origin, service.canUseFavorites,
       let owner = service.sessionScope.playbackCoordinator.favoriteCatalog?.server(named: server),
@@ -154,7 +154,7 @@ extension LibraryCardFocus {
   }
 
   func prepareFavorite(using service: APIService) async {
-    guard favoriteFlag == nil, let target = favoriteTarget(using: service) else { return }
+    guard let target = favoriteTarget(using: service), target.cardFlag(item.favorite) == nil else { return }
     await service.sessionScope.favorites.refresh(target)
   }
 }
@@ -170,7 +170,7 @@ struct MediaFavoriteMenuButton: View {
       let favorites = apiService.sessionScope.favorites
       let snapshot = card.item.favoriteSnapshot(continuing: continuing)
       let episode = snapshot.playbackKind == .episode
-      if let action = favorites.presentation(of: target, target: episode ? "这一集" : "", listed: card.favoriteFlag) {
+      if let action = favorites.presentation(of: target, target: episode ? "这一集" : "", listed: card.item.favorite) {
         Button {
           Task {
             guard card.favoriteTarget(using: apiService)?.requestID == target.requestID else { return }
