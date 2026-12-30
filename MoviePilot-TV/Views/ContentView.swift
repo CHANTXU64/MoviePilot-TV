@@ -168,6 +168,7 @@ struct SessionAlerts: ViewModifier {
     case version(BackendVersionWarningPresentation)
     case update(CompatibilityUpdateNotice)
     case trialTrackingStopped
+    case serverBinding
 
     var title: String {
       switch self {
@@ -176,6 +177,7 @@ struct SessionAlerts: ViewModifier {
       case .version(let presentation): presentation.warning.title
       case .update(let notice): notice.title
       case .trialTrackingStopped: "已停止跟踪试看进度"
+      case .serverBinding: "还没绑定媒体服务器账号"
       }
     }
 
@@ -187,6 +189,8 @@ struct SessionAlerts: ViewModifier {
       case .version(let presentation): return presentation.warning.message
       case .update(let notice): return notice.message
       case .trialTrackingStopped: return "管理员账号不可用，已停止跟踪本次试看进度。已提交的下载不受影响。"
+      case .serverBinding:
+        return "可以正常播放，但观看进度可能和家人混在一起。想分开记录，请在 MoviePilot 网页打开「个人信息」，在「账号绑定」下点「绑定媒体服务器账号」。"
       }
     }
   }
@@ -202,6 +206,7 @@ struct SessionAlerts: ViewModifier {
       viewModel.accountPermissionWarning.map(Prompt.permission),
       viewModel.backendVersionWarningPresentation.map(Prompt.version),
       viewModel.trialTrackingStopped ? Prompt.trialTrackingStopped : nil,
+      viewModel.remindsServerBinding ? Prompt.serverBinding : nil,
       viewModel.compatibilityUpdateNotice.map(Prompt.update),
     ].compactMap { $0 }
   }
@@ -248,6 +253,8 @@ struct SessionAlerts: ViewModifier {
           Button("知道了", role: .cancel) { viewModel.acknowledgeCompatibilityUpdate(notice) }
         case .trialTrackingStopped:
           Button("知道了", role: .cancel) { viewModel.trialTrackingStopped = false }
+        case .serverBinding:
+          Button("知道了", role: .cancel) { viewModel.remindsServerBinding = false }
         }
       } message: { prompt in
         Text(prompt.message)

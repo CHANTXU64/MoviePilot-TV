@@ -65,8 +65,8 @@ struct EmbyConnector: MediaServerConnector {
     let effectiveBinding: EmbyAccountBinding?
     if authorization != nil {
       guard support == .supported, fetched.count == 1, let binding = fetched.first,
-        binding.isReadable, binding.isPersonal,
-        users.filter({ $0.name == binding.remote_username }).count == 1,
+        binding.isReadable,
+        binding.status == .unbound || (binding.isPersonal && users.filter({ $0.name == binding.remote_username }).count == 1),
         scope.latestBinding(for: server.name) == binding.retainingUpdateTime(from: scope.latestBinding(for: server.name))
       else { throw PlaybackError.noServerUser(server: server.name) }
       effectiveBinding = binding

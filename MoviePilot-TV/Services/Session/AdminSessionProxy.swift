@@ -2,7 +2,8 @@ import Combine
 import Foundation
 import Observation
 
-/// 代当前普通账号执行受限的管理员操作。每次会话至多选定一位同服管理员，登录和客户端只在此文件内使用。
+/// 代当前普通账号执行受限的管理员操作。每次会话至多选定一位同服管理员，登录只在此文件内使用，
+/// 客户端只在读盘、NFO 和整理记录的闭包里使用，不交给界面。
 @MainActor
 final class AdminSessionProxy {
   nonisolated deinit {}
@@ -271,19 +272,21 @@ final class AdminSessionProxy {
       if let failed = failedConfigurations[name], failed.apiKey == config.apiKey,
         failed.candidateBaseURLs == config.candidateBaseURLs { return nil }
       failedConfigurations[name] = nil
-      // 先用本人的凭据核对本轮绑定。未绑定、读取失败和重名时不探测 Emby，也不查用户列表。
+      // 先用本人的凭据核对本轮绑定。没绑定时与 MP 一样，按本人用户名、配置用户名、管理员选用户。
+      // 读取失败和重名时不探测 Emby，也不查用户列表。
       let entries = try await scope.fetchMediaServerBindings(checking: name).filter {
         $0.server == name && $0.serverType == "emby"
       }
       try validate()
-      guard entries.count == 1, let binding = entries.first?.binding, binding.isReadable, binding.isPersonal
+      guard entries.count == 1, let binding = entries.first?.binding, binding.isReadable,
+        binding.isPersonal || binding.status == .unbound
       else { return nil }
       let connector = EmbyConnector(scope: scope, previous: previous, previousServerID: previousServerID,
         authorization: DelegatedPlaybackAuthorization(destination: server.destination, revision: revisions[name]),
         verifiedBinding: binding)
       let connection = try await connector.connect(
         server: MediaServerConf(name: name, type: server.type, enabled: FlexibleBool(true)), config: config,
-        candidateBaseURLs: config.candidateBaseURLs, preferredUserName: nil, session: session, validate: validate)
+        candidateBaseURLs: config.candidateBaseURLs, preferredUserName: scope.apiService?.currentUserName, session: session, validate: validate)
       return connection as? EmbyServerConnection
     }
   }
@@ -296,13 +299,19 @@ final class AdminSessionProxy {
     return LibraryRecognitionHistory.digest([account.key])
   }
 
-  /// 代理仅接受由本人媒体连接核实的电影或单集。调用方无法指定路径、文件名或管理员凭据。
+  /// 点播和用户主动查找需要这次核实的结果。已有核实时加入它，失败后再次操作才主动重连。
+  fileprivate func prepareForDisc() async throws {
+    if !isReady { try await begin(.foreground)?.value() }
+  }
+
+  fileprivate var discFailure: DiscError { availability.reason.map(DiscError.adminLogin) ?? .unavailable }
+
+  /// 播放只接受由本人媒体连接核实的电影或单集，调用方拿不到管理员凭据。读盘规则和管理员自己播放时一样。
   func prepareBluRayPlayback(for target: VerifiedPlaybackTarget) async throws -> BluRayDisc {
     guard let member = currentMember, member === target.scope.apiService else { throw DiscError.scope }
-    // 点播需要这次核实的结果。已有核实时加入它，失败后再次点播才主动重连。
-    if !isReady { try await begin(.foreground)?.value() }
+    try await prepareForDisc()
     try target.scope.check()
-    guard isReady, let login else { throw DiscLookupMiss(reason: .unavailable) }
+    guard isReady, let login else { throw DiscLookupMiss(reason: discFailure) }
     func locate() async throws -> BluRayDisc {
       // 新请求必须已就绪。准备期间及交付时由同一份 DiscAccess 等待续登并复核双方身份。
       try await SessionOperation.$verifiedMutation.withValue(nil) {
@@ -314,20 +323,6 @@ final class AdminSessionProxy {
     }
     guard let access = target.connection.delegatedAuthorization else { return try await locate() }
     return try await access.duringDiscPreparation(locate)
-  }
-
-  func transferRecords(
-    queries: [String], tmdbID: Int, previous: [String: TransferRecordQuery],
-    pageSize: Int, budget: TransferRecordQuery.Budget, targets: Set<TransferRecordQuery.Target>, checkedCoverage: Set<String>
-  ) async throws -> TransferRecordQuery.Batch {
-    guard member?.accessPolicy.canViewHistory == false, tmdbID > 0 else { throw CancellationError() }
-    return try await use { api in
-      try await TransferRecordQuery.readBatch(
-        queries: queries, tmdbID: tmdbID, previous: previous, pageSize: pageSize, budget: budget, targets: targets, checkedCoverage: checkedCoverage
-      ) { title, page in
-        try await api.fetchEpisodeMatchTransferRecords(title: title, page: page, count: pageSize)
-      }
-    }
   }
 
   func supplement(
@@ -457,6 +452,33 @@ private final class BackgroundAdminLogin: AuthenticationOwner {
     state.backendVersion = basic.map { BackendVersion($0.BACKEND_VERSION) } ?? state.backendVersion.afterRefreshFailure
     service.installBaseSettings(basic, state: state, failure: failure)
     changed(self)
+  }
+}
+
+extension APIService {
+  /// 找盘、整理记录和 NFO 都由这里选读取账号：本机有可用的同服管理员登录就用管理员，没有才用本人权限。
+  /// 管理员自己登录时没有代理，直接用本人。
+  /// `retry` 用于用户主动查找：管理员登录暂时不可用时先重新核实一次。
+  func readingDiscs<T>(retry: Bool = false, _ body: (APIService) async throws -> T) async throws -> T {
+    if let proxy = adminSessionProxy {
+      if retry { try await proxy.prepareForDisc() } else { await proxy.prepare() }
+      if proxy.isReady { return try await proxy.use(body) }
+    }
+    guard canReadLocalDisc else { throw adminSessionProxy?.discFailure ?? .unavailable }
+    return try await body(self)
+  }
+
+  /// 需要按读取账号分区缓存时，先加入本机管理员的登录核实。本人有权限时不启动后台登录。
+  func prepareTransferHistory() async -> Bool {
+    if !accessPolicy.canViewHistory { await adminSessionProxy?.prepare() }
+    return canReadTransferHistory
+  }
+
+  /// MP 给每个有权限的账号返回同样的整理记录。本人能看就用本人，不能看时由本机的同服管理员登录代查。
+  func readingTransferHistory<T>(_ body: (APIService) async throws -> T) async throws -> T {
+    if accessPolicy.canViewHistory { return try await body(self) }
+    guard let adminSessionProxy else { throw CancellationError() }
+    return try await adminSessionProxy.use(body)
   }
 }
 

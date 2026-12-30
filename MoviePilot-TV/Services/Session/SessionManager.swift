@@ -159,6 +159,8 @@ final class SessionManager: ObservableObject {
   enum AccountOperationFailure { case switching, removal, logout, expiredCredentials }
   let accountOperationFailed = PassthroughSubject<AccountOperationFailure, Never>()
   let receivedAvatar = PassthroughSubject<String?, Never>()
+  /// 用户填表登录成功，新客户端已经装好。切换账号、自动续期和启动恢复不发。
+  let signedIn = PassthroughSubject<APIService, Never>()
   private(set) var awaitsLaunchSelection = false
   private(set) var signInTarget: UUID?
   private(set) var restorationRequest: UUID?
@@ -353,6 +355,7 @@ final class SessionManager: ObservableObject {
       username: loginName, password: password, persist: true, verifiedPermissions: true,
       cookies: result.cookies, source: renewing ? .renewal : .login, check: result.check)
     else { throw APIError.serverMessage("无法保存账号列表，请稍后重试。") }
+    if !renewing { signedIn.send(current) }
     return result.token
   }
 

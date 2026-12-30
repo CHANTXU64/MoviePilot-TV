@@ -64,7 +64,13 @@ nonisolated struct EmbyAccountBinding: Decodable, Equatable, Sendable {
     return version.confirmedSupports(minimumVersion) ? .supported : .legacy
   }
 
-  enum Status: String, Decodable, Sendable { case bound, invalid, unbound, builtin, unsupported, unreadable }
+  enum Status: String, Decodable, Sendable {
+    case bound, invalid, unbound, builtin, unsupported, unreadable
+
+    /// MP 用哪个媒体服务器用户已经确定：绑定的账号，或者没绑定时按 MP 用户名、配置用户名、管理员选出的用户。
+    /// 绑定失效时 MP 拒绝读取，不能当成没绑定。
+    var hasKnownUser: Bool { self == .bound || self == .unbound }
+  }
   /// 已经匹配到服务器，但无法解释这条绑定。不能按未绑定用户读写。
   static let unreadable = Self(status: .unreadable, remote_username: nil, updated_at: nil)
 

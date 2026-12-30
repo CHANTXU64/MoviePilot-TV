@@ -349,6 +349,12 @@ extension MediaServerConnection {
 
   var panelRead: PlaybackPanelRead? { nil }
 
+  /// 中转映射可以在选片后才补上结束集号。直连详情的原生范围始终参与复核。
+  func playbackDetail(_ detail: ServerMediaItem, matching selected: ServerMediaItem?) -> ServerMediaItem {
+    guard self is MoviePilotServerConnection, let selected else { return detail }
+    return detail.keepingEpisodes(of: selected)
+  }
+
   func items(ids: [String]) async throws -> [ServerMediaItem] {
     try await items(ids: ids, includingMediaSources: false)
   }

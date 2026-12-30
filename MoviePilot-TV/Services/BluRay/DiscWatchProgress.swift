@@ -51,7 +51,7 @@ nonisolated struct DiscWatchProgress: Sendable {
         let state = scope.binding(for: mp.client.server)
         guard state.checked(since: scope.returnedToForegroundAt), state.loss == nil,
           let binding = scope.latestBinding(for: connection.serverName), binding.isReadable,
-          binding.status == .bound || binding.status == .unbound else { return nil }
+          binding.status.hasKnownUser else { return nil }
         fields += [binding.status.rawValue, binding.remote_username ?? "", String(binding.updated_at ?? 0)]
       }
     }
@@ -79,7 +79,7 @@ nonisolated struct DiscWatchProgress: Sendable {
     await checkBinding(on: connection, scope: scope)
     guard scope.canContinue, (try? connection.validateForReading()) != nil else { return nil }
     guard let position = positions(on: connection, scope: scope)?.latest(for: item.id, identity: identity),
-      position.context?.discBookmark == nil || scope.apiService?.canReadLocalDisc == true,
+      position.context?.discBookmark == nil || scope.apiService?.canOfferDiscSearch == true,
       shouldDisplay(position, for: item) else { return nil }
     return position
   }

@@ -344,6 +344,56 @@ final class MediaFavoritesTests: XCTestCase {
     XCTAssertEqual(backend.requests("/favorite").count, 4)
   }
 
+  func testCombinedEpisodeThroughMoviePilotKeepsBothEpisodesFavoritable() async throws {
+    // 服务器存了单集编号时，MP 详情给出的是首集编号。
+    for detailID in [nil, "202"] {
+      for episode in [202, 203] {
+        backend.reset()
+        backend.serverType = "jellyfin"
+        let service = makeService(edition: "lite")
+        let coordinator = service.sessionScope.playbackCoordinator
+        let catalog = try await coordinator.playbackServerCatalog()
+        let server = try XCTUnwrap(catalog.server(named: "家里"))
+        XCTAssertEqual(server.access, .moviePilot)
+        let show = try XCTUnwrap(FavoriteTarget(server: server.name, itemID: "s1")?.bound(to: server))
+        func detail(_ id: String?) -> String {
+          """
+          {"item_id":"both","item_type":"Episode","title":"合并集","series_id":"s1","server_type":"jellyfin",
+           "season_number":2,"episode_number":2\(id.map { #","tmdb_id":"\#($0)""# } ?? "")}
+          """
+        }
+        backend.detailOverride = detail(detailID)
+        let items = coordinator.serverPoolForTesting.scope.items
+        items.setCombined(["both": 2...3], of: ["both"], on: server)
+        let list = [TmdbEpisode(id: 202, episodeNumber: 2, seasonNumber: 2), TmdbEpisode(id: 203, episodeNumber: 3, seasonNumber: 2)]
+        var file = ServerMediaItem(id: "both", kind: .episode, seasonNumber: 2, episodeNumber: 2, episodeNumberEnd: 3, seriesID: "s1")
+        file.isEpisodeSummary = true
+        let index = ServerEpisodeIndex(serverName: server.name, hasSeries: true, episodes: [file],
+          lists: [.init(episodeGroup: nil, season: 2): list], permitsNumberPlayback: true)
+        let selected = try XCTUnwrap(index.candidates(for: episode, series: 10, on: server).first)
+        let child = FavoriteChild(series: show, season: 2, episode: .init(
+          seriesID: 10, id: episode, listing: MoviePilotEpisode.list(list, season: 2))).selecting(selected)
+        let label = "详情编号 \(detailID ?? "无")，收藏 \(episode)"
+        let favorites = service.sessionScope.favorites
+        let resolved = await favorites.resolve(child)
+        let target = try XCTUnwrap(resolved?.target, label)
+        XCTAssertEqual(target.itemID, "both", label)
+        try await favorites.set(true, for: target)
+        XCTAssertEqual(backend.favorites, ["both"], label)
+        try await favorites.set(false, for: target)
+        let add = try XCTUnwrap(favorites.presentation(of: target))
+        if detailID == nil {
+          items.setCombined([:], of: ["both"], on: server)
+        } else {
+          backend.detailOverride = detail("999")
+        }
+        let changed = await favorites.perform(add, on: target)
+        XCTAssertNotNil(changed, "\(label)：文件不再包含这一集时不能保存")
+        XCTAssertTrue(backend.favorites.isEmpty, label)
+      }
+    }
+  }
+
   func testPlexEpisodeUsesOneKeyForPanelListAndRemoval() async throws {
     backend.serverType = "plex"
     let service = makeService(edition: "lite")

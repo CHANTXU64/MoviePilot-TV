@@ -1815,7 +1815,7 @@ struct MediaDetailView: View {
 
   private func movieSearch(for file: MovieFile?) -> DiscSearch? {
     guard allowsRequests, !isEntryLoading, viewModel.detail.type == "电影" else { return nil }
-    let header = viewModel.moviePlayDecision?.target ?? viewModel.inAppPlaybackTarget ?? viewModel.movieDiscSearchTarget
+    let header = viewModel.movieServerTarget
     let serverItem = file.map { PlaybackTarget.movieFile($0.target(expected: LibraryItemExpectation(media: viewModel.detail)),
       fallback: nil) } ?? header
     return DiscSearch(apiService, media: viewModel.detail, available: viewModel.movieDisc, hasServerItem: serverItem != nil) { inventory in
@@ -1833,7 +1833,7 @@ struct MediaDetailView: View {
           coordinator.inform("原盘已变化，请重新进入详情页")
           return
         }
-        guard file != nil || header == (viewModel.moviePlayDecision?.target ?? viewModel.inAppPlaybackTarget ?? viewModel.movieDiscSearchTarget) else {
+        guard file != nil || header == viewModel.movieServerTarget else {
           coordinator.inform("播放文件已变化，请重新选择")
           return
         }

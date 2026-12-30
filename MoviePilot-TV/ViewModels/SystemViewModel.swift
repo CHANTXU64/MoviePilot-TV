@@ -304,7 +304,7 @@ class SystemViewModel: ObservableObject {
   var inAppPlaybackDescription: String {
     let description = "直接在 App 里播放媒体库的影片。"
     guard apiService.backendVersion.confirmedSupports(EmbyAccountBinding.minimumVersion) else { return description }
-    return description + "要保存观看进度，请在 MoviePilot 网页的“个人信息”里绑定媒体服务器账号。"
+    return description + "想和家人分开记录观看进度，请在 MoviePilot 网页的“个人信息”里绑定媒体服务器账号。"
   }
 
   /// 「播放」设置页的行。

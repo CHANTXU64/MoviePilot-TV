@@ -134,6 +134,7 @@ final class PlaybackScope {
       loss == nil && (account == nil || account?.status == .unsupported || account?.status == .builtin || account?.status == .unbound)
     }
     var hasPersonalBinding: Bool { account?.status == .bound && account?.isReadable == true && loss == nil }
+    var hasKnownUser: Bool { account?.status.hasKnownUser == true && account?.isReadable == true && loss == nil }
 
     func checked(since cutoff: ContinuousClock.Instant?) -> Bool {
       guard let accountReadAt else { return false }
@@ -522,7 +523,7 @@ final class PlaybackServerPool {
   }
 
   func memoryUser(on connection: any MediaServerConnection) -> String? {
-    guard connection.delegatedAuthorization == nil, connection.usesUserData else { return nil }
+    guard connection.usesUserData else { return nil }
     return connection.userID.nilIfBlank
   }
 
@@ -547,7 +548,7 @@ final class PlaybackServerPool {
       identity.append("mp")
       if mp.client.requiresPersonalBinding {
         guard let binding = scope.latestBinding(for: server.name),
-          binding.status == .bound || binding.status == .unbound
+          binding.status.hasKnownUser
         else { return nil }
         identity += [binding.status.rawValue, binding.remote_username ?? "", String(binding.updated_at ?? 0)]
       }
@@ -567,7 +568,7 @@ final class PlaybackServerPool {
   ) async throws -> FileMemoryOwner? {
     guard memoryUser(on: connection) != nil else { return nil }
     if let mp = connection as? MoviePilotServerConnection, mp.client.requiresPersonalBinding {
-      guard let status = await scope.personalBindingStatus(for: server), status == .bound || status == .unbound else { return nil }
+      guard let status = await scope.personalBindingStatus(for: server), status.hasKnownUser else { return nil }
     }
     try scope.check()
     try checkDestination(server.destination)
@@ -770,6 +771,10 @@ final class PlaybackServerPool {
       let moved = connection?.serverID != nil && target.serverID != nil && connection?.serverID != target.serverID
       let rebound = previous.map { old in
         guard let binding, binding.isReadable else { return false }
+        // 没绑定时用户由名单选出，只有选出的人变了才算换人。
+        if !binding.isPersonal, old.binding?.isPersonal != true {
+          return connection?.account.map { $0.userID != old.userID } ?? false
+        }
         return !binding.isPersonal || binding.remote_username != old.confirmedName || binding.isNewBinding(after: old.binding)
       } ?? false
       let destination = moved || rebound || lostUser ? PlaybackServer.Destination() : server.destination
