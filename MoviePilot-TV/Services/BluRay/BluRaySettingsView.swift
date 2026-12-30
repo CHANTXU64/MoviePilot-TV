@@ -23,7 +23,6 @@ struct BluRaySettingsView: View {
   private var loadKey: LoadKey {
     LoadKey(account: api.discAccount, admin: admin, canRead: api.canReadLocalDisc, retry: retry)
   }
-  @State private var hasMemory = false
   @Environment(\.accountBook) private var accountBook
   @AppStorage(PlaybackPreferences.discSearchModeKey) private var mode = PlaybackPreferences.DiscSearchMode.automatic
 
@@ -53,17 +52,6 @@ struct BluRaySettingsView: View {
             Text(Self.searchDescription(shared: sharesSettings))
               .fixedSize(horizontal: false, vertical: true)
           }
-          Button("清除我的选盘记忆") {
-            if api.accountData.save([DiscMemory](), for: .bluRayMemory),
-              api.accountData.save([String: String](), for: .bluRayPlaylists),
-              api.sessionScope.playbackCoordinator.discSearch.clearChoices(api) {
-              hasMemory = false
-              message = "已清除选盘记忆"
-            } else {
-              message = "无法清除，请核实当前账号"
-            }
-          }
-          .disabled(!hasMemory)
         }
         if admin {
           mappings
@@ -141,9 +129,6 @@ struct BluRaySettingsView: View {
     server = ""
     message = nil
     settings = api.verifiedDiscSettings
-    hasMemory = api.sessionScope.playbackCoordinator.discSearch.hasChoices(api)
-      || api.accountData.decoded([DiscMemory].self, for: .bluRayMemory)?.isEmpty == false
-      || api.accountData.decoded([String: String].self, for: .bluRayPlaylists)?.isEmpty == false
     guard admin else { return }
     let snapshot = api.sessionSnapshot()
     do {

@@ -113,20 +113,23 @@ final class DiscSearchStore {
     return archive
   }
 
-  func hasChoices(_ api: APIService) -> Bool {
-    guard let data = load(api) else { return false }
-    return !confirmed.isEmpty || data.choices?.isEmpty == false
-  }
-
+  /// 清除本机选择不依赖当前读盘权限。保留查找结果和继续观看使用的书签。
   func clearChoices(_ api: APIService) -> Bool {
-    if var data = load(api), data.choices?.isEmpty == false {
-      data.choices = nil
-      guard api.accountData.save(data, for: .discSearchResults) else { return false }
-      archive = data
+    let account = api.accountData
+    let folders = account.setData(nil, for: .bluRayMemory)
+    let playlists = account.setData(nil, for: .bluRayPlaylists)
+    defer {
+      archive = nil
+      confirmed.removeAll()
+      changes.send()
     }
-    confirmed.removeAll()
-    changes.send()
-    return true
+    do {
+      if var data = try account.readDecoded(Archive.self, for: .discSearchResults), data.choices?.isEmpty == false {
+        data.choices = nil
+        guard account.save(data, for: .discSearchResults) else { return false }
+      }
+    } catch { return false }
+    return folders && playlists
   }
 
   func preferred(in inventory: DiscInventory, episode: MoviePilotEpisode?, api: APIService)

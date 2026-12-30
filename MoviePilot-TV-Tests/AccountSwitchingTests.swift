@@ -1799,6 +1799,91 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertEqual(defaults.data(forKey: firstKey), firstData)
   }
 
+  func testClearPlaybackMemoryForgetsDiscChoicesButKeepsSearchesMappingsAndResume() throws {
+    let manager = launch()
+    try login(manager, id: 1)
+    let api = manager.current
+    let account = api.accountData
+    let search = api.sessionScope.playbackCoordinator.discSearch
+    let work = try XCTUnwrap(DiscWork(MediaInfo(tmdb_id: 42, title: "剧", type: "电视剧"), season: 4))
+    let episode = try XCTUnwrap(MoviePilotEpisode.list([TmdbEpisode(id: 516, episodeNumber: 16)], season: 4).first)
+    let root = try XCTUnwrap(DiscPath("/library/Show/S04E16-E19"))
+    let range = try XCTUnwrap(DiscEpisodeRange.parse(root.name, season: 4))
+    let entry = DiscInventory.Entry(root: root, range: range, verified: false)
+    let inventory = DiscInventory(work: work, entries: [entry], partial: false)
+    search.remember(inventory, api: api)
+    search.confirm(work: work, entry: entry, discID: "disc")
+    XCTAssertTrue(search.saveChoice(in: inventory, episode: episode, entry: entry, discID: "disc", api: api))
+    XCTAssertEqual(search.candidates(work, api: api, hints: [])?.confirmedDiscs[root], "disc")
+    XCTAssertEqual(DiscSearchStore().preferred(in: inventory, episode: episode, api: api)?.entry, entry)
+    let key = DiscMemory.Key(server: "mp", type: "plex", item: "42", source: "disc", instance: nil, owner: nil)
+    let memory = DiscMemory(key: key, ids: ["tmdb": "42"], location: DiscMemory.digest([root.value]), fingerprint: Data())
+    XCTAssertTrue(account.save([memory], for: .bluRayMemory))
+    XCTAssertTrue(account.save(["disc": "00001.mpls"], for: .bluRayPlaylists))
+    let mapping = DiscMapping(server: "mp", source: "/media", destination: "/library")
+    let settings = DiscSettings(account: api.discAccount, mappings: [mapping])
+    XCTAssertTrue(account.save(settings, for: .bluRaySettings))
+    let positions = LocalWatchPositions(account: account, server: "local")
+    XCTAssertTrue(positions.record(.init(itemID: "disc", completed: false, positionSeconds: 420,
+      durationSeconds: 1440, playedAt: Date())))
+    let bookmarkKey = Data(repeating: 7, count: 32)
+    XCTAssertTrue(account.save(bookmarkKey, for: .bluRayBookmarkKey))
+
+    let model = SystemViewModel(apiService: api)
+    model.clearPlaybackMemory(for: api.sessionSnapshot())
+    XCTAssertNil(model.playbackMemoryStatusLine)
+    XCTAssertNil(account.data(for: .bluRayMemory))
+    XCTAssertNil(account.data(for: .bluRayPlaylists))
+    for store in [search, DiscSearchStore()] {
+      XCTAssertNil(store.preferred(in: inventory, episode: episode, api: api))
+      let found = try XCTUnwrap(store.candidates(work, api: api, hints: []))
+      XCTAssertEqual(found.entries, [entry])
+      XCTAssertTrue(found.confirmedDiscs.isEmpty)
+    }
+    XCTAssertEqual(api.verifiedDiscSettings, settings)
+    XCTAssertEqual(positions.all["disc"]?.seconds, 420)
+    XCTAssertEqual(account.decoded(Data.self, for: .bluRayBookmarkKey), bookmarkKey)
+  }
+
+  func testClearPlaybackMemoryRemovesDamagedDiscChoicesWithoutDecodingThem() throws {
+    let manager = launch()
+    try login(manager, id: 1)
+    let api = manager.current
+    let settings = SystemViewModel(apiService: api)
+    for kind in [AccountPreferenceID.bluRayMemory, .bluRayPlaylists] {
+      XCTAssertTrue(api.accountData.setData(Data("invalid".utf8), for: kind))
+      settings.clearPlaybackMemory(for: api.sessionSnapshot())
+      XCTAssertNil(settings.playbackMemoryStatusLine)
+      XCTAssertNil(try api.accountData.readData(for: kind))
+    }
+  }
+
+  func testClearDiscChoicesRespectsAccountSwitchAndReportsUnreadableSearchArchive() throws {
+    let manager = launch()
+    let first = try login(manager, id: 1)
+    let previous = SystemViewModel(apiService: manager.current)
+    let snapshot = manager.current.sessionSnapshot()
+    let playlists = ["first": "00001.mpls"]
+    XCTAssertTrue(manager.current.accountData.save(playlists, for: .bluRayPlaylists))
+    try login(manager, id: 2)
+    let api = manager.current
+    XCTAssertFalse(api.canReadLocalDisc)
+    let account = api.accountData
+    XCTAssertTrue(account.save(["second": "00002.mpls"], for: .bluRayPlaylists))
+    previous.clearPlaybackMemory(for: snapshot)
+    XCTAssertNotNil(account.data(for: .bluRayPlaylists))
+
+    let damaged = Data("unreadable archive".utf8)
+    XCTAssertTrue(account.setData(damaged, for: .discSearchResults))
+    let current = SystemViewModel(apiService: api)
+    current.clearPlaybackMemory(for: api.sessionSnapshot())
+    XCTAssertEqual(current.playbackMemoryStatusLine, "清除选盘记忆未完成，请重试")
+    XCTAssertEqual(account.data(for: .discSearchResults), damaged)
+    XCTAssertNil(account.data(for: .bluRayPlaylists))
+    let saved = try XCTUnwrap(manager.accountData.playbackMemory.read(.bluRayPlaylists, profile: first.profileKey))
+    XCTAssertEqual(try JSONDecoder().decode([String: String].self, from: saved), playlists)
+  }
+
   func testDiscPositionMigrationBoundsAndCorruptionPreserveAccountData() throws {
     let manager = launch()
     let admin = try login(manager, id: 1)
