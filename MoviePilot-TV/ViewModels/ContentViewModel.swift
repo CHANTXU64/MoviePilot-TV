@@ -47,6 +47,7 @@ class ContentViewModel: ObservableObject {
   @Published private var updateNotice: CompatibilityUpdateNotice?
   @Published var accountPermissionWarning: AccountPermissionWarning?
   @Published var trialTrackingStopped = false
+  @Published var remindsServerBinding = false
   @Published private(set) var currentUser: Token?
   @Published private(set) var sessionInstanceID: UUID
   /// 根视图就要换成另一个画面。必须在重绘之前同步发出，`ScreenHold` 才截得到旧画面。
@@ -74,6 +75,7 @@ class ContentViewModel: ObservableObject {
   /// 权限变化后仍可打开的主屏入口，等新导航栈就绪再续接。
   private var deferredRehandoffRoute: PendingTopShelfRoute?
   private var observedCredential: UUID?
+  private var bindingReminderTask: Task<Void, Never>?
   @Published private(set) var startupRequest: UUID?
   private var didPrepareStartup = false
   private var isRefreshingStartupSession = false
@@ -128,6 +130,10 @@ class ContentViewModel: ObservableObject {
       .sink { [weak self] _ in self?.trialTrackingStopped = true }
       .store(in: &cancellables)
 
+    sessionManager.signedIn
+      .sink { [weak self] in self?.remindServerBinding(on: $0) }
+      .store(in: &cancellables)
+
     sessionManager.$current
       .map { $0.accountData.changes(for: [.focusEmphasis]) }
       .switchToLatest()
@@ -162,6 +168,8 @@ class ContentViewModel: ObservableObject {
         // 否则换账号会为一个早已结束的入口报过期、触发货架重建和提示。
         if sessionChanged {
           self.trialTrackingStopped = false
+          self.bindingReminderTask?.cancel()
+          self.remindsServerBinding = false
           // 同服换票也可能更换客户端，服务器版本提示沿用到本轮设置返回。
           if (self.backendVersionWarningBaseURL ?? self.pendingBackendVersionWarning?.baseURL) != session.baseURL {
             self.resetBackendVersionCheck()
@@ -261,6 +269,24 @@ class ContentViewModel: ObservableObject {
   func logout() {
     sessionManager.logout()
   }
+
+  /// 没绑定也能播放和保存进度，只是 MP 会把进度记到同名用户、配置里的用户或管理员名下。
+  /// 只在普通账号登录后提醒一次。已经绑定过任意一台的人知道在哪里绑定，不再提醒。
+  private func remindServerBinding(on service: APIService) {
+    guard !service.canRequestSuperUserEndpoints, service.playbackAvailability.isSupported,
+      PlaybackPreferences.isInAppPlaybackEnabled else { return }
+    bindingReminderTask = Task { [weak self] in
+      let bindings = try? await SessionOperation.$isBackground.withValue(true) { try await service.fetchMediaServerBindings() }
+      guard let entries = bindings, !Task.isCancelled,
+        let self, service.isValid, self.apiService === service else { return }
+      self.remindsServerBinding = entries.contains { $0.binding.status == .unbound }
+        && !entries.contains { $0.binding.isPersonal }
+    }
+  }
+
+  #if TESTING
+    var bindingReminderTaskForTesting: Task<Void, Never>? { bindingReminderTask }
+  #endif
 
   var compatibilityConnection: CompatibilityUpdateNotice.Connection? {
     guard !isPreparingStartupSession, let connection = checkedConnection,

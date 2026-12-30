@@ -14,6 +14,8 @@ nonisolated struct EpisodeFileCandidate: Equatable, Sendable, Identifiable {
   var presentedInstance: String?
   var listedSeriesID: String?
   var recoveryDates = EpisodeGroupRecovery.Dates()
+  /// 合并文件的首集。中转详情给出的是首集编号，收藏后续集时按它复核。
+  var firstCoveredID: Int?
   var ownerID: String? { item.seriesID ?? listedSeriesID }
 
   /// 只用于当前单集面板。文件、轨道和播放许可始终按媒体库的原始候选复核。
@@ -128,10 +130,14 @@ nonisolated struct EpisodeFileCandidate: Equatable, Sendable, Identifiable {
 
   func matchesFile(_ other: Self) -> Bool {
     if let presentedInstance, let updated = other.presentedInstance, updated != presentedInstance { return false }
+    // 面板选中首集后，中转映射可以补全同一份文件的范围。已有范围变化仍须重选。
+    let learnedRange = item.isEpisodeSummary && other.item.isEpisodeSummary
+      && item.episodeNumberEnd == nil && other.item.episodeNumberEnd != nil && coverage.isEmpty
+      && (other.coverage.isEmpty || other.firstCoveredID == episode)
     guard id == other.id, destination == other.destination, series == other.series, episode == other.episode,
       ownerID == other.ownerID, item.episodeSeasonID == other.item.episodeSeasonID,
       item.seasonNumber == other.item.seasonNumber, item.episodeNumber == other.item.episodeNumber,
-      item.episodeNumberEnd == other.item.episodeNumberEnd, item.path == other.item.path,
+      learnedRange || item.episodeNumberEnd == other.item.episodeNumberEnd, item.path == other.item.path,
       item.externalIDs.allSatisfy({ other.item.externalIDs[$0.key] == $0.value })
     else { return false }
     // 按号候选可被详情、整理记录或后台补查核实。首选本身不能替代核实，也不能反向丢失依据。
@@ -140,7 +146,7 @@ nonisolated struct EpisodeFileCandidate: Equatable, Sendable, Identifiable {
       if other.item.tmdbEpisodeID == episode { return true }
       if match?.recovery == .ambiguous, other.match?.recovery != nil { return true }
     }
-    guard coverage == other.coverage, isManualOnly == other.isManualOnly,
+    guard learnedRange || coverage == other.coverage, isManualOnly == other.isManualOnly,
       (match?.pathConflict == true) == (other.match?.pathConflict == true),
       (match?.possibleCombined == true) == (other.match?.possibleCombined == true),
       !usesCardPermission || other.confirmed || other.match?.acceptsCardPlayback == true else { return false }
@@ -163,9 +169,11 @@ extension ServerEpisodeIndex {
         episode: id, item: item, coverage: coverageByFile[item.id] ?? [], match: match,
         remembered: rememberedOrder[id] != nil && confirmedEpisodes(tmdbEpisodeID: id).first?.id == item.id,
         presentedInstance: presentedInstance, listedSeriesID: item.seriesID == nil ? listedSeriesIDs[item.id] : nil,
-        recoveryDates: recoveryEvidence[item.id]?.dates ?? .init()))
+        recoveryDates: recoveryEvidence[item.id]?.dates ?? .init(), firstCoveredID: coverage(of: item).firstID))
     }
-    for item in confirmedEpisodes(tmdbEpisodeID: id) { append(item, match: numberMatches[item.id]?[id]) }
+    for item in confirmedEpisodes(tmdbEpisodeID: id) {
+      append(item, match: item.tmdbEpisodeID == id ? nil : numberMatches[item.id]?[id])
+    }
     for file in additionalCandidates[id].map(orderedCandidates) ?? uncertainEpisodes(tmdbEpisodeID: id) { append(file.item, match: file.match) }
     return files
   }

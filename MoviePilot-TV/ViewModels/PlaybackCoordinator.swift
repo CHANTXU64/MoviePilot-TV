@@ -507,14 +507,17 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   }
 
   /// 浏览时只查询本片的整理记录。整剧各季复用同一批记录，目录访问留到用户查找或播放时。
+  /// 分集的盘只在本人能读盘时直接播放，借用管理员登录时从服务器条目查找，不需要提前读记录。
   func loadDiscHints(for media: MediaInfo, season: Int? = nil, group: String? = nil) async {
-    guard offersDiscSearch, discSearch.hasMoviePilotLibrary, let api = scope.apiService, api.canReadLocalDisc, api.accessPolicy.canViewHistory,
+    guard offersDiscSearch, discSearch.hasMoviePilotLibrary, let api = scope.apiService, season == nil || api.canReadLocalDisc,
       let work = DiscWork(media, season: season, group: group), !work.ids.isEmpty else { return }
     for title in work.titles.prefix(2) {
-      guard !Task.isCancelled, offersDiscSearch, discSearch.hasMoviePilotLibrary, api.accessPolicy.canViewHistory else { return }
+      guard !Task.isCancelled, offersDiscSearch, discSearch.hasMoviePilotLibrary else { return }
       _ = try? await scope.discHints.value(for: title, validate: { try self.scope.check() }) {
         let requestedAt = self.scope.now()
-        let page = try await api.transferHistoryPage(DiscHistory.Page.self, page: 1, count: 100, title: title, status: true)
+        let page = try await api.readingTransferHistory {
+          try await $0.transferHistoryPage(DiscHistory.Page.self, page: 1, count: 100, title: title, status: true)
+        }
         if page.list.isEmpty, let total = page.total, total != 0 { throw DiscError.incompleteSearch }
         let partial = page.total.map { $0 != page.list.count } ?? (page.list.count >= 100)
         return (requestedAt, page.list.compactMap(DiscSearchStore.Record.init), partial)
@@ -523,7 +526,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   }
 
   func cachedDiscs(for media: MediaInfo, season: Int? = nil, group: String? = nil) -> DiscInventory? {
-    guard allowsPlayback, let api = scope.apiService, api.canReadLocalDisc, PlaybackPreferences.discSearchMode != .hide,
+    guard allowsPlayback, let api = scope.apiService, api.canOfferDiscSearch, PlaybackPreferences.discSearchMode != .hide,
       let work = DiscWork(media, season: season, group: group) else { return nil }
     // 只用比最近一次完整查找更新的线索。早发晚到的记录不能恢复已排除的盘，也不影响其他季。
     let checkedAt = scope.discInventories.cachedValue(for: work, allowExpired: true)?.checkedAt
@@ -673,7 +676,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   func searchDiscs(for media: MediaInfo, season: Int? = nil, group: String? = nil,
     forceRefresh: Bool = true) async throws -> DiscInventory {
-    guard allowsPlayback, let api = scope.apiService, api.canReadLocalDisc,
+    guard allowsPlayback, let api = scope.apiService, api.canOfferDiscSearch,
       let work = DiscWork(media, season: season, group: group) else { throw DiscError.unavailable }
     let result = try await scope.discInventories.value(for: work, forceRefresh: forceRefresh,
       validate: { try self.scope.check() }) {
@@ -681,7 +684,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       return (self.scope.now(), inventory)
     }.result
     try scope.check()
-    guard allowsPlayback, api.canReadLocalDisc else { throw DiscError.unavailable }
+    guard allowsPlayback, api.canReadDiscs else { throw DiscError.unavailable }
     scope.discSearch.remember(result, api: api)
     guard !result.entries.isEmpty else { throw result.partial ? DiscError.incompleteSearch : DiscError.missing }
     return result
@@ -753,6 +756,11 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   }
 
   var favoriteCatalog: PlaybackServerCatalog? { scope.catalog }
+
+  /// 收藏自己读详情，合并文件的范围和播放共用一份。
+  func coveringCombined(_ detail: MoviePilotMediaItem, on server: PlaybackServer) -> MoviePilotMediaItem {
+    scope.items.covering(detail, on: server)
+  }
 
   var favoriteServers: [MediaLibraryServer] {
     scope.catalog?.browsableServers ?? []
@@ -1310,8 +1318,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         await DiscWatchProgress.checkBinding(on: connection, scope: self.scope)
         try self.scope.check()
         guard let store = DiscWatchProgress.positions(on: connection, scope: self.scope) else { return remote }
-        let canReadLocal = self.scope.apiService?.canReadLocalDisc == true
-        let records = store.all.values.filter { canReadLocal || $0.context?.discBookmark == nil }
+        let canFindDiscs = self.scope.apiService?.canOfferDiscSearch == true
+        let records = store.all.values.filter { canFindDiscs || $0.context?.discBookmark == nil }
           .sorted { ($0.updatedAt ?? .distantPast) > ($1.updatedAt ?? .distantPast) }
         var seen = Set<String>()
         let ids = records.compactMap { $0.context?.itemID }.filter { seen.insert($0).inserted }
@@ -1341,7 +1349,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
           guard let context = card.localDisc, context.partition == store.server, pending.contains(context.itemID) else { continue }
           let position: LocalWatchPositions.Position?
           if context.discBookmark != nil {
-            guard self.scope.apiService?.canReadLocalDisc == true else { continue }
+            guard self.scope.apiService?.canOfferDiscSearch == true else { continue }
             position = DiscHomeBookmark.movie(for: context, in: store, positions: positions)?.position
           } else {
             position = positions.values.first { $0.context == context }
@@ -1895,8 +1903,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
           discRequest: discRequest, localDisc: localDisc)
       }
     } catch {
-      // 已有本人可读的 MP 候选时，服务器没有对应条目仍可按原入口独立播放。
-      guard let inventory = discRequest?.inventory,
+      // 已有本人可读的 MP 候选时，服务器没有对应条目仍可按原入口独立播放。借用管理员登录时只播本人看得到的条目。
+      guard let inventory = discRequest?.inventory, scope.apiService?.canReadLocalDisc == true,
         (error as? PlaybackError) == .notFound || (error as? PlaybackError) == .noPlayableServer
           || MoviePilotDiscLocator.temporaryCheckFailure(error) else { throw error }
       try scope.check()
@@ -1999,7 +2007,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
               media: media, read: read, prewarm: request, deferredDisc: &deferredDisc)
             return result.map { (.movie($0.playback), $0.prewarm) }
           }
-          let found = items.first
+          let found = items.first.map { connection.playbackDetail($0, matching: judged?.judgement.file) }
           if let judged {
             guard let item = found, item.id == itemID, item.kind == .episode,
               ServerEpisodeIndex.admit(item, as: judged.judgement) == .same

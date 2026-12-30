@@ -12,7 +12,7 @@ nonisolated struct FavoriteTarget: Hashable, Codable, Sendable {
   /// 面板实际选中的季或文件，只供新增收藏前核对，不参与收藏键和持久化。
   indirect enum ChildCheck: Sendable {
     case season(series: String, number: Int)
-    case episode(series: String, tmdbID: Int, recorded: ServerMediaItem)
+    case episode(series: String, judgement: EpisodeFileJudgement)
   }
   var childCheck: ChildCheck?
 

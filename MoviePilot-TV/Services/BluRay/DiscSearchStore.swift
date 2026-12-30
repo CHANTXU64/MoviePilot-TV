@@ -102,7 +102,7 @@ final class DiscSearchStore {
   }
 
   private func load(_ api: APIService) -> Archive? {
-    guard api.canReadLocalDisc, let account = api.discAccount else { return nil }
+    guard api.canOfferDiscSearch, let account = api.discAccount else { return nil }
     if archive?.account != account {
       if archive != nil { confirmed.removeAll() }
       let saved: Archive?
@@ -162,7 +162,7 @@ final class DiscSearchStore {
     guard let data = load(api) else { return nil }
     let manual = data.searches.last { $0.work == work }
     var entries = manual?.entries.map { DiscInventory.Entry(root: $0.root, range: $0.range, verified: false) } ?? []
-    if hasMoviePilotLibrary, api.accessPolicy.canViewHistory {
+    if hasMoviePilotLibrary, api.canReadTransferHistory {
       for record in hints {
         guard let entry = record.entry(for: work) else { continue }
         if let existing = entries.firstIndex(where: { $0.root == entry.root }) {

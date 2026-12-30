@@ -86,34 +86,41 @@ enum EpisodeNFO {
     _ candidates: [EpisodeFileCandidate], target: MoviePilotEpisode,
     on connection: any MediaServerConnection, scope: PlaybackScope
   ) async throws -> Set<String> {
-    guard let api = scope.apiService, api.canReadLocalDisc, api.supportsVerifiedStorageList,
+    guard let owner = scope.apiService, owner.canReadDiscs, owner.supportsVerifiedStorageList,
       connection is EmbyServerConnection else { return [] }
     let result: Set<String>? = await PlaybackMetadataLookup.withinTimeout {
-      guard let roots = try? await api.discLibraries().compactMap(\.root), !roots.isEmpty else { return nil }
-      var verifiedCopies = Set<String>()
-      var matched = Set<String>()
-      for candidate in candidates.prefix(4) {
-        do {
-          try scope.check()
-          guard candidate.id.server == connection.serverName, candidate.episode == target.tmdbEpisodeID,
-            let copy = candidate.ownerID else { continue }
-          if !verifiedCopies.contains(copy) {
-            guard let show = try await connection.item(id: copy, timeout: MediaServerHTTP.quickTimeout),
-              show.kind == .series, show.id == copy, show.externalIDs["tmdb"] == String(candidate.series) else { continue }
-            verifiedCopies.insert(copy)
-          }
-          guard let fresh = try await connection.item(id: candidate.id.itemID, timeout: MediaServerHTTP.quickTimeout),
-            stillMatches(fresh, candidate: candidate),
-            let nfo = try await read(file: fresh, using: api, connection: connection, roots: roots),
-            matches(nfo, file: fresh, series: candidate.series, target: target) else { continue }
-          matched.insert(fresh.id)
-        } catch is CancellationError { return nil }
-        catch { continue }
-      }
-      return matched
+      try? await owner.readingDiscs { try await matching(candidates, target: target, on: connection, scope: scope, using: $0) }
     }
     try scope.check()
     try connection.validateForReading()
-    return api.canReadLocalDisc ? result ?? [] : []
+    return owner.canReadDiscs ? result ?? [] : []
+  }
+
+  private static func matching(
+    _ candidates: [EpisodeFileCandidate], target: MoviePilotEpisode,
+    on connection: any MediaServerConnection, scope: PlaybackScope, using api: APIService
+  ) async throws -> Set<String>? {
+    guard let roots = try? await api.discLibraries().compactMap(\.root), !roots.isEmpty else { return nil }
+    var verifiedCopies = Set<String>()
+    var matched = Set<String>()
+    for candidate in candidates.prefix(4) {
+      do {
+        try scope.check()
+        guard candidate.id.server == connection.serverName, candidate.episode == target.tmdbEpisodeID,
+          let copy = candidate.ownerID else { continue }
+        if !verifiedCopies.contains(copy) {
+          guard let show = try await connection.item(id: copy, timeout: MediaServerHTTP.quickTimeout),
+            show.kind == .series, show.id == copy, show.externalIDs["tmdb"] == String(candidate.series) else { continue }
+          verifiedCopies.insert(copy)
+        }
+        guard let fresh = try await connection.item(id: candidate.id.itemID, timeout: MediaServerHTTP.quickTimeout),
+          stillMatches(fresh, candidate: candidate),
+          let nfo = try await read(file: fresh, using: api, connection: connection, roots: roots),
+          matches(nfo, file: fresh, series: candidate.series, target: target) else { continue }
+        matched.insert(fresh.id)
+      } catch is CancellationError { return nil }
+      catch { continue }
+    }
+    return matched
   }
 }
