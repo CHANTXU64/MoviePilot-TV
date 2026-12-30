@@ -79,14 +79,14 @@ extension DiscError {
   }
 }
 
-extension PlaybackVersionPolicy.Preference {
-  var isAutomaticDiscRequest: Bool {
-    if case .manual = self { return false }
-    return true
-  }
-}
-
 extension PlaybackVersion {
+  /// 偏好中的旧编号可能已经失效，只有实际命中用户选择才放宽等待时间。
+  func boundsDiscLookup(for transition: PlaybackTransition = .resume) -> Bool {
+    guard source.isBluRayFolder, choice.reason != .manual, choice.reason != .remembered else { return false }
+    if case .retry(let tried) = transition.operation { return !wholeFileAlternatives.isSubset(of: tried) }
+    return !wholeFileAlternatives.isEmpty
+  }
+
   func wholeFileFallback(on connection: any MediaServerConnection, excluding attempted: Set<String>) async throws -> PlaybackSelection? {
     let tried = attempted.union([source.id])
     let editions = sources.filter { tried.contains($0.id) && $0.isBluRayFolder }.map(\.discEdition)
@@ -200,7 +200,7 @@ extension PlaybackPlan {
       guard read.scope.prefersDisc(version, on: connection) else { return nil }
     }
     let automatic = !findDisc && !resumeDiscWithOriginal && !resumeDirectory && !laterEpisode && episode?.discProgram == nil
-    let bounded = automatic && version.preference.isAutomaticDiscRequest && !version.wholeFileAlternatives.isEmpty
+    let bounded = automatic && version.boundsDiscLookup(for: transition)
     let mode: DiscInteraction = bounded || fromDiscQueue ? .silent : recovering ? .afterFailure : .normal
     do {
       let load = { @MainActor in

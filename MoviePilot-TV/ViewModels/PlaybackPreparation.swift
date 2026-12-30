@@ -4,6 +4,7 @@ import Foundation
 struct PlaybackPlan: Sendable {
   let connection: any MediaServerConnection
   var selection: PlaybackSelection
+  var recentAlternative: PlaybackSelection?
   var findDisc = false
   var fromDiscQueue = false
   var resumeDiscWithOriginal = false
@@ -115,7 +116,10 @@ enum PlaybackPreparation {
     let resumeLookup = localDisc != nil && pick == nil && selection.version.choice.reason != .remembered
       && scope.apiService?.canOfferDiscSearch == true
     let prepared = PlaybackPlan(
-      connection: connection, selection: selection, resumeDiscWithOriginal: resumeLookup,
+      connection: connection, selection: selection,
+      recentAlternative: localDisc == nil && pick == nil
+        ? scope.recentAlternative(for: selection.version, in: versions, on: connection) : nil,
+      resumeDiscWithOriginal: resumeLookup,
       resumeDirectory: localDisc?.readsDirectory == true && localDisc?.sourceID == selection.version.uniqueSourceID && pick == nil,
       discExpectation: item.kind == .movie ? target.discExpectation(media: media) : nil,
       episode: episode, moviePilot: details.resolution?.metadata,
@@ -229,7 +233,8 @@ enum PlaybackPreparation {
       }
       selection = next
       // 保留起播请求。即便共用观看记录，另一版本的首段也可能已看完，需要重新选段。
-      transition = .init(operation: .retry(attempted: tried), start: original.isIndependentDisc ? .resume(.item) : original.transition.start)
+      transition = original.transition.retry(after: original.version, attempted: tried,
+        start: original.isIndependentDisc ? .resume(.item) : original.transition.start)
     case .previous(let target):
       if target.disc != nil, target.identity.sourceID.isEmpty {
         return try await PlaybackPlan.discOnly(target.item, on: connection).prepareStream(using: read, for: .restore(target))
@@ -259,8 +264,10 @@ enum PlaybackPreparation {
       useMemory: episode?.isManualOnly != true)
     guard let api = scope.apiService else { throw CancellationError() }
     return PlaybackPlan(
-      connection: connection, selection: selection, episode: episode,
-      moviePilot: episode.map { PlaybackMetadataLookup.metadata(for: $0, api: api) }, pick: episode?.pick,
+      connection: connection, selection: selection,
+      recentAlternative: episode?.isManualOnly == true || episode?.pick != nil
+        ? nil : scope.recentAlternative(for: selection.version, in: versions, on: connection),
+      episode: episode, moviePilot: episode.map { PlaybackMetadataLookup.metadata(for: $0, api: api) }, pick: episode?.pick,
       groupEvidence: groupEvidence)
   }
 
@@ -422,6 +429,17 @@ struct PlaybackTransition {
 
   let operation: Operation
   let start: PlaybackStart
+  var failedAutomaticDisc: String?
+
+  func retry(after version: PlaybackVersion, attempted: Set<String>, start: PlaybackStart) -> Self {
+    var result = Self(operation: .retry(attempted: attempted), start: start)
+    if case .retry = operation {
+      result.failedAutomaticDisc = failedAutomaticDisc
+    } else if version.boundsDiscLookup(for: self) {
+      result.failedAutomaticDisc = version.uniqueSourceID
+    }
+    return result
+  }
 
   static let resume = Self(operation: .item, start: .resume(.item))
 

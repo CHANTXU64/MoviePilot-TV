@@ -248,7 +248,7 @@ final class VerifiedPlaybackTarget {
         let paths = [mapped] + (pinned ? [path] : []) + path.remapped(under: libraries).filter { $0 != mapped }
         var valid = [MoviePilotDiscDirectoryLoader]()
         for root in paths where root == mapped || target.work != nil {
-          if let loader = try? await access.episodeLoader(at: root, target: target, in: libraries) {
+          if let loader = try? await access.episodeLoader(at: root, target: target, in: libraries, selected: root == mapped) {
             valid.append(loader)
             if root == mapped { break }
           }
@@ -725,11 +725,11 @@ struct MoviePilotDiscLocator {
   }
 
   /// 直达路径、本人整理记录和旧书签可能没有 NFO 锚点，也必须排除当前目录的明确反证。
-  private func movieLoader(_ root: DiscPath, anchor: DiscNFOAnchor?) async throws -> MoviePilotDiscDirectoryLoader? {
+  private func movieLoader(_ root: DiscPath, anchor: DiscNFOAnchor?, selected: Bool = true) async throws -> MoviePilotDiscDirectoryLoader? {
     if delegated, root == (try mappedSource()) {
       return try await access.exactMovieLoader(at: root, target: target)
     }
-    guard let loader = try await MoviePilotDiscDirectoryLoader.locate(root, access: access) else { return nil }
+    guard let loader = try await MoviePilotDiscDirectoryLoader.locate(root, access: access, selected: selected) else { return nil }
     if anchor == nil {
       var libraries = Set<DiscPath>()
       if delegated || root.possibleMovieParent != nil {
@@ -767,7 +767,7 @@ struct MoviePilotDiscLocator {
       guard seen.insert(root).inserted else { return }
       let edition = DiscEdition(root.editionLabel)
       guard !target.edition.conflicts(with: edition),
-        let loader = try await movieLoader(root, anchor: nfo) else { return }
+        let loader = try await movieLoader(root, anchor: nfo, selected: exact || remembered) else { return }
       candidates.append(Candidate(loader: loader, edition: edition, exact: exact, remapped: remapped,
         remembered: remembered, nfo: nfo, historyTitle: remembered ? saved?.historyTitle : nil))
     }
@@ -1000,7 +1000,7 @@ struct MoviePilotDiscLocator {
     let found = try await roots(named: text)
     var matches = [Candidate]()
     for path in found.paths where !known.contains(path) {
-      guard let loader = try await MoviePilotDiscDirectoryLoader.locate(path, access: access) else { continue }
+      guard let loader = try await MoviePilotDiscDirectoryLoader.locate(path, access: access, selected: false) else { continue }
       matches.append(Candidate(loader: loader, edition: DiscEdition(path.editionLabel), exact: false, nfo: .history, historyTitle: text))
     }
     return matches

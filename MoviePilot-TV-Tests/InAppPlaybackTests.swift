@@ -28013,6 +28013,7 @@ private final class PlaybackStub: @unchecked Sendable {
     /// MoviePilot 整理记录（`/api/v1/history/transfer`）的 `list`，不论查什么都回它；nil 时回 404。
     var transferHistory: String?
     var discListings: [String: (Int, String)] = [:]
+    var unavailableOnce = Set<String>()
     var localRoots = "[]"
     var localRootsStatus = 200
     var nfoFiles: [String: String] = [:]
@@ -28088,6 +28089,11 @@ private final class PlaybackStub: @unchecked Sendable {
     defer { lock.unlock() }
     recorded.append(request)
     var response = scenario
+    if !scenario.unavailableOnce.isEmpty, request.url.path.hasSuffix("/storage/list"),
+      let file = try? JSONDecoder().decode(DiscFileItem.self, from: request.body),
+      scenario.unavailableOnce.remove(file.path) != nil {
+      response.discListings[file.path] = (503, "{}")
+    }
     if request.url.path.hasSuffix("/Episodes"), let host = request.url.host,
       let remaining = scenario.successfulEpisodeReadsBeforeFailure
     {
@@ -34647,6 +34653,14 @@ extension PlaybackCoordinatorTests {
     var now = Date()
     let scope = PlaybackScope(apiService: service, now: { now })
     let version = session.playback.version
+    XCTAssertEqual(version.choice.reason, .remembered)
+    XCTAssertFalse(version.boundsDiscLookup())
+    let menu = try await session.connection.playbackVersions(for: session.item, isPlayback: false)
+    XCTAssertFalse(try menu.select(.manual("disc")).version.boundsDiscLookup())
+    let automatic = try menu.select(.remembered("gone")).version
+    XCTAssertTrue(automatic.boundsDiscLookup())
+    let exhausted = PlaybackTransition(operation: .retry(attempted: ["disc", "mkv"]), start: .resume(.item))
+    XCTAssertFalse(automatic.boundsDiscLookup(for: exhausted), "其他版本都试过后，最后的读盘机会不再限时五秒")
     XCTAssertFalse(scope.prefersDisc(version, on: session.connection))
     scope.rememberDiscRecovery(version, on: session.connection)
     XCTAssertTrue(scope.prefersDisc(version, on: session.connection))
@@ -34758,7 +34772,7 @@ extension PlaybackCoordinatorTests {
       let api = makeService()
       let app = makeCoordinator(api)
       let versions = PlaybackVersionStore(accountData: api.accountData)
-      versions.remember("one", for: .init(server: "emby", itemID: "m1"))
+      versions.clear()
       defer { app.endCurrentSession(); versions.clear() }
       await run(app, .serverItem(serverName: "emby", itemID: "m1"))
       let session = try XCTUnwrap(app.session)
@@ -35661,6 +35675,25 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/storage/list") }.count, 2)
   }
 
+  func testBluRayOpeningRetriesRootAndLayoutButNotPermissionFailures() async throws {
+    configureMovie(playbackInfo: #"{"MediaSources":[{"Id":"disc","Container":"bluray","Path":"/library/Film"}]}"#)
+    backendVersion = "v3.3.9"
+    try stubDeniedDisc(at: XCTUnwrap(DiscPath("/library/Film")))
+    PlaybackURLProtocol.stub.configure {
+      $0.unavailableOnce = ["/library/Film/", "/library/Film/BDMV/"]
+    }
+    let app = makeCoordinator(makeService())
+    defer { app.endCurrentSession() }
+    try await failDiscStream(app, target: .serverItem(serverName: "emby", itemID: "m1"))
+    await app.switchTaskForTesting?.value
+    let paths = PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/storage/list") }
+      .compactMap { try? JSONDecoder().decode(DiscFileItem.self, from: $0.body).path }
+    XCTAssertEqual(paths.filter { $0 == "/library/Film/" }.count, 2)
+    XCTAssertEqual(paths.filter { $0 == "/library/Film/BDMV/" }.count, 2)
+    XCTAssertEqual(paths.filter { $0 == "/library/Film/BDMV/PLAYLIST/" }.count, 1)
+    XCTAssertTrue(app.failure?.message.contains("403") == true)
+  }
+
   func testBluRayPrefixFallbackFindsOnlyDiscOneWithoutManualConfiguration() async throws {
     configureMovie(playbackInfo: #"{"MediaSources":[{"Id":"one","Name":"DISC1/Bluray","Container":"bluray","Path":"/mount/电影/动作/测试电影/DISC1"}]}"#)
     backendVersion = "v3.3.9"
@@ -36559,6 +36592,54 @@ extension PlaybackCoordinatorTests {
       XCTAssertEqual(mpManifests.compactMap { mpQuery($0)["media_source_id"] }, ["v42", "one"])
       app.endCurrentSession()
     }
+  }
+
+  func testBluRayAutomaticFallbackOnlyPrefersConfirmedReplacementTemporarily() async throws {
+    var now = Date()
+    let (app, api, _) = mpPlayback(version: "v3.3.9", now: { now })
+    app.serverPoolForTesting.moviePilotConnector = MoviePilotConnector()
+    let versions = PlaybackVersionStore(accountData: api.accountData)
+    let file = ServerFileRef(server: "mp", itemID: "42")
+    versions.clear()
+    defer { versions.clear(); app.endCurrentSession() }
+    let target = PlaybackTarget.serverItem(serverName: "mp", itemID: "42")
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|42"] = #"""
+        {"item_id":"42","item_type":"Movie","title":"电影","tmdb_id":"42","media_sources":[
+        {"id":"disc","name":"4K","container":"bluray"},{"id":"v42","name":"1080p","container":"mkv"}]}
+        """#
+      $0.browseStatus["mp|stream-info|42|disc"] = 404
+      $0.browse["mp|stream-info|42|v42"] = Self.manifest()
+      $0.transferHistoryStatus = 502
+    }
+    for confirm in [false, true] {
+      await run(app, target)
+      let session = try XCTUnwrap(app.session, app.failure?.message ?? "")
+      XCTAssertEqual(session.mediaSource.id, "v42")
+      if confirm {
+        session.itemDidLoadForTesting()
+        session.handleCurrent(.positionConfirmed(123, isPlaying: true))
+      }
+      app.endCurrentSession()
+    }
+    XCTAssertEqual(versions.preference(for: file), .automatic)
+    XCTAssertEqual(mpManifests.compactMap { mpQuery($0)["media_source_id"] }, ["disc", "v42", "disc", "v42"])
+    PlaybackURLProtocol.stub.configure {
+      $0.browseStatus["mp|stream-info|42|disc"] = 200
+      $0.browse["mp|stream-info|42|disc"] = Self.manifest(source: "disc")
+    }
+    await run(app, target)
+    XCTAssertEqual(app.session?.mediaSource.id, "v42")
+    XCTAssertEqual(mpManifests.count, 5, "短期内直接开已经出画的备用版本")
+    app.endCurrentSession()
+    versions.remember("disc", for: file)
+    await run(app, target)
+    XCTAssertEqual(app.session?.mediaSource.id, "disc", "有效的手选记忆优先")
+    app.endCurrentSession()
+    versions.clear()
+    now.addTimeInterval(601)
+    await run(app, target)
+    XCTAssertEqual(app.session?.mediaSource.id, "disc")
   }
 
   func testBluRayMPUnavailableStreamBeforePlayerFallsBackToWholeFile() async throws {

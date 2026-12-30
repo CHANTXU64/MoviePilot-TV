@@ -737,6 +737,7 @@ final class PlaybackSession: Identifiable {
     }
     // 沿用当前载入代际的首个正片位置确认。请求受理、轨道就绪、首帧前退出都不产生版本记忆。
     let first = mainProgress.confirmed == nil
+    if first, !prepared.isTemporary, !isPlayingExtra { scope.confirmDiscFallback(prepared) }
     if first, !prepared.isTemporary, case .manual(let id) = prepared.version.preference,
       id == prepared.versionSource.id, !isPlayingExtra {
       versionStore.remember(

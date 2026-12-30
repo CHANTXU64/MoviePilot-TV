@@ -292,6 +292,22 @@ extension PlaybackPlan {
   func prepareStream(
     using read: PlaybackProgressRead, for transition: PlaybackTransition = .resume
   ) async throws -> PreparedPlayback {
+    if case .item = transition.operation, !findDisc, !fromDiscQueue, let recentAlternative {
+      var alternate = self
+      alternate.selection = recentAlternative
+      do {
+        var prepared = try await alternate.openSelectedFile(using: read, for: transition)
+        prepared.discExpectation = discExpectation
+        return prepared
+      } catch is CancellationError { throw CancellationError() }
+      catch {
+        try read.scope.check()
+        try connection.validateForReading()
+        // 临时首选已经不可用，保留这次按正常顺序打开原版本的机会。
+        if case APIError.httpStatus(let code, _, _) = error, code == 401 || code == 403 { throw error }
+        if error is DiscError, !DiscError.allowsServerFallback(error) { throw error }
+      }
+    }
     var plan = self
     var request = transition
     var refreshed = false
@@ -330,7 +346,7 @@ extension PlaybackPlan {
             attempted.insert(next.version.source.id).inserted else { throw error }
           plan = PlaybackPlan(connection: connection, selection: next, discExpectation: discExpectation,
             episode: episode, moviePilot: moviePilot, workTMDBID: workTMDBID, groupEvidence: groupEvidence)
-          request = PlaybackTransition(operation: .retry(attempted: attempted), start: .resume(.item))
+          request = request.retry(after: version, attempted: attempted, start: .resume(.item))
         }
       } catch let changed as PlaybackSelection.Changed where !refreshed {
         try read.scope.check()

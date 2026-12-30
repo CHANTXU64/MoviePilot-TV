@@ -216,7 +216,7 @@ final class DiscAccess {
   }
 
   /// 代读只核对本人片源的精确路径。检查期间祖先目录仅允许读取 tvshow.nfo。
-  func episodeLoader(at root: DiscPath, target: VerifiedPlaybackTarget, in roots: Set<DiscPath>) async throws -> MoviePilotDiscDirectoryLoader? {
+  func episodeLoader(at root: DiscPath, target: VerifiedPlaybackTarget, in roots: Set<DiscPath>, selected: Bool = true) async throws -> MoviePilotDiscDirectoryLoader? {
     let folders = root.episodeFolders(in: Array(roots))
     guard !folders.isEmpty, target.item.kind == .episode else { return nil }
     let path = DiscPath.root(target.version.source.discHint.path, directory: true)
@@ -228,7 +228,7 @@ final class DiscAccess {
       for folder in folders { metadataFolders[folder] = .series }
     }
     defer { metadataFolders.removeAll() }
-    let top = try await children(root)
+    let top = try await openingChildren(root, selected: selected)
     guard top["bdmv"]?.type == "dir" else { return nil }
     if let season = target.work?.season {
       guard try await nfoFinder(for: target).checkEpisode(folders, season: season, top: top, auxiliary: exact)
@@ -236,7 +236,7 @@ final class DiscAccess {
     }
     try checkOwner()
     authorizeVerifiedDisc(root)
-    return try await MoviePilotDiscDirectoryLoader.locate(root, access: self, top: top)
+    return try await MoviePilotDiscDirectoryLoader.locate(root, access: self, top: top, selected: selected)
   }
 
   fileprivate func permitsMetadata(_ path: DiscPath, listing: Bool) -> Bool {
@@ -267,6 +267,12 @@ final class DiscAccess {
     let result = try await service.localStorageItems(file, verified: delegated)
     _ = try checked(file.path, listingRoot: file.type == "dir")
     return result
+  }
+
+  /// 只为已经选定或精确命中的盘等待网络恢复，枚举候选路径时不逐个等待。
+  fileprivate func openingChildren(_ path: DiscPath, selected: Bool) async throws -> [String: DiscFileItem] {
+    if !selected { return try await children(path) }
+    return try await DiscError.readingDisc { try await children(path) }
   }
 
   func children(_ path: DiscPath) async throws -> [String: DiscFileItem] {
@@ -432,11 +438,12 @@ struct MoviePilotDiscDirectoryLoader {
       && ["playlist", "clipinf", "stream"].allSatisfy { layout[$0]?.type == "dir" }
   }
 
-  static func locate(_ root: DiscPath, access: DiscAccess, top supplied: [String: DiscFileItem]? = nil) async throws -> Self? {
+  static func locate(_ root: DiscPath, access: DiscAccess, top supplied: [String: DiscFileItem]? = nil,
+    selected: Bool = true) async throws -> Self? {
     guard access.allows(root) || access.permitsMetadata(root, listing: true) else { return nil }
-    let top = if let supplied { supplied } else { try await access.children(root) }
+    let top = if let supplied { supplied } else { try await access.openingChildren(root, selected: selected) }
     guard let folder = top["bdmv"], folder.type == "dir", let directory = DiscPath(folder.path) else { return nil }
-    let layout = try await access.children(directory)
+    let layout = try await access.openingChildren(directory, selected: selected)
     guard validLayout(layout) else { return nil }
     return Self(access: access, root: root, directory: directory, top: top, layout: layout)
   }

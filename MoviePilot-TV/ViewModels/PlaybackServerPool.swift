@@ -21,6 +21,43 @@ final class PlaybackScope {
       hit.edition == DiscMemory.editionKey(for: version.source, additionalIDs: [:]) else { return false }
     return true
   }
+  // 只记最近一次已经出画的备用版本。条目或任一片源发生变化时重新走正常选版。
+  private struct DiscFallback {
+    let connection: UUID
+    let item: String
+    let failed, alternate: String
+    let failedEdition, alternateEdition: String
+    let date: Date
+  }
+  private var discFallback: DiscFallback?
+
+  func confirmDiscFallback(_ playback: PreparedPlayback) {
+    let version = playback.version
+    let connection = playback.connection.cacheIdentity
+    if let hit = discFallback, hit.connection == connection, hit.item == version.item.id,
+      (hit.failed == version.source.id || version.choice.reason == .manual) {
+      discFallback = nil
+    }
+    guard let failed = playback.transition.failedAutomaticDisc, let alternate = version.uniqueSourceID,
+      let index = PlaybackVersionPolicy.UniqueIDs(version.sources)[failed],
+      version.sources[index].isBluRayFolder, failed != alternate,
+      !playback.isIndependentDisc, !playback.isAdditionalPart else { return }
+    discFallback = DiscFallback(connection: connection, item: version.item.id, failed: failed, alternate: alternate,
+      failedEdition: DiscMemory.editionKey(for: version.sources[index], additionalIDs: [:]),
+      alternateEdition: DiscMemory.editionKey(for: version.source, additionalIDs: [:]), date: now())
+  }
+
+  func recentAlternative(for version: PlaybackVersion, in versions: PlaybackVersions,
+    on connection: any MediaServerConnection) -> PlaybackSelection? {
+    guard let hit = discFallback, hit.connection == connection.cacheIdentity, hit.item == version.item.id,
+      now().timeIntervalSince(hit.date) < 600, hit.failed == version.uniqueSourceID,
+      version.boundsDiscLookup(), version.wholeFileAlternatives.contains(hit.alternate),
+      hit.failedEdition == DiscMemory.editionKey(for: version.source, additionalIDs: [:]),
+      let next = try? versions.select(.fallback(hit.alternate)),
+      hit.alternateEdition == DiscMemory.editionKey(for: next.version.source, additionalIDs: [:]) else { return nil }
+    return next
+  }
+
   // 只保留小型播放列表和片段描述。上限 512 × 64 KiB，清单和视频始终重新取。
   let discMetadata = CoalescingCache<DiscMetadataKey, Data>(ttl: 1800, capacity: 512,
     renewsTTLOnAccess: false, cancelsAbandonedLoads: true)
@@ -120,6 +157,7 @@ final class PlaybackScope {
     } else {
       changed = false
     }
+    if (changed || invalid), discFallback?.connection == server.identity { discFallback = nil }
     if changed || (current.loss != nil && !invalid) {
       // 旧流始终保留旧对象。只有已确认的用户变化才替换目录目标，恢复读取不复活旧流。
       if current.loss == nil { current.loss = invalid ? .invalid : .changed }
