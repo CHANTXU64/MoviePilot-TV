@@ -199,7 +199,7 @@ final class DiscLibraryConnection: MediaServerConnection {
 
   func validateForReading() throws {
     try scope.check()
-    guard let api = scope.apiService, api.canReadLocalDisc, (api.discAccount ?? "") == reportingIdentity.userID
+    guard let api = scope.apiService, api.discAuthorization == .valid, (api.discAccount ?? "") == reportingIdentity.userID
     else { throw DiscError.scope }
   }
 

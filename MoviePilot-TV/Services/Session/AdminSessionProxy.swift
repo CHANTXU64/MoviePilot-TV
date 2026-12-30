@@ -106,6 +106,11 @@ final class AdminSessionProxy {
     _ = begin(.foreground)
   }
 
+  /// 仅检查过查找按钮是否可见时，还没有要恢复的后台登录。
+  func resumeIfStarted() {
+    if login != nil || checking != nil { resume() }
+  }
+
   func resetPlaybackConfiguration() {
     failedConfigurations.removeAll()
     login?.client.mediaServerConfigCache.invalidateAll()
@@ -188,6 +193,15 @@ final class AdminSessionProxy {
   }
 
   var isReady: Bool { availability == .ready }
+
+  /// 只供已核实的原盘继续读取。换票、归属待核实和初次连接不能借用旧版本。
+  var discAuthorization: DiscAuthorization {
+    guard !stopped, selected, let member = currentMember, let login, let reader = login.client, reader.isValid else { return .revoked }
+    let minimum = InAppPlaybackAvailability.moviePilotMinimumVersion
+    let states = [member, reader].map { DiscAuthorization.status(for: $0, since: minimum) }
+    if states.contains(.revoked) { return .revoked }
+    return login.canContinueDisc && !states.contains(.waiting) ? .valid : .waiting
+  }
 
   var isRenewingAdminCredential: Bool {
     guard active, status == .unavailable, let client = login?.client else { return false }
@@ -284,13 +298,14 @@ final class AdminSessionProxy {
   /// 代理仅接受由本人媒体连接核实的电影或单集。调用方无法指定路径、文件名或管理员凭据。
   func prepareBluRayPlayback(for target: VerifiedPlaybackTarget) async throws -> BluRayDisc {
     guard let member = currentMember, member === target.scope.apiService else { throw DiscError.scope }
-    await prepare()
+    // 点播需要这次核实的结果。已有核实时加入它，失败后再次点播才主动重连。
+    if !isReady { try await begin(.foreground)?.value() }
     try target.scope.check()
     guard isReady, let login else { throw DiscLookupMiss(reason: .unavailable) }
     func locate() async throws -> BluRayDisc {
       try await use { api in
         try await MoviePilotDiscLocator.prepare(target, using: api, proxy: self) { [weak self, weak login] in
-          guard let self, let login, self.isReady, self.login === login,
+          guard let self, let login, self.discAuthorization == .valid, self.login === login,
             self.currentMember === target.scope.apiService else { throw DiscError.scope }
         }
       }
@@ -351,9 +366,12 @@ private final class BackgroundAdminLogin: AuthenticationOwner {
     client = manager.backgroundClient(for: stored.state, login: self)
   }
 
-  var ready: Bool {
+  var canContinueDisc: Bool {
     client.isValid && verifiedUser && client.session.canMaintainAccount && client.canRequestSuperUserEndpoints
-      && client.backendVersion.confirmedSupports(InAppPlaybackAvailability.moviePilotMinimumVersion)
+  }
+
+  var ready: Bool {
+    canContinueDisc && client.backendVersion.confirmedSupports(InAppPlaybackAvailability.moviePilotMinimumVersion)
   }
 
   func requireReauthentication(reason: LoginDraftReason) {

@@ -2958,6 +2958,171 @@ extension AccountSwitchingTests {
     return folder
   }
 
+  func testMemberDiscOnlyCheckingVisibilityDoesNotProbeAdministratorOnForeground() async throws {
+    let manager = launch()
+    defer { manager.current.invalidate() }
+    try login(manager, id: 1)
+    try login(manager, id: 2, name: "viewer")
+    await configureLogin(id: 2, name: "viewer")
+    await stub.respond("/user/current", json: #"{"id":2,"name":"viewer","is_superuser":false,"permissions":{"discovery":true,"search":true}}"#)
+    let api = manager.current
+    XCTAssertTrue(api.canOfferDiscSearch)
+    await api.verifyAccount(.foreground)
+    let calls = await stub.calls(under: "/user/current")
+    XCTAssertEqual(calls.count, 1)
+    XCTAssertEqual(api.adminSessionProxy?.status, .checking)
+  }
+
+  func testMemberDiscForcedMoviePilotStartsOrJoinsUnavailableAdminRetry() async throws {
+    let previous = PlaybackPreferences.moviePilotOnly
+    PlaybackPreferences.setMoviePilotOnly(true)
+    defer { PlaybackPreferences.setMoviePilotOnly(previous) }
+    for inFlight in [false, true] {
+      let manager = launch()
+      defer { manager.current.invalidate() }
+      try login(manager, id: 1)
+      try login(manager, id: 2)
+      let session = await familySession()
+      let api = manager.current
+      api.makePlaybackCoordinatorForTesting = {
+        PlaybackCoordinator(apiService: $0, mediaServerSession: session, isEnabledInSettings: { true })
+      }
+      let app = api.sessionScope.playbackCoordinator
+      defer { app.cancelResolving() }
+      let proxy = try XCTUnwrap(api.adminSessionProxy)
+      await stub.respond("/user/current", status: 503)
+      await proxy.prepare()
+      XCTAssertEqual(proxy.status, .unavailable)
+      await stub.respond("/user/current", json: #"{"id":1,"name":"same","is_superuser":true}"#)
+      await stub.respond("/mediaserver/detail", json:
+        #"{"success":true,"data":{"item_id":"42","title":"Film","item_type":"Movie","tmdb_id":"42","media_sources":[{"id":"one","container":"bluray"}]}}"#)
+      await stub.respond("/storage/directories", json: "[]")
+      await stub.holdNext("/user/current")
+      if inFlight { proxy.resume() }
+      app.findDisc(for: .serverItem(serverName: "Living", itemID: "42"))
+      await stub.waitForRequest(path: "/api/v1/user/current", count: 2)
+      await stub.waitForRequest(path: "/api/v1/mediaserver/detail")
+      let waiting = app.isResolving
+      await stub.resumeHeld()
+      await app.resolvingTask?.value
+      XCTAssertTrue(waiting)
+      XCTAssertTrue(proxy.isReady)
+      let probes = await stub.calls(under: "/user/current")
+      XCTAssertEqual(probes.count, 2)
+      let reads = await stub.calls(under: "/storage/directories")
+      XCTAssertEqual(reads.count, 1, "管理员恢复后应继续本次找盘")
+    }
+  }
+
+  private func playableMemberDisc(_ manager: SessionManager) async throws -> BluRayDisc {
+    let (app, _, connection) = try await memberPlayback(manager)
+    let scope = app.serverPoolForTesting.scope
+    await stub.respond("/Users/personal/Items/42", json: #"{"Id":"42","Name":"Film","Type":"Movie","ProviderIds":{"Tmdb":"42"}}"#)
+    await stub.respond("/Items/42/PlaybackInfo", json:
+      #"{"MediaSources":[{"Id":"one","Name":"Film/Bluray","Container":"bluray","Path":"/data/movies/Film"}]}"#)
+    await stub.respond("/storage/directories", json: #"[{"library_storage":"local","library_path":"/data/movies"}]"#)
+    let base = try await stubMemberDisc(XCTUnwrap(DiscPath("/data/movies/Film"))).value + "/"
+    let sample = try BluRayPlaybackTests.sampleDiscFiles()
+    for (folder, name, data) in [
+      ("PLAYLIST/", "00001.mpls", try XCTUnwrap(sample["bdmv/playlist/00001.mpls"]?.bytes)),
+      ("CLIPINF/", "00001.clpi", BluRayPlaybackTests.clipInfo(start: 63_000, end: 63_000 + 24 * 45_000)),
+      ("STREAM/", "00001.m2ts", try XCTUnwrap(sample["bdmv/stream/00001.m2ts"]?.bytes)),
+      ("", "index.bdmv", Data("INDX".utf8) + Data(count: 36)),
+      ("", "MovieObject.bdmv", Data("MOBJ".utf8) + Data(count: 36))
+    ] {
+      let file = DiscFileItem(storage: "local", path: base + folder + name, type: "file", name: name, size: Int64(data.count))
+      if !folder.isEmpty { try await stub.respondToDiscList(base + folder, items: [file]) }
+      try await stub.respondToDiscDownload(file, bytes: data)
+    }
+    let fresh = try await connection.item(id: "42", timeout: nil)
+    let versions = try await connection.playbackVersions(for: XCTUnwrap(fresh), isPlayback: true)
+    let result = try await VerifiedPlaybackTarget.resolve(versions.select(.automatic).version, connection: connection,
+      scope: scope, explicit: false, pickerHost: .player, expected: nil)
+    let disc = try XCTUnwrap(result)
+    disc.beginPlayback()
+    return disc
+  }
+
+  private func readMemberDisc(_ disc: BluRayDisc, offset: Int = 0) async throws {
+    let directory = disc.makeReader()
+    defer { directory.close() }
+    let reader = try XCTUnwrap(directory.openDiscFile("BDMV/STREAM/00001.m2ts") as? MPStorageRangeReader)
+    let result = await Task.detached {
+      var buffer = [UInt8](repeating: 0, count: 188)
+      _ = reader.seek(offset: Int64(offset), whence: SEEK_SET)
+      let count = buffer.withUnsafeMutableBufferPointer { reader.read($0.baseAddress, size: 188) }
+      return Data(buffer.prefix(max(0, Int(count))))
+    }.value
+    let sample = try XCTUnwrap(BluRayPlaybackTests.sampleDiscFiles()["bdmv/stream/00001.m2ts"]?.bytes)
+    XCTAssertEqual(result, sample.subdata(in: offset..<(offset + 188)), "\(String(describing: directory.failure.error))")
+  }
+
+  func testMemberDiscVersionRefreshFailurePreservesAuthorizedReaderButNotNewAccess() async throws {
+    let manager = launch()
+    defer { manager.current.invalidate() }
+    let disc = try await playableMemberDisc(manager)
+    let api = manager.current
+    let proxy = try XCTUnwrap(api.adminSessionProxy)
+    api.authRecovery.delaysForTesting = []
+    try manager.acceptBaseSettings(nil, from: api, credential: api.session.credentialID,
+      failure: VerificationFailure(reason: .timeout, underlying: URLError(.timedOut)))
+    XCTAssertFalse(proxy.isReady)
+    XCTAssertFalse(disc.revoked)
+    try await readMemberDisc(disc, offset: 188)
+    try manager.acceptBaseSettings(GlobalSettings(BACKEND_VERSION: "v3.3.5"), from: api, credential: api.session.credentialID)
+    proxy.setVerificationTimingForTesting(delays: [], now: Date.init)
+    await stub.respond("/system/global", status: -1)
+    proxy.resume()
+    await proxy.prepare()
+    XCTAssertFalse(proxy.isReady)
+    XCTAssertFalse(disc.revoked)
+    try await readMemberDisc(disc, offset: 376)
+    let admin = try XCTUnwrap(manager.store.index.accounts.first(where: \.isAdministrator))
+    XCTAssertTrue(manager.removeAccount(admin))
+    XCTAssertTrue(disc.revoked)
+  }
+
+  func testMemberDiscRecoveryDeadlineRevokesOnlyThisPlayback() async throws {
+    let manager = launch()
+    defer { manager.current.invalidate() }
+    let disc = try await DiscAccess.$recoveryWindowForTesting.withValue(.milliseconds(70)) {
+      try await playableMemberDisc(manager)
+    }
+    let proxy = try XCTUnwrap(manager.current.adminSessionProxy)
+    await stub.respond("/user/current", status: 401, headers: ["WWW-Authenticate": "Bearer"])
+    await stub.setHoldLoginResponses(true)
+    proxy.resume()
+    await stub.waitForLoginRequest()
+    for _ in 0..<100 where !disc.revoked { try await Task.sleep(for: .milliseconds(10)) }
+    await stub.releaseLoginResponses()
+    await proxy.prepare()
+    XCTAssertTrue(proxy.isReady, "播放超时不应取消共享续登")
+    XCTAssertTrue(disc.revoked)
+  }
+
+  func testMemberDiscWaitsPastFirstFailedRenewalAndReadsWithNewCredential() async throws {
+    let manager = launch()
+    defer { manager.current.invalidate() }
+    let disc = try await playableMemberDisc(manager)
+    let proxy = try XCTUnwrap(manager.current.adminSessionProxy)
+    proxy.setVerificationTimingForTesting(delays: [0.25], now: Date.init)
+    await stub.respond("/user/current", status: 401, headers: ["WWW-Authenticate": "Bearer"])
+    await stub.respond("/login/access-token", status: 502)
+    proxy.resume()
+    await proxy.prepare()
+    XCTAssertFalse(proxy.isReady)
+    XCTAssertTrue(proxy.verificationPendingForTesting)
+    XCTAssertFalse(disc.revoked)
+    await stub.respond("/login/access-token", json: #"{"access_token":"new-reader","token_type":"bearer","user_id":1,"user_name":"same","super_user":true}"#)
+    try await readMemberDisc(disc, offset: 752)
+    let attempts = await stub.calls(under: "/login/")
+    XCTAssertEqual(attempts.count, 2)
+    let token = await stub.header(named: "Authorization", forPath: "/api/v1/storage/download")
+    XCTAssertEqual(token, "Bearer new-reader")
+    XCTAssertTrue(proxy.isReady)
+    XCTAssertFalse(disc.revoked)
+  }
+
   func testMemberDiscEpisodeOnlyReadsExactSourceAndChecksSeriesSidecar() async throws {
     try await checkMemberEpisodeDisc(tvdbOnly: false)
   }

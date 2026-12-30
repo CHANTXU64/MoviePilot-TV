@@ -4925,7 +4925,7 @@ extension APIService {
   typealias VerificationTrigger = AuthRecovery.Trigger
 
   func verifyAccount(_ trigger: VerificationTrigger = .write) async {
-    if trigger == .foreground { activeAdminProxy?.resume() }
+    if trigger == .foreground { activeAdminProxy?.resumeIfStarted() }
     _ = try? await authRecovery.run(trigger)
   }
 

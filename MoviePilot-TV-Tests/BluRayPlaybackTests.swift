@@ -791,6 +791,13 @@ extension BluRayPlaybackTests {
     XCTAssertNil(main.failure.error)
   }
 
+  func testDiscReadHonorsAuthenticationRecoveryBudget() {
+    let timeout = APIError.networkError(URLError(.timedOut))
+    XCTAssertTrue(DiscError.canRetryRead(AuthenticationRecoveryFailure(underlying: timeout, canRetryRead: true)))
+    XCTAssertFalse(DiscError.canRetryRead(AuthenticationRecoveryFailure(underlying: timeout, canRetryRead: false)))
+    XCTAssertFalse(DiscError.canRetryRead(AuthenticationRecoveryFailure(underlying: APIError.credentialsRejected)))
+  }
+
   func testDiscReadRetriesWrappedNetworkErrorsAndResumesAtLastByte() async throws {
     let failure = DiscReadFailure()
     var starts = [Int64]()

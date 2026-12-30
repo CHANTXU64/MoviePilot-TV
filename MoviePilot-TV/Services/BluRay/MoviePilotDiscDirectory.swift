@@ -53,6 +53,17 @@ nonisolated struct DiscLibrary: Decodable, Hashable, Sendable {
   var root: DiscPath? { library_storage == "local" ? DiscPath(library_path) : nil }
 }
 
+enum DiscAuthorization {
+  case valid, waiting, revoked
+
+  static func status(for service: APIService, since minimum: String) -> Self {
+    guard service.isValid else { return .revoked }
+    if service.backendVersion.confirmed != nil, !service.backendVersion.confirmedSupports(minimum) { return .revoked }
+    return service.session.ownership.credentialRejected != true && service.backendVersion.supportsReadScope(since: minimum)
+      ? .valid : .waiting
+  }
+}
+
 extension APIService {
   var discAccount: String? {
     guard isValid, session.canMaintainAccount, let account = session.account else { return nil }
@@ -72,20 +83,26 @@ extension APIService {
   }
 
   var canReadLocalDisc: Bool {
-    (canRequestSuperUserEndpoints && backendVersion.confirmedSupports(InAppPlaybackAvailability.directMinimumVersion))
-      || (backendVersion.confirmedSupports(InAppPlaybackAvailability.fileManagerDiscMinimumVersion) && accessPolicy.allows(.fileManager))
+    backendVersion.confirmed != nil && discAuthorization == .valid
   }
 
-  func discLibraries() async throws -> [DiscLibrary] {
-    guard canReadLocalDisc else { throw DiscError.unavailable }
+  var discAuthorization: DiscAuthorization {
+    guard isValid, canRequestSuperUserEndpoints || accessPolicy.allows(.fileManager) else { return .revoked }
+    let minimum = canRequestSuperUserEndpoints ? InAppPlaybackAvailability.directMinimumVersion
+      : InAppPlaybackAvailability.fileManagerDiscMinimumVersion
+    return .status(for: self, since: minimum)
+  }
+
+  func discLibraries(continuing: Bool = false) async throws -> [DiscLibrary] {
+    guard continuing ? discAuthorization == .valid : canReadLocalDisc else { throw DiscError.unavailable }
     let path = try buildEndpoint(path: "/storage/directories", params: ["directory_type": "library", "storage_type": "local"])
     let data = try await bearerRequest(endpoint: path)
     let libraries = try await decodeOrUnwrap([DiscLibrary].self, from: data)
     return libraries.filter { $0.root != nil }
   }
 
-  func localStorageItems(_ file: DiscFileItem, verified: Bool) async throws -> [DiscFileItem] {
-    guard canReadLocalDisc, file.storage == "local" else { throw DiscError.scope }
+  func localStorageItems(_ file: DiscFileItem, verified: Bool, continuing: Bool = false) async throws -> [DiscFileItem] {
+    guard continuing ? discAuthorization == .valid : canReadLocalDisc, file.storage == "local" else { throw DiscError.scope }
     let data = try await bearerRequest(endpoint: verified ? "/storage/agent/list" : "/storage/list",
       semantics: .queryPost, body: JSONEncoder().encode(file))
     return try await decodeOrUnwrap([DiscFileItem].self, from: data)
@@ -99,7 +116,15 @@ final class DiscAccess {
   private weak var api: APIService?
   private let checkOwner: @MainActor () throws -> Void
   private var subscriptions = Set<AnyCancellable>()
-  private var renewal: Task<Void, Never>?
+  private let authorization: @MainActor () -> DiscAuthorization
+  private var renewal: SharedResult<Void>?
+  private var recoveryTimer: Task<Void, Never>?
+  #if TESTING
+    @TaskLocal static var recoveryWindowForTesting = DiscError.reconnectWindow
+    private let recoveryWindow = DiscAccess.recoveryWindowForTesting
+  #else
+    private let recoveryWindow = DiscError.reconnectWindow
+  #endif
   private let delegated: Bool
   /// 代读只在 MoviePilot 配置的本地媒体库内进行，查找目标由当前账号的条目提供。
   private let libraries: Set<DiscPath>
@@ -121,50 +146,74 @@ final class DiscAccess {
     let playbackProxy = proxy ?? (connection.delegatedAuthorization != nil ? owner.adminSessionProxy : nil)
     let requiresProxy = playbackProxy != nil
     let reader = api.discAccount
-    checkOwner = { [weak api, weak playbackProxy] in
+    authorization = { [weak api, weak playbackProxy] in
+      guard let api else { return .revoked }
+      let proxyState = requiresProxy ? playbackProxy?.discAuthorization ?? .revoked : .valid
+      let storage = api.discAuthorization
+      if proxyState == .revoked || storage == .revoked { return .revoked }
+      return proxyState == .waiting || storage == .waiting ? .waiting : .valid
+    }
+    checkOwner = { [weak api] in
       try target.scope.check()
-      if requiresProxy, playbackProxy?.isReady != true { throw DiscError.scope }
       if let reader, reader != api?.discAccount { throw DiscError.scope }
       try target.connection.validateForReading()
       try verify()
     }
-    for service in [api, owner] {
+    for service in api === owner ? [api] : [api, owner] {
       service.sessionInvalidationPublisher(for: service.sessionSnapshot())
-        .sink { [weak lifetime] _ in lifetime?.revoke() }.store(in: &subscriptions)
+        .sink { [weak self] _ in self?.revoke() }.store(in: &subscriptions)
+      service.automaticWriteConditionsChanged
+        .sink { [weak self] in self?.authorizationChanged() }.store(in: &subscriptions)
     }
-    api.accountData.changes(for: [.bluRaySettings]).sink { [weak lifetime] _ in
-      lifetime?.revoke()
+    api.accountData.changes(for: [.bluRaySettings]).sink { [weak self] _ in
+      self?.revoke()
     }.store(in: &subscriptions)
-    playbackProxy?.changes.sink { [weak self, weak proxy = playbackProxy, weak api, weak owner] status in
-      guard let self else { return }
-      if status == .ready {
-        lifetime.suspendDelivery(false)
-      } else if status == .unavailable, let service = [api, owner].compactMap({ $0 }).first(where: {
-        $0.authRecovery.isRecovering && $0.session.ownership.credentialRejected == true
-      }) {
-        lifetime.suspendDelivery(true)
-        guard renewal == nil else { return }
-        renewal = Task { [weak self, weak proxy, weak service] in
-          if let service, service.authRecovery.isRecovering {
-            _ = try? await service.authRecovery.run(SessionOperation.challengeTrigger)
-          }
-          guard let self else { return }
-          renewal = nil
-          if proxy?.isReady == true { lifetime.suspendDelivery(false) } else { lifetime.revoke() }
-        }
-      } else { lifetime.revoke() }
+    playbackProxy?.changes.sink { [weak self] _ in
+      self?.authorizationChanged()
     }.store(in: &subscriptions)
     if let mp = connection as? MoviePilotServerConnection {
-      scope.removedDestinations.sink { [weak lifetime, destination = mp.client.server.destination] removed in
-        if removed.contains(destination) { lifetime?.revoke() }
+      scope.removedDestinations.sink { [weak self, destination = mp.client.server.destination] removed in
+        if removed.contains(destination) { self?.revoke() }
       }.store(in: &subscriptions)
-      scope.binding(for: mp.client.server).$loss.sink { [weak lifetime] loss in
-        if loss != nil { lifetime?.revoke() }
+      scope.binding(for: mp.client.server).$loss.sink { [weak self] loss in
+        if loss != nil { self?.revoke() }
       }.store(in: &subscriptions)
     }
   }
 
-  nonisolated deinit { renewal?.cancel(); lifetime.revoke() }
+  nonisolated deinit { recoveryTimer?.cancel(); lifetime.revoke() }
+
+  private func revoke() {
+    recoveryTimer?.cancel()
+    recoveryTimer = nil
+    lifetime.revoke()
+    renewal?.complete(with: .failure(DiscError.scope))
+    renewal = nil
+  }
+
+  /// 等待同一登录的状态变化，跨越 AuthRecovery 的多轮退避。所有片段共享一次等待和截止时间。
+  private func authorizationChanged() {
+    guard lifetime.valid else { return }
+    switch authorization() {
+    case .valid:
+      guard let renewal else { return }
+      recoveryTimer?.cancel()
+      recoveryTimer = nil
+      self.renewal = nil
+      lifetime.suspendDelivery(false)
+      renewal.complete(with: .success(()))
+    case .waiting:
+      guard renewal == nil else { return }
+      lifetime.suspendDelivery(true)
+      renewal = SharedResult<Void>()
+      recoveryTimer = Task { [weak self, recoveryWindow] in
+        do { try await Task.sleep(for: recoveryWindow) } catch { return }
+        self?.revoke()
+      }
+    case .revoked:
+      revoke()
+    }
+  }
 
   func mountLibraries() async throws -> Set<DiscPath> {
     if delegated { return libraries }
@@ -203,19 +252,23 @@ final class DiscAccess {
     !delegated || libraries.contains(where: { root.inside($0) })
   }
 
-  private func checked(_ path: String, listingRoot: Bool = false) throws -> APIService {
+  private func checked(_ path: String, listingRoot: Bool = false) async throws -> APIService {
+    while let renewal { try await renewal.wait().get() }
+    return try currentService(path, listingRoot: listingRoot)
+  }
+
+  private func currentService(_ path: String, listingRoot: Bool = false) throws -> APIService {
     try checkOwner()
-    guard lifetime.valid, let api, api.isValid, api.canReadLocalDisc, let value = DiscPath(path),
+    guard lifetime.valid, authorization() == .valid, let api, let value = DiscPath(path),
       allows(value) || (listingRoot && libraries.contains(value))
     else { throw DiscError.scope }
     return api
   }
 
   private func list(_ file: DiscFileItem) async throws -> [DiscFileItem] {
-    await renewal?.value
-    let service = try checked(file.path, listingRoot: file.type == "dir")
-    let result = try await service.localStorageItems(file, verified: delegated)
-    _ = try checked(file.path, listingRoot: file.type == "dir")
+    let service = try await checked(file.path, listingRoot: file.type == "dir")
+    let result = try await service.localStorageItems(file, verified: delegated, continuing: true)
+    _ = try await checked(file.path, listingRoot: file.type == "dir")
     return result
   }
 
@@ -289,15 +342,14 @@ final class DiscAccess {
   }
 
   func confirmLibrary(_ path: DiscPath) async throws {
-    await renewal?.value
-    let service = try checked(path.value)
+    let service = try await checked(path.value)
     guard delegated else { return }
-    let roots = try await service.discLibraries().compactMap(\.root)
+    let roots = try await service.discLibraries(continuing: true).compactMap(\.root)
     guard roots.contains(where: { libraries.contains($0) && path.inside($0) }) else {
-      lifetime.revoke()
+      revoke()
       throw DiscError.scope
     }
-    _ = try checked(path.value)
+    _ = try await checked(path.value)
   }
 
   private func confirmFile(_ file: DiscFileItem) async throws {
@@ -310,7 +362,7 @@ final class DiscAccess {
     func read() async throws -> Data {
       try await DiscError.readingDisc { try await download(file) }
     }
-    let service = try checked(file.path)
+    let service = try await checked(file.path)
     guard let key = DiscMetadataKey(file, reader: service.sessionSnapshot()) else { return try await read() }
     if delegated {
       // 代读命中缓存也要重新验证文件。未命中时下载路径已经执行相同检查。
@@ -322,7 +374,7 @@ final class DiscAccess {
     }
     return try await metadata.value(for: key, validate: {
       try Task.checkCancellation()
-      _ = try self.checked(file.path)
+      _ = try self.currentService(file.path)
     }) { try await read() }
   }
 
@@ -334,17 +386,15 @@ final class DiscAccess {
         throw DiscError.changed
       }
     }
-    await renewal?.value
-    let service = try checked(file.path)
+    let service = try await checked(file.path)
     do {
       let result = try await service.readDiscFile(file, video: video) { renewed in
         if renewed || video != nil { try await self.confirmLibrary(path) }
         // 每次开流对比快照，避免具有旧 ETag 的同路径文件被替换。
         if renewed || self.delegated || video != nil || file.name.lowercased().hasSuffix(".nfo") { try await self.confirmFile(file) }
-        _ = try self.checked(file.path)
+        _ = try await self.checked(file.path)
       }
-      await renewal?.value
-      _ = try checked(file.path)
+      _ = try await checked(file.path)
       return result
     } catch let DiscError.http(code) where [404, 416, 500].contains(code) {
       // 仅复核，不按另一个偏移重发或换版。原来的 HTTP 状态留给播放器。

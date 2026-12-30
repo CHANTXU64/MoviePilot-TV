@@ -38,6 +38,7 @@ extension DiscError {
   }
 
   nonisolated static func canRetryRead(_ error: Error) -> Bool {
+    if let failure = error as? AuthenticationRecoveryFailure { return failure.canRetryRead }
     if transientNetwork(error) || error as? DiscError == .interrupted { return true }
     if case .http(let code) = sanitized(error) { return [502, 503, 504].contains(code) }
     return false
