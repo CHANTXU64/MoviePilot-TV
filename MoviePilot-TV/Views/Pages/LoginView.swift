@@ -1,7 +1,15 @@
 import SwiftUI
 
 struct LoginView: View {
+  private enum Field: Hashable {
+    case serverURL, submit
+  }
+
   @StateObject private var viewModel: LoginViewModel
+  @State private var showsScanLoginNotice = false
+  /// 键盘或说明收起后要去的地方。系统会把焦点还给打开它们的控件，要等完全收完再移。
+  @State private var pendingFocus: Field?
+  @FocusState private var focusedField: Field?
 
   init(manager: SessionManager) {
     _viewModel = StateObject(wrappedValue: LoginViewModel(manager: manager))
@@ -23,6 +31,7 @@ struct LoginView: View {
         VStack(spacing: 20) {
           TextField("服务器地址 (例如 http://192.168.1.5:3000)", text: $viewModel.serverURL)
             .keyboardType(.URL)
+            .focused($focusedField, equals: .serverURL)
 
           TextField("用户名", text: $viewModel.username)
             .textContentType(.username)
@@ -55,10 +64,40 @@ struct LoginView: View {
             }
             .frame(maxWidth: .infinity)
           }
-          .disabled(viewModel.serverURL.isEmpty || viewModel.username.isEmpty || viewModel.password.isEmpty)
+          .disabled(!canSubmit)
+          .focused($focusedField, equals: .submit)
+
+          Button {
+            guard !viewModel.isLoading else { return }
+            showsScanLoginNotice = true
+          } label: {
+            Label("扫码登录", systemImage: AppSymbol.scanLogin)
+              .frame(maxWidth: .infinity)
+          }
+          .disabled(viewModel.isLoading)
         }
         .frame(width: 600)
       }
+    }
+    // 键盘用「下一项」连着填，收起后焦点会回到最先点开的输入框。填齐了就直接去登录。
+    .onSubmit { if canSubmit { pendingFocus = .submit } }
+    // 说明关掉后回到服务器地址，不用再从最底下往上按。
+    .onChange(of: showsScanLoginNotice) { _, isShowing in
+      pendingFocus = isShowing ? nil : .serverURL
+    }
+    .deferredFocus($pendingFocus, focused: $focusedField) { target in
+      !viewModel.isLoading && (target != .submit || canSubmit)
+    }
+    // MoviePilot 的登录令牌默认 8 天过期，服务重启也会作废，且没有续期接口，扫码换来的登录留不住，所以只给说明。
+    .alert("扫码登录还没做 🥲", isPresented: $showsScanLoginNotice) {
+      // 取消角色让返回键也能关掉说明。
+      Button("好，用密码", role: .cancel) {}
+    } message: {
+      Text(
+        """
+        MoviePilot 规定登录 8 天过期，它一重启也得重扫。
+        用密码只需登录一次，TV 端会安全保存账号密码，自动重新登录。
+        """)
     }
     .onChange(of: viewModel.errorMessage) { _, newValue in
       if let message = newValue {
@@ -66,5 +105,9 @@ struct LoginView: View {
         viewModel.errorMessage = nil
       }
     }
+  }
+
+  private var canSubmit: Bool {
+    !viewModel.serverURL.isEmpty && !viewModel.username.isEmpty && !viewModel.password.isEmpty
   }
 }

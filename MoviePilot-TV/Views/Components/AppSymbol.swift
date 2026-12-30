@@ -17,6 +17,7 @@ nonisolated enum AppSymbol {
   // MARK: 媒体类型与分类
 
   static let movie = "film"
+  static let bluRayDisc = "opticaldisc"
   /// 电视剧；季（含「第 1 季第 3 集」这类季集合写）也用它。
   static let tv = "tv"
   static let collection = "rectangle.stack"
@@ -35,12 +36,17 @@ nonisolated enum AppSymbol {
   static let searchMenu = "arrow.up.left.and.down.right.magnifyingglass"
   /// 打开详情（菜单项、按钮）。状态类的「提示信息」用实心的 `info`。
   static let details = "info.circle"
-  /// 订阅：订阅后会自动下载、可以观看，用加号表示「加进来」，不用爱心（容易误解成收藏）。
+  /// 订阅：订阅后会自动下载、可以观看，用加号表示「加进来」。爱心只表示收藏。
   static let subscribe = "plus.circle"
+  /// 收藏媒体库里的影片、季和单集。
+  static let favorite = "heart"
+  static let favorited = "heart.fill"
+  static let unfavorite = "heart.slash"
   /// 在 MoviePilot 上添加试看规则组。
   static let addFilterGroup = "plus.circle"
   static let unsubscribe = "minus.circle"
   static let removeFromContinueWatching = "minus.circle"
+  static let removeDiscMapping = "minus.circle"
   /// 已订阅就是「已加进来」：和操作成功同一个对勾。
   static let subscribed = success
   static let forkSubscription = "document.on.document"
@@ -50,6 +56,7 @@ nonisolated enum AppSymbol {
   static let resume = "play.circle"
   static let download = "arrow.down.circle"
   static let logExport = "qrcode"
+  static let scanLogin = "qrcode"
   static let delete = "trash"
   static let retry = "arrow.clockwise"
   static let save = "checkmark"

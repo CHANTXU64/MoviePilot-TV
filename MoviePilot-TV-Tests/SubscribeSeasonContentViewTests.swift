@@ -866,6 +866,10 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
       subscribed: false, resolving: false)
     XCTAssertEqual(ready.title, "订阅")
     XCTAssertFalse(ready.loading)
+    XCTAssertEqual(MediaDetailView.subscriptionLabel(
+      detail: media, presentation: presentation, seasons: seasons, simplifySingleSeason: true,
+      subscribed: false, resolving: false, contentEntryLoading: true), ready,
+      "单季直接订阅不等第二页")
     XCTAssertEqual(MediaDetailView.headerSubscribeButtonTitle(
       isSubscribed: true, detail: media, seasonPresentation: presentation), "已订阅")
     XCTAssertEqual(MediaDetailView.headerSubscribeButtonTitle(
@@ -892,6 +896,14 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     XCTAssertTrue(coldShelf.loading)
     XCTAssertFalse(readyShelf.loading)
     XCTAssertEqual(readyShelf.icon, AppSymbol.subscribe)
+    let pendingShelf = MediaDetailView.subscriptionLabel(
+      detail: media, presentation: .shelf, seasons: seasons, simplifySingleSeason: false,
+      subscribed: false, resolving: false, contentEntryLoading: true)
+    XCTAssertEqual(pendingShelf.title, readyShelf.title)
+    XCTAssertTrue(pendingShelf.loading, "分季数据先到时仍要等第二页能接住焦点")
+    XCTAssertFalse(MediaDetailView.subscriptionLabel(
+      detail: MediaInfo(title: "电影", type: "电影"), presentation: .shelf, seasons: nil,
+      simplifySingleSeason: false, subscribed: false, resolving: false, contentEntryLoading: true).loading)
     XCTAssertEqual(MediaDetailView.subscriptionLabel(
       detail: MediaInfo(title: "电影", type: "电影"), presentation: .shelf, seasons: nil,
       simplifySingleSeason: settings.simplifySingleSeason, subscribed: false, resolving: true).title, "订阅")

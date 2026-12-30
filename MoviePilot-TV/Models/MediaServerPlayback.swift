@@ -479,6 +479,7 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
   private(set) var runtimeSeconds: Double?
   /// 服务器记录的续播位置（秒），没有时为 0。
   private(set) var resumePositionSeconds: Double
+  var resumePolicy: PlaybackResumePolicy = .standard
   /// 服务器上这个用户已看完（标记为已播放）。详情页「继续播放」据此找接着看的那一集，见 `PlaybackEpisodeProgress.upNext`。
   private(set) var played: Bool
   /// 这个用户最后一次播放它的时间；服务器没给或读不出时为 nil。同一集的两份文件一份看完、一份看到一半时，
@@ -612,6 +613,12 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
     runtimeSeconds = detail.runtimeSeconds
     partCount = detail.partCount
     partList = .unresolved
+  }
+
+  /// 取流断点比预热的详情新。清单没有已看标记，断点清零不能推断是否已经看完。
+  mutating func applyManifestResume(_ seconds: Double) {
+    resumePositionSeconds = seconds
+    if seconds > 0 { played = false }
   }
 
   /// 只有实际写入主条目的位置才在版本间共享。分段列表中的首项编号可以与写入目标不同。
@@ -1417,13 +1424,19 @@ nonisolated enum PlaybackChapters {
 }
 
 /// 已保存的续播点按原有进度规则解释。片尾标记仅用于判断正在观看的条目是否看完。
-nonisolated enum PlaybackResumePolicy {
+nonisolated enum PlaybackResumePolicy: Sendable {
+  case standard, moviePilotLocal
+
   static let minimumSeconds: Double = 60
   static let maximumProgress: Double = 0.9
 
   /// 有效的片尾标记可以把看完提前到片尾起点。没有时长就无法判断看完。
-  static func completionSeconds(durationSeconds: Double?, creditsStartSeconds: Double? = nil) -> Double? {
+  static func completionSeconds(
+    durationSeconds: Double?, creditsStartSeconds: Double? = nil, policy: Self = .standard
+  ) -> Double? {
     guard let durationSeconds, durationSeconds.isFinite, durationSeconds > 0 else { return nil }
+    // Local 已完播时 MP 会清空断点。暂停或中断留下的正数断点即使在片尾也应恢复。
+    if policy == .moviePilotLocal { return durationSeconds }
     let fallback = durationSeconds * maximumProgress
     guard let credits = creditsStartSeconds, credits.isFinite, credits >= durationSeconds / 2,
       credits < durationSeconds
@@ -1431,9 +1444,10 @@ nonisolated enum PlaybackResumePolicy {
     return min(credits, fallback)
   }
 
-  static func resumePosition(positionSeconds: Double, durationSeconds: Double?) -> Double? {
-    guard positionSeconds >= minimumSeconds else { return nil }
-    if isCompleted(positionSeconds: positionSeconds, durationSeconds: durationSeconds) {
+  static func resumePosition(positionSeconds: Double, durationSeconds: Double?, policy: Self = .standard) -> Double? {
+    guard positionSeconds.isFinite, positionSeconds > 0,
+      policy == .moviePilotLocal || positionSeconds >= minimumSeconds else { return nil }
+    if isCompleted(positionSeconds: positionSeconds, durationSeconds: durationSeconds, policy: policy) {
       return nil
     }
     return positionSeconds
@@ -1441,17 +1455,19 @@ nonisolated enum PlaybackResumePolicy {
 
   /// 看到了哪里（0…1），画已播放进度条用：只在有有效续播点（见 `resumePosition`）且知道时长时给出，
   /// 和起播时接着播的条件一致——画了进度条的，按下就从这里接着播。
-  static func progressFraction(positionSeconds: Double, durationSeconds: Double?) -> Double? {
+  static func progressFraction(positionSeconds: Double, durationSeconds: Double?, policy: Self = .standard) -> Double? {
     guard let durationSeconds, durationSeconds.isFinite, durationSeconds > 0,
-      let position = resumePosition(positionSeconds: positionSeconds, durationSeconds: durationSeconds)
+      let position = resumePosition(positionSeconds: positionSeconds, durationSeconds: durationSeconds, policy: policy)
     else { return nil }
     return min(1, max(0, position / durationSeconds))
   }
 
   /// 播放结束位置到了看完的位置（见 `completionSeconds`）视为看完；没有时长就不算看完。
-  static func isCompleted(positionSeconds: Double, durationSeconds: Double?, creditsStartSeconds: Double? = nil) -> Bool {
+  static func isCompleted(
+    positionSeconds: Double, durationSeconds: Double?, creditsStartSeconds: Double? = nil, policy: Self = .standard
+  ) -> Bool {
     guard
-      let completion = completionSeconds(durationSeconds: durationSeconds, creditsStartSeconds: creditsStartSeconds)
+      let completion = completionSeconds(durationSeconds: durationSeconds, creditsStartSeconds: creditsStartSeconds, policy: policy)
     else { return false }
     return positionSeconds >= completion
   }

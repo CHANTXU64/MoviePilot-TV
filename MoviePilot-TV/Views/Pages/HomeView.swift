@@ -21,6 +21,7 @@ struct HomeView: View {
   @StateObject private var navigationCoordinator: ImageNavigationCoordinator
   #if TESTING
     var pollingChangedForTesting: ((HomeViewModel, Bool) -> Void)?
+    var librariesLoadedForTesting: ((ImageNavigationCoordinator, MediaLibraryListModel) -> Void)?
   #endif
 
   init(apiService: APIService, isSelected: Bool = true) {
@@ -135,11 +136,6 @@ struct HomeView: View {
         }
       }
       .pageLoadingOverlay(viewModel.showsLoadingPlaceholder)
-      .task(id: libraryListLoad) {
-        // 库列表跟服务器目录走，单独读：后端要逐个库统计数量，不能拖慢上面两行。
-        guard let load = libraryListLoad, !load.servers.isEmpty else { return }
-        await libraryList.load(load.servers)
-      }
       .task(id: isSelected ? viewModel.mediaRowScope : nil) {
         // 成为当前 Tab 或跨越播放版本门槛时加载：首屏完整加载，再次进入重刷一次（「继续观看」不跟轮询，见 `loadData`）。
         // 切走时任务取消，轮询不再在后台空转。
@@ -174,6 +170,14 @@ struct HomeView: View {
       .navigationDestination(for: ImageNavigationEntry.self) { entry in
         ImageNavigationDestination(entry: entry)
       }
+    }
+    .task(id: libraryListLoad) {
+      // 返回栈顶时重新读取，仍由分库缓存决定是否请求服务器。库统计独立于上面两行。
+      guard let load = libraryListLoad, !load.servers.isEmpty else { return }
+      await libraryList.load(load.servers)
+      #if TESTING
+        librariesLoadedForTesting?(navigationCoordinator, libraryList)
+      #endif
     }
     .environment(\.pageImageLifecycle, navigationCoordinator.rootLifecycle)
     .environmentObject(navigationCoordinator)
@@ -258,7 +262,7 @@ struct HomeView: View {
   }
 
   private var libraryListLoad: LibraryListLoad? {
-    isSelected ? LibraryListLoad(
+    isSelected && navigationCoordinator.path.isEmpty ? LibraryListLoad(
       servers: viewModel.mediaLibraryServers, retries: libraryListRetries, editingSessionID: libraryList.editingSessionID) : nil
   }
 
@@ -971,6 +975,7 @@ private struct MediaSectionView: View {
         viewModel.loadContinueWatchingPosterFallback(for: item, server: server)
       }
     )
+    .prepareFocusedFavorite(focus, using: apiService)
     .task(id: focus) {
       guard let focus else { return }
       await viewModel.focusCard(focus.item, server: focus.server, origin: focus.origin, resume: true)
@@ -978,6 +983,7 @@ private struct MediaSectionView: View {
     .accessibilityHint(action.accessibilityHint)
     .compositingGroup()
     .contextMenu {
+      MediaFavoriteMenuButton(card: LibraryCardFocus(item: item, server: server, origin: origin), continuing: true)
       // 按下做的那一种不再重复列出。
       if action != .detail && navigationCoordinator.canViewDetails {
         Button {

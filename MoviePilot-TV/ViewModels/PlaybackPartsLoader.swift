@@ -418,6 +418,7 @@ extension PlaybackPlan {
       connection: connection, stream: stream, episode: episode, moviePilot: moviePilot,
       mainVersion: version, partIndex: partIndex, transition: transition, read: read)
     result.item = item
+    result.applyManifestResume()
     result.workTMDBID = workTMDBID
     result.pick = pick
     result.selectCurrentPartSource(measurement: target?.measurement ?? (partIndex == 0 ? pending : nil))

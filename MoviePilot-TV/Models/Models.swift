@@ -633,6 +633,14 @@ nonisolated struct MediaInfo: Codable, Identifiable, Hashable {
   var sourceCardStatusQuery: MediaStatusQuery? = nil
   /// 上面这张卡片带来的「跳转媒体库」快照（只在本机导航时带着，不编码、不参与身份比较）。
   var libraryJumpSnapshot: LibraryJumpSnapshot? = nil
+  /// 单集打开整剧时不能沿用单集的编号，但仍要记住卡片来自哪台服务器。只在本机导航时携带。
+  enum LibrarySeriesHint: Sendable {
+    case confirmed(String)
+    case child(String)
+  }
+  var librarySeriesHint: LibrarySeriesHint? = nil
+  var libraryCardServer: String? = nil
+  var libraryCardDestination: PlaybackServer.Destination? = nil
   /// 共享映射指定的 TMDB 季号，交给目标详情的剧集行选季。只在本机导航时携带。
   var tmdbSeasonHint: Int? = nil
   /// 这次导航来自哪个豆瓣 / Bangumi / AniList 条目（只在本机导航时携带，不编码）。
@@ -1209,50 +1217,76 @@ class DownloadingInfo: Codable, Identifiable, ObservableObject, Equatable {
   /// 剩余时间
   @Published var left_time: String?
 
-  enum CodingKeys: String, CodingKey {
-    case hash, title, name, state, progress, dlspeed, upspeed, size, left_time, media,
-      season_episode, userid, username
-    case selectedSize = "selected_size"
+  /// 后台只解码接口值，进入主线程后再创建可观察的下载任务。
+  nonisolated struct Snapshot: Decodable, Sendable {
+    let hash: String?
+    let title: String?
+    let name: String?
+    let size: Int64?
+    let selectedSize: Double?
+    let media: DownloadingMediaInfo?
+    let season_episode: String?
+    let userid: String?
+    let username: String?
+    let state: String?
+    let progress: Double?
+    let dlspeed: String?
+    let upspeed: String?
+    let left_time: String?
+
+    enum CodingKeys: String, CodingKey {
+      case hash, title, name, state, progress, dlspeed, upspeed, size, left_time, media,
+        season_episode, userid, username
+      case selectedSize = "selected_size"
+    }
+
+    init(from decoder: Decoder) throws {
+      let container = try decoder.container(keyedBy: CodingKeys.self)
+      hash = try container.decodeIfPresent(String.self, forKey: .hash)
+      title = try container.decodeIfPresent(String.self, forKey: .title)
+      name = try container.decodeIfPresent(String.self, forKey: .name)
+      size = try container.decodeIfPresent(Int64.self, forKey: .size)
+      selectedSize = try? container.decodeIfPresent(Double.self, forKey: .selectedSize)
+      media = try container.decodeIfPresent(DownloadingMediaInfo.self, forKey: .media)
+      season_episode = try container.decodeIfPresent(String.self, forKey: .season_episode)
+      userid = try container.decodeIfPresent(String.self, forKey: .userid)
+      username = try container.decodeIfPresent(String.self, forKey: .username)
+      state = try container.decodeIfPresent(String.self, forKey: .state)
+      progress = try container.decodeIfPresent(Double.self, forKey: .progress)
+      dlspeed = try container.decodeIfPresent(String.self, forKey: .dlspeed)
+      upspeed = try container.decodeIfPresent(String.self, forKey: .upspeed)
+      left_time = try container.decodeIfPresent(String.self, forKey: .left_time)
+    }
   }
 
-  required init(from decoder: Decoder) throws {
-    let container = try decoder.container(keyedBy: CodingKeys.self)
+  required convenience init(from decoder: Decoder) throws {
+    try self.init(snapshot: Snapshot(from: decoder))
+  }
 
-    let decodedHash = try container.decodeIfPresent(String.self, forKey: .hash)
-    let decodedTitle = try container.decodeIfPresent(String.self, forKey: .title)
-    let decodedName = try container.decodeIfPresent(String.self, forKey: .name)
-    let decodedSize = try container.decodeIfPresent(Int64.self, forKey: .size)
-    let decodedMedia = try container.decodeIfPresent(DownloadingMediaInfo.self, forKey: .media)
-    let decodedSeasonEpisode = try container.decodeIfPresent(String.self, forKey: .season_episode)
-    let decodedUserId = try container.decodeIfPresent(String.self, forKey: .userid)
-    let decodedUsername = try container.decodeIfPresent(String.self, forKey: .username)
-
-    // 解码身份和接口快照属性
-    hash = decodedHash
-    title = decodedTitle
-    name = decodedName
-    size = decodedSize
-    selectedSize = try? container.decodeIfPresent(Double.self, forKey: .selectedSize)
-    media = decodedMedia
-    season_episode = decodedSeasonEpisode
-    userid = decodedUserId
-    username = decodedUsername
-
-    // 解码可变的、@Published 的属性
-    state = try container.decodeIfPresent(String.self, forKey: .state)
-    progress = try container.decodeIfPresent(Double.self, forKey: .progress)
-    dlspeed = try container.decodeIfPresent(String.self, forKey: .dlspeed)
-    upspeed = try container.decodeIfPresent(String.self, forKey: .upspeed)
-    left_time = try container.decodeIfPresent(String.self, forKey: .left_time)
+  init(snapshot: Snapshot) {
+    hash = snapshot.hash
+    title = snapshot.title
+    name = snapshot.name
+    size = snapshot.size
+    selectedSize = snapshot.selectedSize
+    media = snapshot.media
+    season_episode = snapshot.season_episode
+    userid = snapshot.userid
+    username = snapshot.username
+    state = snapshot.state
+    progress = snapshot.progress
+    dlspeed = snapshot.dlspeed
+    upspeed = snapshot.upspeed
+    left_time = snapshot.left_time
 
     // 优先使用 hash 作为稳定标识符
-    if let _hash = decodedHash, !_hash.isEmpty {
-      id = "DownloadingInfo-\(_hash)-\(decodedUsername ?? "")"
+    if let _hash = snapshot.hash, !_hash.isEmpty {
+      id = "DownloadingInfo-\(_hash)-\(snapshot.username ?? "")"
     } else {
       // 备用方案：组合其他信息，确保稳定性
       let fallbackId =
-        (decodedName ?? "") + (decodedTitle ?? "") + (decodedUsername ?? "")
-        + (decodedSize.map { String($0) } ?? "")
+        (snapshot.name ?? "") + (snapshot.title ?? "") + (snapshot.username ?? "")
+        + (snapshot.size.map { String($0) } ?? "")
       if !fallbackId.isEmpty {
         id = "DownloadingInfo-\(fallbackId)"
       } else {
@@ -1263,7 +1297,7 @@ class DownloadingInfo: Codable, Identifiable, ObservableObject, Equatable {
   }
 
   func encode(to encoder: Encoder) throws {
-    var container = encoder.container(keyedBy: CodingKeys.self)
+    var container = encoder.container(keyedBy: Snapshot.CodingKeys.self)
     try container.encode(hash, forKey: .hash)
     try container.encode(title, forKey: .title)
     try container.encode(name, forKey: .name)
@@ -1639,11 +1673,17 @@ nonisolated struct MediaServerType: RawRepresentable, Codable, Hashable, Equatab
     self == .plex ? Self.plexRatingKey(id) ?? id : id
   }
 
+  private static let plexMetadataPrefix = "/library/metadata/"
+
+  /// 深链和收藏都接受完整的 Plex metadataKey，不能重复添加前缀。
+  static func plexMetadataKey(_ key: String) -> String {
+    key.hasPrefix(plexMetadataPrefix) ? key : plexMetadataPrefix + key
+  }
+
   /// 播放请求和进度接口共用数字 ratingKey，深链仍可使用完整 metadataKey。
   static func plexRatingKey(_ value: String?) -> String? {
     guard let value = value?.nilIfBlank else { return nil }
-    let prefix = "/library/metadata/"
-    let key = value.hasPrefix(prefix) ? String(value.dropFirst(prefix.count)) : value
+    let key = value.hasPrefix(plexMetadataPrefix) ? String(value.dropFirst(plexMetadataPrefix.count)) : value
     guard !key.isEmpty, key.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
     return key
   }
@@ -1655,8 +1695,20 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
     let image: URL?
   }
 
+  let server: String?
+  let favorite: Bool?
+  let year: String?
+
   /// 最近添加可区分整剧、季和单集。继续观看没有 item_type 时，电视剧按单集处理。
-  let item_type: String?
+  private(set) var item_type: String?
+
+  /// MP 继续观看的电视剧条目指向单集，最近添加的同样字段不一定有这个含义。
+  func favoriteSnapshot(continuing: Bool) -> Self {
+    guard continuing, playbackKind == .unspecifiedTV else { return self }
+    var snapshot = self
+    snapshot.item_type = "Episode"
+    return snapshot
+  }
 
   enum PlaybackKind { case movie, series, season, episode, unspecifiedTV }
 
@@ -1727,7 +1779,7 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
 
   enum CodingKeys: String, CodingKey {
     case raw_id = "id"
-    case item_id, item_type, server_id, title, subtitle, type, image, link, use_cookies, server_type, percent
+    case item_id, item_type, server_id, title, subtitle, type, image, link, use_cookies, server_type, percent, server, favorite, year
   }
 
   private static func stableID(
@@ -1759,6 +1811,9 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
 
   init(from decoder: Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
+    server = try container.decodeIfPresent(String.self, forKey: .server)?.nilIfBlank
+    favorite = try? container.decodeIfPresent(Bool.self, forKey: .favorite)
+    year = (try? container.decodeIfPresent(FlexibleString.self, forKey: .year))?.value.nilIfBlank
     raw_id = try container.decodeIfPresent(FlexibleString.self, forKey: .raw_id)
     item_id = try container.decodeIfPresent(FlexibleString.self, forKey: .item_id)
     item_type = try? container.decodeIfPresent(String.self, forKey: .item_type)
@@ -1823,6 +1878,9 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
     title = disc.title
     subtitle = disc.label
     type = disc.media.type
+    year = disc.media.year
+    server = nil
+    favorite = nil
     self.percent = percent
     discHomeCard = disc
     raw_id = nil
@@ -1840,8 +1898,12 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
     id: String, title: String, subtitle: String? = nil, type: String? = nil, image: String? = nil,
     link: String? = nil, use_cookies: FlexibleBool? = nil, server_type: MediaServerType? = nil,
     percent: Double? = nil, item_id: FlexibleString? = nil, item_type: String? = nil,
-    server_id: FlexibleString? = nil, watchText: String? = nil
+    server_id: FlexibleString? = nil, watchText: String? = nil,
+    favorite: Bool? = nil, year: String? = nil, server: String? = nil
   ) {
+    self.favorite = favorite
+    self.year = year
+    self.server = server
     self.raw_id = FlexibleString(id)
     self.item_id = item_id
     self.item_type = item_type
@@ -2879,9 +2941,23 @@ struct GlobalSettings: Codable {
 
 /// 分季订阅请求参数
 struct SubscribeSeasonRequest: Hashable, Codable {
+  /// 收藏单季要用的媒体库剧集条目。
+  enum FavoriteSeries: Hashable, Codable {
+    /// 页面自己查入库情况。
+    case lookup(sourceSeason: Int? = nil, child: FavoriteTarget? = nil)
+    /// 详情页已经有结论，nil 表示不能收藏。
+    case known(FavoriteTarget?)
+
+    var target: FavoriteTarget? {
+      if case .known(let target) = self { return target }
+      return nil
+    }
+  }
+
   let mediaInfo: MediaInfo
   let initialSeason: Int?
   let initialEpisodeGroup: String?
+  var seriesSource = FavoriteSeries.lookup()
 }
 
 struct MediaEpisodeGridRequest: Hashable, Codable {
@@ -2894,6 +2970,7 @@ struct MediaEpisodeGridRequest: Hashable, Codable {
   var playback: EpisodePlaybackSource? = nil
   /// 详情页的默认顺序季目录（见 `MediaDetailEpisodesView.defaultSeasons`），展开页和详情页的集列表行看到的季一样。
   var defaultSeasons: [TmdbSeason]? = nil
+  var seriesSource = SubscribeSeasonRequest.FavoriteSeries.known(nil)
 }
 
 // MARK: - Transfer History Models

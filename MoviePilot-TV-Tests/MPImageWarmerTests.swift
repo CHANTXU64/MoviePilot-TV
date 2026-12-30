@@ -146,6 +146,26 @@ final class MPImageWarmerTests: XCTestCase {
     XCTAssertEqual(MPImageWarmURLProtocol.requestCount(for: valid), 1)
   }
 
+  func testMediaServerWarmRequestsKeepDistinctSizesAndDeduplicateTheSamePoster() async throws {
+    MPImageWarmURLProtocol.reset(finishesImmediately: true)
+    let configuration = MPImageWarmer.makeConfiguration()
+    configuration.protocolClasses = [MPImageWarmURLProtocol.self]
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "https://warm.local/mp"
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.6")
+    service.useImageCache = true
+    let warmer = MPImageWarmer(apiService: service, configuration: configuration)
+    defer { warmer.tearDown() }
+    let urls = try [384, 768].map { width in
+      try XCTUnwrap(service.getMediaServerPosterImageURL(
+        image: "https://emby.local/Items/1/Images/Primary", useCookies: true, cardPosterPixelWidth: width))
+    }
+    let handles = await warmer.warm(urls + urls)
+    XCTAssertEqual(handles.count, 2)
+    try await waitUntil("两种尺寸都完成预热") { warmer.cachedURLCount == 2 }
+    for url in urls { XCTAssertEqual(MPImageWarmURLProtocol.requestCount(for: url), 1) }
+  }
+
   func testResponseBodyIsCancelledImmediately() throws {
     let delegate = MPImageWarmSessionDelegate()
     let session = URLSession(configuration: .ephemeral)

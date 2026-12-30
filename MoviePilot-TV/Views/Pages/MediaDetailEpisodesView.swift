@@ -19,6 +19,8 @@ struct MediaDetailEpisodesView: View {
   /// 「继续播放」用的默认顺序季目录（`MediaDetailViewModel.episodeSeasons`）：有时本行按它显示季，两边看到的季一样。
   var defaultSeasons: [TmdbSeason]? = nil
   var onDefaultSeasonsLoaded: (([TmdbSeason]) -> Void)? = nil
+  /// 入库查询还没结束时，展开页也需要知道应该继续查。
+  var seriesSource = SubscribeSeasonRequest.FavoriteSeries.known(nil)
   let allowsRequests: Bool
   let isContentVisible: Bool
   /// 第一页底部只露出卡片：本行是第二页首行时，行头在翻到第二页后才出现，与其他行一致。
@@ -57,6 +59,7 @@ struct MediaDetailEpisodesView: View {
       panelRequest: panelRequest,
       defaultSeasons: defaultSeasons,
       onDefaultSeasonsLoaded: onDefaultSeasonsLoaded,
+      seriesSource: seriesSource,
       showDefaultSeasons: showDefaultSeasons,
       onSeasonChange: onSeasonChange,
       onCannotReportSeasonChange: onCannotReportSeasonChange
@@ -69,6 +72,7 @@ struct MediaEpisodeGridView: View {
   let request: MediaEpisodeGridRequest
   let imageLifecycle: PageImageLifecycle
   let allowsRequests: Bool
+  @State private var lookedUpSeries: FavoriteTarget?
 
   var body: some View {
     LocalEpisodeGroupView(
@@ -83,9 +87,21 @@ struct MediaEpisodeGridView: View {
         layout: .grid(imageLifecycle),
         initialSeason: groupID == request.initialEpisodeGroup ? request.initialSeason : nil,
         initialEpisodeOffset: groupID == request.initialEpisodeGroup ? request.initialEpisodeOffset : nil,
-        defaultSeasons: request.defaultSeasons
+        defaultSeasons: request.defaultSeasons,
+        seriesSource: resolvedSource
       )
     }
+    .task(id: allowsRequests) {
+      guard allowsRequests, case .lookup = request.seriesSource else { return }
+      let target = await apiService.sessionScope.favorites.favoriteSeries(for: request.mediaInfo, source: request.seriesSource)
+      guard !Task.isCancelled else { return }
+      lookedUpSeries = target
+    }
+  }
+
+  private var resolvedSource: SubscribeSeasonRequest.FavoriteSeries {
+    if case .lookup = request.seriesSource { return .known(lookedUpSeries) }
+    return request.seriesSource
   }
 }
 
@@ -237,6 +253,7 @@ private struct EpisodeBrowser: View {
   /// 默认顺序的季目录（和「继续播放」用的同一份）；有时优先用它，不再自己补读季列表。
   var defaultSeasons: [TmdbSeason]? = nil
   var onDefaultSeasonsLoaded: (([TmdbSeason]) -> Void)? = nil
+  var seriesSource = SubscribeSeasonRequest.FavoriteSeries.known(nil)
   /// 切回默认分季（不选剧集组）：`panelRequest` 指的是默认顺序里的集，选着剧集组时先切回来。
   var showDefaultSeasons: (() -> Void)? = nil
   /// 当前季变化时通知外面（详情页用它重新解析豆瓣条目）。
@@ -252,6 +269,7 @@ private struct EpisodeBrowser: View {
   /// 横排已采用的默认位置。顶部「继续播放」始终使用最新的观看进度。
   @State private var appliedHint: EpisodeRowHint?
   @FocusState private var focus: EpisodeRowFocus?
+  @Environment(\.detailRowEntryID) private var entryID
   @FocusState private var focusedSeason: Int?
   @FocusState private var focusedHeaderControl: EpisodeHeaderControl?
   /// 横排上报的浏览位置，绑定到对应的剧集组和页首集。
@@ -514,7 +532,7 @@ private struct EpisodeBrowser: View {
 
   private var showsAvailabilityRetry: Bool {
     guard let seasonNumber, let state = currentAvailability(season: seasonNumber) else { return false }
-    return state.results?.values.contains(where: { if case .failed = $0 { true } else { false } }) == true
+    return state.results?.values.contains(where: \.canRetryLibraryRead) == true
   }
 
   private func shelfRowID(for page: ArraySlice<MoviePilotEpisode>) -> EpisodeShelfHeader.RowID {
@@ -581,6 +599,10 @@ private struct EpisodeBrowser: View {
         .focusLiftRow(cardImageSize: EpisodeCardLayout.stillSize)
         // 让系统在进入本行时直接选择卡片。落地后再改焦点会触发第二次滚动，盖掉整行定位。
         .defaultFocus($focus, shelfEntryFocus(showsHeader: showsHeader), priority: .userInitiated)
+        .onChange(of: entryID) { _, request in
+          guard request != nil else { return }
+          focus = headerEntryEpisodeID.map { .episode($0) } ?? .status
+        }
       }
     }
     .task(id: allowsRequests && needsSeasonLookup
@@ -759,7 +781,7 @@ private struct EpisodeBrowser: View {
             onExpand(MediaEpisodeGridRequest(
               mediaInfo: media, tmdbID: tmdbID, initialSeason: seasonNumber,
               initialEpisodeGroup: groupID, initialEpisodeOffset: visibleEpisodeOffset, playback: playback,
-              defaultSeasons: defaultSeasons
+              defaultSeasons: defaultSeasons, seriesSource: seriesSource
             ))
           }
           .accessibilityLabel("展开剧集")
@@ -807,7 +829,7 @@ private struct EpisodeBrowser: View {
       Button("重试播放状态", systemImage: AppSymbol.warning) {
         retryAvailability(season: seasonNumber)
       }
-      .accessibilityLabel("播放状态读取失败，重试")
+      .accessibilityLabel("重试播放状态")
     }
   }
 
@@ -1270,6 +1292,15 @@ private struct EpisodeBrowser: View {
     group.availabilityRetries[season, default: 0] += 1
   }
 
+  private func episodeFavorite(for episode: MoviePilotEpisode) -> FavoriteChild? {
+    guard allowsRequests, let favoriteSeries = seriesSource.target, let id = episode.tmdbEpisodeID,
+      case .loaded(let list) = group.episodeStates[episode.seasonNumber] else { return nil }
+    let browse = playback == nil || !apiService.playbackAvailability.offers(mediaType: media.type)
+      || currentAvailability(season: episode.seasonNumber)?.isOffered == false
+    return FavoriteChild(series: favoriteSeries, season: episode.seasonNumber,
+      episode: .init(seriesID: tmdbID, id: id, listing: browse ? list : nil, groupID: groupID))
+  }
+
   @ViewBuilder
   private func panel(for episode: MoviePilotEpisode) -> some View {
     let entry = entry(for: episode) ?? EpisodeEntry(availability: nil)
@@ -1319,7 +1350,8 @@ private struct EpisodeBrowser: View {
         panelRead = EpisodePanelRead(coordinator.beginPanelRead())
         try await coordinator.setRemembered(file, context: context, episode: episode, remember: !file.remembered)
       },
-      onAction: { performPanelAction($0, on: episode, entry: entry, choice: $1) }
+      onAction: { performPanelAction($0, on: episode, entry: entry, choice: $1) },
+      favorites: apiService.sessionScope.favorites, favoriteChild: episodeFavorite(for: episode)
     )
     .id(apiService.sessionSnapshot())
     .task(id: pollsTrial ? request?.key : nil) {

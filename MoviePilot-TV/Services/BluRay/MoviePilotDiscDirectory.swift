@@ -22,6 +22,25 @@ nonisolated struct DiscFileItem: Codable, Hashable, Sendable {
     Self(storage: "local", path: path.value + "/", type: "dir", name: path.name)
   }
 
+  /// FileItem-Output 的纳秒字段是十进制字符串，FileItem-Input 收整数。全程避开浮点转换。
+  struct Input: Codable {
+    let storage, path, type, name: String
+    let size: Int64?
+    let fileid: String?
+    let modify_time: Double?
+    let modify_time_ns, change_time_ns: Int64?
+  }
+
+  func storageRequestBody() throws -> Data {
+    func nanoseconds(_ text: String) throws -> Int64 {
+      guard let value = Int64(text) else { throw DiscError.malformed }
+      return value
+    }
+    return try JSONEncoder().encode(Input(
+      storage: storage, path: path, type: type, name: name, size: size, fileid: fileid, modify_time: modify_time,
+      modify_time_ns: try modify_time_ns.map(nanoseconds), change_time_ns: try change_time_ns.map(nanoseconds)))
+  }
+
   func sameFile(as other: Self) -> Bool {
     self == other && path.utf8.elementsEqual(other.path.utf8)
   }
@@ -77,7 +96,7 @@ extension APIService {
 
   var canOfferDiscSearch: Bool {
     if canReadLocalDisc { return true }
-    guard backendVersion.confirmedSupports(InAppPlaybackAvailability.moviePilotMinimumVersion),
+    guard supportsVerifiedStorageList, backendVersion.confirmedSupports(InAppPlaybackAvailability.moviePilotMinimumVersion),
       let adminSessionProxy else { return false }
     return adminSessionProxy.availability != .absent
   }
@@ -101,10 +120,16 @@ extension APIService {
     return libraries.filter { $0.root != nil }
   }
 
+  /// Lite 缺少服务端核验目录范围的接口。代读和旁车核对都不能改用普通目录查询。
+  var supportsVerifiedStorageList: Bool { backendEdition == .standard }
+
   func localStorageItems(_ file: DiscFileItem, verified: Bool, continuing: Bool = false) async throws -> [DiscFileItem] {
-    guard continuing ? discAuthorization == .valid : canReadLocalDisc, file.storage == "local" else { throw DiscError.scope }
-    let data = try await bearerRequest(endpoint: verified ? "/storage/agent/list" : "/storage/list",
-      semantics: .queryPost, body: JSONEncoder().encode(file))
+    guard file.storage == "local" else { throw DiscError.scope }
+    let data = try await bearerRequest(semantics: .queryPost, body: file.storageRequestBody()) {
+      guard continuing ? discAuthorization == .valid : canReadLocalDisc else { throw DiscError.scope }
+      guard !verified || supportsVerifiedStorageList else { throw DiscError.unavailable }
+      return verified ? "/storage/agent/list" : "/storage/list"
+    }
     return try await decodeOrUnwrap([DiscFileItem].self, from: data)
   }
 }
@@ -193,7 +218,7 @@ final class DiscAccess {
     }.store(in: &subscriptions)
     if let mp = connection as? MoviePilotServerConnection {
       scope.removedDestinations.sink { [weak self, destination = mp.client.server.destination] removed in
-        if removed.contains(destination) { self?.revoke() }
+        if removed.contains(where: { $0.destination == destination }) { self?.revoke() }
       }.store(in: &subscriptions)
       scope.binding(for: mp.client.server).$loss.sink { [weak self] loss in
         if loss != nil { self?.revoke() }

@@ -40,6 +40,7 @@ final class SessionScope {
   let imageWarmer: MPImageWarmer
   let playbackCoordinator: PlaybackCoordinator
   let libraryRecognition = LibraryRecognitionHistory()
+  let favorites: MediaFavorites
   private(set) var episodeTrial: EpisodeTrialService
 
   // MARK: - 短暂内存缓存 (提升二级页面和分季组件流畅度)
@@ -135,10 +136,11 @@ final class SessionScope {
     ttl: 0, capacity: 1, cancelsAbandonedLoads: true, ttlForValue: { _ in nil })
 
   let mediaSourceCatalogCache = CoalescingCache<String, [MediaSourceInfo]>(ttl: 300, capacity: 1)
-  /// 各台媒体服务器上的库，存 10 分钟：媒体库页反复进出和设置页不用每次都让后端重新统计。
+  /// 各台媒体服务器上的库通常存 10 分钟，本地分库未就绪时缩短到 15 秒，便于重新进入时发现恢复。
   let mediaServerLibrariesCache = CoalescingCache<MediaLibraryServer, [MediaServerLibrary]>(
     // 列表仍按期刷新，单集记忆只取同一目标最近已核实的服务器标识。
-    ttl: 600, capacity: 32, renewsTTLOnAccess: false, retainsExpiredValues: true)
+    ttl: 600, capacity: 32, renewsTTLOnAccess: false, retainsExpiredValues: true,
+    ttlForValue: { libraries in libraries.contains { $0.indexState != nil } ? 15 : 600 })
   /// 媒体库条目按标题、年份识别出的 TMDB 编号（认不出的记为 nil），首页「最近添加」每次刷新不再重新识别。
   /// 认出存 7 天，认不出存 1 小时；请求失败不写缓存。
   let libraryRecognitionCache = CoalescingCache<String, Int?>(
@@ -164,29 +166,14 @@ final class SessionScope {
 
   /// 同一会话的日历和面板共用两个扫描名额。缓存命中和跟随同一请求的调用者不排队。
   static let subscriptionFileLimit = 2
-  private var subscriptionFileScans: [SharedResult<Void>] = []
+  private let subscriptionFileScans = SessionReadQueue<Never>(limit: subscriptionFileLimit)
 
   #if TESTING
-    var queuedSubscriptionFileScans: Int { max(0, subscriptionFileScans.count - Self.subscriptionFileLimit) }
+    var queuedSubscriptionFileScans: Int { subscriptionFileScans.queuedCount }
   #endif
 
-  func withSubscriptionFileScan(_ scan: () async throws -> Set<Int>) async throws -> Set<Int> {
-    let limit = Self.subscriptionFileLimit
-    let turn = SharedResult<Void>()
-    // 前两个位置持有名额。用户打开的面板排在后台补查之前，不打断已经开始的扫描。
-    let position = SessionOperation.isBackground ? subscriptionFileScans.count : min(limit, subscriptionFileScans.count)
-    subscriptionFileScans.insert(turn, at: position)
-    defer {
-      if let index = subscriptionFileScans.firstIndex(where: { $0 === turn }) {
-        subscriptionFileScans.remove(at: index)
-        if index < limit && subscriptionFileScans.count >= limit {
-          subscriptionFileScans[limit - 1].complete(with: .success(()))
-        }
-      }
-    }
-    if position >= limit { try await turn.wait().get() }
-    try Task.checkCancellation()
-    return try await scan()
+  func withSubscriptionFileScan(_ scan: @MainActor () async throws -> Set<Int>) async throws -> Set<Int> {
+    try await subscriptionFileScans.run(background: SessionOperation.isBackground, scan)
   }
 
   /// 用户列表和已安装的插件，用来标出订阅是谁加的，存 10 分钟。
@@ -213,6 +200,7 @@ final class SessionScope {
   init(apiService: APIService) {
     mediaStatusBatcher = MediaStatusBatcher(service: apiService)
     imageWarmer = MPImageWarmer(apiService: apiService)
+    favorites = MediaFavorites(apiService: apiService)
     mediaPreloader = MediaPreloader(apiService: apiService)
     #if TESTING
       let playback = apiService.makePlaybackCoordinatorForTesting?(apiService) ?? PlaybackCoordinator(apiService: apiService)
@@ -221,9 +209,17 @@ final class SessionScope {
     #endif
     playbackCoordinator = playback
     episodeTrial = Self.makeTrial(apiService, playback: playback)
-    destinationChanges = playback.libraryDestinationsRemoved.sink { [weak self] in
-      self?.invalidateCardStatuses()
-      self?.cardStatusInvalidations.send(nil)
+    destinationChanges = playback.libraryDestinationsRemoved.sink { [weak self] removed in
+      guard let self else { return }
+      // 离线快照只有配置名，其他服务器的变更不能撤销这条记录的保存。
+      self.favorites.discard { target in
+        removed.contains { server in
+          if let owner = target.destination { return owner == server.destination }
+          return target.server == server.name
+        }
+      }
+      self.invalidateCardStatuses()
+      self.cardStatusInvalidations.send(nil)
     }
   }
 
@@ -274,6 +270,7 @@ final class SessionScope {
   }
 
   func retireLocalMediaServer() {
+    favorites.discard { $0.isLocal }
     guard let destination = playbackCoordinator.retireLocalMediaServer() else { return }
     mediaServerLibrariesCache.invalidate { $0.destination == destination }
   }
@@ -281,6 +278,8 @@ final class SessionScope {
   /// 站点来源、协议形状和各项能力分别决定缓存范围。只清受影响的结果，保留仍可复用的读取。
   func backendChanged(from old: BackendVersion, to new: BackendVersion, siteSourceChanged: Bool) {
     if old.readable != new.readable {
+      if !new.supportsReading(APIService.favoritesMinimumVersion) { favorites.removeAll() }
+      else { favorites.availabilityChanged() }
       invalidateCardStatuses()
     }
     if siteSourceChanged { searchableSites.invalidateAll() }
@@ -327,6 +326,7 @@ final class SessionScope {
     installedPluginsCache.invalidateAll()
     mediaMappingCache.invalidateAll()
     mediaDetailCache.invalidateAll()
+    favorites.removeAll()
   }
 
   /// 会话结束时同步拆除：取消在途任务、清空缓存与订阅，旧作用域不再响应任何事件。
@@ -337,5 +337,41 @@ final class SessionScope {
     mediaPreloader.tearDown()
     playbackCoordinator.tearDown()
     episodeTrial.tearDown()
+  }
+}
+
+/// 同类请求共享并发名额。由调用方在缓存合并后进入队列。
+@MainActor
+final class SessionReadQueue<Key: Equatable> {
+  nonisolated deinit {}
+  private let limit: Int
+  private var turns: [(key: Key?, ready: SharedResult<Void>)] = []
+  var queuedCount: Int { max(0, turns.count - limit) }
+
+  init(limit: Int) { self.limit = max(1, limit) }
+
+  /// 用户操作跟随已经排队的同一次读取时，将它提前，不打断正在执行的请求。
+  func prioritize(_ key: Key) {
+    guard let index = turns.dropFirst(limit).firstIndex(where: { $0.key == key }), index > limit else { return }
+    let pending = turns.remove(at: index)
+    turns.insert(pending, at: limit)
+  }
+
+  func run<T>(key: Key? = nil, background: Bool, _ operation: @MainActor () async throws -> T) async throws -> T {
+    let turn = SharedResult<Void>()
+    // 用户打开的面板排在后台补查之前，不打断已开始的请求。
+    let position = background ? turns.count : min(limit, turns.count)
+    turns.insert((key, turn), at: position)
+    defer {
+      if let index = turns.firstIndex(where: { $0.ready === turn }) {
+        turns.remove(at: index)
+        if index < limit && turns.count >= limit {
+          turns[limit - 1].ready.complete(with: .success(()))
+        }
+      }
+    }
+    if position >= limit { try await turn.wait().get() }
+    try Task.checkCancellation()
+    return try await operation()
   }
 }

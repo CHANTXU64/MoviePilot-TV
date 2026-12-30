@@ -361,6 +361,8 @@ nonisolated enum EpisodeAvailability: Equatable, Sendable {
   /// 确认服务器上没有这一集：整部剧不在任何可播放的服务器上，或这部剧认得出的文件里没有这一集
   /// （有季号集号、只是集列表里没有那一集的文件，按它自己的编号不会是这一集）。
   case notOnServer
+  /// 本地库暂时无法核实缺集，暂停试看，仍允许播放已独立核实的原盘。
+  case localIndexUnavailable(MediaServerLibrary.IndexState)
   /// 没找到这一集，但 `server` 上有文件认不出是哪一集（季号集号缺失或认不出，也对不上整理记录），这一集可能就是其中之一，
   /// 刷新元数据后可能就认得出。队列照常往后找；详情页照样可以试看，但要先在面板里说明。
   case unmatched(server: String)
@@ -455,6 +457,14 @@ nonisolated enum EpisodeAvailability: Equatable, Sendable {
     return false
   }
 
+  /// 行头与单集面板都可重查。读不到目录时，不能据此撤销先前的试看入库记录。
+  var canRetryLibraryRead: Bool {
+    switch self {
+    case .failed, .localIndexUnavailable: true
+    default: false
+    }
+  }
+
   /// 可以为这一集发起试看：服务器上确认没有，或没找到、只是有认不出是哪一集的文件（要先在面板里说明）。
   var allowsTrial: Bool {
     switch self {
@@ -473,6 +483,7 @@ nonisolated enum EpisodeAvailability: Equatable, Sendable {
         detail: checking ? "上次在“\(server)”上找到这一集，正在核对整理记录。" : "上次在“\(server)”上找到这一集，请重新核对整理记录。")
     case .uncertain(let server, let match): return match.statusText(server: server)
     case .notOnServer: return StatusText(headline: Self.notOnServerMessage)
+    case .localIndexUnavailable(let state): return StatusText(headline: "暂时无法确认是否入库", detail: state.episodeMessage)
     case .unmatched(let server): return Self.unmatchedText(server: server)
     case .unverified(let server, let reason): return Self.unverifiedText(server: server, reason: reason)
     case .checking(let server, let files): return Self.checkingText(server: server, files: files)
@@ -486,6 +497,7 @@ nonisolated enum EpisodeAvailability: Equatable, Sendable {
   var message: String? {
     switch self {
     case .unidentifiable(let reason): reason.message
+    case .localIndexUnavailable(let state): state.episodeMessage
     case .failed(let message): message
     default: statusText?.joined
     }
@@ -526,7 +538,7 @@ nonisolated enum EpisodeAvailability: Equatable, Sendable {
         } else {
           uncertain = result
         }
-      case .failed: if failure == nil { failure = result }
+      case .failed, .localIndexUnavailable: if failure == nil { failure = result }
       case .checking, .cached: if checking == nil { checking = result }
       case .unidentifiable: if unidentifiable == nil { unidentifiable = result }
       case .unmatched, .unverified: if unmatched == nil { unmatched = result }
@@ -693,6 +705,7 @@ nonisolated enum EpisodeQueueStatus: Equatable, Sendable {
     }
     switch lookup.availability(of: episode) {
     case .playable, .uncertain, .notOnServer, .unmatched, .unverified: return nil
+    case .localIndexUnavailable(let state): return .unknown(state.episodeMessage)
     case .checking(let server, _), .cached(let server, _): return .unknown(EpisodeAvailability.checkingQueueMessage(server: server))
     case .unidentifiable(let reason): return .unknown(reason.message)
     case .failed(let message): return .unknown(message)
@@ -709,6 +722,7 @@ nonisolated enum EpisodeQueueStatus: Equatable, Sendable {
       return .unknown(match.queueConflictMessage(server: server))
     case .playable(let server), .uncertain(let server, _): return .elsewhere(server: server)
     case .notOnServer: return .absent
+    case .localIndexUnavailable(let state): return .unknown(state.episodeMessage)
     case .unmatched(let server): return .unmatched(server: server)
     case .unverified(let server, let reason): return .unmatched(server: server, unverified: reason)
     case .checking(let server, _), .cached(let server, _): return .unknown(EpisodeAvailability.checkingQueueMessage(server: server))

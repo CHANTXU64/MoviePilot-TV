@@ -17,6 +17,8 @@ struct PresentationReadyAction: UIViewControllerRepresentable {
   var maximumAttempts: Int? = nil
   /// 给最后一次请求留出焦点回调的机会，下一次就绪时仍未完成才通知。
   var onAttemptsExhausted: (() -> Void)? = nil
+  /// 变化时重置尝试计数和降频状态，用于目标直接切换而未经过关闭的场景。
+  var resetID: AnyHashable? = nil
   let action: () -> Void
 
   func makeUIViewController(context: UIViewControllerRepresentableContext<Self>) -> Controller {
@@ -34,12 +36,14 @@ struct PresentationReadyAction: UIViewControllerRepresentable {
     controller.onContentFocus = onContentFocus
     controller.maximumAttempts = maximumAttempts
     controller.onAttemptsExhausted = onAttemptsExhausted
+    controller.updateResetID(resetID)
     controller.action = action
     controller.setEnabled(isEnabled)
   }
 
   static func dismantleUIViewController(_ controller: Controller, coordinator: Void) {
     controller.setEnabled(false)
+    controller.updateResetID(nil)
     controller.action = nil
     controller.onContentFocus = nil
     controller.onAttemptsExhausted = nil
@@ -59,6 +63,7 @@ struct PresentationReadyAction: UIViewControllerRepresentable {
     var onAttemptsExhausted: (() -> Void)?
     private var attempts = 0
     private var blockedFrames = 0
+    private var resetID: AnyHashable?
     private var displayLink: CADisplayLink?
     private var hasAppeared = false
     private weak var presentationWindow: UIWindow?
@@ -78,6 +83,14 @@ struct PresentationReadyAction: UIViewControllerRepresentable {
     override func viewDidDisappear(_ animated: Bool) {
       super.viewDidDisappear(animated)
       hasAppeared = false
+    }
+
+    func updateResetID(_ id: AnyHashable?) {
+      guard resetID != id else { return }
+      resetID = id
+      attempts = 0
+      blockedFrames = 0
+      displayLink?.preferredFramesPerSecond = 30
     }
 
     func setEnabled(_ enabled: Bool) {
@@ -298,5 +311,76 @@ extension EnvironmentValues {
   var topShelfPresentation: TopShelfOpeningContext {
     get { self[TopShelfPresentationKey.self] }
     set { self[TopShelfPresentationKey.self] = newValue }
+  }
+}
+
+extension View {
+  /// 等键盘或弹窗完全收起后再把焦点移到 `pending`；确认实际获焦、目标不可聚焦或达到上限后停止。
+  func deferredFocus<Field: Hashable>(
+    _ pending: Binding<Field?>,
+    focused: FocusState<Field?>.Binding,
+    maximumAttempts: Int = 30,
+    canFocus: @escaping (Field) -> Bool = { _ in true }
+  ) -> some View {
+    modifier(DeferredFocusModifier(
+      pending: pending, focused: focused, maximumAttempts: maximumAttempts, canFocus: canFocus))
+  }
+}
+
+private struct DeferredFocusModifier<Field: Hashable>: ViewModifier {
+  @Environment(\.scenePhase) private var scenePhase
+  @Binding var pending: Field?
+  let focused: FocusState<Field?>.Binding
+  let maximumAttempts: Int
+  let canFocus: (Field) -> Bool
+
+  private var activeTarget: Field? {
+    guard let target = pending, canFocus(target) else { return nil }
+    return target
+  }
+
+  func body(content: Content) -> some View {
+    content
+      .onChange(of: focused.wrappedValue) { _, current in
+        if let target = pending, current == target {
+          pending = nil
+        }
+      }
+      .onChange(of: pending) { _, target in
+        if let target, !canFocus(target) {
+          pending = nil
+        }
+      }
+      .onChange(of: activeTarget == nil) { _, invalid in
+        if invalid, pending != nil {
+          pending = nil
+        }
+      }
+      .background(PresentationReadyAction(
+        isEnabled: activeTarget != nil && scenePhase == .active,
+        preflight: {
+          guard let target = pending else { return false }
+          guard canFocus(target) else {
+            pending = nil
+            return false
+          }
+          return true
+        },
+        maximumAttempts: maximumAttempts,
+        onAttemptsExhausted: { pending = nil },
+        resetID: activeTarget.map(AnyHashable.init),
+        action: {
+          guard let target = pending else { return }
+          guard canFocus(target) else {
+            pending = nil
+            return
+          }
+          if focused.wrappedValue == target {
+            pending = nil
+            return
+          }
+          focused.wrappedValue = target
+        }
+      ))
   }
 }

@@ -407,7 +407,7 @@ class APIService: ObservableObject {
   }()
   /// 媒体服务器配置含密钥，只在内存里保存；读取不续期，到期后重新读取。播放失败时另行强制核对。
   let mediaServerConfigCache = CoalescingCache<String, [MediaServerConf]>(
-    ttl: 300, capacity: 1, renewsTTLOnAccess: false)
+    ttl: 300, capacity: 2, renewsTTLOnAccess: false)
   /// TMDB 的 key、接口地址和代理（单集对应补查用），同样只在内存里，读取不续期。
   let tmdbAccessCache = CoalescingCache<String, TmdbAccessSettings>(ttl: 300, capacity: 1, renewsTTLOnAccess: false)
 
@@ -514,6 +514,9 @@ class APIService: ObservableObject {
     localMediaServerChanges.eraseToAnyPublisher()
   }
 
+  /// 标准版内置本地媒体库的起始版本。Lite 没有本地库，不能只看版本号。
+  nonisolated static let localMediaServerMinimumVersion = "v3.4.0"
+
   /// 冷启动缓存只有数字版本，等基础设置确认发行版后才接纳内置库。
   private(set) var supportsLocalMediaServer = false
 
@@ -521,13 +524,15 @@ class APIService: ObservableObject {
     didSet {
       let useCacheSetting = settings?.GLOBAL_IMAGE_CACHE?.value == true
       self.useImageCache = useCacheSetting
-      let supportsLocal = baseSettings?.edition == .standard && backendVersion.supportsReading("v3.4.0")
+      let supportsLocal = baseSettings?.edition == .standard
+        && backendVersion.supportsReading(Self.localMediaServerMinimumVersion)
       guard supportsLocalMediaServer != supportsLocal else { return }
       supportsLocalMediaServer = supportsLocal
       // 同号发行版互换不会产生版本通知。先让旧目录和目标失效，再让已打开的页面重读。
       mediaServerConfigCache.invalidateAll()
       activeSessionScope?.invalidateCardStatuses()
       if !supportsLocalMediaServer { activeSessionScope?.retireLocalMediaServer() }
+      else { activeSessionScope?.favorites.availabilityChanged() }
       localMediaServerChanges.send()
     }
   }
@@ -994,7 +999,7 @@ class APIService: ObservableObject {
     authorize: @MainActor (_ renewed: Bool) async throws -> Void = { _ in }) async throws -> Data {
     guard file.isReadable, let size = file.size, video != nil || size <= DiscFileItem.metadataLimit,
       video == nil || file.name.lowercased().hasSuffix(".m2ts") else { throw DiscError.malformed }
-    let body = try JSONEncoder().encode(file)
+    let body = try file.storageRequestBody()
     let credential = session.credentialID
     return try await performMPRequest(authentication: .bearer, semantics: .queryPost, preserveRecoveryFailure: true) {
       try Task.checkCancellation()
@@ -1036,7 +1041,10 @@ class APIService: ObservableObject {
     }
     var request = URLRequest(url: url)
     request.httpMethod = semantics.httpMethod
-    if case .freshRead = semantics { request.cachePolicy = .reloadIgnoringLocalCacheData }
+    switch semantics {
+    case .freshRead, .openPlaybackSession, .mutation(method: "GET"): request.cachePolicy = .reloadIgnoringLocalCacheData
+    default: break
+    }
     if let token = lease.token {
       request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
     }
@@ -1259,6 +1267,23 @@ class APIService: ObservableObject {
 
   // MARK: - Helpers
 
+  /// 列表先解码成可跨执行器传递的值，回到当前会话后才构造页面对象或写入缓存。
+  func decodeListResponse<T: Decodable & Sendable>(_ type: T.Type, from data: Data) async throws -> T {
+    let snapshot = sessionSnapshot()
+    let credential = session.credentialID
+    let result: Result<T, Error> = await Self.decodeListPayload(from: data)
+    try validateDecodedResponse(snapshot, credential: credential)
+    return try result.get()
+  }
+
+  @concurrent
+  private nonisolated static func decodeListPayload<T: Decodable & Sendable>(from data: Data) async -> Result<T, Error> {
+    Result {
+      try Task.checkCancellation()
+      return try decodeOrUnwrapSync(from: data)
+    }
+  }
+
   func decodeOrUnwrap<T: Decodable>(
     _ type: T.Type,
     from data: Data
@@ -1296,9 +1321,13 @@ class APIService: ObservableObject {
         try await beforeMediaPublicationForTesting?()
       }
     #endif
+    try validateDecodedResponse(snapshot, credential: credential)
+    return decoded
+  }
+
+  private func validateDecodedResponse(_ snapshot: APIServiceSessionSnapshot, credential: UUID) throws {
     try validateSessionSnapshot(snapshot)
     if session.ownership.pending, session.credentialID != credential { throw CancellationError() }
-    return decoded
   }
 
   /// 仅对 MediaInfo 热路径做后台解码，避免主线程解析大 JSON。
@@ -2456,7 +2485,8 @@ class APIService: ObservableObject {
   func fetchDownloading(clientName: String) async throws -> [DownloadingInfo] {
     let endpoint = try buildEndpoint(path: "/download/", params: ["name": clientName])
     let data = try await bearerRequest(endpoint: endpoint)
-    return try await decodeOrUnwrap([DownloadingInfo].self, from: data)
+    let snapshots = try await decodeListResponse([DownloadingInfo.Snapshot].self, from: data)
+    return snapshots.map(DownloadingInfo.init(snapshot:))
   }
 
   static let episodeTrialHistoryPageSize = 100
@@ -2541,10 +2571,11 @@ class APIService: ObservableObject {
   ///   - page: 分页页码。
   ///   - count: 每页数量。
   ///   - title: 按标题搜索的关键词。
-  func fetchTransferHistory(page: Int, count: Int, title: String?) async throws
+  ///   - status: 成功或失败，未指定时返回所有状态。
+  func fetchTransferHistory(page: Int, count: Int, title: String?, status: Bool? = nil) async throws
     -> TransferHistoryResponse
   {
-    try await transferHistoryPage(TransferHistoryResponse.self, page: page, count: count, title: title)
+    try await transferHistoryPage(TransferHistoryResponse.self, page: page, count: count, title: title, status: status)
   }
 
   /// 单集对应按剧名查这部剧的整理记录（`title` 同时匹配标题、源路径和目标路径），只要成功的一页。
@@ -4357,7 +4388,7 @@ class APIService: ObservableObject {
       let data = try await self.bearerRequest(semantics: forceRefresh ? .freshRead : .read, cachedRead: attempt) {
         "/subscribe/"
       }
-      return try await self.decodeOrUnwrap([Subscribe].self, from: data)
+      return try await self.decodeListResponse([Subscribe].self, from: data)
     }
   }
 
@@ -4619,6 +4650,10 @@ class APIService: ObservableObject {
     }
 
     var urlString = "\(baseURL)/api/v1/system/img/0?imgurl=\(encodedUrl)"
+
+    if useImageCache {
+      urlString += "&cache=true"
+    }
 
     if useCookies == true {
       urlString += "&use_cookies=true"

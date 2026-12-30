@@ -22,9 +22,9 @@
 
 - 仅评估标准版。Lite `lite-v3.4.0` 没有内置本地媒体库、索引、壁纸或兼容转码服务。不能只看相同的数字版本开启这些入口。
 
-- MoviePilot `v3.4.0`（后端 `5c492a3`、`6136ccc`、`e6aecc7`、`81cd712`、`9ed2dc8`，Web `4c8fd04e`、`e768c1c3`、`21f4a254`）新增成员授权的本地分库。TV 的普通账号可从 `/mediaserver/clients` 取得该库，沿用分库浏览和原画播放。管理员的外部服务器配置不包含这条虚拟记录。以下扩展只在 `>= v3.4.0` 且当前成员可见时评估。
-- 管理员可按成员目录补入本地库，不能把虚拟条目写回服务器配置。可在分库卡片区分 `index_state` 的首次建库和离线。搜索和详情保留合并作品的具体分库、版本与分集编号，识别重复片源时仍按当前成员的可见范围选片。
-- 可在播放时按本地库成员保存进度，退出后刷新继续观看。仅适用于 `MoviePilot Local` 的本地 `userdata`，按实际条目、片源、服务端会话和序号发送，核对 `reported`。整季或整剧标记已看需确认影响的可见集数。不能给外部服务器的 `userdata` 开启同样的写回。
+- MoviePilot `v3.4.0`（后端 `5c492a3`、`6136ccc`、`e6aecc7`、`81cd712`、`9ed2dc8`，Web `4c8fd04e`、`e768c1c3`、`21f4a254`）新增成员授权的本地分库。TV 从 `/mediaserver/clients` 取得该库，沿用分库浏览和原画播放，管理员的服务器目录也从这里补入。以下扩展只在 `>= v3.4.0` 且当前成员可见时评估。
+- TV 已区分首次建库和目录离线。不能把这条虚拟记录写回服务器配置。搜索和详情保留合并作品的具体分库、版本与分集编号，识别重复片源时仍按当前成员的可见范围选片。
+- TV 已支持本地库按成员保存进度，退出后刷新继续观看。外部服务器的 `userdata` 仍不写回。整季或整剧标记已看需另行评估，并确认影响的可见集数。
 - 可在拖动时使用 `preview_only` 采样图。原画无法直放时再评估 `compatible_source_id`、SMB 转码和烧录字幕，需先解决受保护 HLS 分段鉴权。不得把凭据传给外站。
 - 成员壁纸可从 `/mediaserver/wallpapers` 读取，适合已登录的媒体库背景。响应要求 `private, no-store`，不能在登录页或其他账号下复用。
 - 本地音乐可单独评估专辑、曲目和迷你播放器。用 `artist`、`album`、`disc_number` 和 `track_number` 排列曲目，歌词带所选片源，不能把音频混进影视播放队列。
@@ -92,11 +92,10 @@
 ### 媒体服务器流式播放与搜索
 
 - 来源：MoviePilot Backend `v3.2.7` 新增 `POST /mediaserver/stream-ticket`、`GET /mediaserver/search`、`GET /mediaserver/stream-info`、`POST /mediaserver/stream-info/music`、`GET /mediaserver/stream`、`/stream-subtitle`、`/stream-lyrics` 与 `/mediaserver/episodes*`；`v3.2.8` 的原生流改为优先代理媒体服务器上游，并新增 `GET /mediaserver/episode-metadata`（Web 媒体库搜索的选集弹层使用）；`v3.2.10` 又新增 `GET /mediaserver/browse`、`/filters`、`/detail`、`/seasons`、`/season-episodes` 和 `POST /mediaserver/progress`，并扩展 `/mediaserver/search` 的媒体类型、服务器和媒体库过滤；`v3.2.13` 给 `stream-info` 增加无凭据 STRM 直链 `strm_url` 和媒体源 `direct_url`；`v3.2.14` 新增 `/mediaserver/account-bindings`，`stream-info` 增加播放路由、播放会话和进度同步字段，`/stream` 接受 HEAD，`/progress` 增加会话事件；`v3.3.6`（`89749914e`）新增 `GET /mediaserver/browse/index` 全库名称首字母索引，并给 `MediaServerBrowsePage` 增加可选 `next_start_index`。
-- 当前判断：TV 已有分库浏览、服务器详情读取、经 MoviePilot 取流和部分服务器的进度上报。普通账号和管理员的可用路径见 README。仍可评估跨库搜索与浏览索引。
+- 当前判断：TV 已有分库浏览、服务器详情读取、经 MoviePilot 取流和部分服务器的进度上报。普通账号和管理员的可用路径见 README。分库按名称排序时可选择起始字母并按当前顺序往后浏览。仍可评估跨库搜索。
 - 可评估方向：
   - 可评估通过 `/mediaserver/search` 跨服务器搜索，保留服务器名和条目 ID；跨库搜索选集时再核对 `episode-metadata` 和已有集号映射。
   - 仅当 `>= v3.2.10` 时使用扩展的类型、服务器和分库过滤。低版本没有这些过滤参数，不能把部分匹配当作全库唯一结果。
-  - `v3.3.6` 的 `/mediaserver/browse/index` 是字母跳转入口，旧后端没有该路径（404），若未来接入必须按 `>= v3.3.6` 门禁；索引按登录账号隔离（响应 `Cache-Control: private, no-store`），TV 端要复用会话账号维度的缓存，不能跨账号共享。
   - 本地分库权限、原画和兼容版本的差异见「本地媒体库的展示、搜索和续播」。
 
 ### 弹幕播放
@@ -167,19 +166,9 @@
   - 入口可见性以后端 `campaign.entry_visible` 和 `expires_at` 为准（Web `visibility.ts` 的 `ANNUAL_REPORT_EXPIRES_AT` 截至本地时间 2027-02-28 23:59:59），过期后不再展示，不要在 TV 端另算截止时间。
   - 数据来自新增的只读超管接口 `GET /api/v1/annual-report` 在服务端聚合后的脱敏结果（含整理/下载历史、订阅、媒体服务器、消息、插件、站点用户数据等，全部只读 `select`）；TV 只消费该接口返回的聚合，不需要直读底层数据或新增写接口，也不应写回订阅或触发任何搜索。站点用户数据仅在服务端经该接口读取，TV 自己的站点调用仍只有 `/site/`、`/site/rss`。
 
-### 媒体库条目收藏
+### 媒体服务器卡片收藏标识
 
-- MoviePilot `v3.4.0`（`335a9e7`）和 Lite `lite-v3.4.0`（`1ae2e77b`）在最近入库、继续观看和浏览卡片等列表增加可选 `favorite`。配套 Web 的本地库详情已能切换收藏，TV 暂无收藏标识。若跟进，可直接按卡片显示，未返回时保留未知，避免逐条查询。低版本继续按下述详情和列表接口评估。
-
-- 来源：MoviePilot Backend `v3.3.10`（`863dfcf1d` 新增 `POST /api/v1/mediaserver/favorite`、`GET /api/v1/mediaserver/favorites`、`GET /api/v1/mediaserver/favorites/status` 与 `MediaServerFavoriteRequest`，并在 `MediaServerItemDetail` 增加可选 `favorite`；`6f120b7ec`/`2233aa3a4`/`99a0f051a`/`557086d30` 为同批模块整理）。收藏存于独立表，按 MoviePilot 登录用户归属，`favorites` 返回与 `/mediaserver/latest` 同结构的 `MediaServerPlayItem` 卡片（带 `X-Result-Count`/`X-Page`/`X-Page-Size`），实时补齐海报与未看集数。配套 Web `v3.3.10` 的 `src/` 里还没有收藏入口，只有后端接口。
-- 当前判断：不属于兼容必修。TV 没有收藏入口，也不调用这三条接口。经 MoviePilot 播放时会读 `/mediaserver/detail`，但不解码新增的 `favorite`，不影响播放。
-- 可评估方向：
-  - 入口放在媒体库页的条目卡片（长按菜单），做“收藏/取消收藏”和“我的收藏”一行；收藏是跨服务器、跨条目的个人列表，和大屏“我的片单”场景契合。
-  - 必须按 `>= v3.3.10` 门禁：低版本没有这三条路径，版本读不出或无法解析时不显示收藏入口，也不能把 404/405 当成“未收藏”。
-  - 单个条目的收藏状态可直接取 `/mediaserver/detail` 的 `favorite`，不必另发 `/favorites/status`；`null` 表示后端没能读到，不等于未收藏。
-  - 收藏身份是 MoviePilot 登录用户（`userinfo.sub`），不是媒体服务器账号；换账号或换服务器后列表必须重新读取，不能跨账号复用缓存。
-  - `/mediaserver/favorites` 的 `count` 上限 100、`page` 从 1 起，且响应头带真实分页信息；不要照搬 `/mediaserver/latest` 的 200 条上限假设。
-  - 请求体 `extra="forbid"`，`favorite` 为严格布尔；元数据快照字段（`title`/`year`/`item_type` 等）可省略，省略时后端会自己回查条目详情，TV 不应自行拼造。
+- 标准版和 Lite v3.4.0 起，TV 已在媒体库卡片长按菜单使用 `favorite`，详情见 [媒体库收藏](backend-version-compatibility.md#媒体库收藏)。卡片上常驻的爱心角标仍未实现。
 
 ### 媒体服务器顺序按绑定账号优先
 

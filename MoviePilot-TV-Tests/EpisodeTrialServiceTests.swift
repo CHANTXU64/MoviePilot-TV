@@ -829,6 +829,10 @@ final class EpisodeTrialServiceTests: XCTestCase {
       XCTAssertEqual(readyBefore, [request.key])
       service.libraryRechecked([request.key: .failed("媒体服务器读取失败")], readyBeforeCheck: readyBefore)
       XCTAssertTrue(entry().isPlayable)
+      for state in [MediaServerLibrary.IndexState.offline, .indexing] {
+        service.libraryRechecked([request.key: .localIndexUnavailable(state)], readyBeforeCheck: readyBefore)
+        XCTAssertEqual(service.progress[request.key], ready)
+      }
       // 还在向 TMDB 核对：同样不知道，照样能播。
       service.libraryRechecked([request.key: .checking(server: "emby", files: 1)], readyBeforeCheck: readyBefore)
       XCTAssertTrue(entry().isPlayable)

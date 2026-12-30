@@ -11,7 +11,14 @@ final class OpenAPIContractOfflineTests: XCTestCase {
       XCTAssertEqual(Set(storage.map(\.pathTemplate)), ["/storage/list", "/storage/agent/list", "/storage/download"])
       for item in storage {
         XCTAssertEqual(Set(item.bodyFields.filter(\.alwaysSent).map(\.name)), ["storage", "path", "type", "name"])
-        XCTAssertEqual(item.responseKind, item.pathTemplate == "/storage/download" ? .binary : .raw)
+        let download = item.pathTemplate == "/storage/download"
+        XCTAssertEqual(item.responseKind, download ? .binary : .moviePilotEnvelope)
+        for name in ["modify_time_ns", "change_time_ns"] {
+          XCTAssertEqual(item.bodyFields.first { $0.name == name }?.jsonType, .integer)
+          if !download {
+            XCTAssertEqual(item.dependedResponseFields.first { $0.name == name }?.jsonType, .string)
+          }
+        }
       }
     }
   }
@@ -1558,14 +1565,28 @@ final class OpenAPIContractOfflineTests: XCTestCase {
     )
   }
 
-  func testLiteUsesItsOwnBaselineAndOnlyDropsAIRedoAndPlayServer() throws {
+  func testMediaFavoritesStartAtV340OnBothEditions() {
+    let favorites: Set<String> = [
+      "GET /mediaserver/favorites", "GET /mediaserver/favorites/status", "POST /mediaserver/favorite",
+    ]
+    for edition in [MoviePilotEdition.standard, .lite] {
+      let before = TVAPIContractCatalog.operations(backendVersion: "v3.3.10", edition: edition)
+      let after = TVAPIContractCatalog.operations(backendVersion: "v3.4.0", edition: edition)
+      XCTAssertTrue(favorites.isDisjoint(with: before.map(\.operationID)))
+      XCTAssertTrue(favorites.isSubset(of: after.map(\.operationID)))
+    }
+  }
+
+  func testLiteUsesItsOwnBaselineAndExcludesStandardOnlyOperationsAndPlayServer() throws {
     let baseline = try OpenAPIContractSupport.loadDocument("openapi-lite-baseline.json")
     XCTAssertEqual(baseline.version, BackendCompatibilityRegistry.lite.latestVersion.description)
     let lite = TVAPIContractCatalog.operations(backendVersion: baseline.version, edition: .lite)
     let standard = TVAPIContractCatalog.operations(backendVersion: baseline.version)
     let removed = Set(standard.map(\.operationID)).subtracting(lite.map(\.operationID))
-    XCTAssertEqual(removed, ["POST /history/transfer/{history_id}/ai-redo", "POST /history/transfer/ai-redo"])
-    XCTAssertEqual(lite.count, standard.count - 2)
+    XCTAssertEqual(removed, [
+      "POST /history/transfer/{history_id}/ai-redo", "POST /history/transfer/ai-redo", "POST /storage/agent/list",
+    ])
+    XCTAssertEqual(lite.count, standard.count - removed.count)
     let play = try XCTUnwrap(lite.first { $0.pathTemplate == "/mediaserver/play/{itemid}" })
     XCTAssertEqual(play.parameters.map(\.name), ["itemid"])
     let report = OpenAPIContractChecker.check(
@@ -1737,6 +1758,16 @@ final class OpenAPIContractCatalogIntegrityTests: XCTestCase {
         XCTAssertFalse(operation.parameters.contains { $0.name == "manual_paging" || $0.name == "source" })
         XCTAssertFalse(operation.parameters.contains { $0.name == "page" || $0.name == "title" || $0.name == "year" })
       }
+    }
+  }
+
+  func testLibraryIndexStartsAt336AndHistoryIncludesStatus() throws {
+    for version in [nil, "dev", "v3.3.5", "v3.3.6", "v3.3.6-1", "v3.4.1"] {
+      let operations = TVAPIContractCatalog.operations(backendVersion: version)
+      let index = operations.first { $0.operationID == "GET /mediaserver/browse/index" }
+      XCTAssertEqual(index != nil, ["v3.3.6", "v3.3.6-1", "v3.4.1"].contains(version ?? ""))
+      let history = try XCTUnwrap(operations.first { $0.operationID == "GET /history/transfer" })
+      XCTAssertTrue(history.parameters.contains { $0.name == "status" && $0.location == .query })
     }
   }
 

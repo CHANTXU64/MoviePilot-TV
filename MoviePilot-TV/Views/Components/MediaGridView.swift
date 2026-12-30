@@ -188,6 +188,7 @@ struct PosterGrid<Item: Identifiable, Header: View, Card: View>: View where Item
   let emptyText: String
   let onRetry: () -> Void
   let onLoadMore: (Item.ID?) -> Void
+  let onContinueLoading: (() -> Void)?
   let loadMoreThreshold: Int
   /// 关掉时聚焦卡片不触发预读和加载更多。
   let allowsRequests: Bool
@@ -217,6 +218,7 @@ struct PosterGrid<Item: Identifiable, Header: View, Card: View>: View where Item
     emptyText: String = "暂无数据",
     onRetry: @escaping () -> Void,
     onLoadMore: @escaping (Item.ID?) -> Void,
+    onContinueLoading: (() -> Void)? = nil,
     loadMoreThreshold: Int = 24,
     allowsRequests: Bool = true,
     showsItems: Bool = true,
@@ -235,6 +237,7 @@ struct PosterGrid<Item: Identifiable, Header: View, Card: View>: View where Item
     self.emptyText = emptyText
     self.onRetry = onRetry
     self.onLoadMore = onLoadMore
+    self.onContinueLoading = onContinueLoading
     self.loadMoreThreshold = loadMoreThreshold
     self.allowsRequests = allowsRequests
     self.showsItems = showsItems
@@ -264,6 +267,28 @@ struct PosterGrid<Item: Identifiable, Header: View, Card: View>: View where Item
     PosterCardFocus.extraTopClearance(forImageSize: MediaCard.defaultPosterSize, existingInset: 20)
   }
 
+  private func continuationFooter(_ load: @escaping () -> Void) -> some View {
+    VStack(spacing: 12) {
+      if hasError && !isLoadingMore {
+        Text(failureReason ?? "加载更多内容失败，请重试。")
+          .font(.body)
+          .foregroundStyle(.secondary)
+      }
+      Button {
+        guard !isLoadingMore else { return }
+        if hasError { onRetry() } else { load() }
+      } label: {
+        HStack(spacing: 12) {
+          if isLoadingMore { ProgressView().controlSize(.small) }
+          Text(isLoadingMore ? "正在加载" : hasError ? "重试" : "继续加载")
+        }
+      }
+    }
+    .frame(maxWidth: .infinity, minHeight: 120)
+    .padding(.bottom, 20)
+    .focusSection()
+  }
+
   var body: some View {
     let currentItemIDs = items.map(\.id)
     let retainedItemCount = domRetention.retainedItemCount(
@@ -279,7 +304,9 @@ struct PosterGrid<Item: Identifiable, Header: View, Card: View>: View where Item
           // 整页加载的转圈由 ScrollView 外层的 pageLoadingOverlay 居中显示。
           EmptyView()
         } else if items.isEmpty {
-          if hasError {
+          if let onContinueLoading {
+            continuationFooter(onContinueLoading)
+          } else if hasError {
             // 首屏加载失败没有卡片可触底，「加载更多」那条自动重试路径到不了这里。
             VStack(spacing: 12) {
               Text(failureReason ?? "加载失败")
@@ -339,14 +366,18 @@ struct PosterGrid<Item: Identifiable, Header: View, Card: View>: View where Item
           .padding(.top, Self.gridTopInset)
           .padding(.bottom, 20)
 
-          GridLastRowRedirector(
-            focusedItemID: $focusedItemID,
-            itemIDs: Array(currentItemIDs.prefix(retainedItemCount)),
-            columnCount: MediaCard.defaultGridColumns.count
-          )
+          if let onContinueLoading, retainedItemCount == items.count {
+            continuationFooter(onContinueLoading)
+          } else {
+            GridLastRowRedirector(
+              focusedItemID: $focusedItemID,
+              itemIDs: Array(currentItemIDs.prefix(retainedItemCount)),
+              columnCount: MediaCard.defaultGridColumns.count
+            )
+          }
 
           // 加载更多指示器
-          if isLoadingMore && retainedItemCount == items.count {
+          if isLoadingMore && onContinueLoading == nil && retainedItemCount == items.count {
             ListLoadingFooter()
           }
         }

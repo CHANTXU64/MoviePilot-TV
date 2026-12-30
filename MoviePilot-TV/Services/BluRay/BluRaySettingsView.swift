@@ -84,7 +84,7 @@ struct BluRaySettingsView: View {
         Button(role: .destructive) {
           update { $0.mappings.removeAll { $0 == rule } }
         } label: {
-          Label("移除 \(rule.server)  \(rule.source) → \(rule.destination)", systemImage: "minus.circle")
+          Label("移除 \(rule.server)  \(rule.source) → \(rule.destination)", systemImage: AppSymbol.removeDiscMapping)
             .lineLimit(nil)
         }
       }
@@ -197,7 +197,7 @@ struct DiscSearchButton: View {
       Label {
         Text(running ? "取消查找" : available == nil ? searchTitle : "播放蓝光原盘")
       } icon: {
-        if running { ProgressView().controlSize(.small) } else { Image(systemName: "opticaldisc") }
+        if running { ProgressView().controlSize(.small) } else { Image(systemName: AppSymbol.bluRayDisc) }
       }
     }
     .task(id: running) {
@@ -209,7 +209,7 @@ struct DiscSearchButton: View {
       Button("好") { result = nil }
     }
     if available != nil, search.coordinator.offersDiscSearch {
-      Button(searchTitle, systemImage: "arrow.clockwise") {
+      Button(searchTitle, systemImage: AppSymbol.retry) {
         running = search.startSearch()
       }
         .disabled(running)

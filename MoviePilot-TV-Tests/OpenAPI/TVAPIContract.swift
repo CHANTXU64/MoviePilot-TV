@@ -553,7 +553,9 @@ enum TVAPIContractCatalog {
   }
 
   private static func mediaOperations(backendVersion: String?, edition: MoviePilotEdition) -> [TVAPIOperation] {
-    [
+    let favoriteFields = BackendVersion(backendVersion).supportsReading(APIService.favoritesMinimumVersion)
+      ? [TVAPIFields.field("favorite", .boolean), TVAPIFields.field("server", .string), TVAPIFields.field("year", .flexibleString)] : []
+    return [
       TVAPIOperationBuilder.get(
         "/media/search",
         query: [
@@ -624,6 +626,7 @@ enum TVAPIContractCatalog {
       TVAPIOperationBuilder.get(
         "/mediaserver/latest",
         query: [TVAPIParam.query("server", alwaysSent: true)],
+        dependedResponse: favoriteFields,
         coverage: read
       ),
       TVAPIOperationBuilder.get(
@@ -632,7 +635,7 @@ enum TVAPIContractCatalog {
           TVAPIParam.query("server", alwaysSent: true),
           TVAPIParam.query("count", alwaysSent: true, type: .integer),
         ],
-        dependedResponse: [TVAPIFields.field("percent", .number)],
+        dependedResponse: [TVAPIFields.field("percent", .number)] + favoriteFields,
         coverage: read
       ),
       TVAPIOperationBuilder.get(
@@ -715,6 +718,18 @@ enum TVAPIContractCatalog {
         ],
         coverage: [.urlProtocol, .unitDecoding],
         notes: ">= v3.2.10；next_start_index 从 v3.3.6 起才有，缺失时按 start_index + limit 推进"))
+      if version.supportsReading(MediaLibraryNameIndex.minimumVersion) {
+        operations.append(TVAPIOperationBuilder.get(
+          "/mediaserver/browse/index",
+          query: [
+            TVAPIParam.query("server", alwaysSent: true), TVAPIParam.query("library_id", alwaysSent: true),
+            TVAPIParam.query("item_type"), TVAPIParam.query("genre"), TVAPIParam.query("year", type: .integer),
+            TVAPIParam.query("played_filter"), TVAPIParam.query("keyword"),
+            TVAPIParam.query("sort_order", alwaysSent: true), TVAPIParam.query("refresh", type: .boolean),
+          ],
+          dependedResponse: [TVAPIFields.field("entries", .array, itemType: .object)],
+          coverage: [.urlProtocol, .unitDecoding]))
+      }
       operations.append(TVAPIOperationBuilder.get(
         "/mediaserver/filters",
         query: [TVAPIParam.query("server", alwaysSent: true), TVAPIParam.query("library_id", alwaysSent: true)],
@@ -792,6 +807,38 @@ enum TVAPIContractCatalog {
         ], coverage: [.urlProtocol, .unitDecoding]))
       operations.append(TVAPIOperationBuilder.mutation(
         "POST", "/mediaserver/played", body: file + [TVAPIFields.field("played", .boolean, required: true)],
+        coverage: [.urlProtocol, .unitDecoding]))
+    }
+    if version.supportsReading(APIService.favoritesMinimumVersion) {
+      let server = TVAPIParam.query("server", alwaysSent: true)
+      operations.append(TVAPIOperationBuilder.get(
+        "/mediaserver/favorites",
+        query: [
+          TVAPIParam.query("count", alwaysSent: true, type: .integer),
+          TVAPIParam.query("page", alwaysSent: true, type: .integer),
+        ],
+        dependedResponse: [
+          TVAPIFields.field("server", .string), TVAPIFields.field("server_type", .string),
+          TVAPIFields.field("item_id", .flexibleString), TVAPIFields.field("item_type", .string),
+          TVAPIFields.field("type", .string), TVAPIFields.field("title", .string),
+          TVAPIFields.field("subtitle", .string), TVAPIFields.field("year", .flexibleString),
+          TVAPIFields.field("image", .string), TVAPIFields.field("played", .boolean),
+          TVAPIFields.field("unplayed_count", .integer), TVAPIFields.field("id", .flexibleString),
+          TVAPIFields.field("link", .string), TVAPIFields.field("use_cookies", .boolean),
+        ],
+        coverage: [.urlProtocol, .unitDecoding]))
+      operations.append(TVAPIOperationBuilder.get(
+        "/mediaserver/favorites/status", query: [server, TVAPIParam.query("item_id", alwaysSent: true)],
+        coverage: [.urlProtocol, .unitDecoding]))
+      operations.append(TVAPIOperationBuilder.mutation(
+        "POST", "/mediaserver/favorite",
+        body: [
+          TVAPIFields.field("server", .string, required: true), TVAPIFields.field("item_id", .string, required: true),
+          TVAPIFields.field("favorite", .boolean, required: true),
+          TVAPIFields.field("title", .string), TVAPIFields.field("server_type", .string),
+          TVAPIFields.field("item_type", .string), TVAPIFields.field("media_type", .string),
+          TVAPIFields.field("year", .string), TVAPIFields.field("use_cookies", .boolean),
+        ],
         coverage: [.urlProtocol, .unitDecoding]))
     }
     return operations
@@ -1211,15 +1258,18 @@ enum TVAPIContractCatalog {
       let identity = ["storage", "path", "type", "name"].map { TVAPIFields.field($0, .string, required: true) }
       let attributes = [
         TVAPIFields.field("size", .integer), TVAPIFields.field("fileid", .string),
-        TVAPIFields.field("modify_time", .number), TVAPIFields.field("modify_time_ns", .flexibleString),
-        TVAPIFields.field("change_time_ns", .flexibleString),
+        TVAPIFields.field("modify_time", .number),
       ]
-      for path in ["/storage/list", "/storage/agent/list"] {
-        items.append(TVAPIOperationBuilder.mutation("POST", path, body: identity + attributes,
-          response: .raw, requiredResponse: identity, dependedResponse: attributes, coverage: mutationUnit,
+      let timestamps = ["modify_time_ns", "change_time_ns"]
+      let input = identity + attributes + timestamps.map { TVAPIFields.field($0, .integer) }
+      let output = attributes + timestamps.map { TVAPIFields.field($0, .string) }
+      let lists = edition == .standard ? ["/storage/list", "/storage/agent/list"] : ["/storage/list"]
+      for path in lists {
+        items.append(TVAPIOperationBuilder.mutation("POST", path, body: input,
+          response: .moviePilotEnvelope, requiredResponse: identity, dependedResponse: output, coverage: mutationUnit,
           notes: "只读查询，代读使用服务端限制目录的 agent/list"))
       }
-      items.append(TVAPIOperationBuilder.mutation("POST", "/storage/download", body: identity + attributes,
+      items.append(TVAPIOperationBuilder.mutation("POST", "/storage/download", body: input,
         response: .binary, coverage: [.urlProtocol], notes: "只读文件，视频使用 Range 并校验 Content-Range"))
     }
     // 手动整理的媒体库目录自 v3.0.0 起由 `/storage/directories` 提供，只读 library 用途；
@@ -1266,6 +1316,7 @@ enum TVAPIContractCatalog {
           TVAPIParam.query("page", alwaysSent: true, type: .integer),
           TVAPIParam.query("count", alwaysSent: true, type: .integer),
           TVAPIParam.query("title"),
+          TVAPIParam.query("status", type: .boolean),
         ],
         dependedResponse: [
           TVAPIFields.field("list", .array),

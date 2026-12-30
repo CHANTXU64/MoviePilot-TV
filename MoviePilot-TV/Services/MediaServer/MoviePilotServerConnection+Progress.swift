@@ -1,6 +1,14 @@
 import Combine
 import Foundation
 
+extension MoviePilotMediaClient {
+  var canWriteLocalProgress: Bool {
+    guard server.isMoviePilotLocal, let api = scope.apiService else { return false }
+    return api.supportsLocalMediaServer && api.session.canMaintainAccount
+      && api.backendVersion.confirmedSupports(APIService.localMediaServerMinimumVersion)
+  }
+}
+
 extension MoviePilotServerConnection {
   /// 会话、同步约定与序号属于取流结果，同一连接可能先后或同时准备多个文件。
   @MainActor final class ProgressReports: PlaybackProgressReporting {
@@ -15,12 +23,13 @@ extension MoviePilotServerConnection {
     private var sequence = 0
     private var authorization = UUID()
     private var writeConditions: AnyCancellable?
-    private enum StopReason { case invalid, unconfirmed }
+    private enum StopReason { case invalid, unconfirmed, localSession }
     @Published private var stopped: StopReason?
 
     var progressNotices: AnyPublisher<String?, Never> {
       $stopped.combineLatest(binding.$loss)
         .map { stopped, loss in
+          if stopped == .localSession { return "本地媒体库无法继续保存本次观看进度" }
           if loss == .changed { return "账号绑定已变更，后续观看进度将不再保存" }
           if stopped == .unconfirmed, loss == nil { return "无法确认媒体服务器账号绑定，后续观看进度将不再保存" }
           return stopped != nil || loss != nil ? "账号绑定已失效，后续观看进度将不再保存" : nil
@@ -44,6 +53,7 @@ extension MoviePilotServerConnection {
     }
 
     private var hasWriteAccess: Bool {
+      if client.server.isMoviePilotLocal { return hasServerSession && sourceID != nil && client.canWriteLocalProgress }
       guard let api = client.scope.apiService else { return false }
       return api.session.canMaintainAccount
         && api.backendVersion.confirmedSupports(InAppPlaybackAvailability.moviePilotMinimumVersion)
@@ -98,6 +108,16 @@ extension MoviePilotServerConnection {
       do {
         let receipt: ApiResponse<ProgressReceipt> = try await write(
           "/mediaserver/progress", body: request, authorization: authorization)
+        if client.server.isMoviePilotLocal {
+          // 新设备取流会替换当前会话。MP 仍可能返回 200，但已拒收旧会话的心跳。
+          guard receipt.success == true, receipt.data?.mode == "userdata",
+            receipt.data?.reported == true, receipt.data?.play_session_id == sessionID else {
+            stopped = .localSession
+            return
+          }
+          // MP 在接收 stopped 时自行判定完播。额外调用 played 会覆盖其他设备的新会话。
+          return
+        }
         // MP 可能已经用服务器默认令牌重报。即使本次失败或仍显示 session，也不能继续写。
         if receipt.data?.needs_account_bind == true { stopped = .invalid }
         guard receipt.success == true, receipt.data?.reported == true,
@@ -180,6 +200,7 @@ private extension MoviePilotServerConnection.ProgressReports {
   }
 
   nonisolated struct ProgressReceipt: Decodable {
+    let mode: String?
     let reported, needs_account_bind: Bool?
     let play_session_id: String?
   }

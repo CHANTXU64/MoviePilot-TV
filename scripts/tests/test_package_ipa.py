@@ -36,6 +36,7 @@ class PackageIPATests(unittest.TestCase):
                                    (self.extension, "com.example.MoviePilot.TopShelf")]:
             bundle.mkdir(parents=True)
             info = {"CFBundleIdentifier": identifier, "CFBundleExecutable": "Fixture",
+                    "UIRequiredDeviceCapabilities": ["arm64"],
                     "CFBundlePackageType": "APPL" if bundle == self.app else "XPC!",
                     "CFBundleVersion": "1", "TopShelfAppGroupIdentifier": self.group}
             if bundle == self.extension:
@@ -76,6 +77,21 @@ class PackageIPATests(unittest.TestCase):
         with self.assertRaises(ValueError):
             package.package_app(self.app, output)
         self.assertEqual(output.read_bytes(), b"previous package")
+
+    def test_missing_arm64_is_rejected_before_delivery(self):
+        output = self.root / "Existing.ipa"
+        output.write_bytes(b"previous package")
+        for bundle in (self.app, self.extension):
+            with self.subTest(bundle=bundle):
+                path = bundle / "Info.plist"
+                original = path.read_bytes()
+                info = plistlib.loads(original)
+                del info["UIRequiredDeviceCapabilities"]
+                path.write_bytes(plistlib.dumps(info))
+                with self.assertRaisesRegex(ValueError, "arm64"):
+                    package.package_app(self.app, output)
+                self.assertEqual(output.read_bytes(), b"previous package")
+                path.write_bytes(original)
 
     def test_signature_without_group_is_rejected_by_artifact_validation(self):
         output = self.root / "App.ipa"

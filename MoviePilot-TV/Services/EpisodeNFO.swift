@@ -86,7 +86,8 @@ enum EpisodeNFO {
     _ candidates: [EpisodeFileCandidate], target: MoviePilotEpisode,
     on connection: any MediaServerConnection, scope: PlaybackScope
   ) async throws -> Set<String> {
-    guard let api = scope.apiService, api.canReadLocalDisc, connection is EmbyServerConnection else { return [] }
+    guard let api = scope.apiService, api.canReadLocalDisc, api.supportsVerifiedStorageList,
+      connection is EmbyServerConnection else { return [] }
     let result: Set<String>? = await PlaybackMetadataLookup.withinTimeout {
       guard let roots = try? await api.discLibraries().compactMap(\.root), !roots.isEmpty else { return nil }
       var verifiedCopies = Set<String>()

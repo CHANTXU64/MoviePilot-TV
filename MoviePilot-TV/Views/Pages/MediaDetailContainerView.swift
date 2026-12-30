@@ -7,8 +7,25 @@ nonisolated enum MediaDetailPresentationStyle: Hashable {
   var usesLoadingTransition: Bool { self == .standard }
 }
 
-/// 详情入口就绪判定。抽成纯函数以便直接验证「有完整详情且首行就绪才揭示」。
+/// 头部可用后，第二页仍按首行准备情况开放焦点。
 nonisolated enum MediaDetailLoadingCover {
+  enum ContentEntry { case loading, ready, unavailable }
+
+  /// 分季选卡和「其他信息」会把焦点交给第二页，图标、无障碍提示和按下动作共用这个状态。
+  static func contentEntry(
+    headerLoading: Bool, contentPageLoading: Bool, allowsRequests: Bool, failed: Bool
+  ) -> ContentEntry {
+    if failed { return .unavailable }
+    if headerLoading || contentPageLoading { return .loading }
+    return allowsRequests ? .ready : .unavailable
+  }
+
+  static func waitsForHeader(
+    contentPageLoading: Bool, hasAppliedDetail: Bool, awaitingTarget: Bool, failed: Bool
+  ) -> Bool {
+    awaitingTarget || failed || (contentPageLoading && !hasAppliedDetail)
+  }
+
   static func isReady(
     fullDetailLoaded: Bool,
     usesLoadingTransition: Bool,
@@ -162,7 +179,7 @@ private struct MediaDetailContainerContent: View {
       initialValue: isAwaitingDetailTarget ? false : preloadTask.isDetailReady)
   }
 
-  /// 冷加载在完整详情的首行准备好后结束入口加载态。
+  /// 冷加载在首行准备好后开放第二页。
   private var isReady: Bool {
     // 默认入口还在确认 TMDB 目标：保持来源海报和骨架，目标落定前不揭示任何一版详情。
     guard !isAwaitingDetailTarget else { return false }

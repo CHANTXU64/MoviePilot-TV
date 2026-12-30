@@ -79,6 +79,7 @@ final class PlaybackSession: Identifiable {
   /// 换集、换版、切段和中断恢复共用一个在途请求。取代与退出都先取消原请求。
   var switchTask: Task<Void, Never>?
   private var progressNoticeObservation: AnyCancellable?
+  private var pendingCredits: PendingCredits?
   /// 对同一目标持续生效的限制只说明一次，恢复保存后再失效时重新提醒。
   private var explainedProgress: (target: PlaybackReportingIdentity, message: String)?
   /// 播放器内的进度、换版和分段读取提示。
@@ -511,11 +512,11 @@ final class PlaybackSession: Identifiable {
   }
 
   /// 准备成功后才冻结旧文件的进度。取流期间刚出画的版本也能成为回切目标。
-  func replaceItem(with next: PreparedPlayback, startup: PlaybackStartup) {
+  func replaceItem(with next: PreparedPlayback, startup: PlaybackStartup, skippingCredits: Bool = false) {
     guard !isStopped else { return }
     let operation = next.transition.operation
     if isItemLoaded, player?.firstFrameAt != nil { mainProgress.didShowFrame() }
-    let ended = endCurrentItem() ?? interruption?.update
+    let ended = endCurrentItem(replacingWith: next, skippingCredits: skippingCredits) ?? interruption?.update
     var next = next
     if case .item = operation {
       // 同一个文件可能覆盖多集，用户选中了另一集时以新的判断为准。
@@ -561,6 +562,17 @@ final class PlaybackSession: Identifiable {
       viewingState = progress.isPartSeek ? .afterSeek() : .watching
     }
     lastReportedPause = false
+  }
+
+  /// Local 取新版本的流时就可能使旧会话失效。若切换失败，重新订阅会收到旧流的最新回执。
+  func beginSwitch() {
+    cancelSwitch()
+    if prepared.resumePolicy == .moviePilotLocal { progressNoticeObservation = nil }
+  }
+
+  func resumeProgressNoticesAfterFailedSwitch() {
+    guard !isStopped, prepared.resumePolicy == .moviePilotLocal, player?.firstFrameAt != nil else { return }
+    observeProgressNotices()
   }
 
   func cancelSwitch() {
@@ -640,9 +652,9 @@ final class PlaybackSession: Identifiable {
   }
 
   /// 失败版本仍需结束服务器上的播放会话。后台保存和停止共用同一个写回判断。
-  private var progressToSave: PlaybackReporter.Update? {
+  private func progressToSave(stopping: Bool = false) -> PlaybackReporter.Update? {
     guard !prepared.isIndependentDisc, mainProgress.canWriteProgress(for: prepared.stream.reporting) else { return nil }
-    return watchUpdate(at: currentSeconds)
+    return watchUpdate(at: currentSeconds, stopping: stopping)
   }
 
   /// 上报会改写观看记录的流必须已经采用过本文件的正片位置。换版或重试继承的旧记录只供本地交接。
@@ -655,8 +667,67 @@ final class PlaybackSession: Identifiable {
     return update
   }
 
+  /// 取流、轨道和上报目标都属于离开的文件，切换后不能从当前播放器重新取得。
+  @MainActor
+  private struct FileReport {
+    let connection: any MediaServerConnection
+    let stream: PreparedStream
+    let item: PlaybackReporter.Item
+    let position: Double
+    let tracks: PlaybackTrackIndices
+
+    func save(_ update: PlaybackReporter.Update, on reporter: PlaybackReporter) {
+      reporter.enqueue(.saveProgress, for: item, update: update, reports: stream.reporting) {
+        await connection.saveProgress(stream, progress: update.progress, tracks: tracks)
+      }
+    }
+
+    func finish(_ update: PlaybackReporter.Update?, on reporter: PlaybackReporter) {
+      let ending = PlaybackEnd(stream: stream, positionSeconds: position, progress: update?.progress, tracks: tracks)
+      reporter.enqueue(.finish, for: item, update: update, reports: stream.reporting) { [connection] in
+        await connection.finish(ending)
+      }
+    }
+  }
+
+  private var fileReport: FileReport {
+    FileReport(connection: connection, stream: prepared.stream, item: reportedItem, position: currentSeconds,
+      tracks: mainProgress.disc?.tracks ?? player?.reportedTracks ?? .init())
+  }
+
+  /// 等待的是下一集，而非它的某次取流。同一集重试、换版或恢复读盘都保留上一集的停止上报。
+  @MainActor
+  private struct PendingCredits {
+    let destination: PlaybackReporter.Item
+    let file: FileReport
+    let actual: PlaybackReporter.Update
+    let completed: PlaybackReporter.Update
+    let canSend: @MainActor () -> Bool
+    var savedForBackground = false
+
+    mutating func saveForBackground(on reporter: PlaybackReporter) {
+      guard !savedForBackground, canSend() else { return }
+      savedForBackground = true
+      file.save(actual, on: reporter)
+    }
+  }
+
+  private func settleCredits(advanced: Bool) {
+    guard let pending = pendingCredits else { return }
+    pendingCredits = nil
+    guard pending.canSend() else { return }
+    pending.file.finish(advanced ? pending.completed : pending.actual, on: reporter)
+  }
+
   @discardableResult
-  private func endCurrentItem() -> PlaybackReporter.Update? {
+  private func endCurrentItem(
+    replacingWith next: PreparedPlayback? = nil, skippingCredits: Bool = false
+  ) -> PlaybackReporter.Update? {
+    let destination = next.flatMap { playback -> PlaybackReporter.Item? in
+      guard playback.item.kind == .episode, !playback.isExtraVersion else { return nil }
+      return .file(playback.item.id, on: playback.connection)
+    }
+    if pendingCredits?.destination != destination { settleCredits(advanced: false) }
     progressNoticeObservation = nil
     endRoute()
     player?.endFileRequests()
@@ -666,31 +737,28 @@ final class PlaybackSession: Identifiable {
     isItemLoaded = false
     guard !mainProgress.isExtraVersion else { return nil }
     saveLocalPosition()
-    let update = progressToSave
+    let update = progressToSave(stopping: true)
     let reports = prepared.stream.reporting
     let writable = writableProgress(update)
-    let ending = PlaybackEnd(
-      stream: prepared.stream, positionSeconds: currentSeconds, progress: writable?.progress,
-      tracks: mainProgress.disc?.tracks ?? player?.reportedTracks ?? .init())
-    if reports.reportsWithoutProgress || writable != nil {
-      reporter.enqueue(.finish, for: reportedItem, update: writable, reports: reports) { [connection] in
-        await connection.finish(ending)
-      }
+    guard reports.reportsWithoutProgress || writable != nil else { return update }
+    if skippingCredits, let destination, destination.itemID != item.id, case .watching = viewingState,
+      let writable, let completed = writable.completingCredits(for: prepared) {
+      pendingCredits = PendingCredits(destination: destination, file: fileReport, actual: writable,
+        completed: completed, canSend: reports.sendCheck())
+    } else {
+      fileReport.finish(writable, on: reporter)
     }
     return update
   }
 
   /// App 离开前台，排在本次开始和切轨上报之后。
   func saveProgress() {
-    guard !isStopped, isItemLoaded, scope.canContinue else { return }
+    guard !isStopped, scope.canContinue else { return }
+    pendingCredits?.saveForBackground(on: reporter)
+    guard isItemLoaded else { return }
     saveLocalPosition()
-    guard let update = writableProgress(progressToSave) else { return }
-    let stream = prepared.stream
-    let connection = prepared.connection
-    let tracks = mainProgress.disc?.tracks ?? player?.reportedTracks ?? .init()
-    reporter.enqueue(.saveProgress, for: reportedItem, update: update, reports: stream.reporting) {
-      await connection.saveProgress(stream, progress: update.progress, tracks: tracks)
-    }
+    guard let update = writableProgress(progressToSave()) else { return }
+    fileReport.save(update, on: reporter)
   }
 
   private var reportedItem: PlaybackReporter.Item {
@@ -698,9 +766,10 @@ final class PlaybackSession: Identifiable {
   }
 
   /// 进度与测得片长的版本一起保留。只有确认新位置后才按当前版本重算。
-  private func watchUpdate(at position: Double) -> PlaybackReporter.Update {
+  private func watchUpdate(at position: Double, stopping: Bool = false) -> PlaybackReporter.Update {
     mainProgress.held ?? .init(
-      for: prepared, position: position, viewingStart: mainProgress.viewingStart, playerSeconds: player?.settledDuration)
+      for: prepared, position: position, viewingStart: mainProgress.viewingStart, playerSeconds: player?.settledDuration,
+      stopping: stopping)
   }
 
   #if TESTING
@@ -744,7 +813,10 @@ final class PlaybackSession: Identifiable {
         id, for: currentFile, series: item.kind == .episode ? mainTrackIdentity : nil, in: mediaSources)
     }
     mainProgress.confirm(position)
-    if first { recordMainPlaybackIfReady() }
+    if first {
+      settleCredits(advanced: !isPlayingExtra)
+      recordMainPlaybackIfReady()
+    }
 
     // 重试后可能在返回正片时才首次采用位置。已有会话才需要额外刷新正片状态。
     let event: PlaybackReportEvent
@@ -764,6 +836,7 @@ final class PlaybackSession: Identifiable {
 
   /// 首帧前可能改选版本，只观察真正出画的正片。换文件时取消订阅，迟到的旧回执不打扰新文件。
   private func observeProgressNotices() {
+    guard switchTask == nil || prepared.resumePolicy != .moviePilotLocal else { return }
     guard isItemLoaded, progressNoticeObservation == nil, !mainProgress.isExtraVersion,
       !mainProgress.isAwayFromMainTitle else { return }
     if prepared.stream.capabilities.contains(.writesProgress), let message = bindingNotice?(prepared.connection) {
@@ -1000,7 +1073,7 @@ final class PlaybackSession: Identifiable {
       tracks = event == .start ? .init() : player?.reportedTracks ?? .init()
       update = nil
     case .withProgress:
-      guard !mainProgress.isAwayFromMainTitle, let snapshot = writableProgress(progressToSave) else { return }
+      guard !mainProgress.isAwayFromMainTitle, let snapshot = writableProgress(progressToSave()) else { return }
       position = .progress(snapshot.progress)
       tracks = player?.reportedTracks ?? .init()
       update = snapshot

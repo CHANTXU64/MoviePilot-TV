@@ -67,6 +67,18 @@ final class TopShelfSharedTests: XCTestCase {
     }
   }
 
+  func testBuiltAppAndExtensionBothRequireArm64() throws {
+    let app = Bundle.main
+    let topShelf = try XCTUnwrap(Bundle(url: app.bundleURL.appendingPathComponent(
+      "PlugIns/MoviePilot-TV-TopShelf.appex", isDirectory: true)))
+    for bundle in [app, topShelf] {
+      let capabilities = bundle.object(forInfoDictionaryKey: "UIRequiredDeviceCapabilities")
+      XCTAssertTrue(
+        (capabilities as? [String])?.contains("arm64") == true
+          || (capabilities as? [String: Bool])?["arm64"] == true, bundle.bundleURL.lastPathComponent)
+    }
+  }
+
   func testBuiltAppAndExtensionUseTheSameTransportSecurityPolicy() throws {
     let app = Bundle.main
     let extensionBundle = try XCTUnwrap(

@@ -218,17 +218,37 @@ final class PlaybackReporter {
 
 extension PlaybackReporter.Update {
   /// 条目和片源均取自正在播放的文件。是否允许发往服务器由写回入口检查。
-  init(for playback: PreparedPlayback, position: Double, viewingStart: Double, playerSeconds: Double?) {
+  init(
+    for playback: PreparedPlayback, position: Double, viewingStart: Double, playerSeconds: Double?, stopping: Bool = false
+  ) {
     let duration = playback.durationSeconds(playerSeconds: playerSeconds)
-    let completion = PlaybackResumePolicy.completionSeconds(
-      durationSeconds: duration, creditsStartSeconds: playback.creditsStartForProgress(duration: duration))
-    // 从片尾续播时仍按通常的 90% 判断，避免刚打开就清掉续播点。
-    let reachedCredits = completion.map { viewingStart < $0 && position >= $0 } ?? false
+    let completed: Bool
+    switch playback.resumePolicy {
+    case .moviePilotLocal:
+      // MP 只在停止时按 95% 判定完播。普通退出保留实际位置，片尾切集由下一集确认后结算。
+      completed = stopping && duration.map { $0 > 0 && position >= $0 * 0.95 } == true
+    case .standard:
+      let completion = PlaybackResumePolicy.completionSeconds(
+        durationSeconds: duration, creditsStartSeconds: playback.creditsStartForProgress(duration: duration))
+      // 从片尾续播时仍按通常的 90% 判断，避免刚打开就清掉续播点。
+      let reachedCredits = completion.map { viewingStart < $0 && position >= $0 } ?? false
+      completed = reachedCredits || PlaybackResumePolicy.isCompleted(positionSeconds: position, durationSeconds: duration)
+    }
     let progress = WatchProgress(
-      itemID: playback.stream.item.id,
-      completed: reachedCredits || PlaybackResumePolicy.isCompleted(positionSeconds: position, durationSeconds: duration),
+      itemID: playback.stream.item.id, completed: completed,
       positionSeconds: position, durationSeconds: duration, playedAt: Date())
     self.init(target: playback.progressKey, progress: progress, measurement: playback.measurement(playerSeconds: playerSeconds))
+  }
+
+  /// Local 按停止位置判定完播。跳过片尾等同于播到末尾，沿用受播放会话保护的同一次停止上报。
+  func completingCredits(for playback: PreparedPlayback) -> Self? {
+    guard playback.resumePolicy == .moviePilotLocal, playback.item.kind == .episode, !playback.isTemporary,
+      !progress.completed, let duration = progress.durationSeconds, duration.isFinite, duration > 0,
+      let credits = playback.creditsStartForProgress(duration: duration), progress.positionSeconds >= credits
+    else { return nil }
+    let completed = WatchProgress(itemID: progress.itemID, completed: true, positionSeconds: duration,
+      durationSeconds: duration, playedAt: progress.playedAt)
+    return Self(target: target, progress: completed, measurement: measurement)
   }
 }
 

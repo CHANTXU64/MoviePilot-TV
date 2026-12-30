@@ -272,9 +272,11 @@ extension MoviePilotServerConnection {
       result.sources[version.choice.index].chapters = illustratedChapters()
       for i in candidates.indices { candidates[i].payload.externalSubtitles = external }
       let (reporting, notice) = try await reportingForPlayback(result)
+      let resume = target.isMoviePilotLocal && !result.isExtra
+        ? info.resume_position_ms?.value.flatMap { $0 >= 0 ? Double($0) / 1000 : nil } : nil
       return PreparedStream(
         version: result, reporting: reporting, primary: candidates[0], fallbacks: Array(candidates.dropFirst()),
-        progressNotice: notice)
+        manifestResumeSeconds: resume, progressNotice: notice)
     }
 
     private func reportingForPlayback(_ result: PlaybackVersion) async throws -> (PlaybackReporting, String?) {
@@ -287,10 +289,14 @@ extension MoviePilotServerConnection {
       } else {
         bindingStatus = nil
       }
-      // userdata 用服务器密钥写入，目标可能是配置用户或管理员。只有会话模式可以开始上报。
+      // 只有内置 Local 的 userdata 属于当前 MP 成员。外部服务器的 userdata 可能写到配置用户。
+      let canReport = target.isMoviePilotLocal
+        ? client.canWriteLocalProgress && info.progress_sync_mode == "userdata"
+          && info.play_session_id?.nilIfBlank != nil && result.uniqueSourceID != nil
+        : info.progress_sync_mode == "session" && (!personal || bindingStatus == .bound)
       let reporting: PlaybackReporting
       let notice: String?
-      if !result.isExtra, info.progress_sync_mode == "session", !personal || bindingStatus == .bound {
+      if !result.isExtra, canReport {
         reporting = .withProgress(ProgressReports(client: client, info: info, version: version))
         notice = nil
       } else {

@@ -30,6 +30,7 @@ class TransferHistoryViewModel: ObservableObject {
   @Published var isSelectionMode: Bool = false
   @Published var selectedIds: Set<Int> = []
   @Published var searchText: String = ""
+  @Published private(set) var statusFilter: Bool?
   @Published var storageDict: [String: String] = [:]
 
   // AI 重新整理相关状态
@@ -139,30 +140,42 @@ class TransferHistoryViewModel: ObservableObject {
       .store(in: &cancellables)
   }
 
-  func search(with text: String) {
+  enum FilterChange {
+    case search
+    case status(Bool?)
+  }
+
+  func search(with text: String, change: FilterChange = .search) {
     guard !isMutatingHistory else { return }
+    let keyword = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    let shortcut = apiService.backendEndpoints.transferHistoryStatusKeyword(keyword)
+    // 提交旧版状态指令时选中对应菜单项，直接操作菜单时以新选择为准。
+    let status = switch change {
+    case .search: shortcut ?? statusFilter
+    case .status(let selected): selected
+    }
+    let title = keyword.isEmpty || shortcut != nil ? nil : keyword
     queryGeneration += 1
+    searchText = shortcut == nil ? text : ""
+    statusFilter = status
     guard apiService.accessPolicy.canViewHistory else {
-      searchText = text
       clearForRestrictedUser()
       return
     }
-    searchText = text
     let api = apiService
     let pageSize = self.pageSize
-    let effectiveText = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    let title = effectiveText.isEmpty ? nil : effectiveText
-
     self.fetcher = { page in
       try await api.fetchTransferHistory(
         page: page,
         count: pageSize,
-        title: title)
+        title: title, status: status)
     }
     resetDynamicState(clearDeletedIds: true)
     configurePaginator()
 
-    Task {
+    let generation = queryGeneration
+    Task { [weak self] in
+      guard let self, generation == queryGeneration else { return }
       await refresh()
     }
   }
@@ -183,6 +196,7 @@ class TransferHistoryViewModel: ObservableObject {
   private func performAuthoritativeRefresh() async {
     // 与搜索切换相同：权威刷新开始后，之前已在途的增量结果一律失效。
     queryGeneration += 1
+    let generation = queryGeneration
     errorMessage = nil
     isLoadingMore = false
     guard apiService.accessPolicy.canViewHistory else {
@@ -191,13 +205,14 @@ class TransferHistoryViewModel: ObservableObject {
     }
     isFirstLoading = true
     defer {
-      isFirstLoading = false
+      if generation == queryGeneration { isFirstLoading = false }
     }
 
     let sessionSnapshot = apiService.sessionSnapshot()
     resetDynamicState(clearDeletedIds: true)
-    await loadStorages()
-    guard !Task.isCancelled, apiService.isSessionUnchanged(from: sessionSnapshot) else { return }
+    await loadStorages(generation: generation)
+    guard !Task.isCancelled, generation == queryGeneration,
+      apiService.isSessionUnchanged(from: sessionSnapshot) else { return }
     await paginator.refresh()
   }
 
@@ -219,13 +234,14 @@ class TransferHistoryViewModel: ObservableObject {
     return dict
   }
 
-  private func loadStorages() async {
+  private func loadStorages(generation: Int) async {
     guard apiService.accessPolicy.canViewHistory else {
       storageDict = [:]
       return
     }
     do {
       let storages = try await apiService.fetchStorages()
+      guard !Task.isCancelled, generation == queryGeneration, apiService.accessPolicy.canViewHistory else { return }
       storageDict = Self.storageNames(storages)
     } catch is CancellationError {
       return
@@ -236,6 +252,8 @@ class TransferHistoryViewModel: ObservableObject {
 
   private func clearForRestrictedUser() {
     paginator.cancel()
+    isFirstLoading = false
+    isLoadingMore = false
     listLoadError = nil
     storageDict = [:]
     paginatorItems = []
@@ -254,8 +272,9 @@ class TransferHistoryViewModel: ObservableObject {
     guard focusedIndex >= thresholdIndex else { return }
 
     isLoadingMore = true
+    let generation = queryGeneration
     defer {
-      isLoadingMore = false
+      if generation == queryGeneration { isLoadingMore = false }
     }
 
     applyPendingDeletionCursorShiftBeforeLoadMore()

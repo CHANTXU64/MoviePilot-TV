@@ -2,17 +2,23 @@ import Kingfisher
 import SwiftUI
 
 struct SubscribeSeasonView: View {
+  @EnvironmentObject private var apiService: APIService
   @StateObject private var viewModel: SubscribeSeasonViewModel
   @ObservedObject var imageLifecycle: PageImageLifecycle
+  /// 能收藏单季的媒体库剧集条目，查到之前为 nil。
+  @State private var favoriteSeries: FavoriteTarget?
+  private let seriesSource: SubscribeSeasonRequest.FavoriteSeries
 
   init(
     apiService: APIService,
     mediaInfo: MediaInfo,
     initialSeason: Int? = nil,
     initialEpisodeGroup: String? = nil,
+    seriesSource: SubscribeSeasonRequest.FavoriteSeries = .lookup(),
     imageLifecycle: PageImageLifecycle
   ) {
     self.imageLifecycle = imageLifecycle
+    self.seriesSource = seriesSource
     _viewModel = StateObject(
       wrappedValue: SubscribeSeasonViewModel(
         mediaInfo: mediaInfo,
@@ -23,8 +29,14 @@ struct SubscribeSeasonView: View {
   }
 
   var body: some View {
-    SubscribeSeasonContentView(viewModel: viewModel, layout: .grid(imageLifecycle))
+    SubscribeSeasonContentView(viewModel: viewModel, layout: .grid(imageLifecycle), favoriteSeries: favoriteSeries)
       .task { await viewModel.loadSeasonManagementData() }
+      .task {
+        let favorites = apiService.sessionScope.favorites
+        let target = await favorites.favoriteSeries(for: viewModel.mediaInfo, source: seriesSource)
+        guard !Task.isCancelled else { return }
+        favoriteSeries = target
+      }
   }
 }
 
@@ -144,6 +156,8 @@ struct SubscribeSeasonContentView: View {
   var seasonEntry: Binding<Bool>?
   var hostsSubscriptionActions = true
   var allowsEpisodeGroupRequests = true
+  /// 能收藏单季的媒体库剧集条目。
+  var favoriteSeries: FavoriteTarget?
   var onSeasonTap: ((TmdbSeason) -> Void)? = nil
   var onMoreTapped: (() -> Void)? = nil
 
@@ -237,7 +251,11 @@ struct SubscribeSeasonContentView: View {
     }
     .sheet(item: $selectedSeasonDetail, onDismiss: runAfterSeasonSheetDismiss) { card in
       let season = card.season
-      SeasonDetailSheet(season: season, mediaInfo: viewModel.mediaInfo, panel: seasonPanel(for: season)) { action in
+      let favorites = apiService.sessionScope.favorites
+      SeasonDetailSheet(
+        season: season, mediaInfo: viewModel.mediaInfo, panel: seasonPanel(for: season),
+        favorites: favorites, favoriteChild: card.favoriteChild(series: favoriteSeries, viewModel: viewModel)
+      ) { action in
         performPanelAction(action, on: season)
       }
     }
@@ -247,9 +265,21 @@ struct SubscribeSeasonContentView: View {
   struct SeasonCard: Identifiable {
     let id: String
     let season: TmdbSeason
+    let group: String
+
+    func favoriteChild(series: FavoriteTarget?, viewModel: SubscribeSeasonViewModel) -> FavoriteChild? {
+      guard let series, let number = season.subscriptionSeason, group == viewModel.selectedGroupId else { return nil }
+      guard !group.isEmpty else { return FavoriteChild(series: series, season: number) }
+      let ref = MediaServerItemRef(itemID: series.itemID, server: series.server,
+        origin: series.destination.map(LibraryItemOrigin.server) ?? .current)
+      guard let context = EpisodePlaybackContext(media: viewModel.mediaInfo, episodeGroup: group,
+        seasons: viewModel.seasonInfos.compactMap(\.subscriptionSeason), libraryItem: ref) else { return nil }
+      return FavoriteChild(series: series, season: number, groupSeason: .init(context: context, count: season.episode_count))
+    }
 
     init(_ season: TmdbSeason, group: String, index: Int) {
       self.season = season
+      self.group = group
       let number = season.season_number.map(String.init) ?? "missing"
       id = "season:\(group):\(number):\(index)"
     }
@@ -559,7 +589,7 @@ struct SubscribeSeasonContentView: View {
 
 /// 季面板：统一阅读 Sheet 的两栏形式（与单集面板一致）。按下季卡片打开。
 ///
-/// 左栏是这一季的固定信息（剧名、首播日期、集数、评分）、入库和订阅状态，最下面是订阅或取消的按钮；
+/// 左栏是这一季的固定信息（剧名、首播日期、集数、评分）、入库和订阅状态，最下面是订阅或取消、收藏的按钮；
 /// 右栏是季简介，长简介可以往下翻。不放海报：卡片上已经有这一季的海报。
 struct SeasonDetailSheet: View {
   enum Action: Equatable {
@@ -580,6 +610,9 @@ struct SeasonDetailSheet: View {
   let season: TmdbSeason
   let mediaInfo: MediaInfo
   var panel = Panel()
+  var favorites: MediaFavorites?
+  /// 这一季在对应媒体库里的条目，nil 时没有收藏按钮。
+  var favoriteChild: FavoriteChild?
   var onAction: (Action) -> Void = { _ in }
 
   @FocusState private var focusesAction: Bool
@@ -609,8 +642,13 @@ struct SeasonDetailSheet: View {
     VStack(alignment: .leading, spacing: 0) {
       info
       Spacer(minLength: 24)
-      if let action = panel.action {
-        actionButton(action)
+      VStack(spacing: 20) {
+        if let action = panel.action {
+          actionButton(action)
+        }
+        if let favorites, let favoriteChild {
+          ChildFavoriteButton(favorites: favorites, child: favoriteChild)
+        }
       }
     }
   }

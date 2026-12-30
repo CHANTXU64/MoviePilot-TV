@@ -315,7 +315,7 @@ final class EpisodeResolver {
           guard let onUpdate else { return }
           let partial = try await self.displayLookup(
             episodes, context: context, lookups: lookups, catalog: catalog, forDisplay: true,
-            progressRead: progressRead, forceRefresh: forceRefresh, panel: panel, pending: pending, includeParts: false)
+            progressRead: progressRead, round: round, pending: pending, includeParts: false)
           try self.scope.check()
           onUpdate(partial)
         }
@@ -326,7 +326,7 @@ final class EpisodeResolver {
           guard let onUpdate, !forceRefresh else { return }
           let update = try await self.displayLookup(
             episodes, context: context, lookups: partial, catalog: catalog, forDisplay: forDisplay,
-            progressRead: progressRead, forceRefresh: false, panel: panel, includeParts: panel == nil)
+            progressRead: progressRead, round: round, includeParts: panel == nil)
           try self.scope.check()
           onUpdate(update)
         }
@@ -336,7 +336,7 @@ final class EpisodeResolver {
         })
         return try await self.displayLookup(
           episodes, context: context, lookups: lookups, catalog: catalog, forDisplay: forDisplay,
-          progressRead: progressRead, forceRefresh: forceRefresh, panel: panel, checking: target, checkingFile: checkingFile)
+          progressRead: progressRead, round: round, checking: target, checkingFile: checkingFile)
       }
     } catch {
       if error is CancellationError || !scope.canContinue { return nil }
@@ -355,12 +355,48 @@ final class EpisodeResolver {
     return result
   }
 
+  /// Local 建库或离线时会返回成功的空列表。没有分库归属时，只有所有可见分库
+  /// 都不可用才能据此推迟缺集判断。这个信号不参与选片、续播和队列。
+  private func localMissingStatus(
+    context: EpisodePlaybackContext, lookups: [ServerEpisodeLookup], catalog: PlaybackServerCatalog,
+    round: RefreshRound
+  ) async throws -> EpisodeAvailability? {
+    guard let local = catalog.playable.first(where: \.isMoviePilotLocal),
+      context.libraryItem?.server == local.name || (context.libraryItem?.server == nil && catalog.playable.count == 1),
+      case .loaded(let index)? = lookups.first(where: { $0.serverName == local.name }),
+      index.episodeIDs.isEmpty, let api = scope.apiService, api.supportsLocalMediaServer else { return nil }
+    let server = MediaLibraryServer(name: local.name, destination: local.destination)
+    guard api.canBrowseLibrary(on: server) else { return nil }
+    if let status = round.localMissingStatus { return status }
+    // 空集列表可能来自刚离线的目录，不能用首页缓存的在线状态确认缺集。
+    let libraries = await PlaybackMetadataLookup.withinTimeout(round.panel?.remaining ?? PlaybackMetadataLookup.timeout) {
+      try? await api.fetchMediaServerLibraries(server: server, forceRefresh: true)
+    }
+    try scope.check()
+    try serverPool.checkDestination(local.destination)
+    let status: EpisodeAvailability
+    if let libraries {
+      if !libraries.isEmpty, libraries.allSatisfy({ $0.indexState != nil }) {
+        status = .localIndexUnavailable(libraries.contains { $0.indexState == .indexing } ? .indexing : .offline)
+      } else {
+        status = .notOnServer
+      }
+    } else {
+      // 上次有在线的库不能证明这次仍然在线，尤其是即将创建试看时的强制核对。
+      status = .failed("暂时无法读取本地媒体库状态，请重新核对")
+    }
+    round.localMissingStatus = status
+    return status
+  }
+
   private func displayLookup(
     _ episodes: [MoviePilotEpisode], context: EpisodePlaybackContext, lookups: [ServerEpisodeLookup],
-    catalog: PlaybackServerCatalog, forDisplay: Bool, progressRead: PlaybackProgressRead, forceRefresh: Bool,
-    panel: PlaybackPanelRead?, checking target: MoviePilotEpisode? = nil, checkingFile: ServerFileRef? = nil,
+    catalog: PlaybackServerCatalog, forDisplay: Bool, progressRead: PlaybackProgressRead, round: RefreshRound,
+    checking target: MoviePilotEpisode? = nil, checkingFile: ServerFileRef? = nil,
     pending: Set<String> = [], includeParts: Bool = true
   ) async throws -> EpisodePlaybackLookup {
+    let panel = round.panel
+    let forceRefresh = round.forced
     let searching = catalog.playable.first { pending.contains($0.name) }
     // 同服其他副本还在读取时，已核实的首选只需等优先级更高的记录。
     let saved = pending.isEmpty ? [] : fileMemory?.records(for: context.tmdbID) ?? []
@@ -376,7 +412,7 @@ final class EpisodeResolver {
       guard case .loaded(let index) = lookup else { return nil }
       return index.unresolvedTrialStatus
     }.first
-    let availability = episodes.map { episode in
+    var availability = episodes.map { episode in
       let live = EpisodeAvailability.resolve(episode, lookups: lookups)
       let checked = live.allowsTrial ? (trialStatus ?? live) : live
       guard forDisplay, let id = episode.tmdbEpisodeID else { return checked }
@@ -396,6 +432,10 @@ final class EpisodeResolver {
         return .cached(server: index.serverName, checking: index.usesHistoryPreview)
       }
       return checked
+    }
+    if pending.isEmpty, availability.contains(.notOnServer),
+      let status = try await localMissingStatus(context: context, lookups: lookups, catalog: catalog, round: round) {
+      availability = availability.map { $0 == .notOnServer ? status : $0 }
     }
     guard forDisplay else {
       return EpisodePlaybackLookup(availability: availability, serverRuntimeSeconds: episodes.map { _ in nil })
@@ -859,6 +899,8 @@ final class EpisodeResolver {
     let choice: SeriesContinuation.Choice?
     /// 只有先决定按原文件播、再为它补齐队列时才携带。按集找下一集始终要核对目标编号。
     var originalFile: EpisodeFileJudgement?
+    /// 仅在本轮查找确认原整剧已失效时提供。
+    var replacement: MediaServerItemRef?
   }
 
   /// 按完成顺序消费，目录顺序保留给单集匹配。到期或用户已按播放后，不等待未响应的连接退出。
@@ -979,6 +1021,7 @@ final class EpisodeResolver {
     let progressRead = reporter.progressRead
     var lookups = servers.map(Self.timedOut).map(Optional.some)
     var winner: (result: SeriesResult, index: Int)?
+    var replacement: MediaServerItemRef?
     var serversWithHistory = Set<String>()
     var sameEpisodeResumes: [Int: (progress: SeriesProgress, rank: (Int, Int, Int))] = [:]
     var published: (progress: SeriesProgress, server: String)?
@@ -1024,6 +1067,10 @@ final class EpisodeResolver {
       currentDecision = nil
       lookups[index] = result.lookup
       if var snapshot = result.snapshot {
+        if let original = context.libraryItem, original.server == snapshot.server.name,
+          snapshot.series.failures.isEmpty, !snapshot.series.copies.contains(where: { $0.id == original.itemID }) {
+          replacement = snapshot.libraryItem
+        }
         if winner == nil { onAvailability(.available(snapshot.libraryItem)) }
         // 同一轮按完成顺序消费各服结果，共用详情页已经在读的集表。比较时间、可信度和发布按钮都用同一份进度。
         if let original = snapshot.progress.watched, case .loaded(let source) = result.lookup,
@@ -1086,8 +1133,15 @@ final class EpisodeResolver {
       onAvailability(lookups.allSatisfy { $0 == nil } ? .unavailable : .retryable)
       return nil
     }
-    if let currentDecision { return currentDecision }
-    return try await resolve(snapshot, provisional: false)
+    var final: SeriesContinuationRead
+    if let currentDecision { final = currentDecision }
+    else { final = try await resolve(snapshot, provisional: false) }
+    // nil 表示该服已确认无此剧。超时、未完成和读取失败都有独立的占位结果。
+    if let index = servers.firstIndex(where: { $0.name == context.libraryItem?.server }), lookups[index] == nil {
+      replacement = snapshot.libraryItem
+    }
+    final.replacement = replacement
+    return final
   }
 
   /// 目录变化时，从选观看记录的服务器重新开始，不混用两轮结果。
@@ -1543,6 +1597,8 @@ final class EpisodeResolver {
     // 无路径的编排提示不能消耗精确路径核对所需的分页额度。
     let hintBudget = TransferRecordQuery.Budget(EpisodeResolver.transferRecordPageLimit)
     var manualGroup: String?
+    /// 同一轮面板的中间结果和最终结果共用一次分库核对，包括读取失败。
+    var localMissingStatus: EpisodeAvailability?
 
     /// 只有集列表可以先展示上次核对的记录。续播、队列和起播都要等当前查询。
     let allowsPreview: Bool

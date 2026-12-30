@@ -233,17 +233,17 @@ final class MPImageWarmer {
     guard let endpoint = moviePilotImageEndpointSegments(url, baseURL: baseURL),
       let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
     else { return nil }
-    let parameter: String
     switch endpoint {
     case ["system", "cache", "image"]:
-      parameter = "url"
-    case ["system", "img", "1"]:
+      return items.first { $0.name == "url" && $0.value?.isEmpty == false }?.value
+    case ["system", "img", "0"], ["system", "img", "1"]:
       guard items.contains(where: { $0.name == "cache" && $0.value?.lowercased() == "true" }) else { return nil }
-      parameter = "imgurl"
+      guard let source = items.first(where: { $0.name == "imgurl" && $0.value?.isEmpty == false })?.value else { return nil }
+      // 媒体服务器的同一张图可请求多个尺寸，代理参数和嵌套签名都参与去重。
+      return endpoint.last == "0" ? url.absoluteString : source
     default:
       return nil
     }
-    return items.first { $0.name == parameter && $0.value?.isEmpty == false }?.value
   }
 }
 
