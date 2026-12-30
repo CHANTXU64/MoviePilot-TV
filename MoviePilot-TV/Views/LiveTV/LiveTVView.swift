@@ -1,7 +1,35 @@
 import SwiftUI
 
-/// 「直播」页：上面是焦点所在节目的信息，下面是节目单。
+/// 「直播」页。还没有直播源时在这里添加。
 struct LiveTVView: View {
+  let apiService: APIService
+  let isSelected: Bool
+  let store: LiveTVStore
+
+  @State private var addsSource = false
+
+  var body: some View {
+    Group {
+      if store.isConfigured {
+        // 换了来源就从头开始，上一个来源的频道和打开的页面都不留。
+        LiveTVGuidePage(apiService: apiService, isSelected: isSelected && !addsSource, store: store)
+          .id(store.sourceID)
+      } else {
+        EmptyDataView(
+          title: "还没有直播源", systemImage: AppSymbol.tabLiveTV,
+          description: "填写 M3U 播放列表，或者连接 Emby、Dispatcharr，就能看电视频道。",
+          actionTitle: "添加直播源", action: { addsSource = true })
+          .background(AppBackground())
+      }
+    }
+    // 连上后内容会换成节目单，弹窗要挂在外层才能自己收起。
+    .sheet(isPresented: $addsSource) { LiveTVSourceSheet(store: store, apiService: apiService) }
+    .onReceive(apiService.navigationResets) { _ in addsSource = false }
+  }
+}
+
+/// 上面是焦点所在节目的信息，下面是节目单。
+private struct LiveTVGuidePage: View {
   let isSelected: Bool
   let store: LiveTVStore
 

@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 设置页「直播源」：选直播从哪里来，填地址或选服务器。
+/// 直播页和设置页的「直播源」：选直播从哪里来，填地址或选服务器。
 struct LiveTVSourceSheet: View {
   let store: LiveTVStore
   let apiService: APIService
@@ -134,7 +134,7 @@ struct LiveTVSourceSheet: View {
       }
       Button("取消", role: .cancel) {}
     } message: {
-      Text("移除后不再显示「直播」页，收藏的频道会保留。")
+      Text("收藏的频道会保留。")
     }
   }
 

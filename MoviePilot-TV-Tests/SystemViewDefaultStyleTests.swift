@@ -399,7 +399,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     narrowed.canConfigureTopShelf = false
     narrowed.canViewDetails = false
     narrowed.canSearchMedia = false
-    XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .displayAndPages, availability: narrowed), .liveTVSource)
+    XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .displayAndPages, availability: narrowed), .showsLiveTVPage)
     XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .search, availability: narrowed), .siteSelection)
     narrowed.canConfigureSearch = false
     narrowed.canConfigureCustomFilters = false

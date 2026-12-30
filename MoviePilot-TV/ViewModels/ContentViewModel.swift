@@ -143,7 +143,7 @@ class ContentViewModel: ObservableObject {
       .store(in: &cancellables)
 
     sessionManager.$current
-      .map { $0.accountData.changes(for: [.focusEmphasis]) }
+      .map { $0.accountData.changes(for: [.focusEmphasis, .showsLiveTVPage]) }
       .switchToLatest()
       .sink { [weak self] _ in self?.objectWillChange.send() }
       .store(in: &cancellables)
@@ -728,10 +728,10 @@ class ContentViewModel: ObservableObject {
     lastTopShelfHandoffLog = nil
   }
 
-  /// 填了直播源才有「直播」页，和账号权限无关。
+  /// 「直播」页和账号权限无关，没有直播源时也在，除非在设置里关掉。
   var visibleTabs: [Tab] {
     var tabs = Self.visibleTabs(for: currentUser, backendVersion: apiService.backendVersion)
-    if liveTV.isConfigured { tabs.insert(.liveTV, at: 1) }
+    if apiService.accountData.bool(for: .showsLiveTVPage) { tabs.insert(.liveTV, at: 1) }
     return tabs
   }
 

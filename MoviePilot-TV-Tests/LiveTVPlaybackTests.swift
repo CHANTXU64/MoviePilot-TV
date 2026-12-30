@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import UIKit
 import XCTest
@@ -236,15 +237,34 @@ final class LiveTVPlaybackTests: XCTestCase {
     XCTAssertEqual(store.channels.count, 4, "自己填的播放列表和账号无关")
   }
 
-  func testTabAppearsOnlyWithSource() async throws {
-    let store = store()
+  func testPageShowsWithoutSourceUntilTurnedOffPerAccount() {
+    let service = manager.current
+    func signIn(_ id: Int) {
+      service.currentUserForTesting = Token(
+        access_token: "token", token_type: "bearer", super_user: FlexibleBool(true), permissions: nil, user_id: id,
+        user_name: "user\(id)", avatar: nil)
+    }
+    service.baseURLForTesting = "https://live-page.local"
+    service.tokenForTesting = "token"
+    signIn(1)
+    defer {
+      signIn(1)
+      service.accountData.setData(nil, for: .showsLiveTVPage)
+    }
     let content = ContentViewModel(
-      manager: manager, liveTV: store, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+      manager: manager, liveTV: store(), compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    XCTAssertTrue(content.visibleTabs.contains(.liveTV), "没有直播源也在")
+
+    let settings = SystemViewModel(apiService: service)
+    var updates = 0
+    let subscription = content.objectWillChange.sink { updates += 1 }
+    settings.showsLiveTVPage = false
     XCTAssertFalse(content.visibleTabs.contains(.liveTV))
-    _ = try await store.connect(source)
-    XCTAssertEqual(Array(content.visibleTabs.prefix(2)), [.home, .liveTV])
-    store.removeSource()
-    XCTAssertFalse(content.visibleTabs.contains(.liveTV))
+    XCTAssertEqual(updates, 1, "导航栏要跟着更新")
+    subscription.cancel()
+
+    signIn(2)
+    XCTAssertTrue(content.visibleTabs.contains(.liveTV), "一个人关掉不影响别的账号")
   }
 
   func testFavoritesBecomeFirstCategory() async throws {

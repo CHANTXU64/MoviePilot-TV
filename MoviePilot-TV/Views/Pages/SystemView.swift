@@ -844,12 +844,17 @@ struct SystemView: View {
       }
 
       section("直播页") {
-        Button {
-          showsLiveTVSource = true
-        } label: {
-          row("直播源", value: liveTVSummary, isShared: isShared(.liveTVSource))
+        Toggle("显示直播页", isOn: $viewModel.showsLiveTVPage)
+          .font(.body.bold())
+          .focused($focusedItem, equals: .showsLiveTVPage)
+        if viewModel.showsLiveTVPage {
+          Button {
+            showsLiveTVSource = true
+          } label: {
+            row("直播源", value: liveTVSummary, isShared: isShared(.liveTVSource))
+          }
+          .focused($focusedItem, equals: .liveTVSource)
         }
-        .focused($focusedItem, equals: .liveTVSource)
       }
 
       section("显示") {
@@ -2914,7 +2919,7 @@ enum SystemSettingsNavigation {
     case .displayAndPages:
       if availability.canConfigureRecommendations { return .recommendation }
       if availability.canConfigureExplore { return .exploreContent }
-      return .liveTVSource
+      return .showsLiveTVPage
     case .detail:
       return .defaultOpenTMDBDetail
     case .search:
@@ -3271,6 +3276,7 @@ enum SystemSettingsFocus: Hashable {
   case legacyRecognition
   case episodeTrialRule
   case trialStreaming
+  case showsLiveTVPage
   case liveTVSource
   case playbackSettings
   case playbackPreferences
