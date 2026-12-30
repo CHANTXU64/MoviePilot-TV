@@ -106,17 +106,17 @@ nonisolated final class BluRayDisc: Sendable, Equatable {
         complete: !snapshot.incompletePlaylists && probe.discPlaylistInventory?.isComplete == true)
       if let resume {
         main = try snapshot.resumedTitle(resume, in: probe.discTitles, fingerprint: fingerprint)
-        if automatic?.id == main.id { episodeRange = selector?.range }
+        if automatic?.id == main.id { episodeRange = selector?.queueRange }
       } else if snapshot.incompletePlaylists {
         guard selector?.fromQueue != true else { throw DiscError.interrupted }
         let titles = probe.discTitles.filter { $0.durationSeconds.isFinite && $0.durationSeconds > 0 && $0.playlist != nil }
-        let selected = try await DiscEpisodeSelector.prompt(selector?.ranked(titles) ?? titles, for: selector?.number,
+        let selected = try await DiscEpisodeSelector.prompt(selector?.ranked(titles) ?? titles, for: selector?.displayNumber ?? selector?.number,
           access: access, incomplete: true)
         main = selected.title
       } else if let selector {
         if let title = automatic {
           main = title
-          episodeRange = selector.range
+          episodeRange = selector.queueRange
         } else {
           let selected = try await selector.choose(probe.discTitles, access: access, fingerprint: fingerprint, root: snapshot.discRoot)
           choice = selected

@@ -325,7 +325,7 @@ final class DiscNFOFinder {
 
   /// 已经定位到作品的目录才检查结构。目录编号和 NFO 都是可选身份线索。
   func inventory(work: DiscWork, libraries: [DiscPath], history: [DiscInventory.Entry],
-    hints: [DiscPath], search allowsSearch: Bool = true) async throws -> DiscInventory {
+    hints: [DiscPath], search allowsSearch: Bool = true, serverNumbered: Bool = false) async throws -> DiscInventory {
     var results = [DiscInventory.Entry]()
     var seen = Set<DiscPath>()
     let groups = Dictionary(grouping: history, by: \.root)
@@ -357,7 +357,7 @@ final class DiscNFOFinder {
       try await inspectDisc(entry.root, range: ranges.count == 1 ? ranges.first : nil, verified: entry.verified)
     }
     if !allowsSearch { return DiscInventory(work: work, entries: results, partial: partial) }
-    // 剧集组的编号不一定与盘面一致，只有整理记录明确给出同组对应关系才能使用。
+    // 有已核实的服务器文件时，按其原生季号找目录。仅凭详情页的剧集组仍须有同组整理记录。
     if work.season == nil {
       let matches = try await search(libraries: libraries, explicit: true, hints: hints, hasOtherMatches: !results.isEmpty)
       for hit in matches where !seen.contains(hit.root) {
@@ -365,7 +365,7 @@ final class DiscNFOFinder {
           let layout = listings[directory], MoviePilotDiscDirectoryLoader.validLayout(layout) else { continue }
         results.append(.init(root: hit.root, range: nil, verified: hit.anchor != .named))
       }
-    } else if work.group == nil {
+    } else if work.group == nil || serverNumbered {
       let works = try await candidateFolders(libraries: libraries, deep: true, hints: hints)
       for folder in works {
         try Task.checkCancellation()

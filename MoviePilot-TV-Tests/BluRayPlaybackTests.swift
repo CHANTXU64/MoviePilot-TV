@@ -138,6 +138,48 @@ extension BluRayPlaybackTests {
       "仅有连续的播放列表编号不能证明分集顺序")
   }
 
+  func testCombinedDiscUsesMatchedEpisodeInFileOrderWithoutInventingNextEpisode() throws {
+    let ids = [916, 317, 118, 219]
+    let path = "/library/Show/Season 04/S04E16-E19"
+    let file = ServerMediaItem(id: "combined", kind: .episode, seasonNumber: 4, episodeNumber: 16,
+      episodeNumberEnd: 19, path: path, seriesID: "s1")
+    let record = EpisodeTransferRecord(mediaID: "100", seasons: "S04", episodes: "E16-E19",
+      episodeGroup: "split", path: path)
+    let native = ids.enumerated().map { TmdbEpisode(id: $0.element, episodeNumber: 16 + $0.offset, seasonNumber: 1) }
+    let index = ServerEpisodeIndex(serverName: "mp", hasSeries: true, episodes: [file],
+      lists: [.init(episodeGroup: "split", season: 4): native], records: [record])
+    let coverage = index.coverage(of: file)
+    XCTAssertEqual(coverage.ids, Set(ids))
+    let titles = (0..<4).map { i in
+      TitleInfo(id: i, name: "episode", durationSeconds: 1440, chapterCount: 1, playlist: "0000\(i).mpls",
+        clips: [DiscClipInfo(clipID: "0000\(i)", inTicks: 0, outTicks: 1440 * 45000, stcID: 0, connectionCondition: 1)])
+    }
+    let all = TitleInfo(id: 4, name: "all", durationSeconds: 5760, chapterCount: 4, playlist: "00004.mpls",
+      clips: titles.flatMap(\.clips))
+    let media = MediaInfo(tmdb_id: 100, title: "Show", type: "电视剧")
+    for group: String? in [nil, "split"] {
+      let context = try XCTUnwrap(EpisodePlaybackContext(media: media, episodeGroup: group, seasons: [1, 4], libraryItem: nil))
+      let list = group == nil
+        ? MoviePilotEpisode.list(ids.enumerated().map { TmdbEpisode(id: $0.element, episodeNumber: 82 + $0.offset) }, season: 1)
+        : MoviePilotEpisode.list(native, season: 4)
+      let queued = QueuedEpisode(context: context, episode: list[2], seasonEpisodes: list, coverage: coverage)
+      let position = try XCTUnwrap(DiscEpisodeSelector.server(file, name: nil, path: DiscPath(path),
+        queued: queued, fromQueue: false))
+      XCTAssertEqual(position.list, EpisodeListKey(episodeGroup: "split", season: 4))
+      XCTAssertEqual(position.selector.number, 18)
+      XCTAssertEqual(position.selector.automatic([all] + titles.reversed(), complete: true)?.id, 2)
+      XCTAssertEqual(position.selector.queueRange != nil, group == "split")
+      if group == nil {
+        var unknown = queued
+        unknown.coverage.numbering = nil
+        let unresolved = try XCTUnwrap(DiscEpisodeSelector.server(file, name: nil, path: DiscPath(path),
+          queued: unknown, fromQueue: false))
+        XCTAssertNil(unresolved.selector.automatic([all] + titles, complete: true))
+        XCTAssertNil(unresolved.selector.queueRange)
+      }
+    }
+  }
+
   func testDiscDirectorySearchAndVerificationAgreeOnMoviePilotTags() async throws {
     let query = DiscNFOQuery(ids: ["tmdb": "42"], titles: [], year: nil)
     for tag in ["[tmdbid=42]", "{tmdbid-42}", "(TMDBID= 42 )", "[tmdb-42]", "{tmdb=42}", "(tmdb-42)", "{[tmdbid=42;s=1]}"] {

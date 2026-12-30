@@ -78,8 +78,8 @@ nonisolated struct DiscEpisodeRange: Codable, Hashable, Sendable {
     return Self(season: season, numbers: Array(first...last))
   }
 
-  static func forSource(_ item: ServerMediaItem, name: String?, path: DiscPath?, season: Int, grouped: Bool) -> Self? {
-    guard !grouped, item.seasonNumber == season else { return nil }
+  static func forSource(_ item: ServerMediaItem, name: String?, path: DiscPath?, season: Int) -> Self? {
+    guard item.seasonNumber == season else { return nil }
     let explicit = [name, path?.name].compactMap { $0.flatMap { parse($0, season: season) } }
     var ranges = Set(explicit)
     if let first = item.episodeNumber, let last = item.episodeNumberEnd, first > 0, last >= first,

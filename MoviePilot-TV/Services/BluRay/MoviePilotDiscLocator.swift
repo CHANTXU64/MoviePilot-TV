@@ -215,9 +215,7 @@ final class VerifiedPlaybackTarget {
     scope: PlaybackScope, queued: QueuedEpisode?, host: DiscPicker.Host, fromQueue: Bool, searchLibrary: Bool = false) async throws -> BluRayDisc? {
     let original = version.item
     guard original.kind == .episode, !version.isExtra, version.source.isBluRayFolder || searchLibrary,
-      queued?.isManualOnly != true, let owner = scope.apiService, owner.canOfferDiscSearch,
-      let number = queued?.episode.episodeNumber ?? original.episodeNumber, number > 0,
-      let season = queued?.episode.seasonNumber ?? original.seasonNumber else { return nil }
+      queued?.isManualOnly != true, let owner = scope.apiService, owner.canOfferDiscSearch else { return nil }
     try connection.validateForReading()
     let item = try await freshEpisode(original, connection: connection)
     try scope.check()
@@ -226,7 +224,10 @@ final class VerifiedPlaybackTarget {
     let ids = series?.externalIDs ?? [:]
     let verifiedCopy = series.flatMap { queued?.context.verifiesCopy($0) }
     guard verifiedCopy != false else { throw DiscError.changed }
-    let work = series.flatMap { DiscWork(series: $0, season: item.seasonNumber ?? season, group: queued?.context.episodeGroup) }
+    let path = version.source.isBluRayFolder ? DiscPath.root(version.source.discHint.path, directory: true) : nil
+    guard let position = DiscEpisodeSelector.server(item, name: version.source.name, path: path,
+      queued: queued, fromQueue: fromQueue) else { return nil }
+    let work = series.flatMap { DiscWork(series: $0, season: position.list.season, group: position.list.episodeGroup) }
     // 只有已核实的同剧副本才能用详情页编号排除错盘。补充编号不参与认领原盘或授权代读。
     let expected = verifiedCopy == true ? queued?.context.expected : nil
     let additional = expected?.externalIDs.filter { work?.ids[$0.key] == nil } ?? [:]
@@ -234,12 +235,7 @@ final class VerifiedPlaybackTarget {
       additionalIDs: additional, explicit: searchLibrary, pickerHost: host, memoryKey: nil, offersOriginal: !searchLibrary)
     try await target.verifySelection(on: item)
     target.work = work
-    let path = target.episodePath
-    let range = DiscEpisodeRange.forSource(item, name: version.source.name, path: path, season: season,
-      grouped: queued?.context.episodeGroup != nil)
-    if let range, !range.numbers.contains(number) { return nil }
-    target.episodeSelector = DiscEpisodeSelector(number: number, range: range,
-      runtime: queued?.episode.runtimeMinutes.map { Double($0) * 60 }, fromQueue: fromQueue)
+    target.episodeSelector = position.selector
     target.searchLibrary = searchLibrary
     return try await target.locate(using: owner)
   }
@@ -298,7 +294,7 @@ final class VerifiedPlaybackTarget {
     }
     let libraries = try await access.mountLibraries()
     guard let loader = try await access.episodeLoader(at: match.root, target: self, in: libraries) else { throw DiscError.missing }
-    episodeSelector = DiscEpisodeSelector(number: selector.number, range: match.range, runtime: selector.runtime, fromQueue: selector.fromQueue)
+    episodeSelector?.range = match.range
     return try await Self.prepareEpisode(loader, target: self)
   }
 
@@ -562,8 +558,10 @@ struct MoviePilotDiscLocator {
         historyIncomplete = true
       }
     }
+    let serverNumbered = target.item.kind == .episode && !(connection is DiscLibraryConnection)
+      && target.item.seasonNumber == work.season && (target.item.episodeNumber ?? 0) > 0
     let result = try await access.nfoFinder(for: target).inventory(work: work, libraries: libraries,
-      history: history, hints: scope.libraryHints(for: work), search: search)
+      history: history, hints: scope.libraryHints(for: work), search: search, serverNumbered: serverNumbered)
     try connection.validateForReading()
     return DiscInventory(work: work, entries: result.entries, partial: result.partial || historyIncomplete)
   }

@@ -1293,14 +1293,18 @@ private struct EpisodeBrowser: View {
       incompleteServers: availability?.issues.servers(for: episode.tmdbEpisodeID) ?? [], retry: availability?.retry ?? 0,
       candidates: candidates, episodeNumbers: numbers,
       onSelectFile: { panelRead?.selectedTracks = apiService.sessionScope.playbackCoordinator.beginPanelRead() },
-      searchDisc: playback == nil ? nil : DiscSearch(apiService, media: media, episode: episode, group: groupID,
-        available: discOption(episode), hasServerItem: entry.canLocateDisc) { inventory in
-        let session = apiService.sessionSnapshot()
-        afterPanelDismiss = {
-          guard apiService.isSessionUnchanged(from: session) else { return }
-          play(episode, accepting: entry.panelPlaybackAcceptance, disc: inventory, findDisc: inventory == nil)
+      discSearch: { choice in
+        guard playback != nil else { return nil }
+        return DiscSearch(apiService, media: media, episode: episode, group: groupID,
+          available: discOption(episode), hasServerItem: entry.canLocateDisc && choice.file?.isManualOnly != true) { inventory in
+          let session = apiService.sessionSnapshot()
+          afterPanelDismiss = {
+            guard apiService.isSessionUnchanged(from: session) else { return }
+            play(episode, accepting: entry.panelPlaybackAcceptance, choice: inventory == nil ? choice : nil,
+              disc: inventory, findDisc: inventory == nil)
+          }
+          panelEpisode = nil
         }
-        panelEpisode = nil
       },
       loadFile: { file in
         guard let panelRead, let playback, let context = playbackContext(playback) else { return nil }

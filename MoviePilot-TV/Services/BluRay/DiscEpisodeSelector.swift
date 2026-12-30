@@ -21,9 +21,45 @@ nonisolated struct DiscEpisodeProgram: Equatable, Sendable {
 /// 一条播放列表只对应整集时才可自动选中。合并集没有可靠结束边界时只提供整表选择。
 nonisolated struct DiscEpisodeSelector: Sendable {
   let number: Int
-  let range: DiscEpisodeRange?
+  var range: DiscEpisodeRange?
   let runtime: Double?
   var fromQueue = false
+  var displayNumber: Int?
+  var sameOrder = true
+  var unresolvedOrder = false
+
+  private var requiresChoice: Bool { unresolvedOrder && range?.numbers.count != 1 }
+  var queueRange: DiscEpisodeRange? { sameOrder ? range : nil }
+
+  /// 先沿用这份文件按单集 ID 核实的位置。合并条目的起始集号只能定位盘，不能替代后续集。
+  static func server(_ item: ServerMediaItem, name: String?, path: DiscPath?, queued: QueuedEpisode?,
+    fromQueue: Bool) -> (list: EpisodeListKey, selector: Self)? {
+    let display = queued?.episode
+    let native = item.seasonNumber != nil && (item.episodeNumber ?? 0) > 0
+    guard let season = native ? item.seasonNumber : display?.seasonNumber, season >= 0,
+      let first = native ? item.episodeNumber : display?.episodeNumber, first > 0 else { return nil }
+    let id = display?.tmdbEpisodeID
+    let coverage = queued?.coverage
+    let numbering = coverage?.numbering
+    let matched = numbering.flatMap { source -> Int? in
+      guard native, source.fileID == item.id, source.list.season == season, let id else { return nil }
+      return source.numbers[id]
+    }
+    let group = native ? (matched != nil ? numbering?.list.episodeGroup : nil) : queued?.context.episodeGroup
+    let list = EpisodeListKey(episodeGroup: group, season: season)
+    let range = native ? DiscEpisodeRange.forSource(item, name: name, path: path, season: season) : nil
+    let aligned = display == nil || (display?.seasonNumber == season && queued?.context.episodeGroup == group)
+    let knownFirst = id != nil && (id == coverage?.firstID || id == item.tmdbEpisodeID)
+    let combined = (coverage?.ids.count ?? 0) > 1 || (range?.numbers.count ?? 0) > 1
+    let displayed = display?.episodeNumber
+    let number = matched ?? (combined && aligned && !knownFirst ? displayed : nil) ?? first
+    guard number > 0, range?.numbers.contains(number) != false else { return nil }
+    // MP 详情有时只给起始集号，找到目录后才知道它是合盘。
+    let unresolved = matched == nil && !knownFirst && display != nil && (!aligned || displayed == nil)
+    let sameOrder = aligned && (display == nil || displayed == number) && !unresolved
+    return (list, Self(number: number, range: range, runtime: display?.runtimeMinutes.map { Double($0) * 60 },
+      fromQueue: fromQueue, displayNumber: displayed, sameOrder: sameOrder, unresolvedOrder: unresolved))
+  }
 
   private struct Clip: Hashable {
     let id: String
@@ -38,7 +74,7 @@ nonisolated struct DiscEpisodeSelector: Sendable {
   }
 
   func automatic(_ titles: [TitleInfo], complete: Bool) -> TitleInfo? {
-    guard complete, let numbers = range?.numbers, let index = numbers.firstIndex(of: number),
+    guard !requiresChoice, complete, let numbers = range?.numbers, let index = numbers.firstIndex(of: number),
       !titles.isEmpty, titles.count <= 256 else { return nil }
     let valid = titles.filter { $0.durationSeconds.isFinite && $0.durationSeconds > 0 && $0.playlist != nil }
     guard valid.count == titles.count else { return nil }
@@ -103,7 +139,7 @@ nonisolated struct DiscEpisodeSelector: Sendable {
     let choices = ranked(titles)
     guard !choices.isEmpty else { throw DiscError.invalidTitle }
     var key: String?
-    if let root, let identity = DiscWatchProgress.identity(of: target.item),
+    if !requiresChoice, let root, let identity = DiscWatchProgress.identity(of: target.item),
       let store = DiscWatchProgress.positions(on: target.connection, scope: target.scope) {
       let fields = [store.server, identity, target.version.uniqueSourceID ?? "", target.work?.group ?? "",
         String(target.work?.season ?? target.item.seasonNumber ?? -1), String(number), root.value, fingerprint.base64EncodedString()]
@@ -114,7 +150,7 @@ nonisolated struct DiscEpisodeSelector: Sendable {
         if matches.count == 1, let title = matches.first { return Choice(title: title) }
       }
     }
-    return try await Self.prompt(choices, for: number, access: access, key: key)
+    return try await Self.prompt(choices, for: displayNumber ?? number, access: access, key: key)
   }
 
   @MainActor static func prompt(_ choices: [TitleInfo], for number: Int?, access: DiscAccess,

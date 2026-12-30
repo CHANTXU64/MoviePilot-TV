@@ -157,17 +157,18 @@ struct DiscSearch {
   init?(_ api: APIService, media: MediaInfo, episode: MoviePilotEpisode? = nil, group: String? = nil,
     available: DiscInventory?, hasServerItem: Bool = false, play: @escaping (DiscInventory?) -> Void) {
     coordinator = api.sessionScope.playbackCoordinator
-    viaServer = !api.canReadLocalDisc
-    if viaServer {
+    let local = api.canReadLocalDisc
+    viaServer = !local || (episode != nil && hasServerItem)
+    if !local {
       guard hasServerItem, coordinator.offersDiscSearch else { return nil }
     } else {
       guard available != nil || coordinator.offersDiscSearch,
-        DiscWork(media, season: episode?.seasonNumber, group: group) != nil else { return nil }
+        viaServer || DiscWork(media, season: episode?.seasonNumber, group: group) != nil else { return nil }
     }
     self.media = media
     self.episode = episode
     self.group = group
-    self.available = viaServer ? nil : available
+    self.available = local ? available : nil
     self.play = play
   }
 }
@@ -181,8 +182,8 @@ struct DiscSearchButton: View {
   var body: some View {
     let available = compact ? nil : search.available
     Button {
-      if search.viaServer { search.play(nil) }
-      else if !running, let available { search.play(available) }
+      if !running, let available { search.play(available) }
+      else if search.viaServer { search.play(nil) }
       else { running.toggle() }
     } label: {
       Label {
@@ -200,7 +201,9 @@ struct DiscSearchButton: View {
       Button("好") { result = nil }
     }
     if available != nil, search.coordinator.offersDiscSearch {
-      Button(searchTitle, systemImage: "arrow.clockwise") { running = true }
+      Button(searchTitle, systemImage: "arrow.clockwise") {
+        if search.viaServer { search.play(nil) } else { running = true }
+      }
         .disabled(running)
     }
   }

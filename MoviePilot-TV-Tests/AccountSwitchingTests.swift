@@ -3481,6 +3481,71 @@ extension AccountSwitchingTests {
     }
   }
 
+  func testMemberDiscMoviePilotSearchUsesServerSeasonAndPreservesDisplayedEpisode() async throws {
+    let previous = PlaybackPreferences.moviePilotOnly
+    PlaybackPreferences.setMoviePilotOnly(true)
+    defer { PlaybackPreferences.setMoviePilotOnly(previous) }
+    let manager = launch()
+    defer { manager.current.invalidate() }
+    try login(manager, id: 1)
+    try login(manager, id: 2)
+    let session = await familySession()
+    let app = PlaybackCoordinator(apiService: manager.current, mediaServerSession: session, isEnabledInSettings: { true })
+    defer { app.tearDown() }
+    let pool = app.serverPoolForTesting
+    let catalog = try await pool.catalog()
+    let server = try XCTUnwrap(catalog.playable.first)
+    let connection = try await pool.withConnection(to: server) { try XCTUnwrap($0 as? MoviePilotServerConnection) }
+    await stub.respond("/mediaserver/detail", json:
+      #"{"success":true,"data":{"item_id":"s1","item_type":"Series","title":"Example","tmdb_id":"100"}}"#)
+    _ = try await connection.item(id: "s1", timeout: nil)
+    await stub.respond("/mediaserver/detail", json:
+      #"{"success":true,"data":{"item_id":"e16","item_type":"Episode","series_id":"s1","title":"Episode","tmdb_id":"416","season_number":4,"episode_number":16,"media_sources":[{"id":"disc","container":"bluray","name":"S04E16-E19"}]}}"#)
+    let fresh = try await connection.item(id: "e16", timeout: nil)
+    let versions = try await connection.playbackVersions(for: XCTUnwrap(fresh), isPlayback: true)
+    let version = try versions.select(.automatic).version
+    let media = MediaInfo(tmdb_id: 100, title: "Example", type: "电视剧")
+    let context = try XCTUnwrap(EpisodePlaybackContext(media: media, episodeGroup: nil, seasons: [1],
+      libraryItem: MediaServerItemRef(itemID: "s1", server: server.name)))
+    let display = MoviePilotEpisode(TmdbEpisode(id: 416, episodeNumber: 82), season: 1, index: 81)
+    let queued = QueuedEpisode(context: context, episode: display, seasonEpisodes: [display])
+    let show = try XCTUnwrap(DiscPath("/data/shows/Example {tmdb-100}"))
+    let season = try XCTUnwrap(show.child("Season 04"))
+    let root = try XCTUnwrap(season.child("S04E16-E19"))
+    await stub.respond("/storage/directories", json: #"[{"library_storage":"local","library_path":"/data/shows"}]"#)
+    await stub.respond("/history/transfer", json: #"{"success":true,"data":{"list":[],"total":0}}"#)
+    try await stub.respondToDiscList("/data/shows/", items: [.directory(show)])
+    try await stub.respondToDiscList(show.value + "/", items: [.directory(season)])
+    try await stub.respondToDiscList(season.value + "/", items: [.directory(root)])
+    try await stubPlayableDisc(root)
+    do {
+      _ = try await VerifiedPlaybackTarget.episodeDisc(version, connection: connection, scope: pool.scope,
+        queued: queued, host: .player, fromQueue: false)
+      XCTFail("没有路径和整理记录时应等待手动查找")
+    } catch is DiscLookupMiss {}
+    let before = await stub.discRequests
+    XCTAssertTrue(before.isEmpty, "普通播放不能扫描媒体库")
+    let lookup = Task {
+      try await VerifiedPlaybackTarget.episodeDisc(version, connection: connection, scope: pool.scope,
+        queued: queued, host: .player, fromQueue: false, searchLibrary: true)
+    }
+    defer { lookup.cancel() }
+    for _ in 0..<250 where app.discPicker.request == nil { try await Task.sleep(for: .milliseconds(10)) }
+    let request = try XCTUnwrap(app.discPicker.request)
+    XCTAssertTrue(request.playlist)
+    XCTAssertEqual(request.episodeNumber, 82)
+    app.discPicker.pick(try XCTUnwrap(request.options.first), remember: false, for: request.id)
+    app.discPicker.finish(request.id)
+    let result = try await lookup.value
+    let disc = try XCTUnwrap(result)
+    XCTAssertNil(disc.program(for: version))
+    try await readMemberDisc(disc)
+    let paths = await stub.discRequests
+    XCTAssertTrue(paths.contains(root.value + "/BDMV/PLAYLIST/"))
+    let bypass = await stub.calls(under: "/storage/list")
+    XCTAssertTrue(bypass.isEmpty)
+  }
+
   func testMemberDiscManualEpisodeLookupFindsNamedFolderOnlyWhenRequested() async throws {
     let manager = launch()
     defer { manager.current.invalidate() }
