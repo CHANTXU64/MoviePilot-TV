@@ -38936,6 +38936,26 @@ extension PlaybackCoordinatorTests {
     }
   }
 
+  func testMPPartialMapKeepsCombinedFileOutsideConfiguredAccount() async throws {
+    let (coordinator, _, streams) = mpPlayback(admin: false)
+    defer { coordinator.endCurrentSession() }
+    let target = try mpCombined()
+    let initial = await coordinator.episodePlaybackLookup(for: target.seasonEpisodes, context: target.context)
+    let first = try XCTUnwrap(initial?.candidates[11]?.first)
+    XCTAssertEqual(first.coverage, [11, 12])
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|map|s1|1"] = #"{"1":"hidden","2":"hidden","3":"e3"}"#
+    }
+    let row = await coordinator.episodePlaybackLookup(for: target.seasonEpisodes, context: target.context, forceRefresh: true)
+    XCTAssertEqual(playsOnClick(row), [true, true, true])
+    XCTAssertEqual(row?.candidates[12]?.first?.id.itemID, "e1")
+    var queued = QueuedEpisode(context: target.context, episode: target.seasonEpisodes[0], seasonEpisodes: target.seasonEpisodes)
+    queued.intent = .file(first)
+    await run(coordinator, .episode(queued, accepting: .numberMatches))
+    XCTAssertEqual(streams.selected, ["mp|e1|source1"], "原先在面板选好的首集仍能开播")
+    XCTAssertEqual(coordinator.session?.item.episodeNumberEnd, 2)
+  }
+
   /// 同时进行的另一次读取拿到清单更早，还不带合并范围，自己又不用查映射。它后完成时不能抹掉已认出的范围。
   func testMPOlderListingWithoutAMapReadKeepsTheCombinedRange() async throws {
     let (coordinator, _, streams) = mpPlayback(admin: false)
@@ -41871,6 +41891,106 @@ extension PlaybackCoordinatorTests {
     let queued = QueuedEpisode(context: context, episode: episodes[0], seasonEpisodes: episodes)
     await run(coordinator, .episode(queued, accepting: .confirmedOnly))
     XCTAssertEqual(streams.selected, ["mp|f1|source1"], String(describing: coordinator.failure))
+  }
+
+  func testMPCombinedStartSurvivesDefaultOrderWithOnlyTheLaterNumber() async throws {
+    try await checkMPCombinedWithOnlyDefaultTail(id: 802)
+  }
+
+  func testMPCombinedTailSharedByDefaultAndGroupStillPlaysAfterCachingFirstID() async throws {
+    try await checkMPCombinedWithOnlyDefaultTail(id: 402)
+  }
+
+  private func checkMPCombinedWithOnlyDefaultTail(id: Int) async throws {
+    let (coordinator, _, streams) = mpPlayback(admin: false)
+    defer { coordinator.endCurrentSession() }
+    let episodes = try missingFourthSeason(count: 2)
+    let context = context(group: "split", libraryServer: "mp")
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|season-episodes|s1|season4"] =
+        #"[{"item_id":"f1","item_type":"Episode","title":"第一集","season_number":4,"episode_number":1,"series_id":"s1","premiere_date":"2026-04-06"}]"#
+      $0.tmdbEpisodes["/api/v1/tmdb/100/4"] = #"[{"id":\#(id),"episode_number":2,"air_date":"2026-01-01"}]"#
+      $0.browse["mp|map|s1|4"] = #"{"1":"f1"}"#
+    }
+    let single = await coordinator.episodePlaybackLookup(for: episodes, context: context)
+    XCTAssertEqual(playsOnClick(single), [true, false])
+    PlaybackURLProtocol.stub.configure { $0.browse["mp|map|s1|4"] = #"{"1":"f1","2":"f1"}"# }
+    let combined = await coordinator.episodePlaybackLookup(for: episodes, context: context, forceRefresh: true)
+    XCTAssertEqual(playsOnClick(combined), [true, true])
+    XCTAssertEqual(combined?.candidates[401]?.first?.coverage, [401, 402])
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|f1"] =
+        #"{"item_id":"f1","item_type":"Episode","title":"第一集","season_number":4,"episode_number":1,"series_id":"s1","premiere_date":"2026-04-06","tmdb_id":"401","media_sources":[{"id":"source1"}]}"#
+    }
+    let queued = QueuedEpisode(context: context, episode: episodes[0], seasonEpisodes: episodes)
+    await run(coordinator, .episode(queued, accepting: .confirmedOnly))
+    XCTAssertEqual(streams.selected, ["mp|f1|source1"], String(describing: coordinator.failure))
+    let warm = await coordinator.episodePlaybackLookup(for: episodes, context: context, forceRefresh: true)
+    XCTAssertEqual(warm?.candidates[401]?.first?.item.tmdbEpisodeID, 401)
+    XCTAssertEqual(warm?.candidates[402]?.first?.coverage, [401, 402])
+    let other = MoviePilotEpisode.list([TmdbEpisode(id: id, episodeNumber: 2, seasonNumber: 4)], season: 4)
+    let native = await coordinator.episodePlaybackLookup(for: other, context: self.context(group: nil, libraryServer: "mp"))
+    if id != 402 {
+      XCTAssertNil(try XCTUnwrap(native).candidates[id], "另一套编排的第二集不能借用这份合并文件")
+      return
+    }
+    XCTAssertEqual(playsOnClick(native), [true])
+    coordinator.endCurrentSession()
+    let second = QueuedEpisode(context: context, episode: episodes[1], seasonEpisodes: episodes)
+    await run(coordinator, .episode(second, accepting: .confirmedOnly))
+    XCTAssertEqual(streams.selected, ["mp|f1|source1", "mp|f1|source1"], String(describing: coordinator.failure))
+    XCTAssertEqual(coordinator.session?.episode?.coverage.ids, [401, 402])
+  }
+
+  func testMPPartialGroupRefreshProtectsNewCombinedTailAtTrialSubmission() async throws {
+    let (coordinator, api, streams) = mpPlayback(version: "v3.4.0")
+    defer { coordinator.endCurrentSession() }
+    let episodes = try missingFourthSeason(count: 3)
+    let context = context(group: "split", libraryServer: "mp")
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|season-episodes|s1|season4"] =
+        #"[{"item_id":"f1","item_type":"Episode","title":"第一集","season_number":4,"episode_number":1,"series_id":"s1","premiere_date":"2026-04-06"}]"#
+      $0.browse["mp|map|s1|4"] = #"{"1":"f1"}"#
+      $0.mediaDetails["/api/v1/history/download"] = "[]"
+      $0.mediaDetails["/api/v1/subscribe"] = "[]"
+    }
+    let initial = await coordinator.episodePlaybackLookup(for: episodes, context: context)
+    XCTAssertEqual(playsOnClick(initial), [true, false, false])
+    XCTAssertEqual(initial?.availability[1].allowsTrial, true)
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|map|s1|4"] = #"{"1":"f1","2":"f1"}"#
+      Self.addCompetingFourthSeason(to: &$0, episodes: "[]")
+    }
+    let refreshed = await coordinator.episodePlaybackLookup(for: episodes, context: context, forceRefresh: true)
+    let row = try XCTUnwrap(refreshed)
+    XCTAssertEqual(playsOnClick(row), [true, false, false])
+    XCTAssertNil(row.candidates[402])
+    XCTAssertFalse(row.availability[1].allowsTrial)
+    XCTAssertTrue(row.availability[2].allowsTrial)
+    let request = try XCTUnwrap(EpisodeTrialRequest(
+      media: MediaInfo(tmdb_id: 100, source: "themoviedb", media_id: "100", title: "长风渡", type: "电视剧"),
+      episode: episodes[1], episodeGroup: "split", libraryItem: context.libraryItem))
+    let before = PlaybackURLProtocol.stub.requests().count
+    let result = await api.sessionScope.episodeTrial.start(request)
+    let reads = PlaybackURLProtocol.stub.requests().dropFirst(before)
+    XCTAssertTrue(reads.contains { $0.url.path == "/api/v1/tmdb/100/4" })
+    XCTAssertFalse(reads.contains { $0.method == "POST" && $0.url.path.hasPrefix("/api/v1/subscribe") })
+    guard case .failed(let reason) = row.availability[1] else { return XCTFail("无法确认后续集时应允许重新核对") }
+    XCTAssertEqual(result, .unavailable(reason))
+    let reordered = MoviePilotEpisode.list([
+      TmdbEpisode(id: 402, episodeNumber: 52, seasonNumber: 1), TmdbEpisode(id: 403, episodeNumber: 53, seasonNumber: 1)
+    ], season: 1)
+    let other = await coordinator.episodePlaybackLookup(for: reordered, context: self.context(group: nil, libraryServer: "mp"))
+    XCTAssertEqual(other?.availability.map(\.allowsTrial), [false, true])
+    let queued = QueuedEpisode(context: context, episode: episodes[0], seasonEpisodes: episodes)
+    await run(coordinator, .episode(queued, accepting: .confirmedOnly))
+    XCTAssertEqual(streams.selected, ["mp|f1|source1"])
+    PlaybackURLProtocol.stub.configure {
+      $0.tmdbEpisodes["/api/v1/media/group/seasons/other"] = #"[{"season_number":1}]"#
+    }
+    let complete = await coordinator.episodePlaybackLookup(for: episodes, context: context, forceRefresh: true)
+    XCTAssertEqual(playsOnClick(complete), [true, true, false])
+    XCTAssertEqual(complete?.availability[2].allowsTrial, true)
   }
 
   func testMPPartialGroupRefreshKeepsCombinedStartAndProtectsTailFromTrial() async throws {

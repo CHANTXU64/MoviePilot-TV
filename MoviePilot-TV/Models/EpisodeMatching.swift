@@ -574,6 +574,8 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
   var recoveryFailures = Set<Int>()
   /// 目录核对失败时保留已知的首集冲突和缺集保护，不能凭旧编号选集或播放。
   var previousRecoveryIDs: [String: EpisodeGroupRecovery.Previous.IDs] = [:]
+  /// 部分剧集组未读到时，其他组给出的后续集编号只能用于暂缓新建试看。
+  var possibleFollowerIDs: [String: Set<Int>] = [:]
   /// 仅找回的文件依赖剧集组。原生文件不受剧集组刷新影响。
   var recoveryEvidence: [String: EpisodeGroupRecovery.Evidence] = [:]
   var checkingGroups = false
@@ -582,13 +584,17 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
     !recoveryInputs.isEmpty && !ids.isSubset(of: episodeIDs)
   }
 
-  /// 初次核对失败时，正片文件可能属于任意显示季。已知对应仍只保护先前找到的那些集。
-  /// 这是新建试看的限制，不能用它阻止队列跳过没有候选的集。
-  var unresolvedTrialStatus: EpisodeAvailability? {
+  /// 初次核对失败时，文件可能属于任意显示季。已找回过首集时，还要核对新发现的后续集。
+  /// 只限制新建试看，不阻止队列跳过没有候选的集。
+  func unresolvedTrialStatus(for episode: MoviePilotEpisode) -> EpisodeAvailability? {
     guard checkingGroups || !recoveryFailures.isEmpty,
       recoveryInputs.contains(where: { input in
-        (checkingGroups || recoveryFailures.contains(input.position.season))
-          && previousRecoveryIDs[input.item.id] == nil
+        guard checkingGroups || recoveryFailures.contains(input.position.season) else { return false }
+        let file = input.item
+        guard let previous = previousRecoveryIDs[file.id] else { return true }
+        guard let last = file.episodeNumberEnd, last - input.position.number > previous.following.count else { return false }
+        guard let possible = possibleFollowerIDs[file.id], let id = episode.tmdbEpisodeID else { return true }
+        return possible.contains(id)
       }) else { return nil }
     return groupCheckStatus
   }
@@ -732,6 +738,7 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
       let single = range.count == 1 && (file.episodeNumberEnd == nil || file.episodeNumberEnd == file.episodeNumber)
       return key.episodeGroup == nil && key.season > 0 && (single || file.isEpisodeSummary)
         && file.seasonNumber == key.season && file.episodeNumber == range.lowerBound && range.lowerBound > 0
+        && seasonEvidence[key]?.listedNumbers.contains(range.lowerBound) != true
         && (file.seriesID?.nilIfBlank ?? listedSeriesIDs[file.id]) != nil && !evidence.conflicts(file)
     }
     var firstEpisodes: [String: Int] = [:]
@@ -744,18 +751,16 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
       guard let id = file.tmdbEpisodeID else { continue }
       confirm(file, as: id)
       summary.byEpisodeID += 1
-      // 中转详情可以补出首集编号。默认表没有这段编号时，保留首集，只向其他编排核对后续集。
-      if file.isEpisodeSummary, case .numbered(let key, let range) = plan.step(for: file),
-        range.count > 1, canRecover(file, key, range), seasonEvidence[key]?.listedNumbers.isDisjoint(with: range) != false {
-        pending.append(file)
-      }
     }
-    // 包含多集的文件：在默认顺序列表里按文件自己的 TMDB 单集 ID 找到那一集，季号、集号都和文件一致时，
-    // 后几集也记到这个文件上。对不上时不推算，不知道文件按哪套编号。
     var disputed = Set<Int>()
     for file in plan.files {
-      guard let range = Self.coveredRange(of: file), let id = file.tmdbEpisodeID, let season = file.seasonNumber,
-        let list = lists[EpisodeListKey(episodeGroup: nil, season: season)] else { continue }
+      guard let range = Self.coveredRange(of: file), let id = file.tmdbEpisodeID, let season = file.seasonNumber else { continue }
+      // 中转详情只确认首集。默认表缺少起始集时，后续集交给剧集组核对，不能据此判为冲突。
+      if file.isEpisodeSummary, case .numbered(let key, _) = plan.step(for: file), canRecover(file, key, range) {
+        pending.append(file)
+        continue
+      }
+      guard let list = lists[EpisodeListKey(episodeGroup: nil, season: season)] else { continue }
       guard let own = list.first(where: { $0.id == id }), own.episodeNumber == range.lowerBound,
         own.seasonNumber == nil || own.seasonNumber == season,
         range.lowerBound >= 0, range.upperBound - range.lowerBound < EpisodeTransferRecord.maximumEpisodesPerFile
@@ -825,9 +830,13 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
           summary.byLookup += 1
           continue
         }
-        // 没有这份列表：读取失败（记在 `incompleteReason`），或这一季不在那套编号里。
+        // 合并文件按起始集确定编排。仅后续集撞上默认编号时，整份文件仍要按剧集组核实。
+        if canRecover(file, key, range) {
+          pending.append(file)
+          summary.unplaced += 1
+          continue
+        }
         guard let season = seasonEvidence[key] else {
-          if canRecover(file, key, range) { pending.append(file) }
           summary.unplaced += 1
           continue
         }
@@ -879,10 +888,6 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
           matched = true
         }
         guard matched else {
-          // 默认表里存在这个集号但 ID 缺失或重号，不能改用另一套编号解释同一文件。
-          if !season.listedNumbers.contains(range.lowerBound), canRecover(file, key, range) {
-            pending.append(file)
-          }
           summary.unplaced += 1
           continue
         }

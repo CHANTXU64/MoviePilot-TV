@@ -411,6 +411,14 @@ nonisolated struct EpisodeGroupRecovery: Sendable {
     var proofs: [String: Evidence] = [:]
     for input in original.recoveryInputs {
       let file = input.item, position = input.position
+      if result.recoveryFailures.contains(position.season), !superseded.contains(position.season),
+        let last = file.episodeNumberEnd, last > position.number {
+        let followers = (position.number + 1)...last
+        let options = followers.compactMap { entries[Position(season: position.season, number: $0)] }
+        if options.count == followers.count {
+          result.possibleFollowerIDs[file.id] = Set(options.flatMap(\.keys))
+        }
+      }
       guard !superseded.contains(position.season), var possible = entries[position] else { continue }
       if let known = file.tmdbEpisodeID {
         guard let sources = possible[known] else { continue }

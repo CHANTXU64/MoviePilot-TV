@@ -609,19 +609,20 @@ struct MoviePilotMediaClient: Sendable {
       Logger.info("[Playback] “\(server.name)”第 \(season.number) 季的合并文件未能核对：\(PlaybackError.message(for: error))")
       return ranges
     }
-    // MP 查询媒体服务器失败时也返回空映射，不能据此撤掉已经认出的范围。
-    guard map.entries.values.contains(where: { numbers[$0] != nil }) else {
-      Logger.info("[Playback] “\(server.name)”第 \(season.number) 季的映射里没有清单中的文件，沿用已认出的合并范围")
-      return ranges
-    }
+    // 映射每集只列一个版本。只有起始集指向本人这份文件，才能据此更新或撤销它的范围。
+    let checked = numbers.filter { map.entries[$0.value] == $0.key }
+    guard !checked.isEmpty else { return ranges }
     let covered = Dictionary(grouping: map.entries.keys) { map.entries[$0] ?? "" }
-    ranges = numbers.reduce(into: [:]) { result, file in
-      guard let episodes = covered[file.key]?.sorted(), episodes.count > 1, episodes.count <= EpisodeTransferRecord.maximumEpisodesPerFile,
-        episodes[0] == file.value, let last = episodes.last, last - file.value == episodes.count - 1, covers(file.value...last)
-      else { return }
-      result[file.key] = file.value...last
+    for (id, first) in checked {
+      guard let episodes = covered[id], episodes.count > 1, episodes.count <= EpisodeTransferRecord.maximumEpisodesPerFile,
+        episodes.min() == first, let last = episodes.max(), last - first == episodes.count - 1, covers(first...last)
+      else {
+        ranges[id] = nil
+        continue
+      }
+      ranges[id] = first...last
     }
-    scope.items.setCombined(ranges, of: numbers.keys, on: server)
+    scope.items.setCombined(ranges, of: checked.keys, on: server)
     return ranges
   }
 

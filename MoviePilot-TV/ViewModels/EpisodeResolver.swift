@@ -437,13 +437,15 @@ final class EpisodeResolver {
       return record.episode
     })
     // 集卡片和提交试看前的强制复查使用同一判断。已有播放候选不受其他文件核对失败的影响。
-    let trialStatus = lookups.lazy.compactMap { lookup -> EpisodeAvailability? in
-      guard case .loaded(let index) = lookup else { return nil }
-      return index.unresolvedTrialStatus
-    }.first
+    func trialStatus(for episode: MoviePilotEpisode) -> EpisodeAvailability? {
+      for case .loaded(let index) in lookups {
+        if let status = index.unresolvedTrialStatus(for: episode) { return status }
+      }
+      return nil
+    }
     var availability = episodes.map { episode in
       let live = EpisodeAvailability.resolve(episode, lookups: lookups)
-      let checked = live.allowsTrial ? (trialStatus ?? live) : live
+      let checked = live.allowsTrial ? (trialStatus(for: episode) ?? live) : live
       guard forDisplay, let id = episode.tmdbEpisodeID else { return checked }
       if let searching, !live.isPlayable || waiting.contains(id) {
         return .checking(server: searching.name, files: 0)
