@@ -209,7 +209,7 @@ enum PlaybackPreparation {
           return try await prepare(origin, recovering: fallback, reason: message, read: read)
         }
         guard DiscError.allowsServerFallback(error) else { throw PlaybackError.server(message) }
-        if case .next(let tried) = fallback, original.version.wholeFileAlternatives.isSubset(of: tried) {
+        if case .next(let tried) = fallback, original.version.discAlternatives.isSubset(of: tried) {
           throw PlaybackError.server(message)
         }
         return try await prepare(origin, recovering: fallback, reason: message, read: read)
@@ -221,7 +221,7 @@ enum PlaybackPreparation {
       }
       let next: PlaybackSelection?
       if fromDisc {
-        next = try await original.version.wholeFileFallback(on: connection, excluding: tried)
+        next = try await original.version.selectDiscFallback(on: connection, excluding: tried)
       } else {
         let remaining = PlaybackVersionPolicy.playable(original.versionSources).contains {
           $0.role != .extra && $0.source.versionHint != .extra && !tried.contains($0.source.id)
@@ -517,7 +517,7 @@ enum PlaybackSwitch {
     /// 后续段禁止自动试其他版本。手动换版失败后恢复原文件由 previous 独立决定。
     static func automatic(for playback: PreparedPlayback, attempted: Set<String> = []) -> Self {
       guard !playback.isAdditionalPart,
-        playback.stream.discAttempt == nil || (playback.versionSource.isBluRayFolder && !playback.version.wholeFileAlternatives.isSubset(of: attempted))
+        playback.stream.discAttempt == nil || (playback.versionSource.isBluRayFolder && !playback.version.discAlternatives.isSubset(of: attempted))
       else { return .stop }
       // 首段章节也只属于选定的剪辑，不能把章节起点带到备用版本。
       if case .part(.chapter) = playback.transition.operation { return .stop }

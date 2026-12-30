@@ -342,7 +342,7 @@ extension PlaybackPlan {
           try read.scope.check()
           try connection.validateForReading()
           guard canChangeVersion, DiscError.allowsServerFallback(error),
-            let next = try await version.wholeFileFallback(on: connection, excluding: attempted),
+            let next = try await version.selectDiscFallback(on: connection, excluding: attempted),
             attempted.insert(next.version.source.id).inserted else { throw error }
           plan = PlaybackPlan(connection: connection, selection: next, discExpectation: discExpectation,
             episode: episode, moviePilot: moviePilot, workTMDBID: workTMDBID, groupEvidence: groupEvidence)

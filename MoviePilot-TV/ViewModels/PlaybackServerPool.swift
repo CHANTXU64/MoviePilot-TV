@@ -51,7 +51,7 @@ final class PlaybackScope {
     on connection: any MediaServerConnection) -> PlaybackSelection? {
     guard let hit = discFallback, hit.connection == connection.cacheIdentity, hit.item == version.item.id,
       now().timeIntervalSince(hit.date) < 600, hit.failed == version.uniqueSourceID,
-      version.boundsDiscLookup(), version.wholeFileAlternatives.contains(hit.alternate),
+      version.boundsDiscLookup(), version.discAlternatives.contains(hit.alternate),
       hit.failedEdition == DiscMemory.editionKey(for: version.source, additionalIDs: [:]),
       let next = try? versions.select(.fallback(hit.alternate)),
       hit.alternateEdition == DiscMemory.editionKey(for: next.version.source, additionalIDs: [:]) else { return nil }

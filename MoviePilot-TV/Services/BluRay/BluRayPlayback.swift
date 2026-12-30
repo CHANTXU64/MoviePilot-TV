@@ -83,44 +83,51 @@ extension PlaybackVersion {
   /// 偏好中的旧编号可能已经失效，只有实际命中用户选择才放宽等待时间。
   func boundsDiscLookup(for transition: PlaybackTransition = .resume) -> Bool {
     guard source.isBluRayFolder, choice.reason != .manual, choice.reason != .remembered else { return false }
-    if case .retry(let tried) = transition.operation { return !wholeFileAlternatives.isSubset(of: tried) }
-    return !wholeFileAlternatives.isEmpty
+    if case .retry(let tried) = transition.operation { return !discAlternatives.isSubset(of: tried) }
+    return !discAlternatives.isEmpty
   }
 
-  func wholeFileFallback(on connection: any MediaServerConnection, excluding attempted: Set<String>) async throws -> PlaybackSelection? {
+  func selectDiscFallback(on connection: any MediaServerConnection, excluding attempted: Set<String>) async throws -> PlaybackSelection? {
     let tried = attempted.union([source.id])
     let editions = sources.filter { tried.contains($0.id) && $0.isBluRayFolder }.map(\.discEdition)
-    let allowed = wholeFileIDs(matching: editions).subtracting(tried)
-    guard !allowed.isEmpty else { return nil }
-    let excluded = tried.union(sources.map(\.id).filter { !allowed.contains($0) })
-    guard let next = try await connection.selectFallbackVersion(for: item, excluding: excluded),
-      allowed.contains(next.version.source.id),
-      next.version.wholeFileIDs(matching: editions).contains(next.version.source.id)
-    else { return nil }
-    return next
+    let choices = discCandidates(matching: editions)
+    for allowed in [choices.preferred, choices.all.subtracting(choices.preferred)] where !allowed.isSubset(of: tried) {
+      let excluded = tried.union(sources.map(\.id).filter { !allowed.contains($0) })
+      guard let next = try await connection.selectFallbackVersion(for: item, excluding: excluded) else { continue }
+      let id = next.version.source.id
+      guard allowed.contains(id), !tried.contains(id),
+        next.version.discCandidates(matching: editions).all.contains(id) else { continue }
+      return next
+    }
+    return nil
   }
 
-  var wholeFileAlternatives: Set<String> {
-    source.isBluRayFolder ? wholeFileIDs(matching: [source.discEdition]).subtracting([source.id]) : []
+  var discAlternatives: Set<String> {
+    source.isBluRayFolder ? discCandidates(matching: [source.discEdition]).all.subtracting([source.id]) : []
   }
 
-  /// 清晰度可以不同。带碟号的原盘或镜像只能替代同一碟，普通文件仍须是完整正片。
-  private func wholeFileIDs(matching editions: [DiscEdition]) -> Set<String> {
-    guard !item.hasMultipleParts, !editions.isEmpty else { return [] }
+  /// 盘号限制可用范围。片名里的分卷词和剪辑标记只影响优先级，两个层级都沿用连接的选版顺序。
+  private func discCandidates(matching editions: [DiscEdition]) -> (preferred: Set<String>, all: Set<String>) {
+    var preferred = Set<String>(), all = Set<String>()
+    guard !item.hasMultipleParts, !editions.isEmpty else { return (preferred, all) }
     let unique = PlaybackVersionPolicy.UniqueIDs(sources)
-    return Set(PlaybackVersionPolicy.playable(sources).compactMap { _, other, role in
-      let disc = other.isBluRayFolder || ServerMediaSource.discImageFormat(other.container) != nil
-      guard role == .regular, unique[other.id] != nil, other.versionHint != .extra,
-        disc || (!other.isOpticalDisc && other.versionHint == .ordinary),
-        PlaybackVersionPolicy.Hint(name: other.discHint.rawName ?? other.name, container: other.container,
-          path: other.discHint.path, ignoringDisc: disc) == .ordinary else { return nil }
+    for (_, other, role) in PlaybackVersionPolicy.playable(sources) {
+      guard role != .extra, other.versionHint != .extra, unique[other.id] != nil else { continue }
       let edition = other.discEdition
-      guard !edition.conflict, editions.allSatisfy({ original in
-        !original.conflict && original.cut == edition.cut &&
-          (edition.number == nil || (disc && original.number == edition.number))
-      }) else { return nil }
-      return other.id
-    })
+      if let number = edition.number {
+        guard !edition.conflict, editions.allSatisfy({ !$0.conflict && $0.number == number }) else { continue }
+      }
+      let disc = other.isBluRayFolder || ServerMediaSource.discImageFormat(other.container) != nil
+      let hint = PlaybackVersionPolicy.Hint(name: other.discHint.rawName ?? other.name, container: other.container,
+        path: other.discHint.path, ignoringDisc: disc)
+      guard hint != .extra else { continue }
+      all.insert(other.id)
+      if role == .regular, hint == .ordinary, disc || (!other.isOpticalDisc && other.versionHint == .ordinary),
+        !edition.conflict, editions.allSatisfy({ !$0.conflict && $0.cut == edition.cut }) {
+        preferred.insert(other.id)
+      }
+    }
+    return (preferred, all)
   }
 }
 

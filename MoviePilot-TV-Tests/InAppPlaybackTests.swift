@@ -34793,7 +34793,7 @@ extension PlaybackCoordinatorTests {
       await run(app, .serverItem(serverName: "emby", itemID: "m1"))
       let session = try XCTUnwrap(app.session, app.failure?.message ?? "")
       XCTAssertEqual(session.mediaSource.id, "first")
-      XCTAssertEqual(session.playback.version.wholeFileAlternatives, ["second", "image"])
+      XCTAssertEqual(session.playback.version.discAlternatives, ["second", "image", "cut", "part"])
       for expected in ["image", "second"] {
         session.itemDidLoadForTesting()
         session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 404, message: "")))
@@ -34802,6 +34802,37 @@ extension PlaybackCoordinatorTests {
       }
       XCTAssertEqual(episodeStorageReads, 0)
       app.endCurrentSession()
+    }
+  }
+
+  func testBluRayFallsBackToTitleWithPartOrDifferentCutButNeverAnotherDisc() async throws {
+    for (original, alternate) in [
+      ("Film", "哈利·波特与死亡圣器 Part 1"), ("Film", "杀死比尔 Vol. 1"), ("Film", "银河护卫队 Vol. 2"),
+      ("Film", "封神第一部"), ("Film", "Dune.Part.2"), ("Film", "加长版"), ("Director", "Theatrical")
+    ] {
+      configureMovie(playbackInfo: """
+        {"MediaSources":[
+          {"Id":"first","Name":"\(original) DISC1","Container":"bluray"},
+          {"Id":"two","Name":"DISC2","Container":"bluray"},
+          {"Id":"bonus","Name":"Trailer","Container":"mp4"},
+          {"Id":"movie","Name":"1080p","Path":"/Movies/\(alternate).mkv","Container":"mkv","RunTimeTicks":72000000000}]}
+        """)
+      PlaybackURLProtocol.stub.configure { $0.items["\(Self.lan)|m1"] = Self.movie(positionSeconds: 480) }
+      let (app, _, _) = mpPlayback(servers: [#"{"name":"emby","type":"emby","enabled":true}"#], admin: false)
+      let direct = stubEmbyConnection
+      app.serverPoolForTesting.connectionOverrideForTesting = { _ in direct }
+      defer { app.endCurrentSession() }
+      await run(app, .serverItem(serverName: "emby", itemID: "m1"))
+      let session = try XCTUnwrap(app.session)
+      XCTAssertEqual(session.mediaSource.id, "first")
+      XCTAssertEqual(session.playback.version.discAlternatives, ["movie"])
+      XCTAssertTrue(session.playback.version.boundsDiscLookup())
+      session.itemDidLoadForTesting()
+      session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 404, message: "")))
+      await app.switchTaskForTesting?.value
+      XCTAssertEqual(app.session?.mediaSource.id, "movie", alternate)
+      XCTAssertEqual(session.startSeconds, 480, "使用完整版本的续播点")
+      XCTAssertEqual(episodeStorageReads, 0)
     }
   }
 
@@ -34834,7 +34865,7 @@ extension PlaybackCoordinatorTests {
       await run(app, .serverItem(serverName: "emby", itemID: "m1"))
       let session = try XCTUnwrap(app.session)
       XCTAssertEqual(session.mediaSource.id, "one")
-      XCTAssertEqual(session.playback.version.wholeFileAlternatives, ["movie"])
+      XCTAssertEqual(session.playback.version.discAlternatives, ["movie", "part"])
       XCTAssertEqual(session.playback.stream.discAttempt?.triedDirectory, false)
       XCTAssertEqual(episodeStorageReads, 0)
       if kind == "directory" || kind == "original" {

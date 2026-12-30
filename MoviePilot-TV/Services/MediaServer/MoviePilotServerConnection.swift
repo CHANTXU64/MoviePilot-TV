@@ -164,7 +164,7 @@ struct MoviePilotServerConnection: MediaServerConnection {
       info = try await client.streamInfo(for: version)
     } catch APIError.httpStatus(let status, _, _) where (status == 404 || status == 501)
       && version.source.isBluRayFolder
-      && (client.scope.apiService?.canOfferDiscSearch == true || !version.wholeFileAlternatives.isEmpty) {
+      && (client.scope.apiService?.canOfferDiscSearch == true || !version.discAlternatives.isEmpty) {
       throw FolderStreamUnavailable()
     } catch APIError.httpStatus(404, _, _) {
       throw StaleSource()
