@@ -122,6 +122,9 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
   /// 有冲突的文件也可以在面板里手动确认，不能从卡片直接起播。
   var offersPlayback: Bool { isPlayable || uncertainMatch != nil }
 
+  /// 只按季集号找到的文件也能在面板里查原盘。需要手选确认的冲突文件仍按原流程处理。
+  var canLocateDisc: Bool { offersPlayback && uncertainMatch?.match.requiresManualConfirmation != true }
+
   /// 按其他编排找到的文件不能证明当前原生季已经查全。
   var needsSeasonSupplement: Bool { !offersPlayback || uncertainMatch?.match.recovery != nil }
 

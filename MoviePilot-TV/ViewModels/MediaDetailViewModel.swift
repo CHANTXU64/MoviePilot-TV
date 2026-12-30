@@ -101,6 +101,9 @@ class MediaDetailViewModel: ObservableObject {
   var libraryAppURL: URL? { libraryJumpState.url }
   /// 条目在（或无法确认不在）可在应用内播放的服务器上时，应用内播放的目标。
   @Published private(set) var inAppPlaybackTarget: PlaybackTarget?
+  @Published private(set) var movieDiscSearchTarget: PlaybackTarget?
+  @Published private(set) var movieDisc: DiscInventory?
+  var displayedPlaybackTarget: PlaybackTarget? { inAppPlaybackTarget ?? movieDisc?.target() }
   /// 电视剧集列表的按集播放和试看，应用内播放可用时才有；这部剧不在媒体库里时也有（每集都可以试看）。
   /// 入库查询结束后才给出，集列表据此查每集能不能播，不会在还不知道入库条目时先把每集都当成不在库。
   @Published private(set) var episodePlayback: EpisodePlaybackSource?
@@ -601,6 +604,8 @@ class MediaDetailViewModel: ObservableObject {
     if !apiService.playbackAvailability.isEnabled() {
       episodePlayback = nil
       inAppPlaybackTarget = nil
+      movieDiscSearchTarget = nil
+      movieDisc = nil
       endPlayButtonPlaceholder()
       seriesPlayAction = nil
       moviePlayDecision = nil
@@ -628,10 +633,20 @@ class MediaDetailViewModel: ObservableObject {
     }
   }
 
+  func refreshMovieDiscs() {
+    guard hasAppliedFullDetail, detail.type == "电影", apiService.isValid else { return }
+    movieDisc = apiService.sessionScope.playbackCoordinator.cachedDiscs(for: detail)
+  }
+
   private func startMediaServerExistsCheck(_ lookup: LibraryLookup = .fresh) {
     mediaServerExistsTask?.cancel()
     mediaServerExistsTask = Task { [weak self] in
       await self?.loadMediaServerExists(lookup)
+      if let self, !Task.isCancelled, self.detail.type == "电影", self.hasAppliedFullDetail {
+        self.refreshMovieDiscs()
+        await self.apiService.sessionScope.playbackCoordinator.loadDiscHints(for: self.detail)
+        if !Task.isCancelled { self.refreshMovieDiscs() }
+      }
       // 被取代的查询已取消，不能清掉新查询的句柄。
       guard !Task.isCancelled else { return }
       self?.mediaServerExistsTask = nil
@@ -2426,6 +2441,7 @@ class MediaDetailViewModel: ObservableObject {
     cardHit: CardHit? = nil
   ) async {
     let coordinator = apiService.sessionScope.playbackCoordinator
+    movieDiscSearchTarget = nil
     defer {
       if !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot) { endPlayButtonPlaceholder() }
     }
@@ -2433,7 +2449,11 @@ class MediaDetailViewModel: ObservableObject {
       let catalog: PlaybackServerCatalog
       if let cardHit { catalog = cardHit.catalog }
       else { catalog = try await coordinator.playbackServerCatalog() }
-      guard !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot), catalog.hasPlayableServer else { return }
+      guard !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot) else { return }
+      guard catalog.hasPlayableServer else {
+        if detail.type == "电视剧", apiService.canReadLocalDisc { episodePlayback = EpisodePlaybackSource(libraryItem: nil) }
+        return
+      }
       if detail.type == "电视剧" { episodePlayback = EpisodePlaybackSource(libraryItem: libraryRef?.bound(in: catalog)) }
       guard let libraryRef else { return }
       let expected = LibraryItemExpectation(media: detail)
@@ -2626,7 +2646,12 @@ class MediaDetailViewModel: ObservableObject {
         && self.apiService.isSessionUnchanged(from: snapshot)
     }
     var missing = false
-    let decision = await coordinator.movieSelection(for: target, resuming: resuming, onAvailability: { [weak self] availability in
+    let decision = await coordinator.movieSelection(for: target, resuming: resuming, onDiscOnly: { [weak self] ref in
+      guard let self, isCurrent() else { return }
+      self.movieDiscSearchTarget = ref.map {
+        .libraryItem(itemID: $0.itemID, expected: LibraryItemExpectation(media: self.detail), owner: $0.server, origin: $0.origin)
+      }
+    }, onAvailability: { [weak self] availability in
       guard let self, isCurrent(), locating || verifying else { return }
       switch availability {
       case .available, .retryable:
@@ -3119,6 +3144,19 @@ class MediaDetailViewModel: ObservableObject {
   /// 先显示「正在准备播放」等它定下。不能趁没定下按旧结论或整剧播放：整剧播放会按服务器的观看记录直接播，不核对单集。
   func playFromHeader(_ target: PlaybackTarget) {
     let coordinator = apiService.sessionScope.playbackCoordinator
+    if case .localDisc(let requested, _) = target {
+      guard case .localDisc(let current, _)? = displayedPlaybackTarget, current.work == requested.work,
+        Set(current.entries.map(\.root)) == Set(requested.entries.map(\.root)), let refreshed = current.target() else {
+        coordinator.inform("原盘已变化，请重新选择")
+        return
+      }
+      if let movieDiscSearchTarget {
+        coordinator.findDisc(for: movieDiscSearchTarget, media: detail, inventory: current)
+      } else {
+        coordinator.play(refreshed, media: detail)
+      }
+      return
+    }
     let isSeries = detail.type == "电视剧"
     // 上次的结论是说明原因（读不到、对不上）：情况可能已经变了，按下时重读一次再定，不只重复上次的说明。
     // 重读会同步清掉 seriesProgressDecided；清掉后必须走下面的等待路径，不能拿旧的 .explain 立即再弹一次。

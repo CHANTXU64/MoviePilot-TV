@@ -30,6 +30,8 @@ final class PlaybackReporter {
     case progress
     /// 初次确认和手动切轨各自携带当时的轨道，不能与周期进度合并。
     case tracks
+    /// 绑定复核后只更新本机续播点。一个电影可能对应多张盘，不能按条目把这些写入合并。
+    case localPosition
     /// 只写回观看进度，播放继续。
     case saveProgress
     /// 停止上报和观看进度写回。
@@ -55,6 +57,7 @@ final class PlaybackReporter {
     let work: @MainActor () async -> Void
 
     @MainActor var pendingUpdate: Update? { canSend() ? update : nil }
+    @MainActor var hasPendingProgress: Bool { kind == .localPosition || pendingUpdate != nil }
   }
 
   private struct Waiter {
@@ -82,7 +85,7 @@ final class PlaybackReporter {
   }
 
   var hasPendingProgress: Bool {
-    running?.pendingUpdate != nil || pending.contains { $0.pendingUpdate != nil }
+    running?.hasPendingProgress == true || pending.contains { $0.hasPendingProgress }
   }
 
   /// 播放器关闭后，停止上报仍可能在排队或等服务器确认。
@@ -117,7 +120,7 @@ final class PlaybackReporter {
     guard scope.canContinue, canSend() else { return }
     let superseded: Set<Kind>
     switch kind {
-    case .start, .tracks: superseded = []
+    case .start, .tracks, .localPosition: superseded = []
     case .progress: superseded = [.progress]
     case .saveProgress, .finish: superseded = [.progress, .saveProgress]
     }
@@ -160,7 +163,7 @@ final class PlaybackReporter {
       if job.canSend() {
         running = job
         await job.work()
-        if scope.canContinue { scope.items.didReport(job.item, update: job.update) }
+        if scope.canContinue, job.kind != .localPosition { scope.items.didReport(job.item, update: job.update) }
       }
       running = nil
       resumeFinishedWaiters()

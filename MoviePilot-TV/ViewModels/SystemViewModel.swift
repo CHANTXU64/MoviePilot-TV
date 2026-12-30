@@ -277,6 +277,7 @@ class SystemViewModel: ObservableObject {
     var failed: [String] = []
     if !TrackMemoryStore(accountData: account).clear() { failed.append("选轨") }
     if !PlaybackVersionStore(accountData: account).clear() { failed.append("选版") }
+    if !apiService.sessionScope.playbackCoordinator.discSearch.clearChoices(apiService) { failed.append("选盘") }
     if !SeriesSkipStore(accountData: account).clear() { failed.append("片头片尾") }
     let episodeFiles = EpisodeFileMemory(data: account).clear()
     if !episodeFiles.clearedSeries.isEmpty {

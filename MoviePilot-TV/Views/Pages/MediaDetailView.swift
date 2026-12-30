@@ -426,7 +426,7 @@ struct MediaDetailView: View {
   /// 播放返回都不该把焦点写到这些按钮上。但判断「焦点是否还在头部按钮上」时必须算上它们，
   /// 否则焦点停在这些按钮上时第二页会被误锁。
   enum AuxiliaryHeaderField {
-    case playbackOptions, tmdb, douban, source, library
+    case playbackOptions, discSearch, tmdb, douban, source, library
   }
   @FocusState private var focusedAuxiliaryHeader: AuxiliaryHeaderField?
   @Environment(\.playbackFocusHandoff) private var playbackFocusHandoff
@@ -496,12 +496,12 @@ struct MediaDetailView: View {
   }
 
   private var settlingHeroButtons: Bool {
-    presentationStyle == .standard && viewModel.settlingCardStatus && viewModel.inAppPlaybackTarget == nil
+    presentationStyle == .standard && viewModel.settlingCardStatus && viewModel.displayedPlaybackTarget == nil
   }
 
   /// 首焦点跟随实际显示的按钮。片源核对只改变按下后的行为。
   private var showsHeaderPlay: Bool {
-    viewModel.inAppPlaybackTarget != nil || viewModel.showsPlayButtonPlaceholder || settlingHeroButtons
+    viewModel.displayedPlaybackTarget != nil || viewModel.showsPlayButtonPlaceholder || settlingHeroButtons
   }
 
   private var preferredHeaderFocus: ButtonField {
@@ -745,7 +745,7 @@ struct MediaDetailView: View {
 
   private var heroPlayLabel: HeroPlayLabel? {
     Self.heroPlayLabel(
-      isReady: viewModel.isPlayLabelReady,
+      isReady: viewModel.isPlayLabelReady || (viewModel.inAppPlaybackTarget == nil && viewModel.movieDisc != nil),
       seriesAction: viewModel.seriesPlayAction,
       movieProgress: viewModel.movieProgress, resumesMovie: viewModel.movieWatchState?.resumes == true
     )
@@ -1310,6 +1310,13 @@ struct MediaDetailView: View {
         avatarURL: apiService.getDoubanCommentAvatarImageUrl(entry.avatar)
       )
     }
+    .onReceive(apiService.sessionScope.playbackCoordinator.discSearch.changes) {
+      let handingOff = focusedAuxiliaryHeader == .discSearch && !showsHeaderPlay
+      viewModel.refreshMovieDiscs()
+      if handingOff, showsHeaderPlay, navigationCoordinator.topEntryID == routeID {
+        focusedButton = .play
+      }
+    }
     .onChange(of: viewModel.inAppPlaybackTarget) { old, _ in
       guard old != nil else { return }
       afterPlaybackOptions = nil
@@ -1321,6 +1328,7 @@ struct MediaDetailView: View {
         header: viewModel.moviePlayDecision?.target.movieFile,
         loadFiles: { await viewModel.movieFileOptions(onUpdate: $0) },
         setPreferred: viewModel.movieFilePreferenceWriter,
+        searchDisc: movieSearch(for:),
         onPlay: { choice in
           let snapshot = apiService.sessionSnapshot()
           let target = viewModel.inAppPlaybackTarget
@@ -1340,9 +1348,11 @@ struct MediaDetailView: View {
     .playbackFocusReturn(
       $playButtonRestore, focused: focusedButton, focus: $focusedButton, isEnabled: allowsRequests,
       canRestore: { _ in
-        navigationCoordinator.topEntryID == routeID && !isEntryLoading && viewModel.inAppPlaybackTarget != nil
+        navigationCoordinator.topEntryID == routeID && !isEntryLoading && viewModel.displayedPlaybackTarget != nil
       },
-      match: { $0 == .detailHeader(routeID: routeID) ? .play : nil }
+      match: {
+        return $0 == .detailHeader(routeID: routeID) ? .play : nil
+      }
     )
     // 设置为晚到（例如启动后才拿到 BACKEND_VERSION）或详情后到时补发首屏请求；
     // 请求成功后 `loadDoubanDiscussionIfNeeded` 自己不会再重发。
@@ -1725,8 +1735,50 @@ struct MediaDetailView: View {
           if showsHeaderPlay { playbackOptionsButton }
           if canSubscribeMedia { heroActionButton(play: false) }
         }
+        if !showsHeaderPlay, let movieSearch {
+          DiscSearchButton(search: movieSearch, compact: true)
+            .focused($focusedAuxiliaryHeader, equals: .discSearch)
+        }
         other()
       }
+    }
+  }
+
+  private var movieSearch: DiscSearch? { movieSearch(for: nil) }
+
+  private func movieSearch(for file: MovieFile?) -> DiscSearch? {
+    guard allowsRequests, !isEntryLoading, viewModel.detail.type == "电影" else { return nil }
+    let header = viewModel.moviePlayDecision?.target ?? viewModel.inAppPlaybackTarget ?? viewModel.movieDiscSearchTarget
+    let serverItem = file.map { PlaybackTarget.movieFile($0.target(expected: LibraryItemExpectation(media: viewModel.detail)),
+      fallback: nil) } ?? header
+    return DiscSearch(apiService, media: viewModel.detail, available: viewModel.movieDisc, hasServerItem: serverItem != nil) { inventory in
+      let snapshot = apiService.sessionSnapshot()
+      let play = {
+        guard apiService.isSessionUnchanged(from: snapshot) else { return }
+        let coordinator = apiService.sessionScope.playbackCoordinator
+        let target: PlaybackTarget
+        if let inventory, let local = inventory.target(),
+          viewModel.movieDisc == inventory || coordinator.cachedDiscs(for: viewModel.detail) == inventory {
+          target = serverItem ?? local
+        } else if inventory == nil, let serverItem {
+          target = serverItem
+        } else {
+          coordinator.inform("原盘已变化，请重新进入详情页")
+          return
+        }
+        guard file != nil || header == (viewModel.moviePlayDecision?.target ?? viewModel.inAppPlaybackTarget ?? viewModel.movieDiscSearchTarget) else {
+          coordinator.inform("播放文件已变化，请重新选择")
+          return
+        }
+        playbackFocusHandoff.play(returningTo: .detailHeader(routeID: routeID), on: coordinator) {
+          if serverItem != nil { coordinator.findDisc(for: target, media: viewModel.detail, inventory: inventory) }
+          else { coordinator.play(target, media: viewModel.detail) }
+        }
+      }
+      if showsPlaybackOptions {
+        afterPlaybackOptions = play
+        showsPlaybackOptions = false
+      } else { play() }
     }
   }
 
@@ -1734,7 +1786,9 @@ struct MediaDetailView: View {
   private var playbackOptionsButton: some View {
     let playbackTarget = viewModel.inAppPlaybackTarget
     // 剧在集列表里逐集选。
-    if viewModel.detail.type == "电影" {
+    if viewModel.detail.type == "电影", playbackTarget == nil, viewModel.movieDisc != nil {
+      if let movieSearch { DiscSearchButton(search: movieSearch, compact: true) }
+    } else if viewModel.detail.type == "电影" {
       Button {
         guard allowsRequests, !isEntryLoading, playbackTarget != nil else { return }
         viewModel.freezeHeaderSelection()
@@ -1754,7 +1808,7 @@ struct MediaDetailView: View {
   }
 
   private func heroActionButton(play: Bool) -> some View {
-    let playbackTarget = viewModel.inAppPlaybackTarget
+    let playbackTarget = viewModel.displayedPlaybackTarget
     let playLabel = settlingHeroButtons ? nil : heroPlayLabel
     let label = subscriptionLabel
     let playTitle = settlingHeroButtons ? "正在查询入库状态" : playLabel?.accessibilityLabel ?? "播放"

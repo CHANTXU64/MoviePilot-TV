@@ -65,7 +65,7 @@ class HomeViewModel: ObservableObject {
   /// 整页转圈：首轮加载还没跑完，而且还没有任何一行可以显示。哪一行先读到就先显示，
   /// 不等其余的板块（比如某台服务器的「继续观看」很慢）。
   var showsLoadingPlaceholder: Bool {
-    isLoading && continueWatchingServers.isEmpty && latestMediaServers.isEmpty
+    isLoading && continueWatching.isEmpty && continueWatchingServers.isEmpty && latestMediaServers.isEmpty
   }
   var canReadMediaRows: Bool { apiService.playbackAvailability.canReadMediaRows }
   var mediaRowScope: InAppPlaybackAvailability.HomeMediaRowScope {
@@ -93,6 +93,7 @@ class HomeViewModel: ObservableObject {
   static let continueWatchingCount = 20
   private var latestMediaByServer: [String: [MediaServerPlayItem]] = [:]
   private var continueWatchingByServer: [String: [MediaServerPlayItem]] = [:]
+  private var localDiscCards: [MediaServerPlayItem] = []
   /// 两行共享目录，但分别发布。轮询只在目录有变化或上次读配置失败时补读「继续观看」。
   @Published private var mediaCatalog: PlaybackServerCatalog?
   private var continueWatchingCatalog: PlaybackServerCatalog?
@@ -143,12 +144,21 @@ class HomeViewModel: ObservableObject {
       .sink { [weak self] _ in
         guard let self else { return }
         guard self.canReadMediaRows else { return self.clearMediaRows() }
+        self.refreshLocalDiscs(keepingOrder: true)
         if !self.mediaRowScope.canReadLatest {
           self.rowLoads.removeValue(forKey: .latest)?.task?.cancel()
           self.clearLatestMedia()
         }
         self.objectWillChange.send()
       }
+      .store(in: &cancellables)
+
+    // 文件权限就绪、失效不一定跨越服务器版本门槛，只需重算当前账号的本地卡片。
+    service.automaticWriteConditionsChanged
+      .merge(with: service.objectWillChange.receive(on: DispatchQueue.main))
+      .map { [weak service] _ in service?.canReadLocalDisc == true ? service?.discAccount : nil }
+      .prepend(service.canReadLocalDisc ? service.discAccount : nil).removeDuplicates().dropFirst()
+      .sink { [weak self] _ in self?.refreshLocalDiscs(keepingOrder: true) }
       .store(in: &cancellables)
 
     service.localMediaServerAvailabilityChanges
@@ -158,7 +168,10 @@ class HomeViewModel: ObservableObject {
     // 设置里的应用内播放开关变了：重绘卡片的点击方式和长按菜单（是否能在应用内播放每次都现读）。
     NotificationCenter.default.publisher(for: PlaybackPreferences.inAppPlaybackDidChangeNotification)
       .receive(on: DispatchQueue.main)
-      .sink { [weak self] _ in self?.objectWillChange.send() }
+      .sink { [weak self] _ in
+        self?.refreshLocalDiscs(keepingOrder: true)
+        self?.objectWillChange.send()
+      }
       .store(in: &cancellables)
     // 名称识别跳过去后核对出认错：按片名识别出这个编号的卡片链接作废，下次按下（和补海报）时重新识别。
     NotificationCenter.default.publisher(for: .nameRecognitionRejected)
@@ -280,6 +293,9 @@ class HomeViewModel: ObservableObject {
       clearMediaRows()
       return
     }
+    if refresh.rows.contains(.continueWatching) {
+      refreshLocalDiscs(keepingOrder: refresh == .continueWatching)
+    }
     let session = apiService.sessionSnapshot()
     let request = UUID()
     let previous = rowLoads.mapValues(\.request)
@@ -375,17 +391,32 @@ class HomeViewModel: ObservableObject {
       return
     }
     let servers = catalog.readableServerNames
-    let read = await readServerItems(catalog, row: row, session: session)
+    var read = await readServerItems(catalog, row: row, session: session)
     guard !Task.isCancelled, apiService.isSessionUnchanged(from: session), mediaCatalog == catalog else { return }
+    if row == .continueWatching {
+      let coordinator = apiService.sessionScope.playbackCoordinator
+      // 首屏先显示服务器结果。刷新已有本机卡片时保留原行到核对结束，避免暂时删卡导致焦点移走。
+      let pending = servers.filter { read.byServer[$0] != nil && coordinator.hasLocalDiscHistory(on: $0) }
+      let hasLocalCards = pending.contains { name in
+        continueWatchingByServer[name]?.contains { $0.localDisc != nil } == true
+      }
+      if !pending.isEmpty, !hasLocalCards {
+        applyContinueWatching(read, catalog: catalog, keepsShownOrder: keepsShownOrder)
+      }
+      for name in pending {
+        guard let server = catalog.server(named: name), let items = read.byServer[name] else { continue }
+        let previous = continueWatchingCatalog?.server(named: name)?.identity == server.identity
+          ? continueWatchingByServer[name] ?? [] : []
+        let cards = await coordinator.includingLocalDiscs(items, on: server, previous: previous)
+        guard !Task.isCancelled, apiService.isSessionUnchanged(from: session), mediaCatalog == catalog else { return }
+        read.byServer[name] = cards
+      }
+      applyContinueWatching(read, catalog: catalog, keepsShownOrder: keepsShownOrder)
+    }
     // 所有可读服务器都参与补全。按配置顺序拼接，保留各服务器的原始排名。
     let titles = servers.flatMap { read.byServer[$0]?.map(\.title) ?? [] }
     apiService.accountData.collectSearchNames(titles, tier: row == .continueWatching ? .personal : .discovery)
-    switch row {
-    case .latest:
-      applyLatestMedia(read, catalog: catalog, session: session)
-    case .continueWatching:
-      applyContinueWatching(read, catalog: catalog, keepsShownOrder: keepsShownOrder)
-    }
+    if row == .latest { applyLatestMedia(read, catalog: catalog, session: session) }
   }
 
   private func applyLatestMedia(
@@ -426,7 +457,7 @@ class HomeViewModel: ObservableObject {
     continueWatchingCatalog = catalog
     if continueWatchingConfigFailed { continueWatchingConfigFailed = false }
     displayedContinueWatchingServer = merged.selected
-    applyContinueWatchingSelection()
+    applyContinueWatchingSelection(keepingOrder: keepsShownOrder)
   }
 
   /// 页面显示期间不挪动已显示的卡：服务器按最后播放时间排序，刚播的那条会排到第一位，照搬会让聚焦的卡
@@ -582,6 +613,7 @@ class HomeViewModel: ObservableObject {
   }
 
   private func clearContinueWatching() {
+    localDiscCards = []
     continueWatchingByServer = [:]
     continueWatchingServers = []
     continueWatchingCatalog = nil
@@ -608,9 +640,29 @@ class HomeViewModel: ObservableObject {
     if latestMedia != newMedia { latestMedia = newMedia }
   }
 
-  private func applyContinueWatchingSelection() {
-    let newItems = Self.selectedItems(
-      selectedContinueWatchingServer, byServer: continueWatchingByServer)
+  /// 纯 MP 原盘没有服务器归属。只在展示时追加，服务器的选择、排序、失败快照都保持独立。
+  private func refreshLocalDiscs(keepingOrder: Bool) {
+    let cards = apiService.isValid && apiService.playbackAvailability.isEnabled() && apiService.canReadLocalDisc
+      ? apiService.sessionScope.playbackCoordinator.localDiscCards(limit: Self.continueWatchingCount) : []
+    let next = keepingOrder ? Self.keepingShownOrder(cards, shown: localDiscCards) : cards
+    guard localDiscCards != next else { return }
+    localDiscCards = next
+    applyContinueWatchingSelection(keepingOrder: keepingOrder)
+  }
+
+  func hideLocalDiscCard(_ card: DiscHomeCard) -> Bool {
+    guard apiService.isValid, localDiscCards.contains(where: { $0.discHomeCard == card }) else { return false }
+    let saved = apiService.sessionScope.playbackCoordinator.hideLocalDiscCard(card)
+    refreshLocalDiscs(keepingOrder: true)
+    return saved
+  }
+
+  private func applyContinueWatchingSelection(keepingOrder: Bool = false) {
+    let remote = Self.selectedItems(selectedContinueWatchingServer, byServer: continueWatchingByServer)
+    // 服务器只给顺序，不提供时间。首次进入时将最近一张本地盘放到前面，保留服务器内部顺序。
+    let merged = Array(localDiscCards.prefix(1)) + remote + Array(localDiscCards.dropFirst())
+    let newItems = keepingOrder && !localDiscCards.isEmpty
+      ? Self.keepingShownOrder(merged, shown: continueWatching) : merged
     if continueWatching != newItems { continueWatching = newItems }
   }
 
@@ -811,6 +863,12 @@ class HomeViewModel: ObservableObject {
   /// 这一行就是接着看，所以能在应用内播放时直接续播，不经过详情页。不能应用内播放时，支持深链的服务器
   /// 跳到它自己的 App（同 Web），不支持深链的打开 MoviePilot 详情页。
   func continueWatchingAction(for item: MediaServerPlayItem, server: String) -> ContinueWatchingAction {
+    if let card = item.discHomeCard {
+      guard apiService.isValid, apiService.playbackAvailability.isEnabled(), apiService.canReadLocalDisc,
+        localDiscCards.contains(where: { $0.discHomeCard == card }),
+        let target = card.inventory.target(card.episode) else { return .detail }
+      return .play(target)
+    }
     if needsDetailFallback(item, server: server) { return .detail }
     if let itemID = inAppPlaybackItemID(item, server: server),
       let destination = mediaServerDestination(named: server)

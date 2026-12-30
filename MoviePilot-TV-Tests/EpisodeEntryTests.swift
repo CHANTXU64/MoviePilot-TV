@@ -436,6 +436,16 @@ final class EpisodeEntryTests: XCTestCase {
 
   private let numberMatch = UncertainEpisodeMatch(season: 1, episode: 5, episodeGroup: nil, airDate: .matches)
 
+  func testDiscLookupFollowsVisibleEpisodesIncludingNumberMatches() {
+    XCTAssertTrue(entry(.playable(server: "客厅")).canLocateDisc)
+    XCTAssertTrue(entry(.uncertain(server: "客厅", match: numberMatch)).canLocateDisc)
+    XCTAssertFalse(entry(.notOnServer).canLocateDisc)
+    XCTAssertFalse(entry(nil, checking: true).canLocateDisc)
+    var conflict = numberMatch
+    conflict.identityConflict = true
+    XCTAssertFalse(entry(.uncertain(server: "客厅", match: conflict)).canLocateDisc)
+  }
+
   func testConflictingIDRequiresPanelEvenWithAnEarlierTrialResult() {
     var conflict = numberMatch
     conflict.identityConflict = true

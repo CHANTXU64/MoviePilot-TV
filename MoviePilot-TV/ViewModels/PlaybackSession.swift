@@ -111,7 +111,7 @@ final class PlaybackSession: Identifiable {
           for: item, media: nil, on: connection, scope: scope, includingQueue: includingQueue),
         let self, scope.canContinue, !isStopped, (try? connection.validateForReading()) != nil
       else { return }
-      prepared.episode = result.episode
+      prepared.setEpisodeContext(result.episode)
       prepared.moviePilot = result.metadata
       prepared.workTMDBID = result.workTMDBID
       recordMainPlaybackIfReady()
@@ -138,7 +138,8 @@ final class PlaybackSession: Identifiable {
       cancelEpisodeContextLoad()
       return
     }
-    if next.episode == nil { next.episode = prepared.episode }
+    if next.episode == nil { next.setEpisodeContext(prepared.episode) }
+    next.discExpectation = prepared.discExpectation
     if next.moviePilot == nil {
       next.moviePilot = prepared.moviePilot
       next.workTMDBID = episode?.context.tmdbID ?? prepared.workTMDBID
@@ -180,7 +181,7 @@ final class PlaybackSession: Identifiable {
   }
 
   private var mainTrackIdentity: TrackMemoryStore.Identity? {
-    guard !mainProgress.isExtraVersion, !prepared.isManualOnly else { return nil }
+    guard !mainProgress.isExtraVersion, !prepared.isTemporary else { return nil }
     return TrackMemoryStore.Identity(
       item: item, server: connection.serverName,
       workTMDBID: episode?.context.tmdbID ?? prepared.workTMDBID)
@@ -416,7 +417,8 @@ final class PlaybackSession: Identifiable {
   private func trackSelection(forMainTitle: Bool) -> TrackSelectionPolicy {
     let identity = forMainTitle ? mainTrackIdentity : nil
     return TrackSelectionPolicy(
-      source: forMainTitle ? mediaSource : nil, settings: trackStore.settings,
+      source: forMainTitle && prepared.stream.discAttempt?.independent != true ? mediaSource : nil,
+      settings: trackStore.settings,
       memory: trackStore.memory(for: identity?.key, serverKey: identity?.serverKey),
       requested: forMainTitle ? requestedTracks : .init())
   }
@@ -424,6 +426,10 @@ final class PlaybackSession: Identifiable {
   /// 切光盘标题只重建引擎管线。返回正片时直接从保存的位置打开，避免先从头播放再与自动换轨争抢跳转。
   @discardableResult
   func selectDiscTitle(_ id: Int) -> Bool {
+    if let disc = prepared.stream.primary.payload.disc {
+      do { _ = try disc.title(id: id) }
+      catch { onNotice?(error.localizedDescription); return false }
+    }
     guard isItemLoaded, !isStopped, let player, player.isPlaybackReady, !player.isSeeking,
       let current = player.selectedDiscTitleID, current != id, player.discTitles.contains(where: { $0.id == id })
     else { return false }
@@ -539,6 +545,9 @@ final class PlaybackSession: Identifiable {
     }
     interruption = nil
     player?.handOverForItemReplacement()
+    if restart == nil, let old = prepared.stream.primary.payload.disc, old !== next.stream.primary.payload.disc {
+      if case .version = operation { old.closeReaders() } else { old.revoke() }
+    }
     loggedEngineMessages = 0
     self.startup = startup
     prepared = next.forPlayback()
@@ -568,6 +577,9 @@ final class PlaybackSession: Identifiable {
     endCurrentItem()
     player?.stop(keepsDisplayMode: true)
     var original = restart.original
+    if let disc = prepared.stream.primary.payload.disc, disc !== original.stream.primary.payload.disc {
+      disc.revoke()
+    }
     carryContext(into: &original)
     prepared = original
     requestedTracks = restart.requestedTracks
@@ -590,6 +602,8 @@ final class PlaybackSession: Identifiable {
     progressTask?.cancel()
     progressTask = nil
     player?.stop()
+    prepared.stream.primary.payload.disc?.revoke()
+    restart?.original.stream.primary.payload.disc?.revoke()
     PlaybackEngineLog.detach(self)
     PlaybackEngineLog.unregister(registeredLogSecrets)
     registeredLogSecrets = []
@@ -603,9 +617,31 @@ final class PlaybackSession: Identifiable {
     onEpisodeContextResolved = nil
   }
 
+  /// 采用播放器已经确认的正片时钟，跳转落点和花絮时钟都不能抢占它。
+  private var lastDiscCheckpoint: ContinuousClock.Instant?
+  private func saveLocalPosition(periodic: Bool = false) {
+    guard let local = prepared.stream.discAttempt?.local, let position = mainProgress.confirmed,
+      !mainProgress.isStarting, mainProgress.canWriteProgress(for: prepared.stream.reporting),
+      prepared.stream.primary.payload.disc?.revoked != true else { return }
+    // 暂停、退出和切后台仍即时落盘，避免跟随服务器心跳反复编码本地历史。
+    if periodic, let lastDiscCheckpoint, lastDiscCheckpoint.duration(to: .now) < .seconds(30) { return }
+    lastDiscCheckpoint = .now
+    let duration = prepared.stream.primary.payload.disc?.durationSeconds
+      ?? prepared.durationSeconds(playerSeconds: player?.settledDuration)
+    if let mp = prepared.connection as? MoviePilotServerConnection, mp.client.requiresPersonalBinding {
+      // 回到前台或绑定到期后的第一笔本机写入也须核实身份。沿用上报队列，让退出和后台保存都能等到它。
+      reporter.enqueue(.localPosition, for: reportedItem) { [scope] in
+        await DiscWatchProgress.checkBinding(on: mp, scope: scope)
+        local.save(position, duration: duration, on: mp, scope: scope)
+      }
+    } else {
+      local.save(position, duration: duration, on: prepared.connection, scope: scope)
+    }
+  }
+
   /// 失败版本仍需结束服务器上的播放会话。后台保存和停止共用同一个写回判断。
   private var progressToSave: PlaybackReporter.Update? {
-    guard mainProgress.canWriteProgress(for: prepared.stream.reporting) else { return nil }
+    guard !prepared.isIndependentDisc, mainProgress.canWriteProgress(for: prepared.stream.reporting) else { return nil }
     return watchUpdate(at: currentSeconds)
   }
 
@@ -629,6 +665,7 @@ final class PlaybackSession: Identifiable {
     guard isItemLoaded else { return nil }
     isItemLoaded = false
     guard !mainProgress.isExtraVersion else { return nil }
+    saveLocalPosition()
     let update = progressToSave
     let reports = prepared.stream.reporting
     let writable = writableProgress(update)
@@ -645,7 +682,9 @@ final class PlaybackSession: Identifiable {
 
   /// App 离开前台，排在本次开始和切轨上报之后。
   func saveProgress() {
-    guard !isStopped, isItemLoaded, scope.canContinue, let update = writableProgress(progressToSave) else { return }
+    guard !isStopped, isItemLoaded, scope.canContinue else { return }
+    saveLocalPosition()
+    guard let update = writableProgress(progressToSave) else { return }
     let stream = prepared.stream
     let connection = prepared.connection
     let tracks = mainProgress.disc?.tracks ?? player?.reportedTracks ?? .init()
@@ -698,7 +737,8 @@ final class PlaybackSession: Identifiable {
     }
     // 沿用当前载入代际的首个正片位置确认。请求受理、轨道就绪、首帧前退出都不产生版本记忆。
     let first = mainProgress.confirmed == nil
-    if first, case .manual(let id) = prepared.version.preference,
+    if first, !isPlayingExtra { scope.confirmDiscFallback(prepared) }
+    if first, !prepared.isTemporary, case .manual(let id) = prepared.version.preference,
       id == prepared.versionSource.id, !isPlayingExtra {
       versionStore.remember(
         id, for: currentFile, series: item.kind == .episode ? mainTrackIdentity : nil, in: mediaSources)
@@ -740,6 +780,7 @@ final class PlaybackSession: Identifiable {
       self.explainedProgress = (target, message)
       self.onNotice?(message)
     }
+    if let message = prepared.stream.primary.payload.disc?.selectionNotice { onNotice?(message) }
   }
 
   private func observe(_ player: AetherPlayer) {
@@ -757,6 +798,7 @@ final class PlaybackSession: Identifiable {
 
   func reportPeriodicProgress() {
     guard isItemLoaded, !mainProgress.isAwayFromMainTitle else { return }
+    saveLocalPosition(periodic: true)
     report(.progress(.timeUpdate), isPaused: false)
   }
 
@@ -779,8 +821,11 @@ final class PlaybackSession: Identifiable {
       }
       if tryNextRoute(failure) { return }
       let beforeFirstFrame = mainProgress.isStarting
-      let message = PlaybackFailureMessage.message(
+      var message = resolved.kind == "bdmv" ? resolved.message : PlaybackFailureMessage.message(
         for: resolved, source: mediaSource, beforeFirstFrame: beforeFirstFrame)
+      if beforeFirstFrame, let reason = prepared.stream.discAttempt?.fallbackReason {
+        message = reason.localizedDescription + "。原版本播放失败，" + message
+      }
       // 首帧前恢复失败只更新面板原因。后续段的文件名和时钟都可能与所选版本不同。
       if restart != nil {
         cancelRestart()
@@ -790,9 +835,13 @@ final class PlaybackSession: Identifiable {
       let canRestart = isItemLoaded && (!beforeFirstFrame || mainProgress.isRestarting)
       var recovery = isItemLoaded ? mainProgress.fail() : nil
       // 菜单切到花絮失败仍可回切原版本。没有可回切目标时，不把正片当作花絮的替代品。
-      if case .next = recovery {
-        if !isPlayingExtra { forgetRememberedVersionIfNeeded(resolved) }
-        if isPlayingExtra || policy != .switchVersion { recovery = nil }
+      if isItemLoaded, beforeFirstFrame, !isPlayingExtra, !mainProgress.isRestarting, player?.firstFrameAt == nil,
+        resolved.kind == "sourceRefused", resolved.underlyingCode == 404, prepared.stream.discAttempt?.triedDirectory != true,
+        prepared.partIndex == 0, prepared.versionSource.isBluRayFolder, scope.apiService?.canOfferDiscSearch == true {
+        recovery = .disc(then: recovery ?? .stop)
+      } else if case .next = recovery {
+        if !isPlayingExtra && prepared.stream.discAttempt == nil { forgetRememberedVersionIfNeeded(resolved) }
+        if isPlayingExtra || (policy != .switchVersion && resolved.kind != "bdmv") { recovery = nil }
       }
       if canRestart {
         // 文件已经失效，立即结束它的服务器会话。等待用户选择期间不再上报或重复写回。
@@ -878,6 +927,7 @@ final class PlaybackSession: Identifiable {
       if !isPaused { reports.playbackResumed() }
     }
     lastReportedPause = isPaused
+    if isPaused { saveLocalPosition() }
     report(.progress(isPaused ? .pause : .unpause), isPaused: isPaused)
   }
 
@@ -886,7 +936,9 @@ final class PlaybackSession: Identifiable {
   /// 可以自动换上的版本：明确标为花絮的和短片长被判成花絮的都不算，菜单里仍可手选。
   /// 只有片源确定不在了或 FFmpeg 认不出数据才遗忘；其它失败保留记忆，下次仍先试它。
   private func forgetRememberedVersionIfNeeded(_ failure: PlaybackFailure) {
-    guard PlaybackFailureMessage.rememberedVersionAction(for: failure) == .forget,
+    // 蓝光静态流的 404 不能证明盘已不存在，目录查找完整结束后才能作此判断。
+    if prepared.versionSource.isBluRayFolder, failure.kind == "sourceRefused", failure.underlyingCode == 404 { return }
+    guard !prepared.isTemporary, PlaybackFailureMessage.rememberedVersionAction(for: failure) == .forget,
       case .remembered(let id) = versionStore.preference(for: currentFile),
       id == prepared.version.uniqueSourceID
     else { return }
@@ -1057,17 +1109,20 @@ extension PlaybackSession {
       switch phase {
       case .playing:
         let source = playback.versionSource
-        guard source.id != next.versionSource.id, playback.version.uniqueSourceID != nil,
-          playback.stream.version.uniqueSourceID != nil
-        else { return .stop }
+        let disc = playback.stream.primary.payload.disc
+        guard disc != nil || (playback.version.uniqueSourceID != nil && playback.stream.version.uniqueSourceID != nil
+          && (source.id != next.versionSource.id || next.stream.primary.payload.disc != nil)) else { return .stop }
         return .previous(.init(
           item: playback.item, identity: playback.version.identity, partIndex: playback.partIndex,
           file: playback.stream.version.identity, name: source.name, position: position,
-          mainPosition: retainedMainPosition ?? position, measurement: playback.measurement(playerSeconds: measured)))
+          mainPosition: retainedMainPosition ?? position, measurement: playback.measurement(playerSeconds: measured),
+          disc: disc, discAttempt: playback.stream.discAttempt))
       case .starting(let policy), .failedBeforeFrame(let policy):
         switch policy {
-        case .stop: return .stop
-        case .previous(let target): return target.identity.sourceID == next.versionSource.id ? .stop : policy
+        case .stop, .disc: return .stop
+        case .previous(let target):
+          if target.disc != nil || next.stream.primary.payload.disc != nil { return policy }
+          return target.identity.sourceID == next.versionSource.id ? .stop : policy
         case .next(let attempted): return .automatic(for: next, attempted: attempted)
         }
       case .restarting, .failedAfterFrame:
@@ -1107,7 +1162,12 @@ extension PlaybackSession {
       intent = resolved.intent
       if case .partSeek = intent { requiresConfirmation = true } else { requiresConfirmation = false }
       start = initialPosition ?? resolved.seconds
-      phase = .starting(.automatic(for: playback))
+      // MP 可在交付第一条播放地址前就已换版，初次创建播放器同样要继承已试片源。
+      if case .retry(let attempted) = transition.operation {
+        phase = .starting(.automatic(for: playback, attempted: attempted))
+      } else {
+        phase = .starting(.automatic(for: playback))
+      }
       switch transition.operation {
       case .restore(let target):
         retainedMainPosition = target.mainPosition
@@ -1130,14 +1190,20 @@ extension PlaybackSession {
       with next: PreparedPlayback, ended: PlaybackReporter.Update?, leaving previous: PreparedPlayback, measured: Double?
     ) -> Self {
       var result = Self(next)
-      result.inheritProgress(from: self, ended: ended, playback: next)
+      if !next.isIndependentDisc, !previous.isIndependentDisc {
+        result.inheritProgress(from: self, ended: ended, playback: next)
+      }
+      // 同一版本从失败的原流切到目录，不能丢掉手动换版的回切目标或已经尝试的文件。
+      if case .failedBeforeFrame(let fallback) = phase, next.stream.discAttempt?.readsDirectory == true,
+        previous.version.identity == next.version.identity {
+        result.phase = .starting(fallback)
+        return result
+      }
       switch next.transition.operation {
-      case .part, .item:
+      case .part, .item, .retry:
         break
       case .version:
         result.phase = .starting(manualRecovery(leaving: previous, for: next, measured: measured))
-      case .retry(let attempted):
-        result.phase = .starting(.automatic(for: next, attempted: attempted))
       case .restore:
         result.phase = .starting(.stop)
       case .restart(let mode):

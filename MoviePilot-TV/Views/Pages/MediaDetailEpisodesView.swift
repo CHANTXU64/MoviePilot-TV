@@ -288,10 +288,11 @@ private struct EpisodeBrowser: View {
     var episodeRetries: [Int: Int] = [:]
     var episodePageOffsets: [Int: Int] = [:]
     var availability: [Int: SeasonAvailability] = [:]
+    var discs: [Int: DiscInventory] = [:]
     var availabilityRetries: [Int: Int] = [:]
     /// 后台补查查到新结果的次数：变了就重读播放状态，不强制重读服务器。
     var availabilityUpdates = 0
-    var checkedEpisode: MoviePilotEpisode?
+    var recheck: (episode: MoviePilotEpisode, file: ServerFileRef?)?
   }
 
   /// 一季每集能不能播。`source` 变了（入库条目、应用内播放开关）就作废重查。
@@ -602,6 +603,19 @@ private struct EpisodeBrowser: View {
     .task(id: availabilityRequest) {
       await loadAvailability(availabilityRequest)
     }
+    .task(id: availabilityRequest) {
+      guard let request = availabilityRequest, canPublish(request.session) else { return }
+      let coordinator = apiService.sessionScope.playbackCoordinator
+      group.discs[request.season] = coordinator.cachedDiscs(for: media, season: request.season, group: groupID)
+      await coordinator.loadDiscHints(for: media, season: request.season, group: groupID)
+      guard !Task.isCancelled, request == availabilityRequest, canPublish(request.session) else { return }
+      group.discs[request.season] = coordinator.cachedDiscs(for: media, season: request.season, group: groupID)
+    }
+    .onReceive(apiService.sessionScope.playbackCoordinator.discSearch.changes) {
+      guard let request = availabilityRequest, canPublish(request.session) else { return }
+      group.discs[request.season] = apiService.sessionScope.playbackCoordinator.cachedDiscs(
+        for: media, season: request.season, group: groupID)
+    }
     // 一集一个刷新任务：一集开始或结束试看时，别的集的刷新不会被取消重来。
     .background {
       ForEach(allowsRequests ? polledTrialRequests : [], id: \.key) { request in
@@ -617,11 +631,11 @@ private struct EpisodeBrowser: View {
       onCannotReportSeasonChange?(cannotReport)
     }
     .onChange(of: panelEpisode) { previous, episode in
-      group.checkedEpisode = nil
+      group.recheck = nil
       if let episode {
         if entry(for: episode)?.needsSeasonSupplement != false,
           currentAvailability(season: episode.seasonNumber)?.canSupplementEpisodes == true {
-          group.checkedEpisode = episode
+          group.recheck = (episode, nil)
         }
         // 打开面板才补查全部副本。关掉时取消仍在进行的补查，卡片恢复自己的时限。
         group.availabilityUpdates += 1
@@ -972,16 +986,17 @@ private struct EpisodeBrowser: View {
     onFocus: ((Bool) -> Void)? = nil
   ) -> some View {
     let entry = entry(for: episode)
+    let canPlayDisc = gapDisc(episode, entry: entry) != nil
     return EpisodeCard(
       episode: displayed(episode),
       stillURL: apiService.getSeasonPosterURL(posterPath: episode.stillPath, mediaPosterPath: nil),
       stillSize: stillSize,
       loadsImage: loadsImage,
-      status: entry?.cardStatus,
+      status: canPlayDisc ? .playable : entry?.cardStatus,
       watchProgress: entry == nil ? nil : currentAvailability(season: episode.seasonNumber)?.watchProgress[episode.id],
-      accessibilityStatus: entry?.accessibilityStatus,
+      accessibilityStatus: canPlayDisc ? "可播放本地蓝光原盘" : entry?.accessibilityStatus,
       // 没有应用内播放时长按只有「详情」，和有播放时一样都有长按菜单。
-      menuActions: entry?.menuActions ?? [.details],
+      menuActions: canPlayDisc ? [.play, .details] : entry?.menuActions ?? [.details],
       onSelect: { select(episode) },
       onPlayPause: { playPause(episode) },
       onMenuAction: { perform($0, on: episode) },
@@ -1047,11 +1062,17 @@ private struct EpisodeBrowser: View {
     EpisodeTrialRequest.key(tmdbID: tmdbID, episode: episode, episodeGroup: groupID)
   }
 
+  private func discOption(_ episode: MoviePilotEpisode) -> DiscInventory? {
+    guard apiService.canReadLocalDisc, let inventory = group.discs[episode.seasonNumber],
+      inventory.work.group == groupID, !inventory.candidates(for: episode).isEmpty else { return nil }
+    return inventory
+  }
+
   /// 一集的入口状态；没有应用内播放时为 nil（按下只看简介，长按只有详情）。
   private func entry(for episode: MoviePilotEpisode) -> EpisodeEntry? {
     guard playback != nil else { return nil }
     let state = currentAvailability(season: episode.seasonNumber)
-    if state?.isOffered == false { return nil }
+    if state?.isOffered == false && discOption(episode) == nil { return nil }
     var snapshot = EpisodeTrialSnapshot()
     // 账号和版本的限制先说：换哪一集都一样，用户要知道缺的是什么。
     let accountReason = trial.unavailableReason
@@ -1071,8 +1092,18 @@ private struct EpisodeBrowser: View {
       allowsSeasonDateOffset: groupID == nil && catalog.hasOnlyDefaultOrder)
   }
 
+  private func gapDisc(_ episode: MoviePilotEpisode, entry: EpisodeEntry?) -> DiscInventory? {
+    guard let entry, let disc = discOption(episode),
+      disc.fillsGap(episode, entry: entry, hasServer: currentAvailability(season: episode.seasonNumber)?.isOffered != false)
+    else { return nil }
+    return disc
+  }
+
   private func select(_ episode: MoviePilotEpisode) {
-    if entry(for: episode)?.primaryAction == .play {
+    let entry = entry(for: episode)
+    if let disc = gapDisc(episode, entry: entry) {
+      play(episode, accepting: .confirmedOnly, disc: disc)
+    } else if entry?.primaryAction == .play {
       play(episode, accepting: .confirmedOnly)
     } else {
       presentEpisode(episode)
@@ -1081,7 +1112,12 @@ private struct EpisodeBrowser: View {
 
   /// 遥控器播放键（见 `EpisodeEntry.playPauseAction`）。没有应用内播放时不响应。
   private func playPause(_ episode: MoviePilotEpisode) {
-    switch entry(for: episode)?.playPauseAction {
+    let entry = entry(for: episode)
+    if let disc = gapDisc(episode, entry: entry) {
+      play(episode, accepting: .confirmedOnly, disc: disc)
+      return
+    }
+    switch entry?.playPauseAction {
     case .play: play(episode, accepting: .confirmedOnly)
     case .openPanel: presentEpisode(episode)
     case .explain(let message): notificationManager.show(message: message, type: .info)
@@ -1091,7 +1127,7 @@ private struct EpisodeBrowser: View {
 
   private func perform(_ action: EpisodeEntry.MenuAction, on episode: MoviePilotEpisode) {
     switch action {
-    case .play: play(episode, accepting: .confirmedOnly)
+    case .play: select(episode)
     case .startTrial: startTrial(episode)
     case .cancelTrial(let id): cancelTrial(id)
     case .details: presentEpisode(episode)
@@ -1099,12 +1135,12 @@ private struct EpisodeBrowser: View {
   }
 
   private func performPanelAction(
-    _ button: EpisodeEntry.PanelButton, on episode: MoviePilotEpisode, choice: EpisodePlaybackChoice
+    _ button: EpisodeEntry.PanelButton, on episode: MoviePilotEpisode, entry: EpisodeEntry, choice: EpisodePlaybackChoice
   ) {
     switch button {
     case .play:
       // 按此刻面板上的说明给许可，关掉面板后原样交给起播。
-      let acceptance = entry(for: episode)?.panelPlaybackAcceptance ?? .confirmedOnly
+      let acceptance = entry.panelPlaybackAcceptance
       let snapshot = apiService.sessionSnapshot()
       afterPanelDismiss = {
         guard apiService.isSessionUnchanged(from: snapshot) else { return }
@@ -1118,7 +1154,7 @@ private struct EpisodeBrowser: View {
     case .cancelTrial(let id): cancelTrial(id)
     case .recheck:
       panelRead = EpisodePanelRead(apiService.sessionScope.playbackCoordinator.beginPanelRead())
-      group.checkedEpisode = episode
+      group.recheck = (episode, choice.file?.id)
       retryAvailability(season: episode.seasonNumber)
     case .trialUnavailable: break
     }
@@ -1133,7 +1169,8 @@ private struct EpisodeBrowser: View {
   /// 按集起播：带上这一集所在那一季的集列表，播放器里能接着播上一集、下一集。
   /// 明确改选文件或轨道时，冻结媒体服务器目标与面板里选中的那一份。
   private func play(
-    _ episode: MoviePilotEpisode, accepting acceptance: EpisodeMatchAcceptance, choice: EpisodePlaybackChoice? = nil
+    _ episode: MoviePilotEpisode, accepting acceptance: EpisodeMatchAcceptance, choice: EpisodePlaybackChoice? = nil,
+    disc: DiscInventory? = nil, findDisc: Bool = false
   ) {
     guard let playback, let context = playbackContext(playback),
       case .loaded(let list) = group.episodeStates[episode.seasonNumber]
@@ -1148,6 +1185,18 @@ private struct EpisodeBrowser: View {
         isFileChosen: false, pick: nil)
       let queued = QueuedEpisode.fromDetail(
         context: context, episode: episode, seasonEpisodes: list, choice: selection)
+      if findDisc {
+        coordinator.findDisc(for: .episode(queued, accepting: acceptance), media: media)
+        return
+      }
+      if let disc {
+        guard discOption(episode) == disc, let target = disc.target(queued) else {
+          coordinator.inform("原盘已变化，请重新进入详情页")
+          return
+        }
+        coordinator.play(target, media: media)
+        return
+      }
       coordinator.playEpisodeFromDetail(queued, accepting: acceptance, availability: entry(for: episode)?.availability) {
         availability, candidates in
         pendingConfirmation = (episode, context, availability, candidates)
@@ -1244,6 +1293,19 @@ private struct EpisodeBrowser: View {
       incompleteServers: availability?.issues.servers(for: episode.tmdbEpisodeID) ?? [], retry: availability?.retry ?? 0,
       candidates: candidates, episodeNumbers: numbers,
       onSelectFile: { panelRead?.selectedTracks = apiService.sessionScope.playbackCoordinator.beginPanelRead() },
+      discSearch: { choice in
+        guard playback != nil else { return nil }
+        return DiscSearch(apiService, media: media, episode: episode, group: groupID,
+          available: discOption(episode), hasServerItem: entry.canLocateDisc && choice.file?.isManualOnly != true) { inventory in
+          let session = apiService.sessionSnapshot()
+          afterPanelDismiss = {
+            guard apiService.isSessionUnchanged(from: session) else { return }
+            play(episode, accepting: entry.panelPlaybackAcceptance, choice: inventory == nil ? choice : nil,
+              disc: inventory, findDisc: inventory == nil)
+          }
+          panelEpisode = nil
+        }
+      },
       loadFile: { file in
         guard let panelRead, let playback, let context = playbackContext(playback) else { return nil }
         return await panelRead.details { read in
@@ -1257,7 +1319,7 @@ private struct EpisodeBrowser: View {
         panelRead = EpisodePanelRead(coordinator.beginPanelRead())
         try await coordinator.setRemembered(file, context: context, episode: episode, remember: !file.remembered)
       },
-      onAction: { performPanelAction($0, on: episode, choice: $1) }
+      onAction: { performPanelAction($0, on: episode, entry: entry, choice: $1) }
     )
     .id(apiService.sessionSnapshot())
     .task(id: pollsTrial ? request?.key : nil) {
@@ -1360,9 +1422,10 @@ private struct EpisodeBrowser: View {
       }
       group.availability[request.season] = state
     }
+    let recheck = group.recheck.flatMap { episodes.contains($0.episode) ? $0 : nil }
     let lookup = await apiService.sessionScope.playbackCoordinator.episodePlaybackLookup(
       for: episodes, context: context, forceRefresh: forceRefresh,
-      checking: group.checkedEpisode.flatMap { episodes.contains($0) ? $0 : nil }, panel: panel == nil ? nil : panelRead?.listing
+      checking: recheck?.episode, checkingFile: recheck?.file, panel: panel == nil ? nil : panelRead?.listing
     ) { update in
       if previous?.results != nil {
         guard let id = panel?.tmdbEpisodeID, update.candidates[id]?.isEmpty == false else { return }

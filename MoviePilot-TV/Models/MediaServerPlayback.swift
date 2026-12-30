@@ -196,6 +196,8 @@ nonisolated enum PlaybackLog {
 nonisolated struct InAppPlaybackAvailability {
   /// 直连需要季集列表的 TMDB 单集 ID 和入库条目所属的服务器。普通账号的入口与经 MoviePilot 播放使用同一版本门槛。
   static let directMinimumVersion = "v3.2.6"
+  /// 从这个版本起可按普通账号的文件管理权限启用本地读盘。
+  static let fileManagerDiscMinimumVersion = "v3.3.5"
   static let moviePilotMinimumVersion = "v3.3.2"
   /// `/mediaserver/browse`、`/mediaserver/filters` 的起始版本。
   static let libraryBrowseMinimumVersion = "v3.2.10"
@@ -276,6 +278,23 @@ nonisolated enum PlaybackPreferences {
   static func setInAppPlaybackEnabled(_ enabled: Bool) {
     UserDefaults.standard.set(enabled, forKey: inAppPlaybackKey)
     NotificationCenter.default.post(name: inAppPlaybackDidChangeNotification, object: nil)
+  }
+
+  enum DiscSearchMode: String, CaseIterable {
+    case automatic, show, hide
+
+    var title: String {
+      switch self {
+      case .automatic: "自动"
+      case .show: "始终显示"
+      case .hide: "隐藏"
+      }
+    }
+  }
+
+  static let discSearchModeKey = "playback.discSearchMode"
+  static var discSearchMode: DiscSearchMode {
+    UserDefaults.standard.string(forKey: discSearchModeKey).flatMap(DiscSearchMode.init(rawValue:)) ?? .automatic
   }
 
   static let moviePilotOnlyKey = "moviePilotOnlyPlayback"
@@ -398,6 +417,7 @@ nonisolated enum ExternalMediaID {
 
 /// 媒体服务器上的一个条目。各类服务器的接口数据都转换成它，协调器和播放界面只认这个类型。
 nonisolated struct ServerMediaItem: Equatable, Sendable {
+  var discMetadata = BluRayMetadata()
   enum Kind: Equatable, Sendable {
     case movie, series, episode, other
   }
@@ -851,6 +871,7 @@ nonisolated struct ServerStream: Equatable, Sendable {
 
 /// 条目的一个版本（片源）。
 nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
+  var discHint = BluRayHint()
   /// 主视频流的参数，只供起播前显示。服务器没给的项为 nil。
   struct Video: Equatable, Sendable {
     var codec: String?
@@ -883,7 +904,7 @@ nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
   let runtimeSeconds: Double?
   /// 文件大小（字节）；服务器没给时为 nil。只供播放界面的「媒体信息」显示。
   let fileSize: Int64?
-  /// 用版本名和文件名识别明确标注的附加内容。路径本身不进入播放模型。
+  /// 用版本名和文件名识别明确标注的附加内容。菜单只展示版本标签。
   let versionHint: PlaybackVersionPolicy.Hint
   /// 这个版本的章节，服务器没有时为空。播放界面怎么用见 `PlaybackChapters`。
   var chapters: [ServerChapter]

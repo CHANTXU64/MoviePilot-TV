@@ -486,6 +486,14 @@ nonisolated struct UncertainEpisodeMatch: Equatable, Sendable {
 nonisolated struct EpisodeCoverage: Equatable, Sendable {
   var ids: Set<Int> = []
   var firstID: Int?
+  /// 仅描述已选文件使用的编号，不改变哪些集可以起播或连播。
+  struct Numbering: Equatable, Sendable {
+    let fileID: String
+    let list: EpisodeListKey
+    let numbers: [Int: Int]  // TMDB 单集 ID → 文件所在编排的集号
+    var matchingGroups = Set<String>()
+  }
+  var numbering: Numbering?
 }
 
 /// 起播前复核一份文件要的依据（见 `ServerEpisodeIndex.admit`）。
@@ -554,6 +562,7 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
   let coverageByFile: [String: Set<Int>]
   /// 集表的起始集编号，不能从无序的覆盖集合反推。
   private let firstEpisodeByFile: [String: Int]
+  private let mergedNumbering: [String: EpisodeCoverage.Numbering]
   private let disputedCoverage: Set<Int>
   private let uncertainGroupEpisodes: Set<Int>
   /// 按季号集号的对应，只留没有确定文件的集。
@@ -931,6 +940,32 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
     }
     firstEpisodeByFile = firstEpisodes
     coverageByFile = coverage.filter { $0.value.count > 1 }
+    // 确认的合并文件不经过 numberMatches。按已核对的集表保留每一集的位置，不能按 ID 排序推算。
+    var merged: [String: EpisodeCoverage.Numbering] = [:]
+    for file in plan.files {
+      guard let ids = coverageByFile[file.id], numberMatches[file.id] == nil,
+        let first = file.episodeNumber else { continue }
+      let placement: EpisodePlacement
+      switch plan.step(for: file) {
+      case .recorded(let record) where record.agreesWithNumbering(of: file):
+        placement = record
+      case .numbered(let key, let range) where key.episodeGroup == nil:
+        placement = EpisodePlacement(list: key, episodes: Array(range))
+      default: continue
+      }
+      guard let list = seasonEvidence[placement.list] else { continue }
+      var numbers = [Int: Int]()
+      for number in placement.episodes {
+        guard let id = list.episodes[number]?.id, ids.contains(id) else { continue }
+        if numbers.updateValue(number, forKey: id) != nil {
+          numbers.removeAll()
+          break
+        }
+      }
+      guard numbers.count == ids.count, numbers.values.min() == first else { continue }
+      merged[file.id] = .init(fileID: file.id, list: placement.list, numbers: numbers)
+    }
+    mergedNumbering = merged
     self.numberMatches = numberMatches
     conflictingFileIDs = Set(plan.files.filter { evidence.conflicts($0) }.map(\.id))
     numberingGroups = plan.groups
@@ -1547,10 +1582,25 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
   }
 
   func coverage(of file: ServerMediaItem) -> EpisodeCoverage {
-    guard let ids = coverageByFile[file.id] else { return .init() }
-    let first = file.tmdbEpisodeID ?? firstEpisodeByFile[file.id]
-      ?? numberMatches[file.id]?.first(where: { $0.value.episode == file.episodeNumber })?.key
-    return EpisodeCoverage(ids: ids, firstID: first)
+    var result = EpisodeCoverage()
+    let matches = numberMatches[file.id]
+    if let ids = coverageByFile[file.id] {
+      result.ids = ids
+      result.firstID = file.tmdbEpisodeID ?? firstEpisodeByFile[file.id]
+        ?? matches?.first(where: { $0.value.episode == file.episodeNumber })?.key
+    }
+    if let matches, let first = matches.values.first, first.season == file.seasonNumber,
+      matches.values.allSatisfy({ !$0.requiresManualConfirmation && $0.season == first.season && $0.episodeGroup == first.episodeGroup }) {
+      let groups = recoveryEvidence[file.id]?.matchingGroups ?? []
+      result.numbering = .init(fileID: file.id, list: .init(episodeGroup: groups.min() ?? first.episodeGroup, season: first.season),
+        numbers: matches.mapValues(\.episode), matchingGroups: groups)
+    } else if let merged = mergedNumbering[file.id] {
+      result.numbering = merged
+    } else if let group = numberingGroups[file.id], let season = file.seasonNumber, let number = file.episodeNumber,
+      let id = numberedEpisodeIDs[file.id] {
+      result.numbering = .init(fileID: file.id, list: .init(episodeGroup: group, season: season), numbers: [id: number])
+    }
+    return result
   }
 
   // MARK: 查询

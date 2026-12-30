@@ -247,6 +247,7 @@ nonisolated struct QueuedEpisode: Equatable, Sendable {
   var rememberedDestination: PlaybackServer.Destination? = nil
   /// 开流前按实际选中文件核实，换到另一份文件时重新计算。
   var coverage = EpisodeCoverage()
+  var discProgram: DiscEpisodeProgram?
   /// 前面播过的离散合并集，只有沿下一集前进时传递，手选一集时清空。
   var previouslyCovered: Set<Int> = []
   /// 冻结按下播放时的目标。优先副本、轨道选择和确认风险各有独立的含义。
@@ -723,9 +724,11 @@ nonisolated struct EpisodeQueueEntry: Equatable, Sendable {
   let item: ServerMediaItem
   let seasonEpisodes: [MoviePilotEpisode]
   var previouslyCovered: Set<Int> = []
+  var discProgram: DiscEpisodeProgram?
 
   func queued(in context: EpisodePlaybackContext) -> QueuedEpisode {
-    QueuedEpisode(context: context, episode: episode, seasonEpisodes: seasonEpisodes, previouslyCovered: previouslyCovered)
+    QueuedEpisode(context: context, episode: episode, seasonEpisodes: seasonEpisodes,
+      discProgram: discProgram, previouslyCovered: previouslyCovered)
   }
 }
 
@@ -792,11 +795,12 @@ nonisolated enum EpisodeNavigator {
     from queued: QueuedEpisode,
     currentItemID: String,
     episodeIDsOnServer: Set<Int>? = nil,
+    currentSeasonOnly: Bool = false,
     loadSeason: (Int) async throws -> [MoviePilotEpisode],
     status: (MoviePilotEpisode) async throws -> EpisodeQueueStatus
   ) async throws -> Outcome {
     let current = queued.episode
-    let order = seasonOrder(queued.context.seasons, current: current.seasonNumber)
+    let order = currentSeasonOnly ? [current.seasonNumber] : seasonOrder(queued.context.seasons, current: current.seasonNumber)
     guard var seasonPosition = order.firstIndex(of: current.seasonNumber) else { return .end }
     let loaded: Result<[MoviePilotEpisode], Error>
     do {
@@ -818,7 +822,8 @@ nonisolated enum EpisodeNavigator {
       }
     }
     var seenEpisodeIDs = Set(list.compactMap(\.tmdbEpisodeID))
-    var remaining = direction == .next ? queued.coverage.ids.union(queued.previouslyCovered) : []
+    let covered = queued.discProgram == nil ? queued.coverage.ids : []
+    var remaining = direction == .next ? covered.union(queued.previouslyCovered) : []
     remaining.subtract(list.prefix(through: currentIndex).compactMap(\.tmdbEpisodeID))
     var index = currentIndex + direction.step
     var scannedSeasons = 0
@@ -832,11 +837,11 @@ nonisolated enum EpisodeNavigator {
           continue
         }
         switch try await status(episode) {
-        case .playable(let item) where item.id == currentItemID:
-          break
         case .playable(let item):
+          let program = queued.discProgram.flatMap { $0.includes(episode, item: item) ? $0 : nil }
+          if item.id == currentItemID && program == nil { break }
           return .play(
-            EpisodeQueueEntry(episode: episode, item: item, seasonEpisodes: list, previouslyCovered: remaining),
+            EpisodeQueueEntry(episode: episode, item: item, seasonEpisodes: list, previouslyCovered: remaining, discProgram: program),
             skippedMissing: skippedMissing)
         case .absent:
           skippedMissing = true
@@ -881,13 +886,16 @@ nonisolated enum EpisodeNavigator {
 
   /// 一季里能在当前服务器上播的集（播放界面的队列面板）。一个文件包含多集时只列第一集。
   static func playableEntries(
-    in list: [MoviePilotEpisode], status: (MoviePilotEpisode) async throws -> EpisodeQueueStatus
+    in list: [MoviePilotEpisode], discProgram: DiscEpisodeProgram? = nil,
+    status: (MoviePilotEpisode) async throws -> EpisodeQueueStatus
   ) async throws -> [EpisodeQueueEntry] {
     var entries: [EpisodeQueueEntry] = []
     var seenItems = Set<String>()
     for episode in list {
-      guard case .playable(let item) = try await status(episode), seenItems.insert(item.id).inserted else { continue }
-      entries.append(EpisodeQueueEntry(episode: episode, item: item, seasonEpisodes: list))
+      guard case .playable(let item) = try await status(episode) else { continue }
+      let program = discProgram.flatMap { $0.includes(episode, item: item) ? $0 : nil }
+      guard seenItems.insert(program?.queueID(episode) ?? item.id).inserted else { continue }
+      entries.append(EpisodeQueueEntry(episode: episode, item: item, seasonEpisodes: list, discProgram: program))
     }
     return entries
   }

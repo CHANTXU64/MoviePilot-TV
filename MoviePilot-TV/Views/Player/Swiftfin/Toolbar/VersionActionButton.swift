@@ -21,9 +21,10 @@ extension VideoPlayer.PlaybackControls.Toolbar.ActionButtons {
         @Environment(MediaSession.self)
         private var mediaSession
 
-        /// 有不止一个可播版本时才给这个按钮。
+        /// 播放关联原盘时，单个普通版本也要能切回。
         static func isAvailable(for item: MediaPlayerItem?) -> Bool {
-            (item?.baseItem.mediaSources?.count ?? 0) > 1
+            guard let item, let sources = item.baseItem.mediaSources else { return false }
+            return sources.count > 1 || (!sources.isEmpty && item.versionID == nil)
         }
 
         var body: some View {
@@ -48,6 +49,9 @@ extension VideoPlayer.PlaybackControls.Toolbar.ActionButtons {
                                 }
                             )
                         ) {
+                            if playbackItem.versionID == nil {
+                                Text("蓝光原盘").tag(nil as String?)
+                            }
                             ForEach(versions) { version in
                                 Text(version.displayTitle)
                                     .tag(version.id)

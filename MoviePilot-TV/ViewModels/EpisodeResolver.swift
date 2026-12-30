@@ -295,6 +295,7 @@ final class EpisodeResolver {
   func episodePlaybackLookup(
     for episodes: [MoviePilotEpisode], context: EpisodePlaybackContext, forceRefresh: Bool = false,
     forDisplay: Bool = true, allowsHistoryPreview: Bool = true, checking target: MoviePilotEpisode? = nil,
+    checkingFile: ServerFileRef? = nil,
     panel: PlaybackPanelRead? = nil, onUpdate: (@MainActor (EpisodePlaybackLookup) -> Void)? = nil
   ) async -> EpisodePlaybackLookup? {
     guard scope.canContinue else { return nil }
@@ -335,7 +336,7 @@ final class EpisodeResolver {
         })
         return try await self.displayLookup(
           episodes, context: context, lookups: lookups, catalog: catalog, forDisplay: forDisplay,
-          progressRead: progressRead, forceRefresh: forceRefresh, panel: panel)
+          progressRead: progressRead, forceRefresh: forceRefresh, panel: panel, checking: target, checkingFile: checkingFile)
       }
     } catch {
       if error is CancellationError || !scope.canContinue { return nil }
@@ -357,7 +358,8 @@ final class EpisodeResolver {
   private func displayLookup(
     _ episodes: [MoviePilotEpisode], context: EpisodePlaybackContext, lookups: [ServerEpisodeLookup],
     catalog: PlaybackServerCatalog, forDisplay: Bool, progressRead: PlaybackProgressRead, forceRefresh: Bool,
-    panel: PlaybackPanelRead?, pending: Set<String> = [], includeParts: Bool = true
+    panel: PlaybackPanelRead?, checking target: MoviePilotEpisode? = nil, checkingFile: ServerFileRef? = nil,
+    pending: Set<String> = [], includeParts: Bool = true
   ) async throws -> EpisodePlaybackLookup {
     let searching = catalog.playable.first { pending.contains($0.name) }
     // 同服其他副本还在读取时，已核实的首选只需等优先级更高的记录。
@@ -461,13 +463,23 @@ final class EpisodeResolver {
       instances[server.destination] = self.serverPool.presentedInstance(for: server)
     }
     var candidates: [Int: [EpisodeFileCandidate]] = [:]
+    let canCheckNFO = scope.apiService?.canReadLocalDisc == true
     for (offset, episode) in episodes.enumerated() {
       guard let id = episode.tmdbEpisodeID, pending.isEmpty || availability[offset].isPlayable else { continue }
       var options: [EpisodeFileCandidate] = []
       for case .loaded(let index) in lookups {
         guard let server = catalog.playableServer(named: index.serverName) else { continue }
-        options += index.candidates(
+        var local = index.candidates(
           for: id, series: context.tmdbID, on: server, presentedInstance: instances[server.destination])
+        if canCheckNFO, server.access == .embyDirect {
+          for i in local.indices where EpisodeNFO.canCheck(local[i], in: index) {
+            local[i].sidecar = .canCheck
+          }
+          if forceRefresh, target == episode {
+            try await self.checkSidecars(in: &local, for: episode, on: server, prioritizing: checkingFile)
+          }
+        }
+        options += local
       }
       // 编号指向别剧的文件不提供进度，面板仍要先展示与警告对应的那一份。
       let position: Int?
@@ -513,6 +525,31 @@ final class EpisodeResolver {
         if case .loaded(let index) = lookup { return !index.supplementalSeasons.isEmpty }
         return false
       })
+  }
+
+  /// 仅为单集面板补充核对结果，不改变起播、续播、连播和试看共用的索引。
+  private func checkSidecars(
+    in files: inout [EpisodeFileCandidate], for target: MoviePilotEpisode, on server: PlaybackServer,
+    prioritizing selected: ServerFileRef?
+  ) async throws {
+    var candidates = files.filter { $0.sidecar == .canCheck }
+    guard !candidates.isEmpty else { return }
+    // 只调整本次读取顺序，原始候选、默认播放文件与续播位置保持不变。
+    if let selected, let index = candidates.firstIndex(where: { $0.id == selected }), index > 0 {
+      let first = candidates.remove(at: index)
+      candidates.insert(first, at: 0)
+    }
+    do {
+      let matches = try await serverPool.withConnection(to: server) { [candidates] connection in
+        try await EpisodeNFO.matchingFiles(candidates, target: target, on: connection, scope: self.scope)
+      }
+      for i in files.indices where matches.contains(files[i].id.itemID) {
+        files[i].sidecar = .matched
+      }
+    } catch {
+      try PlaybackServerPool.rethrowIfInterrupted(error)
+      try scope.check()
+    }
   }
 
   /// 单集面板打开时读一次这一集会先播的那份文件：各版本和它们的音轨、字幕。只读信息，不开始播放。
@@ -2662,7 +2699,7 @@ final class EpisodeResolver {
   /// 以编号为准：先只试确定的文件，各台都没有确定能播的，才按服务器顺序试只按季号集号对上的。
   /// 每台服务器的读取和起播都在 `PlaybackServerPool.withConnection` 里，缓存的地址连不上时换地址重试。
   func prepareEpisode(
-    _ queued: QueuedEpisode, accepting acceptance: EpisodeMatchAcceptance, catalog: PlaybackServerCatalog,
+    _ queued: QueuedEpisode, accepting acceptance: EpisodeMatchAcceptance, catalog: PlaybackServerCatalog, findDisc: Bool = false,
     certificateFailures: inout [String: MediaServerError]
   ) async throws -> PlaybackPlan {
     guard let tmdbEpisodeID = queued.episode.tmdbEpisodeID else {
@@ -2708,7 +2745,7 @@ final class EpisodeResolver {
         return try await PlaybackPreparation.prepare(
           fresh, on: connection, read: self.reporter.progressRead,
           preferredSourceID: queued.pick?.versionID(for: file), episode: selected,
-          groupEvidence: index.recoveryEvidence[file.itemID])
+          groupEvidence: index.recoveryEvidence[file.itemID], findDisc: findDisc)
       }
     }
     var preferred = queued.preferredFile
@@ -2883,7 +2920,7 @@ final class EpisodeResolver {
               let attempt = try await self.prepareFirstPlayable(
                 Self.preferringFile(index.rememberedOrder[tmdbEpisodeID] == nil ? queued.preferredFile : nil,
                                     in: files, on: connection.serverName), on: connection,
-                episode: queued, tmdbEpisodeID: tmdbEpisodeID, index: index, forCard: acceptance == .confirmedOnly)
+                episode: queued, tmdbEpisodeID: tmdbEpisodeID, index: index, forCard: acceptance == .confirmedOnly, findDisc: findDisc)
               // 按季号集号对上的文件起播前核对不过（重新刮削换了外部编号、季号集号或路径）：按新证据重建这台的索引，
               // 用同样的许可再试一次。这一轮已经重建过的不再重读。
               guard attempt.prepared == nil, attempt.foundStale, pass == .credible || pass == .uncertain,
@@ -2988,7 +3025,7 @@ final class EpisodeResolver {
   /// 未提供索引时候选只是条目 ID（播放中换集），条目上没有编号时留给调用方按集索引核对。
   private func prepareFirstPlayable(
     _ candidates: [ServerMediaItem], on connection: any MediaServerConnection, episode: QueuedEpisode,
-    tmdbEpisodeID: Int, index: ServerEpisodeIndex? = nil, forCard: Bool = false
+    tmdbEpisodeID: Int, index: ServerEpisodeIndex? = nil, forCard: Bool = false, findDisc: Bool = false
   ) async throws -> EpisodeAttempt {
     var attempt = EpisodeAttempt()
     for candidate in candidates {
@@ -3008,7 +3045,7 @@ final class EpisodeResolver {
           selected.coverage = judgement.coverage
           return .prepared(try await PlaybackPreparation.prepare(
             fresh.admitted(as: judgement), on: connection, read: reporter.progressRead,
-            episode: selected, groupEvidence: judgement.recovery))
+            episode: selected, groupEvidence: judgement.recovery, findDisc: findDisc))
         case .changed: return .stale(nil)
         case .recoveryDateConflict: return .stale(Self.recoveryDateChanged)
         case .lostEpisodeID: return .missingEpisodeID
@@ -3113,7 +3150,7 @@ final class EpisodeResolver {
     var navigation = queued
     var episodeIDsOnServer: Set<Int>?
     // 首页和按首集 ID 直接换集时，整理记录里的结束集不在详情中。只采用与正在播的文件一致的索引。
-    let checkHistory = direction == .next && queued.coverage.ids.isEmpty && playback.item.path != nil
+    let checkHistory = direction == .next && queued.discProgram == nil && queued.coverage.ids.isEmpty && playback.item.path != nil
     if direction == .previous || checkHistory {
       let index =
         if let refreshedIndex { refreshedIndex } else {
@@ -3187,7 +3224,7 @@ final class EpisodeResolver {
     }
     let current = ServerEpisodeLookup.loaded(try await sessionEpisodeIndex(
       queued.context, on: playback.connection, remembering: Set(list.compactMap(\.tmdbEpisodeID))).index)
-    return try await EpisodeNavigator.playableEntries(in: list) { episode in
+    return try await EpisodeNavigator.playableEntries(in: list, discProgram: queued.discProgram) { episode in
       EpisodeQueueStatus.onCurrentServer(episode, lookup: current) ?? .absent
     }
   }

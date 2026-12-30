@@ -74,6 +74,8 @@ nonisolated struct ServerEpisodeRead: Sendable {
 /// 已返回的副本和后续页的读取状态。只有主动翻页的面板才把未读全作为重试提示。
 nonisolated struct ServerItemSearch: Sendable {
   var items: [ServerMediaItem] = []
+  /// 本人能看到但没有普通流的电影，仅供显式查找原盘时复核。
+  var discOnlyID: String?
   var hasMore = false
   /// 搜索失败或分页未读全时，只能确认本次查过的条目。nil 表示清单完整。
   var checkedIDs: Set<String>?
@@ -267,7 +269,21 @@ struct PlaybackVersion: Sendable {
     fallbackDuration = Self.fallbackDuration(for: item, source: sources[choice.index], sources: sources)
   }
 
-  var source: ServerMediaSource { sources[choice.index] }
+  /// 条目级找盘没有媒体服务器版本。仅为现有播放器提供展示信息，空 ID 不参加请求、记忆或上报。
+  init(discOnly item: ServerMediaItem) {
+    self.item = item
+    firstFile = .primary
+    hasSingleSource = false
+    sources = []
+    choice = .init(index: 0, role: .regular, reason: .disc)
+    uniqueSourceID = nil
+    preference = .automatic
+    fallbackDuration = nil
+  }
+
+  var source: ServerMediaSource {
+    sources.isEmpty ? ServerMediaSource(id: "", name: "蓝光原盘", container: "bluray") : sources[choice.index]
+  }
   var firstFileID: String {
     switch firstFile {
     case .primary: item.id
@@ -296,10 +312,13 @@ struct PlaybackVersion: Sendable {
 struct PlaybackSelection: Sendable {
   struct Changed: Error { let selection: PlaybackSelection }
   let version: PlaybackVersion
+  let discReporting: PlaybackReporting?
   private let makeStream: @MainActor @Sendable () async throws -> PreparedStream
 
-  init(version: PlaybackVersion, makeStream: @escaping @MainActor @Sendable () async throws -> PreparedStream) {
+  init(version: PlaybackVersion, discReporting: PlaybackReporting? = nil,
+    makeStream: @escaping @MainActor @Sendable () async throws -> PreparedStream) {
     self.version = version
+    self.discReporting = discReporting
     self.makeStream = makeStream
   }
 
@@ -589,6 +608,7 @@ struct PreparedStream: Sendable {
   /// 服务器下发的线路顺序固定。只有适配器明确配对的 STRM 直链与服务器流可按网络情况调整顺序。
   enum RoutePolicy: Sendable { case ordered, directSTRMWithServerFallback }
 
+  var discAttempt: DiscAttempt? = nil
   let version: PlaybackVersion
   var item: ServerMediaItem { version.item }
   var source: ServerMediaSource { version.source }
