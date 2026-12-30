@@ -1708,6 +1708,96 @@ final class FocusScrollTests: XCTestCase {
     }
   }
 
+  func testDeferredFocusWaitsForModalDismissalThenMovesFocusAndStops() async throws {
+    let model = DeferredFocusFixture()
+    try await withRootWindow(DeferredFocusHost(model: model)) { window in
+      try await wait { model.actual == .serverURL }
+      let root = try XCTUnwrap(window.rootViewController)
+      let action = try XCTUnwrap(presentationProbe(in: root))
+      let modal = UIHostingController(rootView: Button("键盘或说明") {})
+      modal.modalPresentationStyle = .overFullScreen
+      root.present(modal, animated: false)
+      try await wait { sheetOwnsFocus(in: window) }
+
+      model.pending = .submit
+      try await wait { action.isCheckingPresentation }
+      try await Task.sleep(for: .milliseconds(1200))
+      XCTAssertTrue(sheetOwnsFocus(in: window))
+      XCTAssertEqual(model.pending, .submit)
+
+      modal.dismiss(animated: false)
+      try await wait { model.actual == .submit && model.pending == nil && !action.isCheckingPresentation }
+    }
+  }
+
+  func testDeferredFocusClearsPendingSubmitWhenFormBecomesInvalid() async throws {
+    let model = DeferredFocusFixture()
+    try await withRootWindow(DeferredFocusHost(model: model)) { window in
+      try await wait { model.actual == .serverURL }
+      let root = try XCTUnwrap(window.rootViewController)
+      let action = try XCTUnwrap(presentationProbe(in: root))
+      let modal = UIHostingController(rootView: Button("键盘") {})
+      modal.modalPresentationStyle = .overFullScreen
+      root.present(modal, animated: false)
+      try await wait { sheetOwnsFocus(in: window) }
+
+      model.pending = .submit
+      try await wait { action.isCheckingPresentation }
+      model.canSubmit = false
+      try await wait { model.pending == nil && !action.isCheckingPresentation }
+
+      modal.dismiss(animated: false)
+      try await wait { root.presentedViewController == nil && model.actual == .serverURL }
+      XCTAssertNil(model.pending)
+      XCTAssertFalse(action.isCheckingPresentation)
+    }
+  }
+
+  func testDeferredFocusRetriesUntilTargetIsFocusableAndStopsAtLimit() async throws {
+    let retryModel = DeferredFocusFixture()
+    retryModel.submitFocusable = false
+    try await withRootWindow(DeferredFocusHost(model: retryModel, maximumAttempts: 24)) { window in
+      try await wait { retryModel.actual == .serverURL }
+      let action = try XCTUnwrap(presentationProbe(in: try XCTUnwrap(window.rootViewController)))
+      retryModel.pending = .submit
+      try await wait { action.isCheckingPresentation }
+      try await Task.sleep(for: .milliseconds(150))
+      XCTAssertEqual(retryModel.pending, .submit)
+      XCTAssertEqual(retryModel.actual, .serverURL)
+
+      retryModel.submitFocusable = true
+      try await wait { retryModel.actual == .submit && retryModel.pending == nil && !action.isCheckingPresentation }
+    }
+
+    let exhaustModel = DeferredFocusFixture()
+    exhaustModel.submitFocusable = false
+    try await withRootWindow(DeferredFocusHost(model: exhaustModel, maximumAttempts: 6)) { window in
+      try await wait { exhaustModel.actual == .serverURL }
+      let action = try XCTUnwrap(presentationProbe(in: try XCTUnwrap(window.rootViewController)))
+      exhaustModel.pending = .submit
+      try await wait { action.isCheckingPresentation }
+      try await wait { exhaustModel.pending == nil && !action.isCheckingPresentation }
+      XCTAssertEqual(exhaustModel.actual, .serverURL)
+    }
+  }
+
+  func testDeferredFocusPausesWhileInactiveAndResumesWhenActive() async throws {
+    let model = DeferredFocusFixture()
+    model.phase = .inactive
+    try await withRootWindow(DeferredFocusHost(model: model)) { window in
+      try await wait { model.actual == .serverURL && model.appliedPhase == .inactive }
+      let action = try XCTUnwrap(presentationProbe(in: try XCTUnwrap(window.rootViewController)))
+      model.pending = .submit
+      try await Task.sleep(for: .milliseconds(150))
+      XCTAssertEqual(model.actual, .serverURL)
+      XCTAssertEqual(model.pending, .submit)
+      XCTAssertFalse(action.isCheckingPresentation)
+
+      model.phase = .active
+      try await wait { model.actual == .submit && model.pending == nil && !action.isCheckingPresentation }
+    }
+  }
+
   func testCalendarKeepsDistanceBetweenWeeksWhenBothScrollTargetsAreAtTheEnd() throws {
     typealias Layout = SubscriptionCalendarLayout
     let first = "2026-12-26", next = "2027-01-02"
@@ -1790,6 +1880,27 @@ final class FocusScrollTests: XCTestCase {
       previous?.makeKey()
     }
     // 新模拟器首次绘制可能同步编译图形管线，界面出现后再开始计焦点超时。
+    try await wait("测试窗口未完成首次显示", timeout: .seconds(45)) { host.appeared }
+    try await wait("测试窗口未取得初始焦点") { UIFocusSystem.focusSystem(for: window)?.focusedItem != nil }
+    try await run(window)
+  }
+
+  /// 不套 NavigationStack 的根窗口，用来覆盖登录页和账号表单这类非导航栈场景。
+  private func withRootWindow<Content: View>(
+    _ content: Content,
+    run: (UIWindow) async throws -> Void
+  ) async throws {
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    let host = FocusScrollHost(rootView: content)
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
     try await wait("测试窗口未完成首次显示", timeout: .seconds(45)) { host.appeared }
     try await wait("测试窗口未取得初始焦点") { UIFocusSystem.focusSystem(for: window)?.focusedItem != nil }
     try await run(window)
@@ -2570,6 +2681,40 @@ private struct InitialFocusHost: View {
       }
     ))
     .onChange(of: model.enabled) { _, enabled in model.applied = enabled }
+  }
+}
+
+@MainActor
+private final class DeferredFocusFixture: ObservableObject {
+  enum Field: Hashable { case serverURL, submit }
+  @Published var pending: Field?
+  @Published var canSubmit = true
+  @Published var isLoading = false
+  @Published var submitFocusable = true
+  @Published var phase: ScenePhase = .active
+  var actual: Field?
+  var appliedPhase: ScenePhase?
+}
+
+private struct DeferredFocusHost: View {
+  @ObservedObject var model: DeferredFocusFixture
+  var maximumAttempts = 30
+  @FocusState private var focused: DeferredFocusFixture.Field?
+
+  var body: some View {
+    VStack(spacing: 20) {
+      Button("服务器地址") {}
+        .focused($focused, equals: .serverURL)
+      Button("登录") {}
+        .disabled(!model.canSubmit || !model.submitFocusable)
+        .focused($focused, equals: .submit)
+    }
+    .onChange(of: model.phase, initial: true) { _, phase in model.appliedPhase = phase }
+    .onChange(of: focused) { _, value in model.actual = value }
+    .deferredFocus($model.pending, focused: $focused, maximumAttempts: maximumAttempts) { target in
+      !model.isLoading && (target != .submit || model.canSubmit)
+    }
+    .environment(\.scenePhase, model.phase)
   }
 }
 
