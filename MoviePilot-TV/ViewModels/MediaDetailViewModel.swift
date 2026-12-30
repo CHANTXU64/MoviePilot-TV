@@ -180,8 +180,9 @@ class MediaDetailViewModel: ObservableObject {
   private var movieLibraryDeadline: Task<Void, Never>?
   private var movieLibraryRefresh: Task<Void, Never>?
   private var subscriptionObservation: AnyCancellable?
-  /// 最近核对的条目。服务器已否定时也保留编号，避免回前台从尚未同步的记录恢复洗版。
   private var movieLibraryItem: MediaServerItemRef?
+  /// 同步表可能仍返回已删除的条目。只有播放侧重新核实这份副本才能解除否定。
+  private var rejectedMovieItems = Set<MediaServerItemRef>()
   /// 静默查库成功前已开始的进度读取仍可发布续播点，但不能凭旧文件恢复洗版。
   private var supersededMovieProgressID: UUID?
   /// 订阅按钮已经停转。之后重查入库不再转圈，查到新结果直接换字。
@@ -340,7 +341,7 @@ class MediaDetailViewModel: ObservableObject {
     self.apiService = apiService
     self.libraryItemHint = libraryItemHint
     self.libraryJumpSnapshot = libraryJumpSnapshot
-    self.cardFavoriteDestination = (routeMedia ?? detail).libraryCardDestination
+    self.cardDestination = (routeMedia ?? detail).libraryCardDestination
       ?? libraryJumpSnapshot.flatMap { apiService.sessionScope.playbackCoordinator.favoriteCatalog?.server(named: $0.server)?.destination }
     self.allowsLibraryJump = allowsLibraryJump
     self.now = now
@@ -505,9 +506,19 @@ class MediaDetailViewModel: ObservableObject {
 
     apiService.sessionScope.playbackCoordinator.libraryDestinationsRemoved
       .sink { [weak self] removed in
-        guard let self else { return }
-        if let destination = self.cardFavoriteDestination, removed.contains(where: { $0.destination == destination }) {
+        guard let self, !self.isPopped else { return }
+        if let source = removed.first(where: { server in
+          if let destination = self.cardDestination { return server.destination == destination }
+          return self.libraryJumpSnapshot?.server == server.name
+        }) {
+          // 目录晚于卡片到达时也记住旧目标，同名替换不能继承这张卡的确认。
+          self.cardDestination = source.destination
           self.objectWillChange.send()
+          if let snapshot = self.libraryJumpSnapshot, snapshot.isConfirmedByNavigation,
+            let item = self.movieLibraryItem, snapshot.matches(item) {
+            self.recordMovieLibraryItem(nil)
+            self.refreshMovieLibraryForSubscription()
+          }
           return
         }
         // 卡片只认进入详情时的服务器。推荐和搜索可以重新定位到当前目录中的副本。
@@ -517,7 +528,7 @@ class MediaDetailViewModel: ObservableObject {
         if self.hasAppliedFullDetail, !self.isPopped { self.startMediaServerExistsCheck(.fresh) }
       }.store(in: &cancellables)
 
-    if isConfirmedLibraryCard { recordMovieLibraryItem(libraryJumpSnapshot?.itemRef) }
+    if let card = confirmedMovieCard { recordMovieLibraryItem(card) }
     installHintBasedHeaderState()
     if let identity = self.routeMedia.identity, identity.source != "themoviedb",
       let type = MediaIdentifier.normalizedTMDBType(self.routeMedia.type), libraryItemHint == nil, libraryJumpSnapshot == nil {
@@ -731,34 +742,36 @@ class MediaDetailViewModel: ObservableObject {
     if movieLibrary != state { movieLibrary = state }
   }
 
-  private func recordMovieLibraryItem(_ item: MediaServerItemRef?, refreshing: Bool = false) {
+  private func recordMovieLibraryItem(_ item: MediaServerItemRef?) {
     guard detail.type == "电影" else { return }
-    let candidate = item ?? (isConfirmedLibraryCard ? libraryJumpSnapshot?.itemRef : nil)
-    if refreshing, movieLibrary == .absent, let candidate, matchesMovieLibraryItem(candidate) { return }
-    movieLibraryItem = candidate
-    setMovieLibraryPresence(candidate != nil)
+    if let item, !rejectedMovieItems.contains(movieItemIdentity(item)) {
+      movieLibraryItem = item
+    } else {
+      movieLibraryItem = confirmedMovieCard
+    }
+    setMovieLibraryPresence(movieLibraryItem != nil)
   }
 
   private func confirmMovieFromProgress(_ item: MediaServerItemRef?, loadID: UUID) {
     guard detail.type == "电影", loadID != supersededMovieProgressID else { return }
-    if let item { movieLibraryItem = item }
+    if let item {
+      rejectedMovieItems.remove(movieItemIdentity(item))
+      movieLibraryItem = item
+    }
     setMovieLibraryPresence(true)
   }
 
-  private func matchesMovieLibraryItem(_ item: MediaServerItemRef) -> Bool {
-    guard let current = movieLibraryItem, current.server == item.server else { return false }
-    guard let catalog = apiService.sessionScope.playbackCoordinator.favoriteCatalog else { return current == item }
-    return current.bound(in: catalog) == item.bound(in: catalog)
+  private func movieItemIdentity(_ item: MediaServerItemRef) -> MediaServerItemRef {
+    guard let catalog = apiService.sessionScope.playbackCoordinator.favoriteCatalog else { return item }
+    return item.bound(in: catalog)
   }
 
   /// 播放侧只否定实际核对的那份。另一台服务器上的首页卡片和更新的查库结果仍然有效。
   private func rejectMovieLibraryItem(_ item: MediaServerItemRef) {
-    guard matchesMovieLibraryItem(item) else { return }
-    if isConfirmedLibraryCard, let snapshot = libraryJumpSnapshot, !snapshot.matches(item) {
-      recordMovieLibraryItem(snapshot.itemRef)
-    } else {
-      setMovieLibraryPresence(false)
-    }
+    let identity = movieItemIdentity(item)
+    guard let current = movieLibraryItem, movieItemIdentity(current) == identity else { return }
+    rejectedMovieItems.insert(identity)
+    recordMovieLibraryItem(nil)
   }
 
   /// 前台激活或订阅结束时只重查入库。播放、收藏和按钮等待状态沿用当前页面的结果。
@@ -780,7 +793,7 @@ class MediaDetailViewModel: ObservableObject {
         try self.apiService.validateSessionSnapshot(snapshot)
         guard self.detail.identity == identity, self.apiService.accessPolicy.canSubscribe(to: "电影") else { return }
         self.supersededMovieProgressID = self.seriesProgressLoadID
-        self.recordMovieLibraryItem(result.item, refreshing: true)
+        self.recordMovieLibraryItem(result.item)
       } catch is CancellationError {
         return
       } catch {
@@ -791,14 +804,18 @@ class MediaDetailViewModel: ObservableObject {
   }
 
   /// 首页卡片已按条目自带编号确认过是这部作品，它就在媒体库里。MoviePilot 可能还没同步到，查询说没有也不算。
-  private var isConfirmedLibraryCard: Bool {
-    libraryJumpSnapshot?.isConfirmedByNavigation == true && routeMedia.tmdb_id == detail.tmdb_id
-      && routeMedia.type == detail.type
+  private var confirmedMovieCard: MediaServerItemRef? {
+    guard detail.type == "电影", let snapshot = libraryJumpSnapshot, snapshot.isConfirmedByNavigation,
+      routeMedia.tmdb_id == detail.tmdb_id, routeMedia.type == detail.type,
+      !rejectedMovieItems.contains(movieItemIdentity(snapshot.itemRef)) else { return nil }
+    if let cardDestination, let catalog = apiService.sessionScope.playbackCoordinator.favoriteCatalog,
+      catalog.server(named: snapshot.server)?.destination != cardDestination { return nil }
+    return snapshot.itemRef
   }
 
   /// 应用内播放关着时，能订阅的电影仍要查一次，按钮才知道写「订阅」还是「洗版」。
   private var needsMovieLibrary: Bool {
-    detail.type == "电影" && !isConfirmedLibraryCard && apiService.accessPolicy.canSubscribe(to: "电影")
+    detail.type == "电影" && confirmedMovieCard == nil && apiService.accessPolicy.canSubscribe(to: "电影")
   }
 
   // MARK: - 豆瓣短评 / 影评
@@ -2658,14 +2675,16 @@ class MediaDetailViewModel: ObservableObject {
         libraryRef, expected: expected, catalog: catalog, onRejected: { rejected = true })
       guard !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot) else { return }
       let missing = target == nil && (detail.type != "电影" || rejected)
-      if missing, let cardHit {
-        let replacement = await refreshMissingCardItem(cardHit)
+      if target == nil, let cardHit, missing || cardHit.item.server == nil {
+        let replacement = await refreshMissingCardItem(cardHit, rejected: missing)
         guard !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot) else { return }
         if let replacement { recordMovieLibraryItem(replacement) }
-        else { rejectMovieLibraryItem(libraryRef) }
-        updateLibraryFavorite(replacement, catalog: cardHit.catalog)
-        await publishPlaybackTarget(replacement, snapshot: snapshot)
-        return
+        else if missing { rejectMovieLibraryItem(libraryRef) }
+        if missing || replacement != nil {
+          updateLibraryFavorite(replacement, catalog: cardHit.catalog)
+          await publishPlaybackTarget(replacement, snapshot: snapshot)
+          return
+        }
       }
       if let replacement = target?.libraryItemRef,
         replacement.itemID != libraryRef.itemID || replacement.server != libraryRef.server {
@@ -2686,12 +2705,12 @@ class MediaDetailViewModel: ObservableObject {
     }
   }
 
-  /// 服务器已明确否定卡片编号。只淘汰这份快照，不覆盖并发刷新得到的新编号。
-  private func refreshMissingCardItem(_ hit: CardHit) async -> MediaServerItemRef? {
+  /// 中转播放需要服务器归属。补齐旧卡片的归属时保留缓存，只有明确失效才淘汰原编号。
+  private func refreshMissingCardItem(_ hit: CardHit, rejected: Bool) async -> MediaServerItemRef? {
     guard !isPopped, !Task.isCancelled, hit.query == detailStatusQuery else { return nil }
     let cache = apiService.sessionScope.mediaCardStatuses
     func discardRejectedItem() {
-      if let cached = cache.cachedValue(for: hit.query)?.item, !hit.isReplacement(cached) {
+      if rejected, let cached = cache.cachedValue(for: hit.query)?.item, !hit.isReplacement(cached) {
         cache.removeCachedValue(forKey: hit.query)
       }
     }
@@ -2704,7 +2723,7 @@ class MediaDetailViewModel: ObservableObject {
         guard !Task.isCancelled, !isPopped, hit.query == detailStatusQuery,
           try await hasStatusMapping(for: hit.query) else { return nil }
       }
-      let mapped = try await apiService.mediaCardStatus(for: hit.query).item
+      let mapped = try await apiService.mediaCardStatus(for: hit.query, refresh: !rejected).item
       guard let mapped else { return nil }
       if hit.isReplacement(mapped) { return mapped }
       discardRejectedItem()
@@ -2780,20 +2799,21 @@ class MediaDetailViewModel: ObservableObject {
       }
       var resolved = await read(target, locating: locating)
       // 与首屏共用同一次进度读取。快速按下播放也会等到替换后的目标，补查结果不再触发补查。
-      if resolved == nil, self.detail.type != "电影" || rejectedMovie != nil,
-        let cardHit, self.seriesProgressLoadID == id, !Task.isCancelled,
+      let rejected = self.detail.type != "电影" || rejectedMovie != nil
+      if resolved == nil, let cardHit, rejected || cardHit.item.server == nil,
+        self.seriesProgressLoadID == id, !Task.isCancelled,
         self.apiService.isSessionUnchanged(from: snapshot) {
-        let replacement = await self.refreshMissingCardItem(cardHit)
+        let replacement = await self.refreshMissingCardItem(cardHit, rejected: rejected)
         guard !Task.isCancelled, self.seriesProgressLoadID == id, !self.isPopped,
           self.apiService.isSessionUnchanged(from: snapshot), self.detailStatusQuery == cardHit.query,
           self.apiService.playbackAvailability.offers(mediaType: self.detail.type)
         else { return nil }
-        self.updateLibraryFavorite(replacement, catalog: cardHit.catalog)
+        if rejected || replacement != nil { self.updateLibraryFavorite(replacement, catalog: cardHit.catalog) }
         let ref = replacement?.bound(in: cardHit.catalog)
         if self.detail.type == "电视剧" { self.episodePlayback = EpisodePlaybackSource(libraryItem: ref) }
         if let ref {
           rejectedMovie = nil
-          self.confirmMovieFromProgress(ref, loadID: id)
+          if self.supersededMovieProgressID != id { self.recordMovieLibraryItem(ref) }
           let next = PlaybackTarget.libraryItem(
             itemID: ref.itemID, expected: LibraryItemExpectation(media: self.detail), owner: ref.server, origin: ref.origin)
           if self.inAppPlaybackTarget != nil { self.installPlaybackTarget(next) }
@@ -3519,7 +3539,7 @@ class MediaDetailViewModel: ObservableObject {
   private let libraryJumpSnapshot: LibraryJumpSnapshot?
   @Published private var libraryFavorite = SubscribeSeasonRequest.FavoriteSeries.lookup()
 
-  private let cardFavoriteDestination: PlaybackServer.Destination?
+  private var cardDestination: PlaybackServer.Destination?
 
   /// 仅替换查库中被明确否定的编号。播放首选、续播点和服务器响应顺序不决定收藏归属。
   private func acceptFavoriteReplacement(_ item: MediaServerItemRef?) {
@@ -3532,7 +3552,7 @@ class MediaDetailViewModel: ObservableObject {
       routeMedia.tmdb_id == detail.tmdb_id, routeMedia.nameRecognitionCheck?.isContradicted(by: detail) != true,
       let server = routeMedia.libraryCardServer,
       let owner = apiService.sessionScope.playbackCoordinator.favoriteCatalog?.server(named: server),
-      let target = FavoriteTarget(server: server, itemID: id, destination: cardFavoriteDestination)?.bound(to: owner),
+      let target = FavoriteTarget(server: server, itemID: id, destination: cardDestination)?.bound(to: owner),
       apiService.canFavorite(target) else { return nil }
     return target
   }
@@ -3563,14 +3583,14 @@ class MediaDetailViewModel: ObservableObject {
       let owner = apiService.sessionScope.playbackCoordinator.favoriteCatalog?.server(named: card.server)
       let type = card.serverType ?? owner.map { MediaServerType(rawValue: $0.type.lowercased()) }
       candidate = FavoriteTarget(server: card.server, itemID: card.itemID, serverType: type,
-        destination: cardFavoriteDestination)
+        destination: cardDestination)
     } else if case .confirmed(let parent) = routeMedia.librarySeriesHint {
       candidate = cardSeriesItem(parent)
     } else {
       candidate = libraryFavorite.target
     }
     guard let candidate, apiService.canFavorite(candidate),
-      cardFavoriteDestination == nil || cardFavoriteDestination == candidate.destination,
+      cardDestination == nil || cardDestination == candidate.destination,
       routeMedia.libraryCardServer == nil || routeMedia.libraryCardServer == candidate.server else { return nil }
     return candidate
   }
@@ -3580,7 +3600,7 @@ class MediaDetailViewModel: ObservableObject {
     guard case .lookup = libraryFavorite, needsFavoriteLookup, detail.type == "电视剧",
       routeMedia.nameRecognitionCheck?.isContradicted(by: detail) != true else { return .known(favoriteTarget) }
     if let child = favoriteCardChild { return .lookup(child: child) }
-    guard routeMedia.libraryCardServer == nil, cardFavoriteDestination == nil else { return .known(favoriteTarget) }
+    guard routeMedia.libraryCardServer == nil, cardDestination == nil else { return .known(favoriteTarget) }
     return .lookup(sourceSeason: sourceLookupSeason)
   }
 
