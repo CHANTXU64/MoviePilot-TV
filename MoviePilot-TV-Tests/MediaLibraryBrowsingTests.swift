@@ -260,6 +260,565 @@ final class MediaLibraryBrowsingTests: XCTestCase {
 
   // MARK: - 浏览页
 
+  func testNameIndexGatesAndMatchesTheFilteredLibraryOnlyOnDemand() async throws {
+    let service = makeService()
+    let model = MediaLibraryBrowseViewModel(request: .init(library: try library()), apiService: service)
+    stub.respond("/browse", Self.page(0..<2, hasMore: false))
+    stub.respond("/browse/index", #"""
+      {"success":true,"data":{"entries":[{"letter":"A","offset":12,"item_id":"012"},
+        {"letter":"A","offset":15,"item_id":"015"},{"letter":"#","offset":-1,"item_id":"x"},null]}}
+      """#)
+    XCTAssertNil(model.indexQuery)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+    model.select(sort: .name)
+    XCTAssertNil(model.indexQuery)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.6")
+    model.toggleDirection()
+    model.select(genre: "动作+喜剧")
+    model.select(year: 2024)
+    model.select(watchState: .unplayed)
+    model.search("  A+B & C  ")
+    try await waitUntil { model.paginator.items.count == 2 }
+    XCTAssertTrue(stub.queries("/browse/index").isEmpty)
+    let query = try XCTUnwrap(model.indexQuery)
+    let index = try await model.loadIndex(for: query)
+    XCTAssertEqual(index.entries.map(\.itemID), ["012"])
+    let sent = try XCTUnwrap(stub.queries("/browse/index").first)
+    XCTAssertEqual(sent, [
+      "server": "家里", "library_id": "7", "item_type": "Movie", "sort_order": "desc",
+      "genre": "动作+喜剧", "year": "2024", "played_filter": "unplayed", "keyword": "A+B & C",
+    ])
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+    do {
+      _ = try await service.fetchLibraryIndex(query)
+      XCTFail("版本回退后不应读取索引")
+    } catch is CancellationError {}
+    XCTAssertEqual(stub.queries("/browse/index").count, 1)
+  }
+
+  func testNameIndexRejectsMissingOrOldVersionsAndUnsupportedLibraries() async throws {
+    let service = makeService()
+    let model = MediaLibraryBrowseViewModel(request: .init(library: try library()), apiService: service)
+    stub.respond("/browse", Self.page(0..<2, hasMore: false))
+    model.select(sort: .name)
+    try await waitUntil { model.paginator.items.count == 2 }
+    var query = try XCTUnwrap(model.indexQuery)
+    query.parentID = "box"
+    XCTAssertFalse(service.canReadLibraryIndex(query))
+    query.parentID = nil
+    let trimemedia = MediaLibraryBrowseViewModel(
+      request: .init(library: try library(serverType: "trimemedia")), apiService: service)
+    trimemedia.select(sort: .name)
+    XCTAssertNil(trimemedia.indexQuery)
+    let versions: [(String?, Bool)] = [
+      ("v3.3.5", false), ("v3.3.6", true), ("v3.3.6-1", true), ("v3.3.7", true), (nil, false), ("dev", false),
+    ]
+    for (version, supported) in versions {
+      service.settingsForTesting = GlobalSettings(BACKEND_VERSION: version)
+      XCTAssertEqual(service.canReadLibraryIndex(query), supported, version ?? "nil")
+      XCTAssertEqual(model.indexQuery != nil, supported, version ?? "nil")
+      if !supported {
+        do {
+          _ = try await service.fetchLibraryIndex(query)
+          XCTFail("不支持索引时不应发出请求")
+        } catch is CancellationError {}
+      }
+    }
+    XCTAssertTrue(stub.queries("/browse/index").isEmpty)
+  }
+
+  func testNameIndexReuseIsLimitedToCurrentFiltersAndVersion() async throws {
+    let service = makeService()
+    stub.respond("/browse", Self.page(0..<2, hasMore: false))
+    stub.respond("/browse/index", #"{"entries":[{"letter":"M","offset":0,"item_id":"0"}]}"#)
+    let model = MediaLibraryBrowseViewModel(request: .init(library: try library()), apiService: service)
+    model.select(sort: .name)
+    try await waitUntil { model.paginator.items.count == 2 }
+    let query = try XCTUnwrap(model.indexQuery)
+    let index = try await model.loadIndex(for: query)
+    _ = try await model.jump(to: XCTUnwrap(index.entries.first), in: query)
+    _ = try await model.loadIndex(for: query)
+    XCTAssertEqual(stub.queries("/browse/index").count, 1)
+    model.select(year: 2024)
+    XCTAssertNil(model.nameIndex)
+    _ = try await model.loadIndex(for: XCTUnwrap(model.indexQuery))
+    XCTAssertEqual(stub.queries("/browse/index").last?["year"], "2024")
+    XCTAssertNotNil(model.nameIndex)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+    XCTAssertNil(model.nameIndex)
+  }
+
+  func testStartingLetterIncludesLaterLettersAndKeepsFiltersWhenStartingOver() async throws {
+    stub.handler = { path, query in
+      if path == "/browse/index" {
+        return #"{"entries":[{"letter":"M","offset":2,"item_id":"2"},{"letter":"N","offset":3,"item_id":"3"}]}"#
+      }
+      let descending = query["sort_order"] == "desc"
+      let titles = descending ? ["Zoo", "Noon", "Moon", "Life", "Air"] : ["Air", "Life", "Moon", "Noon", "Zoo"]
+      let start = Int(query["start_index"] ?? "") ?? 0
+      let end = min(start + 2, titles.count)
+      let items = (start..<end).map { id in
+        #"{"item_id":"\#(id)","item_type":"Movie","title":"\#(titles[id])"}"#
+      }
+      return #"{"items":[\#(items.joined(separator: ","))],"has_more":\#(end < titles.count),"next_start_index":\#(end)}"#
+    }
+    let model = MediaLibraryBrowseViewModel(request: .init(library: try library()), apiService: makeService())
+    model.select(sort: .name)
+    model.select(genre: "科幻")
+    model.select(watchState: .unplayed)
+    try await waitUntil { model.paginator.items.first?.title == "Air" }
+    let query = try XCTUnwrap(model.indexQuery)
+    let index = try await model.loadIndex(for: query)
+    let first = try XCTUnwrap(index.entries.first)
+    _ = try await model.jump(to: first, in: query)
+    await model.paginator.loadMore()
+    XCTAssertEqual(model.startingLetter, "M")
+    XCTAssertEqual(model.paginator.items.map(\.title), ["Moon", "Noon", "Zoo"])
+    _ = try await model.jump(to: XCTUnwrap(index.entries.last), in: query)
+    XCTAssertEqual(model.startingLetter, "N")
+    XCTAssertEqual(model.paginator.items.map(\.title), ["Noon", "Zoo"])
+    model.browseFromBeginning()
+    try await waitUntil { model.paginator.items.first?.title == "Air" }
+    XCTAssertNil(model.startingLetter)
+    XCTAssertEqual(model.indexQuery, query)
+    let restarted = try XCTUnwrap(stub.queries("/browse").last)
+    XCTAssertEqual(restarted["start_index"], "0")
+    XCTAssertEqual(restarted["genre"], "科幻")
+    XCTAssertEqual(restarted["played_filter"], "unplayed")
+    XCTAssertEqual(stub.queries("/browse/index").count, 1)
+
+    _ = try await model.jump(to: first, in: query)
+    model.toggleDirection()
+    try await waitUntil { model.paginator.items.first?.title == "Zoo" }
+    XCTAssertNil(model.startingLetter)
+    _ = try await model.jump(to: first, in: XCTUnwrap(model.indexQuery))
+    await model.paginator.loadMore()
+    XCTAssertEqual(model.paginator.items.map(\.title), ["Moon", "Life", "Air"])
+    XCTAssertEqual(stub.queries("/browse").last?["sort_order"], "desc")
+  }
+
+  func testLosingOnlyLetterSupportRestoresLibraryFromBeginning() async throws {
+    let service = makeService()
+    let model = MediaLibraryBrowseViewModel(request: .init(library: try library()), apiService: service)
+    stub.handler = { _, query in
+      let start = Int(query["start_index"] ?? "") ?? 0
+      return Self.page(start..<(start + 3), hasMore: false)
+    }
+    model.select(sort: .name)
+    try await waitUntil { model.paginator.items.count == 3 }
+    let query = try XCTUnwrap(model.indexQuery)
+    _ = try await model.jump(to: .init(letter: "M", offset: 103, itemID: "103"), in: query)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.5")
+    try await waitUntil { model.paginator.items.first?.title == "片0" }
+    XCTAssertNil(model.indexQuery)
+    XCTAssertNil(model.startingLetter)
+    XCTAssertFalse(model.paginator.isRetired)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.6-1")
+    XCTAssertEqual(model.indexQuery, query)
+    XCTAssertEqual(stub.queries("/browse").compactMap { $0["start_index"] }, ["0", "103", "0"])
+  }
+
+  func testStaleLetterJumpRefreshesPositionThenContinuesForward() async throws {
+    stub.handler = { path, query in
+      if path == "/browse/index" {
+        let offset = query["refresh"] == "true" ? 103 : 101
+        return #"{"data":{"entries":[{"letter":"M","offset":\#(offset),"item_id":"103"}]},"success":true}"#
+      }
+      let start = Int(query["start_index"] ?? "") ?? 0
+      if start == 103 { return Self.page(103..<107, hasMore: true, next: 115) }
+      return Self.page(start..<(start + 3), hasMore: start != 115)
+    }
+    let model = MediaLibraryBrowseViewModel(request: .init(library: try library()), apiService: makeService())
+    model.select(sort: .name)
+    try await waitUntil { model.paginator.items.count == 3 }
+    let query = try XCTUnwrap(model.indexQuery)
+    let index = try await model.loadIndex(for: query)
+    let focus = try await model.jump(to: XCTUnwrap(index.entries.first), in: query)
+    XCTAssertEqual(model.paginator.items.first?.id, focus)
+    XCTAssertEqual(model.paginator.items.first?.title, "片103")
+    XCTAssertEqual(stub.queries("/browse/index").map { $0["refresh"] }, [nil, "true"])
+    await model.paginator.loadMore()
+    XCTAssertEqual(model.paginator.items.map(\.title), ["片103", "片104", "片105", "片106", "片115", "片116", "片117"])
+    XCTAssertFalse(model.paginator.hasMore)
+    XCTAssertEqual(model.startingLetter, "M")
+    model.browseFromBeginning()
+    try await waitUntil { model.paginator.items.first?.title == "片0" }
+    XCTAssertNil(model.startingLetter)
+  }
+
+  func testWholePageLetterJumpTrimsLeadingItemsAndUsesNextFullPage() async throws {
+    stub.handler = { _, query in
+      let start = Int(query["start_index"] ?? "") ?? 0
+      return Self.page(start..<(start + 48), hasMore: start < 144)
+    }
+    let model = MediaLibraryBrowseViewModel(
+      request: .init(library: try library(serverType: "mediavault")), apiService: makeService())
+    model.select(sort: .name)
+    try await waitUntil { model.paginator.items.count == 48 }
+    let query = try XCTUnwrap(model.indexQuery)
+    _ = try await model.jump(to: .init(letter: "M", offset: 103, itemID: "103"), in: query)
+    await model.paginator.loadMore()
+    XCTAssertEqual(stub.queries("/browse").compactMap { $0["start_index"] }, ["0", "96", "144"])
+    XCTAssertEqual(model.paginator.items.map(\.title), (103..<192).map { "片\($0)" })
+  }
+
+  func testWholePageJumpUsesActualPositionWhenTargetMovesWithinFirstPage() async throws {
+    stub.respond("/browse", Self.page(0..<48, hasMore: true))
+    let model = MediaLibraryBrowseViewModel(
+      request: .init(library: try library(serverType: "mediavault")), apiService: makeService())
+    model.select(sort: .name)
+    try await waitUntil { model.paginator.items.count == 48 }
+    let query = try XCTUnwrap(model.indexQuery)
+    stub.respond("/browse", Self.page([99] + Array(0..<47), hasMore: true))
+    _ = try await model.jump(to: .init(letter: "A", offset: 0, itemID: "0"), in: query)
+    XCTAssertEqual(model.paginator.items.first?.title, "片0")
+    XCTAssertEqual(model.startingLetter, "A")
+    model.browseFromBeginning()
+    try await waitUntil { model.paginator.items.first?.title == "片99" }
+    XCTAssertNil(model.startingLetter)
+
+    stub.respond("/browse", Self.page(0..<48, hasMore: true))
+    _ = try await model.jump(to: .init(letter: "A", offset: 1, itemID: "0"), in: query)
+    XCTAssertEqual(model.paginator.items.first?.title, "片0")
+    XCTAssertEqual(model.startingLetter, "A")
+  }
+
+  func testWholePageJumpKeepsSkippedPrefixOutAfterWatchingUntilStartingOver() async throws {
+    let service = makeService()
+    let finished = StubNumbers()
+    stub.handler = { path, query in
+      guard path == "/browse" else { return #"{"success":true,"data":{}}"# }
+      let remaining = (0..<192).filter { !finished.contains($0) }
+      let start = Int(query["start_index"] ?? "") ?? 0
+      let limit = Int(query["limit"] ?? "") ?? 48
+      let offset = start / limit * limit
+      let page = remaining.dropFirst(offset).prefix(limit)
+      return Self.page(page, hasMore: offset + page.count < remaining.count)
+    }
+    let model = MediaLibraryBrowseViewModel(
+      request: .init(library: try library(serverType: "mediavault")), apiService: service)
+    model.select(sort: .name)
+    model.select(watchState: .unplayed)
+    try await waitUntil { model.paginator.items.count == 48 }
+    let query = try XCTUnwrap(model.indexQuery)
+    model.lastFocusedItemID = try await model.jump(to: .init(letter: "M", offset: 103, itemID: "103"), in: query)
+    finished.insert(103)
+    service.sessionScope.playbackCoordinator.watchStateUpdates.send(.unknown)
+    try await waitUntil { model.paginator.items.first?.watchText == "已看" }
+    await model.paginator.loadMore()
+    XCTAssertEqual(model.paginator.items.map(\.title), (103...144).map { "片\($0)" })
+    await model.paginator.loadMore()
+    XCTAssertEqual(model.paginator.items.map(\.title), (103..<192).map { "片\($0)" })
+    model.browseFromBeginning()
+    try await waitUntil { model.paginator.items.first?.title == "片0" }
+    await model.paginator.loadMore()
+    await model.paginator.loadMore()
+    XCTAssertEqual(model.paginator.items.map(\.title), (0...144).filter { $0 != 103 }.map { "片\($0)" })
+  }
+
+  func testUnresolvedIndexLeavesCurrentGridAndCursorIntact() async throws {
+    stub.respond("/browse", Self.page(0..<3, hasMore: true, next: 10))
+    stub.respond("/browse/index", #"{"entries":[{"letter":"M","offset":100,"item_id":"100"}]}"#)
+    let model = MediaLibraryBrowseViewModel(request: .init(library: try library()), apiService: makeService())
+    model.select(sort: .name)
+    try await waitUntil { model.paginator.items.count == 3 }
+    let query = try XCTUnwrap(model.indexQuery)
+    let original = model.paginator.listIdentity
+    do {
+      _ = try await model.jump(to: .init(letter: "M", offset: 100, itemID: "100"), in: query)
+      XCTFail("不应接受条目与索引不符的页")
+    } catch is MediaLibraryBrowseViewModel.IndexChanged {}
+    XCTAssertEqual(stub.queries("/browse/index").count, 1)
+    XCTAssertEqual(original, model.paginator.listIdentity)
+    XCTAssertNil(model.startingLetter)
+    stub.respond("/browse", Self.page(10..<12, hasMore: false))
+    await model.paginator.loadMore()
+    XCTAssertEqual(stub.queries("/browse").last?["start_index"], "10")
+    XCTAssertEqual(model.paginator.items.map(\.title), ["片0", "片1", "片2", "片10", "片11"])
+  }
+
+  func testMissingLetterAfterReindexKeepsPostersAndPublishesUpdatedLetters() async throws {
+    stub.respond("/browse", Self.page(0..<3, hasMore: false))
+    stub.respond("/browse/index", #"{"entries":[{"letter":"N","offset":0,"item_id":"0"}]}"#)
+    let model = MediaLibraryBrowseViewModel(request: .init(library: try library()), apiService: makeService())
+    model.select(sort: .name)
+    try await waitUntil { model.paginator.items.count == 3 }
+    let original = model.paginator.listIdentity
+    do {
+      _ = try await model.jump(to: .init(letter: "M", offset: 48, itemID: "48"), in: XCTUnwrap(model.indexQuery))
+      XCTFail("重算后 M 已消失，不能跳到别的字母")
+    } catch is MediaLibraryBrowseViewModel.IndexChanged {}
+    XCTAssertEqual(model.nameIndex?.entries.map(\.letter), ["N"])
+    XCTAssertEqual(model.paginator.listIdentity, original)
+    XCTAssertEqual(stub.queries("/browse/index").map { $0["refresh"] }, ["true"])
+  }
+
+  func testIndexRetryKeepsTheSameFocusedButtonThroughSecondFailure() async throws {
+    stub.respond("/browse/index", nil)
+    try await withIndexBar { model, window, probe in
+      let system = try XCTUnwrap(UIFocusSystem.focusSystem(for: window))
+      try await self.waitUntil { window.targets.count == 2 && probe.loading == nil }
+      let retry = try XCTUnwrap(window.targets.max { $0.frame.midY < $1.frame.midY })
+      let beginning = try XCTUnwrap(window.targets.first { $0 !== retry })
+      probe.press = nil
+      window.focus(retry)
+      try await self.waitUntil { system.focusedItem === retry && probe.press != nil }
+      let gate = self.stub.holdNextBrowse()
+      defer { gate.signal() }
+      let press = try XCTUnwrap(probe.press)
+      press()
+      try await self.waitUntil { self.stub.queries("/browse/index").count == 2 }
+      XCTAssertEqual(probe.loading, "正在重新读取首字母索引")
+      XCTAssertTrue(system.focusedItem === retry)
+      gate.signal()
+      try await self.waitUntil { probe.loading == nil }
+      XCTAssertTrue(system.focusedItem === retry)
+      XCTAssertNil(model.nameIndex)
+      self.stub.respond("/browse/index", #"{"entries":[{"letter":"Z","offset":48,"item_id":"48"}]}"#)
+      press()
+      try await self.waitUntil { model.nameIndex != nil && probe.loading == nil && system.focusedItem === beginning }
+      XCTAssertEqual(self.stub.queries("/browse/index").map { $0["refresh"] }, [nil, "true", "true"])
+    }
+  }
+
+  func testDownWhileJumpingEntersOnlyTheNewFirstPoster() async throws {
+    stub.respond("/browse/index", #"{"entries":[{"letter":"Z","offset":48,"item_id":"48"}]}"#)
+    try await withIndexBar(showPosters: true) { model, window, probe in
+      let system = try XCTUnwrap(UIFocusSystem.focusSystem(for: window))
+      try await self.waitUntil { model.nameIndex != nil && window.targets.filter { $0.frame.height > 10 }.count >= 5 }
+      let z = try XCTUnwrap(window.targets.filter { $0.frame.height > 10 }.max { $0.frame.midX < $1.frame.midX })
+      window.focus(z)
+      try await self.waitUntil { system.focusedItem === z }
+      let gate = self.stub.holdNextBrowse()
+      defer { gate.signal() }
+      self.stub.respond("/browse", Self.page(48..<51, hasMore: false))
+      probe.indexRequest = .init(
+        query: try XCTUnwrap(model.indexQuery), action: .jump(try XCTUnwrap(model.nameIndex?.entries.first)))
+      try await self.waitUntil {
+        self.stub.queries("/browse").last?["start_index"] == "48" && window.targets.contains { $0.frame.height == 1 }
+      }
+      XCTAssertEqual(probe.loading, "正在定位到 Z")
+      window.focus(try XCTUnwrap(window.targets.first { $0.frame.height == 1 }))
+      try await self.waitUntil { system.focusedItem === z }
+      XCTAssertTrue(probe.entered.isEmpty)
+      gate.signal()
+      try await self.waitUntil {
+        model.startingLetter == "Z" && probe.focusedPoster == model.paginator.items.first?.id
+          && system.focusedItem != nil && system.focusedItem !== z
+      }
+      XCTAssertEqual(model.paginator.items.first?.title, "片48")
+      let id = try XCTUnwrap(model.paginator.items.first?.id)
+      XCTAssertEqual(probe.entered, [id])
+      let firstPoster = try XCTUnwrap(system.focusedItem)
+      XCTAssertEqual(firstPoster.frame.width, MediaCard.defaultPosterSize.width, accuracy: 1)
+      window.focus(z)
+      try await self.waitUntil { system.focusedItem === z && window.targets.contains { $0.frame.height == 1 } }
+      window.focus(try XCTUnwrap(window.targets.first { $0.frame.height == 1 }))
+      try await self.waitUntil { system.focusedItem === firstPoster && probe.entered == [id, id] }
+    }
+  }
+
+  func testChangingYearDuringLetterJumpNeverUsesThePreviousOffset() async throws {
+    stub.respond("/browse/index", #"{"entries":[{"letter":"M","offset":48,"item_id":"48"}]}"#)
+    try await withIndexBar { model, _, probe in
+      try await self.waitUntil { model.nameIndex != nil && probe.loading == nil }
+      let oldQuery = try XCTUnwrap(model.indexQuery)
+      let entry = try XCTUnwrap(model.nameIndex?.entries.first)
+      let jump = MediaLibraryIndexBar.Request(query: oldQuery, action: .jump(entry))
+      let gate = self.stub.holdNextBrowse()
+      defer { gate.signal() }
+      self.stub.respond("/browse", Self.page(48..<51, hasMore: false))
+      probe.indexRequest = jump
+      try await self.waitUntil { self.stub.queries("/browse").last?["start_index"] == "48" }
+
+      self.stub.respond("/browse", Self.page(80..<83, hasMore: false))
+      self.stub.respond("/browse/index", #"{"entries":[{"letter":"M","offset":96,"item_id":"96"}]}"#)
+      model.select(year: 2024)
+      let newQuery = try XCTUnwrap(model.indexQuery)
+      // 新视图可以先于旧视图的退出回调读到父级状态。
+      XCTAssertEqual(MediaLibraryIndexBar.action(for: newQuery, request: jump), .load)
+      try await self.waitUntil {
+        model.paginator.items.first?.title == "片80" && model.nameIndex?.entries.first?.offset == 96
+          && probe.indexRequest?.query == newQuery && probe.loading == nil
+      }
+      gate.signal()
+      XCTAssertNil(model.startingLetter)
+      XCTAssertEqual(self.stub.queries("/browse/index").map { $0["year"] }, [nil, "2024"])
+      XCTAssertEqual(self.stub.queries("/browse").filter { $0["year"] == "2024" }.map { $0["start_index"] }, ["0"])
+
+      self.stub.respond("/browse", Self.page(96..<99, hasMore: false))
+      probe.indexRequest = .init(query: newQuery, action: .jump(try XCTUnwrap(model.nameIndex?.entries.first)))
+      try await self.waitUntil { model.startingLetter == "M" && probe.loading == nil }
+      XCTAssertEqual(model.paginator.items.first?.title, "片96")
+      XCTAssertEqual(self.stub.queries("/browse").map { $0["start_index"] }, ["0", "48", "0", "96"])
+      XCTAssertTrue(probe.entered.isEmpty)
+    }
+  }
+
+  private func withIndexBar(
+    showPosters: Bool = false,
+    _ check: (MediaLibraryBrowseViewModel, IndexFocusWindow, IndexProbe) async throws -> Void
+  ) async throws {
+    let service = makeService()
+    stub.respond("/browse", Self.page(0..<3, hasMore: false))
+    let model = MediaLibraryBrowseViewModel(request: .init(library: try library()), apiService: service)
+    model.select(sort: .name)
+    try await waitUntil { model.paginator.items.count == 3 }
+    let probe = IndexProbe()
+    let bar = IndexBarHost(service: service, model: model, probe: probe, showPosters: showPosters)
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = IndexFocusWindow(windowScene: scene)
+    window.rootViewController = UIHostingController(rootView: bar)
+    window.makeKeyAndVisible()
+    defer {
+      probe.press = nil
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+    try await check(model, window, probe)
+  }
+
+  func testSavedNameSortKeepsHeaderHeightAndFocusWhileFirstPageAndIndexLoad() async throws {
+    let service = makeService()
+    let request = MediaLibraryBrowseRequest(library: try library())
+    stub.respond("/browse", Self.page(0..<3, hasMore: false))
+    stub.respond("/filters", #"{"genres":[],"years":[]}"#)
+    stub.respond("/browse/index", #"{"entries":[{"letter":"M","offset":1,"item_id":"1"}]}"#)
+    let original = MediaLibraryBrowseViewModel(request: request, apiService: service)
+    original.select(sort: .name)
+    try await waitUntil { original.paginator.items.count == 3 }
+    let model = MediaLibraryBrowseViewModel(request: request, apiService: service)
+    XCTAssertEqual(model.options.sort, .name)
+    let gate = stub.holdNextBrowse()
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    let host = UIHostingController(rootView: LibraryControlsHost(service: service, model: model))
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      gate.signal()
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+    let system = try XCTUnwrap(UIFocusSystem.focusSystem(for: window))
+    try await waitUntil { self.stub.queries("/browse/index").count == 1 && system.focusedItem != nil }
+    await model.loadInitialData()
+    try await waitUntil { model.paginator.items.count == 3 }
+    XCTAssertNil(model.nameIndex)
+    let focused = try XCTUnwrap(system.focusedItem)
+    let loadingHeight = host.sizeThatFits(in: window.bounds.size).height
+    XCTAssertGreaterThan(loadingHeight, 0)
+    XCTAssertLessThan(loadingHeight, window.bounds.height / 2)
+    gate.signal()
+    try await waitUntil { model.nameIndex?.entries.first?.letter == "M" }
+    window.layoutIfNeeded()
+    XCTAssertEqual(host.sizeThatFits(in: window.bounds.size).height, loadingHeight, accuracy: 0.5)
+    XCTAssertTrue(system.focusedItem === focused)
+    XCTAssertEqual(stub.queries("/browse/index").count, 1)
+    model.select(year: 2024)
+    try await waitUntil { model.nameIndex != nil && self.stub.queries("/browse/index").last?["year"] == "2024" }
+    XCTAssertEqual(stub.queries("/browse/index").count, 2)
+  }
+
+  func testTopShelfOpensWithLoadedInlineIndex() async throws {
+    try await checkTopShelfWithInlineIndex(holdResponse: false)
+  }
+
+  func testTopShelfDoesNotWaitForInlineIndex() async throws {
+    try await checkTopShelfWithInlineIndex(holdResponse: true)
+  }
+
+  private func checkTopShelfWithInlineIndex(holdResponse: Bool) async throws {
+    let service = makeService()
+    let model = MediaLibraryBrowseViewModel(request: .init(library: try library()), apiService: service)
+    let app = ContentViewModel(manager: service.fixtureManager, compatibilityRegistry: BackendCompatibilityTestFixtures.registry())
+    stub.respond("/browse", Self.page(0..<3, hasMore: false))
+    stub.respond("/browse/index", #"{"entries":[{"letter":"S","offset":1,"item_id":"1"}]}"#)
+    model.select(sort: .name)
+    try await waitUntil { model.paginator.items.count == 3 }
+    let gate = holdResponse ? stub.holdNextBrowse() : nil
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    let host = UIHostingController(rootView: LibraryControlsHost(service: service, model: model))
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      gate?.signal()
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+    try await waitUntil {
+      self.stub.queries("/browse/index").count == 1 && (holdResponse || model.nameIndex != nil)
+    }
+    XCTAssertNil(host.presentedViewController)
+    XCTAssertEqual(self.stub.queries("/browse").count, 1)
+    let payload = TopShelfRoutePayload(
+      entryOrigin: .recommend, source: "themoviedb", mediaID: nil, mediaIDPrefix: nil, tmdbID: 42,
+      doubanID: nil, bangumiID: nil, anilistID: nil, imdbID: nil, tvdbID: nil, title: "推荐",
+      type: "电影", year: "2026", season: nil, posterPath: nil, collectionID: nil, overview: nil, voteAverage: nil)
+    app.handleTopShelfURL(try TopShelfDeepLink.url(for: payload), router: TopShelfNavigationRouter(store: nil))
+    try await waitUntil { host.presentedViewController == nil }
+    app.advanceTopShelfHandoff()
+    XCTAssertEqual(app.recommendNavigation.path.count, 1)
+    XCTAssertEqual(model.paginator.items.map(\.title), ["片0", "片1", "片2"])
+  }
+
+  func testSupersededLetterCannotReplaceGridBeforeTaskCancellation() async throws {
+    stub.respond("/browse", Self.page(0..<3, hasMore: false))
+    let model = MediaLibraryBrowseViewModel(request: .init(library: try library()), apiService: makeService())
+    model.select(sort: .name)
+    try await waitUntil { model.paginator.items.count == 3 }
+    let query = try XCTUnwrap(model.indexQuery)
+    let gate = stub.holdNextBrowse()
+    defer { gate.signal() }
+    stub.respond("/browse", Self.page(48..<50, hasMore: false))
+    var isCurrent = true
+    let jump = Task {
+      try await model.jump(to: .init(letter: "S", offset: 48, itemID: "48"), in: query, isCurrent: { isCurrent })
+    }
+    try await waitUntil { self.stub.queries("/browse").count == 2 }
+    isCurrent = false
+    gate.signal()
+    do {
+      _ = try await jump.value
+      XCTFail("外部导航已接管，不应再替换媒体库列表")
+    } catch is CancellationError {}
+    XCTAssertEqual(model.paginator.items.map(\.title), ["片0", "片1", "片2"])
+    XCTAssertNil(model.startingLetter)
+  }
+
+  func testChangingSearchInvalidatesPendingIndexJump() async throws {
+    stub.respond("/browse", Self.page(0..<2, hasMore: false))
+    stub.respond("/browse/index", #"{"entries":[{"letter":"S","offset":48,"item_id":"48"}]}"#)
+    let model = MediaLibraryBrowseViewModel(request: .init(library: try library()), apiService: makeService())
+    model.select(sort: .name)
+    try await waitUntil { model.paginator.items.count == 2 }
+    let query = try XCTUnwrap(model.indexQuery)
+    let index = try await model.loadIndex(for: query)
+    let entry = try XCTUnwrap(index.entries.first)
+    let gate = stub.holdNextBrowse()
+    defer { gate.signal() }
+    stub.respond("/browse", Self.page(48..<50, hasMore: false))
+    let jump = Task { try await model.jump(to: entry, in: query) }
+    try await waitUntil { self.stub.queries("/browse").count == 2 }
+    stub.respond("/browse", Self.page(7..<8, hasMore: false))
+    model.search("新范围")
+    try await waitUntil { model.paginator.items.first?.title == "片7" }
+    gate.signal()
+    do {
+      _ = try await jump.value
+      XCTFail("失效的定位不能接管新列表")
+    } catch is CancellationError {}
+    XCTAssertEqual(model.paginator.items.map(\.title), ["片7"])
+    XCTAssertNil(model.startingLetter)
+  }
+
   func testReplacingServerStopsOldPageAndDoesNotMixLibraries() async throws {
     let service = makeService()
     let library = try library()
@@ -405,6 +964,74 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     XCTAssertEqual(stub.queries("/browse").map { $0["start_index"] }, ["0", "48"])
     XCTAssertEqual(model.paginator.items.count, 42)
     XCTAssertFalse(model.paginator.hasMore)
+  }
+
+  func testSixDirectoryPagesPauseWithoutLosingTheNextMovieOrRestarting() async throws {
+    stub.handler = { _, query in
+      let start = Int(query["start_index"] ?? "") ?? 0
+      if start < 288 { return Self.page(start..<(start + 48), type: "Directory", hasMore: true) }
+      return Self.page(288..<289, hasMore: false)
+    }
+    let model = MediaLibraryBrowseViewModel(
+      request: MediaLibraryBrowseRequest(library: try library(serverType: "trimemedia")), apiService: makeService())
+    await model.loadInitialData()
+    try await waitUntil { !model.paginator.isFirstLoading }
+    XCTAssertEqual(stub.queries("/browse").count, 6)
+    XCTAssertTrue(model.paginator.needsContinuation)
+    XCTAssertTrue(model.paginator.hasMore)
+    await model.paginator.startLoadMoreOrRetryAfterError().value
+    XCTAssertEqual(model.paginator.items.map(\.title), ["片288"])
+    XCTAssertEqual(stub.queries("/browse").last?["start_index"], "288")
+    XCTAssertFalse(model.paginator.needsContinuation)
+    XCTAssertFalse(model.paginator.hasMore)
+  }
+
+  func testManualContinuationRetainsPostersAndRetryAtFailedOffset() async throws {
+    try await checkManualContinuationFailure(initialCount: 48)
+  }
+
+  func testManualContinuationCanRetryBeforeFirstVisibleMovie() async throws {
+    try await checkManualContinuationFailure(initialCount: 0)
+  }
+
+  private func checkManualContinuationFailure(initialCount: Int) async throws {
+    let failedOffset = initialCount + 6 * 48
+    stub.handler = { path, query in
+      guard path == "/browse" else { return nil }
+      let start = Int(query["start_index"] ?? "") ?? 0
+      if start < initialCount { return Self.page(0..<initialCount, hasMore: true) }
+      if start < failedOffset { return Self.page(start..<(start + 48), type: "Directory", hasMore: true) }
+      return nil
+    }
+    let model = MediaLibraryBrowseViewModel(
+      request: .init(library: try library(serverType: "trimemedia")), apiService: makeService())
+    let paginator = model.paginator
+    await model.loadInitialData()
+    try await waitUntil { !paginator.isLoading && (paginator.needsContinuation || !paginator.items.isEmpty) }
+    if initialCount > 0 { await paginator.loadMore() }
+    XCTAssertTrue(paginator.needsContinuation)
+    let gate = stub.holdNextBrowse()
+    defer { gate.signal() }
+    let load = paginator.startLoadMoreOrRetryAfterError()
+    try await waitUntil { self.stub.queries("/browse").last?["start_index"] == String(failedOffset) }
+    XCTAssertTrue(paginator.needsContinuation)
+    XCTAssertFalse(paginator.isFirstLoading)
+    XCTAssertTrue(paginator.isLoadingMore)
+    gate.signal()
+    await load.value
+    XCTAssertTrue(paginator.hasError)
+    XCTAssertTrue(paginator.needsContinuation)
+    XCTAssertEqual(paginator.items.count, initialCount)
+    XCTAssertNotNil(paginator.loadFailureReason)
+    stub.handler = nil
+    stub.respond("/browse", Self.page(failedOffset..<(failedOffset + 2), hasMore: false))
+    await paginator.startRetryAfterError().value
+    XCTAssertFalse(paginator.hasError)
+    XCTAssertFalse(paginator.needsContinuation)
+    XCTAssertFalse(paginator.hasMore)
+    XCTAssertEqual(stub.queries("/browse").last?["start_index"], String(failedOffset))
+    XCTAssertEqual(paginator.items.count, initialCount + 2)
+    XCTAssertEqual(paginator.items.last?.title, "片\(failedOffset + 1)")
   }
 
   func testDirectoryPagesDoNotHideFollowingMovies() async throws {
@@ -563,6 +1190,69 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     try await waitUntil { self.stub.queries("/browse").count >= count + 2 }
     try await Task.sleep(for: .milliseconds(80))
     XCTAssertNil(model.paginator.items[95].watchText, "被新入库挤到相邻页的未看片不能误标已看")
+  }
+
+  func testLetterJumpRechecksOffsetAfterUnplayedTitleMovesOut() async throws {
+    try await checkLetterJumpDuringWatchUpdate(wholePages: false, jumpReturnsFirst: false)
+  }
+
+  func testWholePageLetterJumpWaitsForDelayedWatchCheckBeforeReplacingGrid() async throws {
+    try await checkLetterJumpDuringWatchUpdate(wholePages: true, jumpReturnsFirst: true)
+  }
+
+  private func checkLetterJumpDuringWatchUpdate(wholePages: Bool, jumpReturnsFirst: Bool) async throws {
+    let service = makeService()
+    let finished = StubNumbers()
+    stub.handler = { path, query in
+      if path == "/browse/index" {
+        let offset = finished.contains(5) ? 95 : 96
+        return #"{"entries":[{"letter":"M","offset":\#(offset),"item_id":"96"}]}"#
+      }
+      guard path == "/browse" else { return #"{"success":true,"data":{}}"# }
+      let remaining = (0..<150).filter { !finished.contains($0) }
+      let start = Int(query["start_index"] ?? "") ?? 0
+      let limit = Int(query["limit"] ?? "") ?? 48
+      let offset = wholePages ? start / limit * limit : start
+      return Self.page(remaining.dropFirst(offset).prefix(limit), hasMore: offset + limit < remaining.count)
+    }
+    let model = MediaLibraryBrowseViewModel(
+      request: .init(library: try library(serverType: wholePages ? "mediavault" : "emby")), apiService: service)
+    model.select(sort: .name)
+    model.select(watchState: .unplayed)
+    try await waitUntil { model.paginator.items.count == 48 }
+    let query = try XCTUnwrap(model.indexQuery)
+    let index = try await model.loadIndex(for: query)
+    let entry = try XCTUnwrap(index.entries.first)
+    let pageGate = stub.holdNextBrowse()
+    let watchGate = jumpReturnsFirst ? stub.holdNextBrowse() : nil
+    defer {
+      pageGate.signal()
+      watchGate?.signal()
+    }
+    let jump = Task { try await model.jump(to: entry, in: query) }
+    try await waitUntil { self.stub.queries("/browse").last?["start_index"] == "96" }
+    finished.insert(5)
+    service.sessionScope.playbackCoordinator.watchStateUpdates.send(
+      WatchStateChange(tmdbID: 100, itemIDs: ["5"], serverName: "家里"))
+    if let watchGate {
+      try await waitUntil { self.stub.queries("/browse").last?["start_index"] == "0" }
+      pageGate.signal()
+      try await Task.sleep(for: .milliseconds(60))
+      XCTAssertNil(model.startingLetter)
+      XCTAssertEqual(model.paginator.items.first?.title, "片0")
+      watchGate.signal()
+    } else {
+      try await waitUntil { model.paginator.items[5].watchText == "已看" }
+      pageGate.signal()
+    }
+    let focused = try await jump.value
+    XCTAssertEqual(focused, model.paginator.items.first?.id)
+    XCTAssertEqual(model.startingLetter, "M")
+    XCTAssertEqual(stub.queries("/browse/index").map { $0["refresh"] }, [nil, "true"])
+    XCTAssertEqual(stub.queries("/browse").last?["start_index"], wholePages ? "48" : "95")
+    for _ in 0..<2 where model.paginator.hasMore { await model.paginator.loadMore() }
+    XCTAssertFalse(model.paginator.hasMore)
+    XCTAssertEqual(model.paginator.items.map(\.title), (96..<150).map { "片\($0)" })
   }
 
   func testNextPageReturningBeforeWatchStateCheckDoesNotSkipBoundaryTitle() async throws {
@@ -939,6 +1629,8 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     let collection = MediaLibraryBrowseViewModel(
       request: MediaLibraryBrowseRequest(library: plex, collection: item), apiService: service)
     XCTAssertFalse(collection.supportsFiltering)
+    collection.select(sort: .name)
+    XCTAssertNil(collection.indexQuery)
     await collection.loadInitialData()
     try await waitUntil { !collection.paginator.isLoading && !collection.paginator.items.isEmpty }
     let query = try XCTUnwrap(stub.queries("/browse").last)
@@ -1316,6 +2008,99 @@ final class MediaLibraryBrowsingTests: XCTestCase {
   }
 }
 
+@MainActor
+private final class IndexProbe: ObservableObject {
+  nonisolated deinit {}
+  @Published var indexRequest: MediaLibraryIndexBar.Request?
+  var loading: String? { (indexRequest?.action ?? .load).loadingLabel }
+  var press: (() -> Void)?
+  var entered: [String] = []
+  var focusedPoster: String?
+}
+
+private struct IndexBarHost: View {
+  let service: APIService
+  @ObservedObject var model: MediaLibraryBrowseViewModel
+  @ObservedObject var probe: IndexProbe
+  let showPosters: Bool
+  @FocusState private var focusedPoster: String?
+
+  var body: some View {
+    VStack(spacing: 20) {
+      if let query = model.indexQuery {
+        MediaLibraryIndexBar(
+          apiService: service, viewModel: model, query: query, indexRequest: $probe.indexRequest,
+          onEnterGrid: { id in
+            probe.entered.append(id)
+            focusedPoster = id
+          })
+          .id(query)
+          .buttonStyle(FocusedButtonTrigger { probe.press = $0 })
+      }
+      if showPosters {
+        LazyVGrid(columns: MediaCard.defaultGridColumns) {
+          ForEach(model.paginator.items) { item in
+            Button {} label: {
+              Text(item.title)
+                .frame(width: MediaCard.defaultPosterSize.width, height: MediaCard.defaultPosterSize.height)
+            }
+            .buttonStyle(PosterCardButtonStyle())
+            .focused($focusedPoster, equals: item.id)
+          }
+        }
+        .onChange(of: focusedPoster) { _, id in probe.focusedPoster = id }
+      }
+    }
+    .environment(\.colorScheme, showPosters ? .light : .dark)
+    .environment(\.dynamicTypeSize, .accessibility5)
+  }
+}
+
+private final class IndexFocusWindow: UIWindow {
+  nonisolated deinit {}
+  private weak var target: (any UIFocusItem)?
+  override var preferredFocusEnvironments: [any UIFocusEnvironment] {
+    if let target { return [target] }
+    return super.preferredFocusEnvironments
+  }
+
+  func focus(_ item: any UIFocusItem) {
+    target = item
+    let system = UIFocusSystem.focusSystem(for: self)
+    system?.requestFocusUpdate(to: self)
+    system?.updateFocusIfNeeded()
+    target = nil
+  }
+
+  var targets: [any UIFocusItem] {
+    func leaves(_ container: any UIFocusItemContainer) -> [any UIFocusItem] {
+      container.focusItems(in: container.coordinateSpace.bounds).flatMap { item -> [any UIFocusItem] in
+        if let nested = item.focusItemContainer {
+          let children = leaves(nested)
+          if !children.isEmpty { return children }
+        }
+        return item.canBecomeFocused ? [item] : []
+      }
+    }
+    guard let container = rootViewController?.view.focusItemContainer else { return [] }
+    return leaves(container)
+  }
+}
+
+private struct LibraryControlsHost: View {
+  let service: APIService
+  let model: MediaLibraryBrowseViewModel
+  @FocusState private var control: MediaLibraryBrowseControls.Control?
+
+  var body: some View {
+    VStack(spacing: 20) {
+      MediaLibraryBrowseControls(
+        apiService: service, viewModel: model, searchText: .constant(""), focusedControl: $control,
+        onEnterGrid: { _ in XCTFail("加载索引不能抢占焦点") })
+    }
+  }
+}
+
 /// 回包里已经看完的条目，读取和写入不在同一个线程。
 private final class StubNumbers: @unchecked Sendable {
   private let lock = NSLock()
@@ -1430,7 +2215,7 @@ private final class LibraryURLProtocol: URLProtocol {
     let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
     let query = Dictionary(items.map { ($0.name, $0.value ?? "") }, uniquingKeysWith: { first, _ in first })
     let gate: DispatchSemaphore? = switch path {
-    case "/browse": Self.stub.takeGate()
+    case "/browse", "/browse/index": Self.stub.takeGate()
     case "/library": Self.stub.takeLibraryGate()
     case "/clients": Self.stub.takeClientsGate()
     default: nil

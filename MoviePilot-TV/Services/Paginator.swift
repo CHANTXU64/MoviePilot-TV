@@ -18,10 +18,13 @@ struct PageCursor: Equatable {
 struct PaginatedBatch<Item> {
   let items: [Item]
   let total: Int?
+  /// 客户端过滤后可能整批为空，只有能继续按服务端游标读取的列表才提供这个信号。
+  let hasMore: Bool?
 
-  init(items: [Item], total: Int? = nil) {
+  init(items: [Item], total: Int? = nil, hasMore: Bool? = nil) {
     self.items = items
     self.total = total
+    self.hasMore = hasMore
   }
 }
 
@@ -53,6 +56,7 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
 
   /// 一个布尔值，指示是否还有更多内容要加载。
   @Published public private(set) var hasMore: Bool = true
+  @Published private(set) var needsContinuation = false
 
   /// 一个布尔值，指示当前是否处于加载出错状态。
   @Published public private(set) var hasError: Bool = false
@@ -381,6 +385,15 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
     cancel()
   }
 
+  /// 从服务端索引跳转到已核实的页。沿用正常的去重与发布，下一批是追加加载。
+  func startFromPage(_ entries: [ItemType], hasMore: Bool) {
+    guard !isRetired, !entries.isEmpty else { return }
+    reset()
+    page = 2
+    sourceOffset = entries.count
+    adoptItems(entries, hasMore: hasMore)
+  }
+
   /// 把外部已经拿到的一批内容直接发布，不发起任何请求。
   ///
   /// 只用于**忽略页游标**的分页器：取数器自己维护上游页号，这里不推进 `page` / `sourceOffset`，
@@ -410,6 +423,7 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
     guard !isRetired else { return }
     if let more {
       cancel()
+      needsContinuation = false
       clearErrorState()
       total = nil
       sourceOffset = newItems.count
@@ -504,7 +518,8 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
     let currentGeneration = generation
     lastLoadWasCancelled = false
     isLoading = true
-    if page == 1 {
+    // 手动续载在本轮有进展或确认到底后才收起，等待、失败和取消都保留原入口。
+    if page == 1 && !needsContinuation {
       isFirstLoading = true
     } else {
       isLoadingMore = true
@@ -550,8 +565,9 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
         clearErrorState()
 
         if newItems.isEmpty {
-          hasMore = false
-          break
+          hasMore = batch.hasMore == true
+          needsContinuation = hasMore
+          return
         }
 
         let countBefore = items.count
@@ -571,6 +587,15 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
         // 按实际返回条数推进偏移；去重丢掉的条目在服务端仍占位，照样计入。
         sourceOffset += newItems.count
         currentError = nil
+
+        if let more = batch.hasMore {
+          hasMore = more
+          if !more { break }
+          if !hasNewContent && pagesScannedForNewContent >= maxPagesToScanForNewContent {
+            needsContinuation = true
+            return
+          }
+        }
 
         // 声明的总数比累计已返回的条数还少，说明这一批的 total 不可信（例如后端缺 total 时
         // 回填成本批条数），不能据此提前判到底，沿用此前的 total；真到底时由空批次判终。
@@ -595,6 +620,7 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
       }
     }
 
+    if currentError == nil && needsContinuation { needsContinuation = false }
     if !hasNewContent && currentError == nil {
       // 有 total 时累计条数与空批次已在循环内判终；这里只剩连续重复达到上限一种情况。
       if total == nil {
@@ -677,6 +703,7 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
     lastAutoRetryAt = nil
     page = 1
     sourceOffset = 0
+    needsContinuation = false
     duplicateBatchesInARow = 0
     consecutiveErrorCount = 0
     maxWarmedIndex = -1

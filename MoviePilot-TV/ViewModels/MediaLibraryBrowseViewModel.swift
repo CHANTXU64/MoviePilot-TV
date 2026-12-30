@@ -14,6 +14,10 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
   let paginator: Paginator<MediaServerPlayItem>
   @Published private(set) var options: MediaLibraryBrowseOptions
   @Published private(set) var keyword = ""
+  /// 本次浏览的起点。后面的条目沿用媒体服务器的排序，不按字母过滤。
+  @Published private(set) var startingLetter: String?
+  /// 仅在本页复用当前排序和筛选下的索引，换起点不影响它。
+  @Published private(set) var nameIndex: MediaLibraryNameIndex?
   @Published private(set) var filters = MediaServerFilterOptions()
   @Published private var indexState: MediaServerLibrary.IndexState?
   /// 保留网格位置。从其他 App 回来没有播放编号时，也用它定位要重读的页。
@@ -26,6 +30,8 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
   private var pendingWatchIDs = Set<String>()
   private var watchStateTask: Task<Void, Never>?
   private var watchStateSettle: SharedResult<Void>?
+  /// 跳转位置独立于当前翻页游标。尚未加载的影片移出「未看」也可能改变目标页的边界。
+  private var unplayedRevision = 0
   /// 已经提前读过编号的卡片，和读的时候服务器怎么连；连接方式变了全部重读。
   private var linkedCards: (server: PlaybackServer, ids: Set<String>)?
   private var cancellables = Set<AnyCancellable>()
@@ -46,7 +52,6 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
 
     let reader = PageReader(query: Self.query(request, options: options, keyword: ""), library: request.library)
     self.reader = reader
-    var seenIDs = Set<String>()
     var settleWatchState: (@MainActor () async -> Void)?
     paginator = Paginator<MediaServerPlayItem>(
       apiService: apiService,
@@ -57,7 +62,7 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
         }
       },
       processor: { @MainActor items, newItems in
-        let unique = newItems.filter { seenIDs.insert($0.id).inserted }
+        let unique = reader.unseenItems(newItems)
         items.append(contentsOf: unique)
         return !unique.isEmpty
       },
@@ -67,10 +72,7 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
           image: item.image, useCookies: item.use_cookies?.value,
           cardPosterPixelWidth: MediaServerPosterCard.posterPixelWidth)].compactMap { $0 }
       },
-      onReset: { @MainActor in
-        seenIDs.removeAll()
-        reader.restart()
-      },
+      onReset: { @MainActor in reader.restart() },
       onPageLoaded: { @MainActor items in
         apiService.accountData.collectSearchNames(items.map(\.title), tier: .discovery)
       }
@@ -88,7 +90,10 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
         .store(in: &cancellables)
     }
     paginator.$listIdentity.dropFirst()
-      .sink { [weak self] _ in self?.resetWatchState() }
+      .sink { [weak self] _ in
+        self?.startingLetter = nil
+        self?.resetWatchState()
+      }
       .store(in: &cancellables)
     let coordinator = apiService.sessionScope.playbackCoordinator
     coordinator.watchStateUpdates
@@ -103,9 +108,20 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
   }
 
   private func checkAvailability() {
-    guard !paginator.isRetired, !apiService.canBrowseLibrary(on: request.library.server) else { return }
+    guard !paginator.isRetired else { return }
+    if apiService.canBrowseLibrary(on: request.library.server) {
+      // 后端仍可浏览，但版本变化可能单独开启或关闭首字母入口。
+      guard supportsFiltering, options.sort == .name else { return }
+      if indexQuery == nil {
+        if nameIndex != nil { nameIndex = nil }
+        if startingLetter != nil { browseFromBeginning() }
+      }
+      objectWillChange.send()
+      return
+    }
     paginator.clear()
     paginator.retire()
+    nameIndex = nil
     filters = MediaServerFilterOptions()
     linkedCards = nil
   }
@@ -127,6 +143,71 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
 
   /// 和刚打开、什么都没动过时不一样，可以重置。
   var canReset: Bool { !keyword.isEmpty || options != MediaLibraryBrowseOptions() }
+
+  var indexQuery: MediaServerBrowseQuery? {
+    guard supportsFiltering else { return nil }
+    let query = Self.query(request, options: options, keyword: keyword)
+    return apiService.canReadLibraryIndex(query) ? query : nil
+  }
+
+  func loadIndex(for query: MediaServerBrowseQuery, refresh: Bool = false) async throws -> MediaLibraryNameIndex {
+    guard indexQuery == query, !Task.isCancelled else { throw CancellationError() }
+    if !refresh, let nameIndex { return nameIndex }
+    let index = try await apiService.fetchLibraryIndex(query, refresh: refresh)
+    guard indexQuery == query, !Task.isCancelled else { throw CancellationError() }
+    nameIndex = index
+    return index
+  }
+
+  /// 服务器已经重算过索引，但没有可核实的目标。
+  struct IndexChanged: Error {}
+
+  /// 先核实索引指向的条目，成功后才替换当前列表。库内容变动时让 MP 重算一次位置。
+  func jump(
+    to entry: MediaLibraryNameIndex.Entry, in query: MediaServerBrowseQuery,
+    isCurrent: () -> Bool = { true }
+  ) async throws -> String {
+    let list = paginator.listIdentity
+    func checkCurrent() throws {
+      try Task.checkCancellation()
+      guard isCurrent(), list == paginator.listIdentity, query == indexQuery else { throw CancellationError() }
+    }
+    var target = entry
+    for attempt in 0...1 {
+      await waitForWatchState()
+      try checkCurrent()
+      let revision = unplayedRevision
+      var pageQuery = query
+      let offset = target.offset
+      pageQuery.startIndex = request.library.readsWholePages ? offset - offset % query.limit : offset
+      let page = try await apiService.browseMediaServer(pageQuery)
+      try checkCurrent()
+      await waitForWatchState()
+      try checkCurrent()
+      // 即使旧回包仍以目标影片开头，写回后的下一页也可能已经前移。
+      if revision == unplayedRevision, let match = page.items.firstIndex(where: {
+        $0.itemID == target.itemID && ($0.server == nil || $0.server == query.server.name)
+      }),
+        match == 0 || (request.library.readsWholePages && match < pageQuery.limit),
+        let first = MediaServerPlayItem(page.items[match], in: request.library.info)
+      {
+        let items = [first] + page.items.dropFirst(match + 1).compactMap { MediaServerPlayItem($0, in: request.library.info) }
+        paginator.startFromPage(items, hasMore: page.hasMore)
+        reader.accept(items, on: page, startingAt: pageQuery.startIndex, skipping: match)
+        startingLetter = target.letter
+        return first.id
+      }
+      guard attempt == 0, let updated = try await loadIndex(for: query, refresh: true)
+        .entries.first(where: { $0.letter == entry.letter }) else { break }
+      target = updated
+    }
+    throw IndexChanged()
+  }
+
+  func browseFromBeginning() {
+    guard !paginator.isRetired, startingLetter != nil else { return }
+    paginator.startRefresh()
+  }
 
   // MARK: - 读取
 
@@ -185,6 +266,7 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
   /// 写回可能晚于焦点移动，连续播放还可能在同一轮收到多个条目的通知。
   private func queueWatchStateRefresh(_ change: WatchStateChange) {
     guard !paginator.isRetired, change.serverName == nil || change.serverName == request.library.server.name else { return }
+    if options.watchState == .unplayed { unplayedRevision += 1 }
     if change == .unknown {
       if let lastFocusedItemID { pendingWatchIDs.insert(lastFocusedItemID) }
     } else {
@@ -281,6 +363,7 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
   }
 
   private func reload() {
+    nameIndex = nil
     reader.query = Self.query(request, options: options, keyword: keyword)
     paginator.startRefresh()
   }
@@ -313,13 +396,14 @@ private final class PageReader {
   // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
   nonisolated deinit {}
 
-  /// 连续这么多页都没有影片就当作到底。
+  /// 连续空页达到预算后交给用户决定是否继续。
   private static let maxPagesPerBatch = 6
   /// 后端一次最多给这么多条。
   private static let maxLimit = 100
 
   var query: MediaServerBrowseQuery
   private let library: MediaLibrary
+  private var seenIDs = Set<String>()
   /// 每个条目所在的那一页从哪里开始。
   private var pageStarts: [String: Int] = [:]
 
@@ -331,6 +415,27 @@ private final class PageReader {
   func restart() {
     query.startIndex = 0
     pageStarts = [:]
+    seenIDs.removeAll()
+  }
+
+  func unseenItems(_ items: [MediaServerPlayItem]) -> [MediaServerPlayItem] {
+    items.filter { seenIDs.insert($0.id).inserted }
+  }
+
+  func accept(
+    _ items: [MediaServerPlayItem], on page: MediaServerBrowsePage, startingAt start: Int, skipping prefixCount: Int = 0
+  ) {
+    // 「未看」列表缩短时会按整页重读，跳转时略过的卡片也参与本轮去重。
+    seenIDs.formUnion(page.items.prefix(prefixCount).compactMap { MediaServerPlayItem($0, in: library.info)?.id })
+    if page.hasMore {
+      let minimumNext = library.readsWholePages ? start + query.limit : start + 1
+      if let next = page.nextStartIndex, next >= minimumNext {
+        query.startIndex = next
+      } else {
+        query.startIndex = start + query.limit
+      }
+    }
+    for item in items where pageStarts[item.id] == nil { pageStarts[item.id] = start }
   }
 
   /// 平时不核对服务器，免得每次打开和搜索都多等一个请求。读取失败或整库是空的才重读目录，不耽误先显示结果。
@@ -407,7 +512,11 @@ private final class PageReader {
   ) async throws -> PaginatedBatch<MediaServerPlayItem> {
     do {
       let batch = try await readBatch(after: loadedCount, using: api, settleWatchState: settleWatchState)
-      if loadedCount == 0, batch.items.isEmpty, !query.options.hasFilter, query.keyword == nil { recheckServer(using: api) }
+      if loadedCount == 0, batch.items.isEmpty, batch.hasMore != true,
+        !query.options.hasFilter, query.keyword == nil
+      {
+        recheckServer(using: api)
+      }
       return batch
     } catch {
       if !(error is CancellationError), !Task.isCancelled { recheckServer(using: api) }
@@ -428,6 +537,7 @@ private final class PageReader {
       // 看完的条目移出列表后，接着读的位置会落在一页中间，要从这一页的开头读；重复的由分页器去掉。
       if library.readsWholePages { request.startIndex -= position % query.limit }
       let start = request.startIndex
+      guard start <= Int.max - query.limit else { throw APIError.invalidResponse("媒体库分页位置无效") }
       let page = try await api.browseMediaServer(request)
       // 条件变了以后，旧请求的结果不能推进新列表的位置。
       try Task.checkCancellation()
@@ -440,20 +550,12 @@ private final class PageReader {
         guard shiftRetries < Self.maxPagesPerBatch else { break }
         continue
       }
-      guard start <= Int.max - query.limit else { throw APIError.invalidResponse("媒体库分页位置无效") }
-      let minimumNext = library.readsWholePages ? start + query.limit : start + 1
-      if let next = page.nextStartIndex, next >= minimumNext {
-        query.startIndex = next
-      } else if page.hasMore {
-        query.startIndex = start + query.limit
-      }
       let items = page.items.compactMap { MediaServerPlayItem($0, in: library.info) }
-      for item in items where pageStarts[item.id] == nil { pageStarts[item.id] = start }
+      accept(items, on: page, startingAt: start)
       if !page.hasMore { return PaginatedBatch(items: items, total: loadedCount + items.count) }
-      // 整页都不是影片时接着往后读，空批会被当成到底。
-      if !items.isEmpty { return PaginatedBatch(items: items) }
+      if !items.isEmpty { return PaginatedBatch(items: items, hasMore: true) }
       emptyPages += 1
     }
-    return PaginatedBatch(items: [])
+    return PaginatedBatch(items: [], hasMore: true)
   }
 }

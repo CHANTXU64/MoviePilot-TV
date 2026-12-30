@@ -59,7 +59,7 @@ struct MediaFavoritesView: View {
       restore: $focusRestore, focusedItemID: $focusedItemID, ownerID: focusOwnerID, itemIDs: itemIDs))
     .background {
       if episode == nil {
-        RemovedCardFocus(target: $viewModel.focusAfterRemoval, focusedItemID: $focusedItemID)
+        GridCardFocusRequest(target: $viewModel.focusAfterRemoval, focusedItemID: $focusedItemID)
       }
     }
     .task(id: LinkLoad(servers: servers, itemIDs: itemIDs)) {
@@ -221,8 +221,8 @@ struct MediaFavoritesView: View {
   }
 }
 
-/// 聚焦的卡片取消收藏后，把焦点交给旁边那一张。单独成一个视图，焦点每移动一次只重新求值这里。
-private struct RemovedCardFocus: View {
+/// 列表变化或面板关闭后，把焦点交给指定海报。单独观察焦点，避免网格随焦点移动反复求值。
+struct GridCardFocusRequest: View {
   @Binding var target: String?
   @FocusState.Binding var focusedItemID: String?
 

@@ -1761,6 +1761,16 @@ final class OpenAPIContractCatalogIntegrityTests: XCTestCase {
     }
   }
 
+  func testLibraryIndexStartsAt336AndHistoryIncludesStatus() throws {
+    for version in [nil, "dev", "v3.3.5", "v3.3.6", "v3.3.6-1", "v3.4.1"] {
+      let operations = TVAPIContractCatalog.operations(backendVersion: version)
+      let index = operations.first { $0.operationID == "GET /mediaserver/browse/index" }
+      XCTAssertEqual(index != nil, ["v3.3.6", "v3.3.6-1", "v3.4.1"].contains(version ?? ""))
+      let history = try XCTUnwrap(operations.first { $0.operationID == "GET /history/transfer" })
+      XCTAssertTrue(history.parameters.contains { $0.name == "status" && $0.location == .query })
+    }
+  }
+
   func testPlaybackCatalogFollowsTVReadGatesAndBindingFields() {
     let bindings = "GET /mediaserver/account-bindings"
     let clients = "GET /mediaserver/clients"

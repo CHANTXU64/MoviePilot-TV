@@ -221,7 +221,8 @@ extension APIService {
       let data = try await self.libraryData(
         on: server, path: "/mediaserver/library", params: ["server": server.name, "hidden": "true"],
         forceRefresh: forceRefresh)
-      let entries = try await self.decodeOrUnwrap([LossyDecodable<MediaServerLibrary>].self, from: data)
+      let entries = try await self.decodeListResponse([LossyDecodable<MediaServerLibrary>].self, from: data)
+      guard self.canBrowseLibrary(on: server) else { throw CancellationError() }
       return try LossyDecodable.validValues(entries).filter { $0.kind != nil && $0.canBrowse }
     }
   }
@@ -233,8 +234,9 @@ extension APIService {
   func browseMediaServer(_ query: MediaServerBrowseQuery) async throws -> MediaServerBrowsePage {
     let requestedAt = ContinuousClock.now
     let data = try await libraryData(on: query.server, path: "/mediaserver/browse", params: query.params)
-    let page = try await decodeOrUnwrap(MediaServerBrowsePage.self, from: data)
-    if canUseFavorites, canBrowseLibrary(on: query.server), !Task.isCancelled {
+    let page = try await decodeListResponse(MediaServerBrowsePage.self, from: data)
+    guard canBrowseLibrary(on: query.server) else { throw CancellationError() }
+    if canUseFavorites, !Task.isCancelled {
       for row in page.items where row.server == nil || row.server == query.server.name {
         let target = FavoriteTarget(server: query.server.name, itemID: row.itemID, serverType: row.serverType,
           destination: query.server.destination)
@@ -242,6 +244,22 @@ extension APIService {
       }
     }
     return page
+  }
+
+  /// v3.3.6 起提供当前账号和筛选范围下的全库索引。合集没有对应的 parent_id 参数。
+  func canReadLibraryIndex(_ query: MediaServerBrowseQuery) -> Bool {
+    query.parentID == nil && query.options.sort == .name
+      && backendVersion.supportsReading(MediaLibraryNameIndex.minimumVersion) && canBrowseLibrary(on: query.server)
+  }
+
+  func fetchLibraryIndex(_ query: MediaServerBrowseQuery, refresh: Bool = false) async throws -> MediaLibraryNameIndex {
+    let data = try await bearerRequest(semantics: .freshRead) {
+      guard self.canReadLibraryIndex(query) else { throw CancellationError() }
+      return try self.buildEndpoint(path: "/mediaserver/browse/index", params: query.indexParams(refresh: refresh))
+    }
+    let index = try await decodeOrUnwrap(MediaLibraryNameIndex.self, from: data)
+    guard canReadLibraryIndex(query) else { throw CancellationError() }
+    return index
   }
 
   /// 一个库能筛选的风格和年份。

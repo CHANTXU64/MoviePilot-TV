@@ -1217,50 +1217,76 @@ class DownloadingInfo: Codable, Identifiable, ObservableObject, Equatable {
   /// 剩余时间
   @Published var left_time: String?
 
-  enum CodingKeys: String, CodingKey {
-    case hash, title, name, state, progress, dlspeed, upspeed, size, left_time, media,
-      season_episode, userid, username
-    case selectedSize = "selected_size"
+  /// 后台只解码接口值，进入主线程后再创建可观察的下载任务。
+  nonisolated struct Snapshot: Decodable, Sendable {
+    let hash: String?
+    let title: String?
+    let name: String?
+    let size: Int64?
+    let selectedSize: Double?
+    let media: DownloadingMediaInfo?
+    let season_episode: String?
+    let userid: String?
+    let username: String?
+    let state: String?
+    let progress: Double?
+    let dlspeed: String?
+    let upspeed: String?
+    let left_time: String?
+
+    enum CodingKeys: String, CodingKey {
+      case hash, title, name, state, progress, dlspeed, upspeed, size, left_time, media,
+        season_episode, userid, username
+      case selectedSize = "selected_size"
+    }
+
+    init(from decoder: Decoder) throws {
+      let container = try decoder.container(keyedBy: CodingKeys.self)
+      hash = try container.decodeIfPresent(String.self, forKey: .hash)
+      title = try container.decodeIfPresent(String.self, forKey: .title)
+      name = try container.decodeIfPresent(String.self, forKey: .name)
+      size = try container.decodeIfPresent(Int64.self, forKey: .size)
+      selectedSize = try? container.decodeIfPresent(Double.self, forKey: .selectedSize)
+      media = try container.decodeIfPresent(DownloadingMediaInfo.self, forKey: .media)
+      season_episode = try container.decodeIfPresent(String.self, forKey: .season_episode)
+      userid = try container.decodeIfPresent(String.self, forKey: .userid)
+      username = try container.decodeIfPresent(String.self, forKey: .username)
+      state = try container.decodeIfPresent(String.self, forKey: .state)
+      progress = try container.decodeIfPresent(Double.self, forKey: .progress)
+      dlspeed = try container.decodeIfPresent(String.self, forKey: .dlspeed)
+      upspeed = try container.decodeIfPresent(String.self, forKey: .upspeed)
+      left_time = try container.decodeIfPresent(String.self, forKey: .left_time)
+    }
   }
 
-  required init(from decoder: Decoder) throws {
-    let container = try decoder.container(keyedBy: CodingKeys.self)
+  required convenience init(from decoder: Decoder) throws {
+    try self.init(snapshot: Snapshot(from: decoder))
+  }
 
-    let decodedHash = try container.decodeIfPresent(String.self, forKey: .hash)
-    let decodedTitle = try container.decodeIfPresent(String.self, forKey: .title)
-    let decodedName = try container.decodeIfPresent(String.self, forKey: .name)
-    let decodedSize = try container.decodeIfPresent(Int64.self, forKey: .size)
-    let decodedMedia = try container.decodeIfPresent(DownloadingMediaInfo.self, forKey: .media)
-    let decodedSeasonEpisode = try container.decodeIfPresent(String.self, forKey: .season_episode)
-    let decodedUserId = try container.decodeIfPresent(String.self, forKey: .userid)
-    let decodedUsername = try container.decodeIfPresent(String.self, forKey: .username)
-
-    // 解码身份和接口快照属性
-    hash = decodedHash
-    title = decodedTitle
-    name = decodedName
-    size = decodedSize
-    selectedSize = try? container.decodeIfPresent(Double.self, forKey: .selectedSize)
-    media = decodedMedia
-    season_episode = decodedSeasonEpisode
-    userid = decodedUserId
-    username = decodedUsername
-
-    // 解码可变的、@Published 的属性
-    state = try container.decodeIfPresent(String.self, forKey: .state)
-    progress = try container.decodeIfPresent(Double.self, forKey: .progress)
-    dlspeed = try container.decodeIfPresent(String.self, forKey: .dlspeed)
-    upspeed = try container.decodeIfPresent(String.self, forKey: .upspeed)
-    left_time = try container.decodeIfPresent(String.self, forKey: .left_time)
+  init(snapshot: Snapshot) {
+    hash = snapshot.hash
+    title = snapshot.title
+    name = snapshot.name
+    size = snapshot.size
+    selectedSize = snapshot.selectedSize
+    media = snapshot.media
+    season_episode = snapshot.season_episode
+    userid = snapshot.userid
+    username = snapshot.username
+    state = snapshot.state
+    progress = snapshot.progress
+    dlspeed = snapshot.dlspeed
+    upspeed = snapshot.upspeed
+    left_time = snapshot.left_time
 
     // 优先使用 hash 作为稳定标识符
-    if let _hash = decodedHash, !_hash.isEmpty {
-      id = "DownloadingInfo-\(_hash)-\(decodedUsername ?? "")"
+    if let _hash = snapshot.hash, !_hash.isEmpty {
+      id = "DownloadingInfo-\(_hash)-\(snapshot.username ?? "")"
     } else {
       // 备用方案：组合其他信息，确保稳定性
       let fallbackId =
-        (decodedName ?? "") + (decodedTitle ?? "") + (decodedUsername ?? "")
-        + (decodedSize.map { String($0) } ?? "")
+        (snapshot.name ?? "") + (snapshot.title ?? "") + (snapshot.username ?? "")
+        + (snapshot.size.map { String($0) } ?? "")
       if !fallbackId.isEmpty {
         id = "DownloadingInfo-\(fallbackId)"
       } else {
@@ -1271,7 +1297,7 @@ class DownloadingInfo: Codable, Identifiable, ObservableObject, Equatable {
   }
 
   func encode(to encoder: Encoder) throws {
-    var container = encoder.container(keyedBy: CodingKeys.self)
+    var container = encoder.container(keyedBy: Snapshot.CodingKeys.self)
     try container.encode(hash, forKey: .hash)
     try container.encode(title, forKey: .title)
     try container.encode(name, forKey: .name)

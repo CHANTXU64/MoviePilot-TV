@@ -20,6 +20,10 @@ def validate_resignable_app(app):
     bundles = bundle_identifiers(app, identifier, require_top_shelf=True)
     group = configured_group(app)
     for bundle in bundles:
+        capabilities = read_info(bundle).get("UIRequiredDeviceCapabilities")
+        if not ((isinstance(capabilities, list) and "arm64" in capabilities)
+                or (isinstance(capabilities, dict) and capabilities.get("arm64") is True)):
+            raise ValueError(f"Missing required arm64 capability: {bundle.name}")
         if configured_group(bundle) != group:
             raise ValueError("App and embedded extensions must use the same App Group")
         if (bundle / "embedded.mobileprovision").exists():

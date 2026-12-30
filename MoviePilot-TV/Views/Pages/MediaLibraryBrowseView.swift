@@ -39,7 +39,8 @@ struct MediaLibraryBrowseView: View {
       failureReason: paginator.loadFailureReason,
       emptyText: viewModel.emptyText,
       onRetry: { paginator.startRetryAfterError() },
-      onLoadMore: { paginator.startLoadMoreOrRetryAfterError($0) },
+      onLoadMore: { if !paginator.needsContinuation { paginator.startLoadMoreOrRetryAfterError($0) } },
+      onContinueLoading: paginator.needsContinuation ? { _ = paginator.startLoadMoreOrRetryAfterError() } : nil,
       onFocused: { item, _ in viewModel.lastFocusedItemID = item.id },
       header: { header },
       card: { item, index, onFocus in
@@ -81,9 +82,9 @@ struct MediaLibraryBrowseView: View {
   @ViewBuilder
   private var header: some View {
     if viewModel.supportsFiltering {
-      MediaLibraryBrowseControls(viewModel: viewModel, searchText: $searchText, focusedControl: $focusedControl)
-        // 控件的光晕会进入下方海报，页头画在网格上面。
-        .zIndex(1)
+      MediaLibraryBrowseControls(
+        apiService: apiService, viewModel: viewModel, searchText: $searchText, focusedControl: $focusedControl,
+        onEnterGrid: { focusedItemID = $0 })
     }
   }
 
@@ -168,16 +169,30 @@ struct MediaLibraryBrowseControls: View {
     case sort, direction, genre, year, watchState, reset, search
   }
 
+  let apiService: APIService
   @ObservedObject var viewModel: MediaLibraryBrowseViewModel
   @Binding var searchText: String
   let focusedControl: FocusState<Control?>.Binding
+  let onEnterGrid: (String) -> Void
+  @State private var indexRequest: MediaLibraryIndexBar.Request?
 
   private typealias Options = MediaLibraryBrowseOptions
 
-  private static let posterRowWidth = DetailExpansionGridLayout.width(
+  static let posterRowWidth = DetailExpansionGridLayout.width(
     columnWidth: MediaCard.defaultPosterSize.width, columnCount: MediaCard.defaultGridColumns.count)
 
   var body: some View {
+    controlRow.zIndex(2)
+    if let query = viewModel.indexQuery {
+      MediaLibraryIndexBar(
+        apiService: apiService, viewModel: viewModel, query: query,
+        indexRequest: $indexRequest, onEnterGrid: onEnterGrid)
+        .id(query)
+        .zIndex(1)
+    }
+  }
+
+  private var controlRow: some View {
     ScrollView(.horizontal, showsIndicators: false) {
       HStack(spacing: 20) {
         ShelfMenuPicker(
@@ -231,6 +246,17 @@ struct MediaLibraryBrowseControls: View {
           .focused(focusedControl, equals: .reset)
         }
 
+        if let query = viewModel.indexQuery {
+          let action = MediaLibraryIndexBar.action(for: query, request: indexRequest)
+          Color.clear.frame(width: 44, height: 44)
+            .overlay {
+              if let indexLoadingLabel = action.loadingLabel {
+                SizedProgressView(diameter: 36)
+                  .accessibilityLabel(indexLoadingLabel)
+              }
+            }
+        }
+
         Spacer(minLength: 0)
 
         TextField("搜索", text: $searchText)
@@ -262,5 +288,216 @@ struct MediaLibraryBrowseControls: View {
     let missing = viewModel.options.year.map { viewModel.filters.years.contains($0) ? [] : [$0] } ?? []
     return [PickerOption(title: "全部年份", value: nil)]
       + (missing + viewModel.filters.years).map { PickerOption(title: String($0), value: Optional($0)) }
+  }
+}
+
+/// 每个字母的位置固定。移动焦点只预览选项，确认后才改变下方列表。
+struct MediaLibraryIndexBar: View {
+  let apiService: APIService
+  @ObservedObject var viewModel: MediaLibraryBrowseViewModel
+  let query: MediaServerBrowseQuery
+  @Binding var indexRequest: Request?
+  let onEnterGrid: (String) -> Void
+
+  struct Request {
+    let query: MediaServerBrowseQuery
+    let action: Action
+  }
+
+  /// 字母的位置只属于生成索引时的查询。新条件的第一次渲染就从读取索引开始。
+  static func action(for query: MediaServerBrowseQuery, request: Request?) -> Action {
+    guard let request, request.query == query else { return .load }
+    return request.action
+  }
+
+  private var action: Action {
+    get { Self.action(for: query, request: indexRequest) }
+    nonmutating set {
+      guard viewModel.indexQuery == query else { return }
+      indexRequest = Request(query: query, action: newValue)
+    }
+  }
+
+  enum Action: Equatable {
+    case load, refresh, jump(MediaLibraryNameIndex.Entry), idle
+
+    var loadingLabel: String? {
+      switch self {
+      case .load: "正在加载首字母索引"
+      case .refresh: "正在重新读取首字母索引"
+      case .jump(let entry): entry.letter == "#" ? "正在定位数字和其他字符" : "正在定位到 \(entry.letter)"
+      case .idle: nil
+      }
+    }
+  }
+
+  private enum Failure {
+    case indexChanged, retry(String)
+  }
+
+  @State private var failure: Failure?
+  @State private var enterAfterJump = false
+  @FocusState private var focusedKey: String?
+
+  var body: some View {
+    let request = action
+    let entries = viewModel.nameIndex?.entries ?? []
+    VStack(spacing: 0) {
+      HStack(spacing: 4) {
+        Button("开头") {
+          enterAfterJump = false
+          if case .jump = action { action = .idle }
+          if viewModel.nameIndex != nil { failure = nil }
+          viewModel.browseFromBeginning()
+        }
+        .frame(width: 112)
+        .buttonStyle(IndexButtonStyle(selected: viewModel.startingLetter == nil))
+        .focused($focusedKey, equals: "开头")
+        .accessibilityLabel("从头浏览")
+
+        ForEach(MediaLibraryNameIndex.letters, id: \.self) { letter in
+          let entry = entries.first { $0.letter == letter }
+          Button(letter) {
+            guard let entry, action != .jump(entry) else { return }
+            enterAfterJump = false
+            failure = nil
+            action = .jump(entry)
+          }
+          .buttonStyle(IndexButtonStyle(selected: letter == viewModel.startingLetter))
+          .disabled(entry == nil)
+          .focused($focusedKey, equals: letter)
+          .accessibilityLabel(letter == "#" ? "从数字和其他字符开始" : "从 \(letter) 开始")
+        }
+      }
+      .padding(8)
+      .background(Color.primary.opacity(0.08), in: Capsule())
+      .focusSection()
+
+      switch failure {
+      case .retry(let message):
+        HStack(spacing: 24) {
+          Text(message)
+          Button(action == .refresh ? "正在重新读取" : "重新读取索引") {
+            guard action != .refresh else { return }
+            action = .refresh
+          }
+          .focused($focusedKey, equals: "重试")
+        }
+        .padding(.top, 16)
+      case .indexChanged:
+        Text("媒体库内容已变更，已更新首字母列表，请重新选择。").padding(.top, 16)
+      case nil:
+        EmptyView()
+      }
+
+      FocusRedirector(isEnabled: canEnterGrid) {
+        if case .jump(let entry) = action {
+          // 等新海报挂载后再交接，不记录上一批的海报编号。
+          enterAfterJump = true
+          focusedKey = entry.letter
+        } else if let first = viewModel.paginator.items.first {
+          onEnterGrid(first.id)
+        }
+      }
+    }
+    .frame(width: MediaLibraryBrowseControls.posterRowWidth)
+    .font(.caption)
+    .onChange(of: viewModel.paginator.listIdentity) { _, _ in
+      guard enterAfterJump else { return }
+      enterAfterJump = false
+      guard let letter = viewModel.startingLetter, focusedKey == letter,
+        let first = viewModel.paginator.items.first else { return }
+      onEnterGrid(first.id)
+    }
+    .task(id: request) { await perform(request) }
+    .onReceive(apiService.navigationResets) { _ in
+      enterAfterJump = false
+      action = .idle
+      failure = nil
+    }
+    .onDisappear {
+      enterAfterJump = false
+      if indexRequest?.query == query { indexRequest = nil }
+    }
+  }
+
+  private var canEnterGrid: Bool {
+    guard focusedKey != nil else { return false }
+    if case .retry = failure { return false }
+    if case .jump = action { return true }
+    return !viewModel.paginator.items.isEmpty
+  }
+
+  private func perform(_ request: Action) async {
+    guard request != .idle, action == request, !Task.isCancelled else { return }
+    defer {
+      if !Task.isCancelled, action == request { action = .idle }
+    }
+    do {
+      switch request {
+      case .load, .refresh:
+        let index = try await viewModel.loadIndex(for: query, refresh: request == .refresh)
+        guard action == request, !Task.isCancelled else { return }
+        if focusedKey == "重试" {
+          focusedKey = index.entries.first { $0.letter == viewModel.startingLetter }?.letter ?? "开头"
+        }
+        failure = nil
+      case .jump(let entry):
+        _ = try await viewModel.jump(to: entry, in: query, isCurrent: { action == request })
+      case .idle: return
+      }
+    } catch {
+      guard !Task.isCancelled, action == request else { return }
+      enterAfterJump = false
+      if error is CancellationError { return }
+      if error is MediaLibraryBrowseViewModel.IndexChanged {
+        failure = .indexChanged
+      } else if case .jump(let entry) = request {
+        failure = .retry(APIError.readFailureText(error, fallback: "无法从 \(entry.letter) 开始浏览，请稍后重试。"))
+      } else {
+        failure = .retry(APIError.readFailureText(error, fallback: "无法读取媒体库索引，请稍后重试。"))
+      }
+    }
+  }
+
+  private struct IndexButtonStyle: ButtonStyle {
+    let selected: Bool
+
+    func makeBody(configuration: Configuration) -> some View {
+      Key(configuration: configuration, selected: selected)
+    }
+
+    private struct Key: View {
+      let configuration: ButtonStyleConfiguration
+      let selected: Bool
+      @Environment(\.isFocused) private var focused
+      @Environment(\.isEnabled) private var enabled
+      @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+      var body: some View {
+        configuration.label
+          .font(.caption.bold())
+          .lineLimit(1)
+          .minimumScaleFactor(0.7)
+          .padding(.vertical, 10)
+          .frame(maxWidth: .infinity, minHeight: 56)
+          .foregroundStyle(focused ? Color.black : Color.primary)
+          .background {
+            Capsule()
+              .fill(focused ? Color.white : Color.primary.opacity(selected ? 0.2 : 0))
+              .shadow(color: focused ? .black.opacity(0.28) : .clear, radius: 6, y: 3)
+          }
+          .overlay(alignment: .bottom) {
+            if selected {
+              Circle().frame(width: 6, height: 6).padding(.bottom, 3)
+                .foregroundStyle(focused ? Color.black : Color.primary)
+            }
+          }
+          .opacity(enabled ? (configuration.isPressed ? 0.7 : 1) : 0.28)
+          .scaleEffect(focused && !reduceMotion && !configuration.isPressed ? 1.05 : 1)
+          .animation(reduceMotion ? nil : .easeOut(duration: 0.15), value: focused)
+          .accessibilityAddTraits(selected ? .isSelected : [])
+      }
+    }
   }
 }

@@ -274,6 +274,74 @@ final class TransferHistoryViewModelTests: XCTestCase {
     XCTAssertTrue(paths.contains("/api/v1/system/setting/public/Storages"))
   }
 
+  func testStatusFilterIsCombinedWithPathAndSurvivesPollingThenClears() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(TransferHistoryURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(TransferHistoryURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "http://transfer-history-tests.local"
+    configureManageUser(service)
+    let stub = TransferHistoryURLProtocol.stub
+    await stub.reset()
+    let model = TransferHistoryViewModel(apiService: service)
+    for status in [false, true, nil] as [Bool?] {
+      model.search(with: " /库/A+B & C ", change: .status(status))
+      try await withTransferHistoryTimeout("status result") {
+        while await MainActor.run(body: { model.items.isEmpty || model.isFirstLoading }) {
+          if Task.isCancelled { return }
+          try? await Task.sleep(for: .milliseconds(5))
+        }
+      }
+      await model.fetchLatest()
+    }
+    let queries = await stub.historyFilters
+    XCTAssertEqual(queries.map { $0["status"] }, ["false", "false", "true", "true", nil, nil])
+    XCTAssertTrue(queries.allSatisfy { $0["title"] == "/库/A+B & C" && $0["page"] == "1" })
+  }
+
+  func testHistoryStatusShortcutsFollowLastActionOnV2AndRemainLiteralOnV3() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(TransferHistoryURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(TransferHistoryURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "http://transfer-history-tests.local"
+    configureManageUser(service)
+    let stub = TransferHistoryURLProtocol.stub
+    await stub.reset()
+    let model = TransferHistoryViewModel(apiService: service)
+    func check(
+      _ text: String, _ change: TransferHistoryViewModel.FilterChange, title: String?, status: Bool?,
+      line: UInt = #line
+    ) async throws {
+      model.search(with: text, change: change)
+      try await withTransferHistoryTimeout("整理筛选") {
+        while await MainActor.run(body: { model.items.isEmpty || model.isFirstLoading }) {
+          if Task.isCancelled { return }
+          try? await Task.sleep(for: .milliseconds(5))
+        }
+      }
+      XCTAssertEqual(model.searchText, title ?? "", line: line)
+      XCTAssertEqual(model.statusFilter, status, line: line)
+      await model.fetchLatest()
+      let requests = await stub.historyFilters
+      XCTAssertEqual(requests.count, 2, line: line)
+      for request in requests {
+        XCTAssertEqual(request["title"], title, line: line)
+        XCTAssertEqual(request["status"], status.map { $0 ? "true" : "false" }, line: line)
+      }
+      await stub.reset()
+    }
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v2.15.6")
+    try await check("失败", .status(true), title: nil, status: true)
+    try await check(" 失败 ", .search, title: nil, status: false)
+    try await check("成功", .search, title: nil, status: true)
+    try await check("成功", .status(false), title: nil, status: false)
+    try await check("失败", .status(nil), title: nil, status: nil)
+    try await check("/成功/影片", .status(false), title: "/成功/影片", status: false)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.0.0")
+    try await check("成功", .status(false), title: "成功", status: false)
+    try await check("失败", .status(true), title: "失败", status: true)
+    try await check("失败", .search, title: "失败", status: true)
+  }
+
   func testPendingPollingDoesNotPublishAfterSearchChanges() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(TransferHistoryURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(TransferHistoryURLProtocol.self) }
@@ -1952,6 +2020,7 @@ private struct TransferHistoryHTTPStubResponse: Sendable {
 private actor TransferHistoryURLProtocolStub {
   private var paths: [String] = []
   private var historyRequestCounts: [Int?] = []
+  private(set) var historyFilters: [[String: String]] = []
   private var storageGate: TransferHistoryAsyncGate?
   private var historyGate: TransferHistoryAsyncGate?
   private var historyResponseData: Data?
@@ -1972,6 +2041,7 @@ private actor TransferHistoryURLProtocolStub {
   func reset() {
     paths.removeAll()
     historyRequestCounts.removeAll()
+    historyFilters.removeAll()
     storageGate = nil
     historyGate = nil
     historyResponseData = nil
@@ -2064,6 +2134,7 @@ private actor TransferHistoryURLProtocolStub {
       let queryItems = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
       let title = queryItems?.first(where: { $0.name == "title" })?.value
       if request.httpMethod == "GET" {
+        historyFilters.append(Dictionary(uniqueKeysWithValues: (queryItems ?? []).map { ($0.name, $0.value ?? "") }))
         historyRequestCounts.append(
           queryItems?.first(where: { $0.name == "count" })?.value.flatMap(Int.init)
         )

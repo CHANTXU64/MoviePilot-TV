@@ -51,6 +51,31 @@ private func withTimeout<T: Sendable>(
 
 @MainActor
 final class DownloadTaskViewModelTests: XCTestCase {
+  func testLargeListDecoderRunsOffMainThreadAndRejectsFailedEnvelope() async throws {
+    nonisolated struct Probe: Decodable, Sendable {
+      let value: Int
+      let onMainThread: Bool
+
+      init(from decoder: Decoder) throws {
+        value = try decoder.singleValueContainer().decode(Int.self)
+        onMainThread = Thread.isMainThread
+      }
+    }
+    let service = APIService.isolatedTestingInstance()
+    let numbers = Array(0..<2048)
+    let raw = try JSONEncoder().encode(numbers)
+    let rows = try await service.decodeListResponse([Probe].self, from: raw)
+    XCTAssertEqual(rows.map(\.value), numbers)
+    XCTAssertFalse(rows.contains(where: \.onMainThread))
+    do {
+      _ = try await service.decodeListResponse(
+        [Probe].self, from: Data(#"{"success":false,"data":[1],"message":"未授权"}"#.utf8))
+      XCTFail("失败信封不能发布列表")
+    } catch APIError.serverMessage(let message) {
+      XCTAssertEqual(message, "未授权")
+    }
+  }
+
   func testIndependentPickerLoadCannotPublishAfterRapidTabRoundTrip() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(DownloadTaskURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(DownloadTaskURLProtocol.self) }

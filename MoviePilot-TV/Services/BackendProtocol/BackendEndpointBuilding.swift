@@ -58,6 +58,9 @@ nonisolated protocol BackendEndpointBuilding: Sendable {
   /// v3 只按成对身份识别，不发送这两个参数。
   var includesDetailTitleFallback: Bool { get }
 
+  /// 整理历史是否将这个完整搜索词解释为状态指令。
+  func transferHistoryStatusKeyword(_ title: String) -> Bool?
+
   /// `PUT /subscribe/` 的请求体。
   /// v3 只发变化字段；v2 的更新是整条替换，必须提交完整快照，否则未提交字段会被默认值覆盖。
   /// 无法确定形状的实现必须抛 `APIError.backendVersionUnavailable`，由调用方提示重试。
@@ -66,6 +69,8 @@ nonisolated protocol BackendEndpointBuilding: Sendable {
 }
 
 nonisolated extension BackendEndpointBuilding {
+  func transferHistoryStatusKeyword(_ title: String) -> Bool? { nil }
+
   /// 已确定版本的实现与普通媒体身份端点同形。
   func mediaSubscriptionDeleteEndpoint(identity: MediaIdentity, season: Int?) throws
     -> BackendEndpointSpec
