@@ -1,3 +1,4 @@
+import AetherEngine
 import Foundation
 
 /// 服务器条目只用于在首页找回入口。最终起点始终由本次重新核实的盘和正片时间轴决定。
@@ -110,7 +111,7 @@ nonisolated struct DiscWatchProgress: Sendable {
   }
 
   @MainActor static func make(for stream: PreparedStream, on connection: any MediaServerConnection,
-    scope: PlaybackScope) -> Self? {
+    scope: PlaybackScope, episode: QueuedEpisode? = nil) -> Self? {
     guard let attempt = stream.discAttempt, !stream.isExtra, let identity = identity(of: stream.item),
       let store = positions(on: connection, scope: scope) else { return nil }
     let key: String
@@ -127,9 +128,16 @@ nonisolated struct DiscWatchProgress: Sendable {
       label = stream.source.discEdition.label
     }
     let source = stream.version.source.isBluRayFolder ? stream.version.uniqueSourceID : nil
-    let context = LocalWatchPositions.Context(itemID: stream.item.id, identity: identity,
+    var context = LocalWatchPositions.Context(itemID: stream.item.id, identity: identity,
       sourceID: source, label: label ?? stream.source.discEdition.label, title: stream.item.name,
       partition: store.server, independent: attempt.independent)
+    if let local = connection as? DiscLibraryConnection, let disc = stream.primary.payload.disc,
+      let work = local.inventory?.work, let entry = local.selected, let playlist = disc.main.playlist?.nilIfBlank {
+      let bookmark = DiscHomeBookmark(work: work, entry: entry, playlist: playlist, timeline: disc.timeline,
+        source: local.source, poster: local.poster, backdrop: local.backdrop, queued: episode,
+        verifiedRange: disc.episodeRange)
+      context.discBookmark = try? bookmark.sealed(in: store, key: key)
+    }
     let position = store.all[key]
     return Self(server: store.server, key: key, context: context, resume: position?.seconds, updatedAt: position?.updatedAt)
   }

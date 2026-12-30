@@ -1,0 +1,147 @@
+import CryptoKit
+import Foundation
+
+/// 只有纯 MP 读盘没有可返回的服务器条目。把实际选中的盘和节目随已确认的进度一起保存。
+nonisolated struct DiscHomeBookmark: Codable, Sendable {
+  struct Selection: Equatable, Sendable {
+    let partition, key, playlist, timeline: String
+    let bookmark: Data
+  }
+
+  private struct Episode: Codable, Sendable {
+    let id, number: Int
+    let name, still: String?
+    let runtime: Int?
+
+    init?(_ episode: MoviePilotEpisode) {
+      guard let id = episode.tmdbEpisodeID, let number = episode.episodeNumber else { return nil }
+      self.id = id
+      self.number = number
+      name = episode.name
+      still = episode.stillPath
+      runtime = episode.runtimeMinutes
+    }
+
+    var detail: TmdbEpisode {
+      TmdbEpisode(id: id, episodeNumber: number, name: name, stillPath: still, runtime: runtime)
+    }
+  }
+
+  private let work: DiscWork
+  private let entry: DiscInventory.Entry
+  private let playlist, timeline: String
+  private let source, poster, backdrop: String?
+  private let episodeID: Int?
+  private let episodes: [Episode]
+
+  init(work: DiscWork, entry: DiscInventory.Entry, playlist: String, timeline: String,
+    source: String?, poster: String?, backdrop: String?, queued: QueuedEpisode?, verifiedRange: DiscEpisodeRange?) {
+    self.work = work
+    self.entry = entry
+    self.playlist = playlist
+    self.timeline = timeline
+    self.source = source
+    self.poster = poster
+    self.backdrop = backdrop
+    episodeID = queued?.episode.tmdbEpisodeID
+    // 只保留已核实的同盘分集。手选节目只还原这一集，不据此猜测下一集。
+    if let queued, let range = verifiedRange, range == entry.range, range.season == work.season {
+      let list = queued.seasonEpisodes.filter { $0.seasonNumber == range.season }.compactMap(Episode.init)
+        .filter { range.numbers.contains($0.number) }
+      if list.map(\.number) == range.numbers, Set(list.map(\.id)).count == list.count,
+        list.contains(where: { $0.id == queued.episode.tmdbEpisodeID && $0.number == queued.episode.episodeNumber }) {
+        episodes = list
+        return
+      }
+    }
+    episodes = queued.flatMap { Episode($0.episode) }.map { [$0] } ?? []
+  }
+
+  private static func binding(_ partition: String, _ key: String) -> Data {
+    DiscMemory.digest(["local-playback", partition, key])
+  }
+
+  @MainActor func sealed(in store: LocalWatchPositions, key: String) throws -> Data {
+    let secret = try DiscMemory.bookmarkSecret(in: store.account)
+    guard secret.count == 32 else { throw DiscError.memory }
+    let bytes = try JSONEncoder().encode(self)
+    let box = try AES.GCM.seal(bytes, using: SymmetricKey(data: secret), authenticating: Self.binding(store.server, key))
+    guard let data = box.combined else { throw DiscError.memory }
+    return data
+  }
+
+  @MainActor static func cards(in store: LocalWatchPositions, limit: Int) -> [MediaServerPlayItem] {
+    guard let secret = store.account.decoded(Data.self, for: .bluRayBookmarkKey), secret.count == 32 else { return [] }
+    let positions = store.all.sorted {
+      let lhs = $0.value.updatedAt ?? .distantPast, rhs = $1.value.updatedAt ?? .distantPast
+      return lhs == rhs ? $0.key < $1.key : lhs > rhs
+    }
+    var items = [MediaServerPlayItem]()
+    var seen = Set<String>()
+    for (key, position) in positions {
+      guard items.count < limit else { break }
+      guard let context = position.context, context.partition == store.server, context.independent == true,
+        let fraction = position.fraction, let data = context.discBookmark,
+        let box = try? AES.GCM.SealedBox(combined: data),
+        let bytes = try? AES.GCM.open(box, using: SymmetricKey(data: secret), authenticating: binding(store.server, key)),
+        let record = try? JSONDecoder().decode(Self.self, from: bytes),
+        let card = record.card(context: context, key: key, data: data), seen.insert(card.id).inserted else { continue }
+      items.append(MediaServerPlayItem(disc: card, percent: fraction * 100))
+    }
+    return items
+  }
+
+  @MainActor private func card(context: LocalWatchPositions.Context, key: String, data: Data) -> DiscHomeCard? {
+    guard let partition = context.partition, let title = work.titles.first, !playlist.isEmpty,
+      LibraryRecognitionHistory.digest([context.identity, "playlist", timeline]) == key else { return nil }
+    let media = MediaInfo(tmdb_id: work.ids["tmdb"].flatMap(Int.init), douban_id: work.ids["douban"],
+      bangumi_id: work.ids["bangumi"].flatMap(Int.init), anilist_id: work.ids["anilist"].flatMap(Int.init),
+      imdb_id: work.ids["imdb"], tvdb_id: work.ids["tvdb"].flatMap(Int.init),
+      source: source, media_id: source.flatMap { work.ids[ExternalMediaID.normalizedSource($0)] },
+      title: title, original_title: work.titles.dropFirst().first, type: work.type, year: work.year,
+      poster_path: poster, backdrop_path: backdrop, episode_group: work.group)
+    guard DiscWork(media, season: work.season, group: work.group) == work else { return nil }
+    let queued: QueuedEpisode?
+    if let season = work.season {
+      let list = MoviePilotEpisode.list(episodes.map(\.detail), season: season)
+      guard let episodeID, let episode = list.first(where: { $0.tmdbEpisodeID == episodeID }),
+        let context = EpisodePlaybackContext(media: media, episodeGroup: work.group, seasons: [season], libraryItem: nil)
+      else { return nil }
+      queued = QueuedEpisode(context: context, episode: episode, seasonEpisodes: list)
+    } else {
+      guard episodeID == nil else { return nil }
+      queued = nil
+    }
+    let item = work.item(for: queued?.episode)
+    guard item.id == context.itemID, DiscWatchProgress.identity(of: item) == context.identity else { return nil }
+    var inventory = DiscInventory(work: work, entries: [entry], partial: false, singleCandidate: true)
+    inventory.resume = Selection(partition: partition, key: key, playlist: playlist, timeline: timeline, bookmark: data)
+    guard inventory.target(queued) != nil else { return nil }
+    // 每部剧显示最近未看完的一集。不同电影盘、不同正片保留各自的位置。
+    let id = "local-bdmv-" + LibraryRecognitionHistory.digest([partition, queued == nil ? key : work.identity])
+    let label = queued?.episode.episodeNumber.map { "第 \(work.season ?? 0) 季第 \($0) 集" } ?? context.label
+    return DiscHomeCard(id: id, title: title, label: label.map { "本地原盘 · " + $0 } ?? "本地原盘",
+      media: media, inventory: inventory, episode: queued)
+  }
+}
+
+/// 只在首页继续观看行使用，不参与服务器的条目解析、预热和跳转。
+nonisolated final class DiscHomeCard: Equatable, Sendable {
+  let id, title, label: String
+  let media: MediaInfo
+  let inventory: DiscInventory
+  let episode: QueuedEpisode?
+
+  init(id: String, title: String, label: String, media: MediaInfo, inventory: DiscInventory, episode: QueuedEpisode?) {
+    self.id = id
+    self.title = title
+    self.label = label
+    self.media = media
+    self.inventory = inventory
+    self.episode = episode
+  }
+
+  static func == (lhs: DiscHomeCard, rhs: DiscHomeCard) -> Bool {
+    lhs.id == rhs.id && lhs.inventory.resume == rhs.inventory.resume
+  }
+}

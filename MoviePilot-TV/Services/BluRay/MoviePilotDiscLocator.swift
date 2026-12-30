@@ -61,6 +61,16 @@ nonisolated struct DiscMemory: Codable, Equatable, Sendable {
     return digest(fields).base64EncodedString()
   }
 
+  @MainActor static func bookmarkSecret(in account: AccountDataScope) throws -> Data {
+    if let data = try account.readData(for: .bluRayBookmarkKey) {
+      guard let existing = try? JSONDecoder().decode(Data.self, from: data), existing.count == 32 else { throw DiscError.memory }
+      return existing
+    }
+    let secret = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+    guard account.save(secret, for: .bluRayBookmarkKey) else { throw DiscError.memory }
+    return secret
+  }
+
   static func digest(_ fields: [String]) -> Data {
     var hash = SHA256()
     for field in fields {
@@ -587,7 +597,8 @@ struct MoviePilotDiscLocator {
     let selector = episode?.episode.episodeNumber.map { number in
       DiscEpisodeSelector(number: number, range: chosen.range, runtime: episode?.episode.runtimeMinutes.map { Double($0) * 60 }, fromQueue: fromQueue)
     }
-    let disc = try await BluRayDisc.prepare(snapshot, independent: true, target: target, selector: selector) {
+    let disc = try await BluRayDisc.prepare(snapshot, independent: true, target: target, selector: selector,
+      resume: inventory.resume) {
       guard try await DiscMemory.fingerprint(reload()) == DiscMemory.fingerprint(snapshot) else { throw DiscError.changed }
     }
     try connection.validateForReading()
@@ -653,13 +664,7 @@ struct MoviePilotDiscLocator {
     var record = DiscMemory(key: key, ids: target.ids, location: candidate.location, fingerprint: fingerprint)
     record.nfo = candidate.nfo
     record.historyTitle = candidate.historyTitle
-    let secret: Data
-    if let existing = readerData.decoded(Data.self, for: .bluRayBookmarkKey) {
-      secret = existing
-    } else {
-      secret = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
-      guard readerData.save(secret, for: .bluRayBookmarkKey) else { throw DiscError.memory }
-    }
+    let secret = try DiscMemory.bookmarkSecret(in: readerData)
     do { try record.seal(candidate.loader.root, secret: secret, profile: profile, edition: editionKey, mapped: mappedSource()) }
     catch { throw DiscError.memory }
     return record

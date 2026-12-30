@@ -34,9 +34,20 @@ extension BluRayPlaybackTests {
     let picked = try XCTUnwrap(first.discTitles.first { $0.playlist?.lowercased() == "00002.mpls" })
     XCTAssertNotEqual(first.selectedDiscTitleID, picked.id)
     XCTAssertEqual(picked.playlist?.lowercased(), "00002.mpls")
+    let fingerprint = await DiscMemory.fingerprint(snapshot)
+    let resume = DiscHomeBookmark.Selection(partition: "account", key: "episode", playlist: try XCTUnwrap(picked.playlist),
+      timeline: snapshot.timeline(fingerprint: fingerprint, playlist: picked.playlist), bookmark: Data())
+    let restored = try snapshot.resumedTitle(resume, in: first.discTitles.reversed(), fingerprint: fingerprint)
+    XCTAssertEqual(restored.id, picked.id)
+    XCTAssertThrowsError(try snapshot.resumedTitle(resume, in: first.discTitles.filter { $0.id != picked.id },
+      fingerprint: fingerprint))
+    XCTAssertThrowsError(try snapshot.resumedTitle(resume, in: first.discTitles + [picked], fingerprint: fingerprint))
+    XCTAssertThrowsError(try snapshot.resumedTitle(resume, in: first.discTitles, fingerprint: Data())) {
+      XCTAssertEqual($0 as? DiscError, .changed)
+    }
     let next = MoviePilotDiscDirectoryReader(snapshot)
     defer { next.close() }
-    let second = try AetherEngine.probe(source: .custom(next), discTitleID: picked.id)
+    let second = try AetherEngine.probe(source: .custom(next), discTitleID: restored.id)
     XCTAssertEqual(second.selectedDiscTitleID, picked.id)
     XCTAssertEqual(picked.durationSeconds, 12, accuracy: 0.01)
     XCTAssertEqual(picked.clips.map(\.clipID), ["00002"])

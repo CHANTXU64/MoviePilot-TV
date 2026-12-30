@@ -35770,6 +35770,172 @@ extension PlaybackCoordinatorTests {
     }
   }
 
+  private func homeDiscStore(_ app: PlaybackCoordinator) throws -> LocalWatchPositions {
+    let scope = app.serverPoolForTesting.scope
+    let local = try DiscLibraryConnection(scope: scope)
+    let store = try XCTUnwrap(DiscWatchProgress.positions(on: local, scope: scope))
+    let previous = store.account.data(for: .localWatchPositions)
+    store.account.setData(nil, for: .localWatchPositions)
+    addTeardownBlock { @MainActor in store.account.setData(previous, for: .localWatchPositions) }
+    return store
+  }
+
+  @discardableResult
+  private func saveHomeDisc(_ store: LocalWatchPositions, media: MediaInfo, root: String, playlist: String,
+    seconds: Double, at date: Date, queued: QueuedEpisode? = nil, range: DiscEpisodeRange? = nil,
+    automatic: Bool = true) throws -> String {
+    let work = try XCTUnwrap(DiscWork(media, season: queued?.episode.seasonNumber, group: queued?.context.episodeGroup))
+    let item = work.item(for: queued?.episode)
+    let identity = try XCTUnwrap(DiscWatchProgress.identity(of: item))
+    let entry = DiscInventory.Entry(root: try XCTUnwrap(DiscPath(root)), range: range, verified: false)
+    let timeline = LibraryRecognitionHistory.digest([root, playlist])
+    let key = LibraryRecognitionHistory.digest([identity, "playlist", timeline])
+    let record = DiscHomeBookmark(work: work, entry: entry, playlist: playlist, timeline: timeline,
+      source: media.identity?.source, poster: media.poster_path, backdrop: media.backdrop_path, queued: queued,
+      verifiedRange: automatic ? range : nil)
+    var context = LocalWatchPositions.Context(itemID: item.id, identity: identity, sourceID: nil,
+      label: DiscEdition(entry.root.editionLabel).label, title: item.name, partition: store.server, independent: true)
+    context.discBookmark = try record.sealed(in: store, key: key)
+    XCTAssertTrue(store.record(.init(itemID: key, completed: false, positionSeconds: seconds,
+      durationSeconds: 3600, playedAt: date), context: context))
+    return key
+  }
+
+  func testBluRayHomeLocalMovieWithNoServerResumesOnlySavedDiscAndRetiresCompletedCard() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let (app, api, streams) = mpPlayback(servers: [], version: "v3.3.9")
+    let store = try homeDiscStore(app)
+    let media = MediaInfo(tmdb_id: 42, douban_id: "98", source: "douban", media_id: "98",
+      title: "电影", type: "电影", year: "2024", backdrop_path: "/film.jpg")
+    let now = Date()
+    let root = "/library/Film/DISC2"
+    let key = try saveHomeDisc(store, media: media, root: root, playlist: "00007.mpls", seconds: 1440, at: now)
+    let home = HomeViewModel(apiService: api)
+    await home.loadData()
+    XCTAssertFalse(home.showsLoadingPlaceholder)
+    XCTAssertTrue(home.continueWatchingServers.isEmpty)
+    let item = try XCTUnwrap(home.continueWatching.first)
+    XCTAssertEqual(item.title, "电影")
+    XCTAssertEqual(item.percent ?? 0, 40, accuracy: 0.01)
+    XCTAssertEqual(item.discHomeCard?.media.backdrop_path, "/film.jpg")
+    XCTAssertEqual(item.discHomeCard?.media.identity?.mediaKey, "douban:98")
+    XCTAssertNil(item.playbackItemID(for: .jellyfin))
+    XCTAssertNil(item.raw_id)
+    XCTAssertNil(item.localDisc)
+    guard case .play(let target) = home.continueWatchingAction(for: item, server: ""),
+      case .localDisc(let inventory, nil) = target else { return XCTFail("本地盘不应经过服务器条目") }
+    XCTAssertEqual(inventory.entries.map(\.root.value), [root])
+    XCTAssertEqual(inventory.resume?.key, key)
+    XCTAssertEqual(inventory.resume?.playlist, "00007.mpls")
+    XCTAssertEqual(episodeStorageReads, 0)
+    XCTAssertTrue(transferHistoryQueries().isEmpty)
+    let json = try JSONEncoder().encode(item)
+    XCTAssertFalse(String(decoding: json, as: UTF8.self).contains(root))
+    let progress = try XCTUnwrap(api.accountData.data(for: .localWatchPositions))
+    XCTAssertNil(progress.range(of: Data(root.utf8)))
+    let local = try DiscLibraryConnection(scope: app.serverPoolForTesting.scope, inventory: inventory)
+    _ = try await local.plan(for: nil)
+    XCTAssertTrue(store.record(.init(itemID: key, completed: true, positionSeconds: 3600, durationSeconds: 3600,
+      playedAt: now.addingTimeInterval(1))))
+    await home.refreshContinueWatching()
+    XCTAssertTrue(home.continueWatching.isEmpty)
+    await run(app, target)
+    XCTAssertNil(app.session)
+    XCTAssertEqual(app.failure?.message, DiscError.changed.localizedDescription)
+    XCTAssertTrue(streams.selected.isEmpty)
+    XCTAssertEqual(episodeStorageReads, 0)
+  }
+
+  func testBluRayHomeLocalShowRestoresEpisodeGroupAndOnlyVerifiedDiscSiblings() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let (app, api, _) = mpPlayback(servers: [], version: "v3.3.9")
+    let store = try homeDiscStore(app)
+    let series = MediaInfo(tmdb_id: 42, tvdb_id: 567, title: "示例", original_name: "Show", type: "电视剧", year: "2016")
+    let context = try XCTUnwrap(EpisodePlaybackContext(media: series, episodeGroup: "g1", seasons: [4], libraryItem: nil))
+    let season = MoviePilotEpisode.list((16...20).map {
+      TmdbEpisode(id: 500 + $0, episodeNumber: $0, name: "第\($0)集", stillPath: "/still.jpg", runtime: 24)
+    }, season: 4)
+    let range = try XCTUnwrap(DiscEpisodeRange.parse("S04E16-E19", season: 4))
+    let home = HomeViewModel(apiService: api)
+    let now = Date()
+    for index in [0, 1] {
+      let episode = QueuedEpisode(context: context, episode: season[index], seasonEpisodes: season)
+      try saveHomeDisc(store, media: series, root: "/library/Show/S04E16-E19", playlist: "0000\(index).mpls",
+        seconds: 420, at: now.addingTimeInterval(Double(index)), queued: episode, range: range)
+    }
+    await home.refreshContinueWatching()
+    XCTAssertEqual(home.continueWatching.count, 1)
+    let card = try XCTUnwrap(home.continueWatching.first)
+    XCTAssertEqual(card.title, "示例")
+    XCTAssertEqual(card.discHomeCard?.label, "本地原盘 · 第 4 季第 17 集")
+    guard case .play(.localDisc(let inventory, let queued?)) = home.continueWatchingAction(for: card, server: "") else {
+      return XCTFail("应接着播已选的第 17 集")
+    }
+    XCTAssertEqual(queued.context.episodeGroup, "g1")
+    XCTAssertEqual(queued.context.expected.externalIDs["tvdb"], "567")
+    XCTAssertEqual(queued.episode.tmdbEpisodeID, 517)
+    XCTAssertEqual(queued.seasonEpisodes.compactMap(\.episodeNumber), [16, 17, 18, 19])
+    XCTAssertEqual(queued.episode.stillPath, "/still.jpg")
+    XCTAssertEqual(inventory.resume?.playlist, "00001.mpls")
+    let local = try DiscLibraryConnection(scope: app.serverPoolForTesting.scope, inventory: inventory)
+    let plan = try await local.plan(for: queued, media: card.discHomeCard?.media)
+    XCTAssertEqual(plan.episode?.episode.tmdbEpisodeID, 517)
+    XCTAssertNil(local.queue, "首页恢复时还需重新核盘才能连播")
+    let manual = QueuedEpisode(context: context, episode: season[2], seasonEpisodes: season)
+    try saveHomeDisc(store, media: series, root: "/library/Show/S04E16-E19", playlist: "00009.mpls",
+      seconds: 480, at: now.addingTimeInterval(2), queued: manual, range: range, automatic: false)
+    await home.refreshContinueWatching()
+    let updated = try XCTUnwrap(home.continueWatching.first)
+    XCTAssertEqual(card.id, updated.id)
+    XCTAssertEqual(updated.discHomeCard?.episode?.seasonEpisodes.compactMap(\.tmdbEpisodeID), [518])
+    XCTAssertEqual(updated.discHomeCard?.inventory.resume?.playlist, "00009.mpls")
+    XCTAssertEqual(episodeStorageReads, 0)
+    XCTAssertTrue(transferHistoryQueries().isEmpty)
+  }
+
+  func testBluRayHomeKeepsRemoteSelectionWhileShowingOwnDiscsAndRejectsStaleBookmarks() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let (app, api, streams) = mpPlayback(version: "v3.3.9")
+    let store = try homeDiscStore(app)
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|playing"] = #"[{"id":"42","item_id":"42","title":"电影","type":"电影","server_type":"jellyfin","percent":22}]"#
+    }
+    let home = HomeViewModel(apiService: api)
+    await home.refreshContinueWatching()
+    let remote = try XCTUnwrap(home.continueWatching.first)
+    let action = home.continueWatchingAction(for: remote, server: "mp")
+    let now = Date()
+    let media = MediaInfo(tmdb_id: 42, title: "电影", type: "电影")
+    let first = try saveHomeDisc(store, media: media, root: "/library/Film/DISC1", playlist: "00100.mpls",
+      seconds: 600, at: now)
+    let second = try saveHomeDisc(store, media: media, root: "/library/Film/DISC2", playlist: "00200.mpls",
+      seconds: 1200, at: now.addingTimeInterval(1))
+    await home.refreshContinueWatching()
+    XCTAssertEqual(home.continueWatchingServers, ["mp"])
+    XCTAssertEqual(home.selectedContinueWatchingServer, "mp")
+    XCTAssertEqual(home.continueWatching.first, remote)
+    XCTAssertEqual(home.continueWatchingAction(for: remote, server: "mp"), action)
+    XCTAssertEqual(home.continueWatching.compactMap { $0.discHomeCard?.inventory.resume?.key }, [second, first])
+    XCTAssertEqual(episodeStorageReads, 0)
+    XCTAssertTrue(streams.selected.isEmpty)
+    let valid = try XCTUnwrap(home.continueWatching.last)
+    guard case .play(let target) = home.continueWatchingAction(for: valid, server: "mp") else { return XCTFail("本地盘可播") }
+    var replaced = try XCTUnwrap(store.all[first]?.context)
+    replaced.discBookmark = store.all[second]?.context?.discBookmark
+    XCTAssertTrue(store.record(.init(itemID: first, completed: false, positionSeconds: 600, durationSeconds: 3600,
+      playedAt: now.addingTimeInterval(2)), context: replaced))
+    await home.refreshContinueWatching()
+    XCTAssertEqual(home.continueWatching.compactMap { $0.discHomeCard?.inventory.resume?.key }, [second])
+    await run(app, target)
+    XCTAssertEqual(app.failure?.message, DiscError.changed.localizedDescription)
+    XCTAssertNil(app.session)
+    XCTAssertTrue(streams.selected.isEmpty)
+    XCTAssertEqual(episodeStorageReads, 0)
+    api.invalidate()
+    XCTAssertEqual(app.localDiscCards(limit: 20), [])
+    XCTAssertEqual(home.continueWatchingAction(for: valid, server: "mp"), .detail)
+  }
+
   func testBluRayHomeShowsRemoteWhileCheckingLocalAndDoesNotRemoveFocusedDiscDuringRefresh() async throws {
     enableInAppPlaybackPreferenceForTest()
     let (app, api, _) = mpPlayback(version: "v3.3.9")

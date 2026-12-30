@@ -108,6 +108,9 @@ nonisolated struct DiscInventory: Codable, Equatable, Sendable {
   let partial: Bool
   /// 面板已选定唯一候选。只省掉重复选盘，不能代替读盘核验或开放连播。
   var singleCandidate = false
+  /// 只用于从本机继续观看卡打开该盘，不写入搜索缓存，也不传给下一集。
+  var resume: DiscHomeBookmark.Selection?
+  private enum CodingKeys: String, CodingKey { case work, entries, partial, singleCandidate }
 
   func candidates(for episode: MoviePilotEpisode?) -> [Entry] {
     guard let episode else { return work.season == nil ? entries : [] }
@@ -145,12 +148,17 @@ final class DiscLibraryConnection: MediaServerConnection {
   private let scope: PlaybackScope
 
   let inventory: DiscInventory?
+  private(set) var selected: DiscInventory.Entry?
+  private(set) var source: String?
+  private(set) var backdrop: String?
+  private(set) var poster: String?
   private(set) var queue: (inventory: DiscInventory, discID: String)?
 
   /// 只把当前已按播放列表核实过的这张盘交给队列。下一集重新开盘时核对盘和节目范围。
   func confirm(_ entry: DiscInventory.Entry, discID: String, range: DiscEpisodeRange?, fromQueue: Bool) throws {
-    guard let inventory, let range, range.numbers.count > 1, range == entry.range,
-      range.season == inventory.work.season, inventory.entries.contains(where: { $0.root == entry.root }) else {
+    guard let inventory, inventory.entries.contains(where: { $0.root == entry.root }) else { throw DiscError.changed }
+    if !fromQueue { selected = entry }
+    guard let range, range.numbers.count > 1, range == entry.range, range.season == inventory.work.season else {
       if fromQueue { throw DiscError.changed }
       return
     }
@@ -179,6 +187,16 @@ final class DiscLibraryConnection: MediaServerConnection {
     try validateForReading()
     guard let api = scope.apiService, let inventory,
       !inventory.candidates(for: episode?.episode).isEmpty else { throw DiscError.unavailable }
+    if !fromQueue {
+      source = media?.identity?.source ?? episode?.context.expected.primarySource
+      backdrop = media?.backdrop_path
+      poster = media?.poster_path ?? episode?.context.seriesPosterPath
+      if let resume = inventory.resume {
+        guard let store = DiscWatchProgress.positions(on: self, scope: scope),
+          store.server == resume.partition, let position = store.all[resume.key],
+          position.context?.discBookmark == resume.bookmark, position.fraction != nil else { throw DiscError.changed }
+      }
+    }
     let item = inventory.work.item(for: episode?.episode)
     var plan = PlaybackPlan.discOnly(item, on: self)
     plan.fromDiscQueue = fromQueue

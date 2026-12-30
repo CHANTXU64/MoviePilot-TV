@@ -1675,6 +1675,7 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
   var playbackItemID: String? { playbackItemID(for: serverType) }
 
   func playbackItemID(for serverType: MediaServerType?) -> String? {
+    guard discHomeCard == nil else { return nil }
     let explicit = item_id?.value.nilIfBlank
     switch serverType {
     case .plex: return MediaServerType.plexRatingKey(explicit) ?? MediaServerType.plexRatingKey(raw_id?.value)
@@ -1712,6 +1713,7 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
   var watchText: String?
   /// 本地投影只存在于继续观看行，不进入媒体服务器协议。
   var localDisc: LocalWatchPositions.Context?
+  var discHomeCard: DiscHomeCard?
   var localDiscLabel: String? { localDisc.map { $0.label ?? "蓝光原盘" } }
 
   /// 图片 URL 在主线程按当前图片设置计算，避免后台 JSON 解码访问主线程 APIService。
@@ -1786,7 +1788,8 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
   /// 后端不给剧的编号，各服务器剧集卡的标题都是剧名，只能按标题认；同名的两部剧会被当成一部，
   /// 所以只能用来决定卡排在哪、焦点给谁，不能用来判定是同一部作品。
   nonisolated func isOtherEpisode(ofSameShowAs other: MediaServerPlayItem) -> Bool {
-    guard id != other.id, type == "电视剧", other.type == "电视剧", let showTitle else { return false }
+    guard discHomeCard == nil, other.discHomeCard == nil,
+      id != other.id, type == "电视剧", other.type == "电视剧", let showTitle else { return false }
     return showTitle == other.showTitle
   }
 
@@ -1813,6 +1816,23 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
       }
     }
     return replacements
+  }
+
+  init(disc: DiscHomeCard, percent: Double) {
+    id = disc.id
+    title = disc.title
+    subtitle = disc.label
+    type = disc.media.type
+    self.percent = percent
+    discHomeCard = disc
+    raw_id = nil
+    item_id = nil
+    item_type = nil
+    server_id = nil
+    server_type = nil
+    image = nil
+    link = nil
+    use_cookies = nil
   }
 
   /// 不经解码构造：媒体库浏览条目的投影，以及 Preview、Mock。

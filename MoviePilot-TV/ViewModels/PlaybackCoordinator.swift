@@ -250,7 +250,7 @@ struct PreparedPlayback {
     // 首次播放、原通道重开、故障回切在这里汇合，始终按本次实际播放的版本重建本地时钟。
     var stream = stream
     if stream.discAttempt != nil, let read {
-      let local = DiscWatchProgress.make(for: stream, on: connection, scope: read.scope)
+      let local = DiscWatchProgress.make(for: stream, on: connection, scope: read.scope, episode: original?.episode ?? episode)
       stream.discAttempt?.local = local
     }
     let discOnly = stream.discAttempt?.independent == true
@@ -666,7 +666,12 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     read: PlaybackProgressRead) async throws -> PreparedPlayback {
     let connection = try DiscLibraryConnection(scope: scope, inventory: inventory)
     let plan = try await connection.plan(for: episode, media: media)
-    return try await plan.prepareStream(using: read)
+    let playback = try await plan.prepareStream(using: read)
+    if let resume = inventory.resume {
+      guard let local = playback.stream.discAttempt?.local, local.server == resume.partition,
+        local.key == resume.key, local.resume != nil else { throw DiscError.changed }
+    }
+    return playback
   }
 
   private func checkPlaybackAccess() throws {
@@ -1239,6 +1244,12 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       }
     }
     return try await withPlaybackAccess { try await episodeResolver.playableEpisodes(inSeason: season, from: playback) }
+  }
+
+  func localDiscCards(limit: Int) -> [MediaServerPlayItem] {
+    guard allowsPlayback, scope.canContinue, let connection = try? DiscLibraryConnection(scope: scope),
+      let store = DiscWatchProgress.positions(on: connection, scope: scope) else { return [] }
+    return DiscHomeBookmark.cards(in: store, limit: limit)
   }
 
   func hasLocalDiscHistory(on server: String) -> Bool {

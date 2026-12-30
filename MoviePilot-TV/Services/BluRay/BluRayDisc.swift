@@ -13,6 +13,24 @@ extension DiscError {
   }
 }
 
+extension DiscSnapshot {
+  nonisolated fileprivate var discRoot: DiscPath? {
+    files.values.first.flatMap { DiscPath.root($0.file.path, directory: false) }
+  }
+
+  nonisolated func timeline(fingerprint: Data, playlist: String?) -> String {
+    DiscMemory.digest([discRoot?.value ?? "", fingerprint.base64EncodedString(), playlist ?? ""]).base64EncodedString()
+  }
+
+  nonisolated func resumedTitle(_ selection: DiscHomeBookmark.Selection, in titles: [TitleInfo],
+    fingerprint: Data) throws -> TitleInfo {
+    let matches = titles.filter { $0.playlist == selection.playlist }
+    guard matches.count == 1, let title = matches.first, title.durationSeconds.isFinite, title.durationSeconds > 0,
+      timeline(fingerprint: fingerprint, playlist: title.playlist) == selection.timeline else { throw DiscError.changed }
+    return title
+  }
+}
+
 /// 探测和播放必须使用同一份目录及字节快照。标题号只在这一次扫描内有意义。
 nonisolated final class BluRayDisc: Sendable, Equatable {
   private let snapshot: DiscSnapshot
@@ -48,18 +66,18 @@ nonisolated final class BluRayDisc: Sendable, Equatable {
     self.target = target
     self.titles = titles
     self.main = main
-    let root = snapshot.files.values.first.flatMap { DiscPath.root($0.file.path, directory: false) }
+    let root = snapshot.discRoot
     self.episodeRange = episodeRange
     discID = DiscMemory.digest([root?.value ?? "", fingerprint.base64EncodedString()]).base64EncodedString()
     edition = DiscEdition(root?.editionLabel)
-    timeline = DiscMemory.digest([root?.value ?? "", fingerprint.base64EncodedString(),
-      main.playlist ?? ""]).base64EncodedString()
+    timeline = snapshot.timeline(fingerprint: fingerprint, playlist: main.playlist)
     self.independent = independent
     self.recheck = recheck
   }
 
   @concurrent static func prepare(_ snapshot: DiscSnapshot, independent: Bool, target: VerifiedPlaybackTarget,
-    selector: DiscEpisodeSelector? = nil, recheck: @escaping @MainActor @Sendable () async throws -> Void) async throws -> BluRayDisc {
+    selector: DiscEpisodeSelector? = nil, resume: DiscHomeBookmark.Selection? = nil,
+    recheck: @escaping @MainActor @Sendable () async throws -> Void) async throws -> BluRayDisc {
     let cancellation = ProbeCancellation()
     let reader = MoviePilotDiscDirectoryReader(snapshot)
     return try await withTaskCancellationHandler {
@@ -76,10 +94,16 @@ nonisolated final class BluRayDisc: Sendable, Equatable {
       try Task.checkCancellation()
       guard snapshot.lifetime.valid else { throw DiscError.scope }
       if let failure = reader.failure.error { throw failure }
+      let fingerprint = await DiscMemory.fingerprint(snapshot)
+      try Task.checkCancellation()
       let main: TitleInfo
       var episodeRange: DiscEpisodeRange?
-      if let selector {
-        if let title = selector.automatic(probe.discTitles, complete: probe.discPlaylistInventory?.isComplete == true) {
+      let automatic = selector?.automatic(probe.discTitles, complete: probe.discPlaylistInventory?.isComplete == true)
+      if let resume {
+        main = try snapshot.resumedTitle(resume, in: probe.discTitles, fingerprint: fingerprint)
+        if automatic?.id == main.id { episodeRange = selector?.range }
+      } else if let selector {
+        if let title = automatic {
           main = title
           episodeRange = selector.range
         } else {
@@ -93,7 +117,7 @@ nonisolated final class BluRayDisc: Sendable, Equatable {
       try Task.checkCancellation()
       try await snapshot.prepareTitle(main)
       return BluRayDisc(snapshot: snapshot, titles: probe.discTitles, main: main,
-        fingerprint: await DiscMemory.fingerprint(snapshot), episodeRange: episodeRange, independent: independent,
+        fingerprint: fingerprint, episodeRange: episodeRange, independent: independent,
         target: target, recheck: recheck)
     } onCancel: {
       cancellation.cancel()

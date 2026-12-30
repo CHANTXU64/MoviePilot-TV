@@ -193,7 +193,7 @@ struct HomeView: View {
   // MARK: - 行的存在性
 
   /// 两行是否存在。行自己的 `if` 和插入动画的键共用这一份判断。
-  private var showsContinueWatchingRow: Bool { !viewModel.continueWatchingServers.isEmpty }
+  private var showsContinueWatchingRow: Bool { !viewModel.continueWatching.isEmpty || !viewModel.continueWatchingServers.isEmpty }
   private var showsLatestMediaRow: Bool { !viewModel.latestMediaServers.isEmpty }
 
   /// 首页当前可见（选中的标签页、App 在前台、没有推到详情页）：「继续观看」的聚焦预热只在这时启动。
@@ -813,7 +813,10 @@ private struct MediaSectionView: View {
               let nearby = ImageLoadWindow.containsHorizontalItem(
                 at: entry.offset, itemCount: items.count, anchorIndex: index, cardKind: cardKind, usesFocusWindow: true)
               HomeCardImageWindow(nearby: nearby, retain: retain, server: selectedServer) { active in
-                if content == .continueWatching {
+                if content == .continueWatching, let card = item.discHomeCard {
+                  localDiscCard(item, card: card, loadsImage: loadsPageImages && active)
+                    .focused($focusedItemId, equals: item.id)
+                } else if content == .continueWatching {
                   continueWatchingCard(item, loadsImage: loadsPageImages && active)
                     .focused($focusedItemId, equals: item.id)
                 } else {
@@ -895,6 +898,37 @@ private struct MediaSectionView: View {
       },
       isPageActive: isPageActive
     )
+  }
+
+  /// 本地卡只看书签中的作品与节目。聚焦时不查媒体服务器，也不打开盘目录。
+  private func localDiscCard(_ item: MediaServerPlayItem, card: DiscHomeCard, loadsImage: Bool) -> some View {
+    let still = card.episode?.episode.stillPath ?? card.media.backdrop_path
+    return ContinueWatchingCard(
+      title: card.title, stillURL: apiService.getBackdropImageUrl(backdropPath: still),
+      fallbackURL: apiService.getPosterImageUrl(card.media), icon: AppSymbol.play, episodeText: card.label,
+      progress: ContinueWatchingDisplay.progress(percent: item.percent), loadsImage: loadsImage
+    ) {
+      let coordinator = apiService.sessionScope.playbackCoordinator
+      guard case .play(let target) = viewModel.continueWatchingAction(for: item, server: selectedServer) else {
+        coordinator.inform("原盘记录已变化，请重新打开详情页")
+        return
+      }
+      playbackFocusHandoff.play(returningTo: .homeMedia(ownerID: focusOwnerID, itemID: item.id), on: coordinator) {
+        coordinator.play(target, media: card.media)
+      }
+    }
+    .accessibilityHint("接着播放本地原盘")
+    .compositingGroup()
+    .contextMenu {
+      if navigationCoordinator.canViewDetails, card.media.identity != nil {
+        Button {
+          navigationCoordinator.push(card.media, loadingPosterURL: apiService.getPosterImageUrl(card.media),
+            ifCurrent: navigationCoordinator.sourceToken())
+        } label: {
+          Label("详情", systemImage: AppSymbol.details)
+        }
+      }
+    }
   }
 
   /// 「继续观看」的剧照卡：按下接着看，长按给详情、跳转媒体库和搜索。
