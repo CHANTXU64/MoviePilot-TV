@@ -35,8 +35,12 @@ nonisolated enum AppSymbol {
   static let searchMenu = "arrow.up.left.and.down.right.magnifyingglass"
   /// 打开详情（菜单项、按钮）。状态类的「提示信息」用实心的 `info`。
   static let details = "info.circle"
-  /// 订阅：订阅后会自动下载、可以观看，用加号表示「加进来」，不用爱心（容易误解成收藏）。
+  /// 订阅：订阅后会自动下载、可以观看，用加号表示「加进来」。爱心只表示收藏。
   static let subscribe = "plus.circle"
+  /// 收藏媒体库里的影片、季和单集。
+  static let favorite = "heart"
+  static let favorited = "heart.fill"
+  static let unfavorite = "heart.slash"
   /// 在 MoviePilot 上添加试看规则组。
   static let addFilterGroup = "plus.circle"
   static let unsubscribe = "minus.circle"

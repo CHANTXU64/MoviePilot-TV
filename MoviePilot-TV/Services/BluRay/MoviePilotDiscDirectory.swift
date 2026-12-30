@@ -193,7 +193,7 @@ final class DiscAccess {
     }.store(in: &subscriptions)
     if let mp = connection as? MoviePilotServerConnection {
       scope.removedDestinations.sink { [weak self, destination = mp.client.server.destination] removed in
-        if removed.contains(destination) { self?.revoke() }
+        if removed.contains(where: { $0.destination == destination }) { self?.revoke() }
       }.store(in: &subscriptions)
       scope.binding(for: mp.client.server).$loss.sink { [weak self] loss in
         if loss != nil { self?.revoke() }

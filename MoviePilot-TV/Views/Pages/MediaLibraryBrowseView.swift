@@ -107,7 +107,7 @@ struct MediaLibraryBrowseView: View {
 }
 
 /// 起播后的焦点交接。单独成一个视图，焦点每移动一次只重新求值这里。
-private struct GridPlaybackFocusReturn: View {
+struct GridPlaybackFocusReturn: View {
   @Binding var restore: PlaybackFocusRestore<String>
   @FocusState.Binding var focusedItemID: String?
   let ownerID: UUID
@@ -137,7 +137,9 @@ struct MediaLibraryGridCard: View, Equatable {
   let imageConfigurationIdentity: String
   let pagePhase: PageImagePhase
   let onPlay: (PlaybackTarget) -> Void
-  let onOpenCollection: () -> Void
+  var onOpenCollection: (() -> Void)? = nil
+  /// 收藏页的卡片才有「取消收藏」。
+  var onRemoveFavorite: (() -> Void)? = nil
   let onFocus: (Bool) -> Void
 
   static func == (lhs: MediaLibraryGridCard, rhs: MediaLibraryGridCard) -> Bool {
@@ -159,6 +161,7 @@ struct MediaLibraryGridCard: View, Equatable {
       loadsImage: true,
       onPlay: onPlay,
       onOpenCollection: onOpenCollection,
+      onRemoveFavorite: onRemoveFavorite,
       onFocus: onFocus,
       isPageActive: pagePhase == .active
     )

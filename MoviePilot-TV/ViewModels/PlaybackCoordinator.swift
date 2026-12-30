@@ -741,14 +741,20 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     serverPool.isCurrent(destination)
   }
 
-  var libraryDestinationsRemoved: AnyPublisher<Void, Never> {
-    scope.removedDestinations.map { _ in () }.eraseToAnyPublisher()
+  var favoriteCatalog: PlaybackServerCatalog? { scope.catalog }
+
+  var favoriteServers: [MediaLibraryServer] {
+    scope.catalog?.browsableServers ?? []
+  }
+
+  var libraryDestinationsRemoved: AnyPublisher<[MediaLibraryServer], Never> {
+    scope.removedDestinations.eraseToAnyPublisher()
   }
 
   var hasKnownUnavailableCatalog: Bool { scope.catalog?.hasPlayableServer == false }
 
   func destinationRemoved(_ destination: PlaybackServer.Destination) -> AnyPublisher<Void, Never> {
-    scope.removedDestinations.first { $0.contains(destination) }.map { _ in () }.eraseToAnyPublisher()
+    scope.removedDestinations.first { $0.contains { $0.destination == destination } }.map { _ in () }.eraseToAnyPublisher()
   }
 
   func checkLibraryTarget(_ target: PlaybackTarget) throws {
@@ -1117,7 +1123,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     let libraryItem = PlaybackTarget.libraryItem(
       itemID: ref.itemID, expected: expected, owner: ref.server, origin: ref.origin)
     // 单台服务器只保留入口，不在这里读取旧编号。读进度和起播时仍按原目标核对。
-    if let only = playable.first, ref.server == nil || ref.server == only.name,
+    if playable.count == 1, let only = playable.first, ref.server == nil || ref.server == only.name,
       catalog.itemIDPolicy(on: only.name, owner: ref.server) == .single
     {
       return libraryItem
@@ -1350,6 +1356,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     for target: PlaybackTarget, resuming: MovieFileTarget? = nil,
     onDiscOnly: ((MediaServerItemRef?) -> Void)? = nil,
     onAvailability: (@MainActor (HeaderAvailability) -> Void)? = nil,
+    onReplacement: (@MainActor (MediaServerItemRef) -> Void)? = nil,
     onDecision: MovieDecisionHandler? = nil
   ) async -> MoviePlayDecision? {
     guard let (list, resumed) = await readMovieFiles(
@@ -1359,6 +1366,13 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       // 确认所有服务器都没有才收起入口。未读到时仍可按入库线索重试。
       onAvailability?(list.unreadServers.isEmpty ? .unavailable : .available(nil))
       return nil
+    }
+    if case .libraryItem(let id, _, let owner, _) = target,
+      let source = list.servers.first(where: { $0.name == owner }),
+      !source.incomplete || source.checkedIDs.contains(id),
+      !source.options.contains(where: { $0.id.itemID == id }) {
+      let actual = source.options.first?.file ?? file
+      onReplacement?(MediaServerItemRef(itemID: actual.id.itemID, server: actual.id.server, origin: .server(actual.destination)))
     }
     Logger.info(
       "[Playback] 电影观看进度：服务器 \(file.id.server)，条目 \(file.id.itemID)，"
@@ -1770,13 +1784,13 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   func lookupServerWork(
     serverName: String, itemID: String, destination: PlaybackServer.Destination?,
     focusedItem: ServerMediaItem? = nil
-  ) async -> (identity: MediaInfo?, title: String?, type: String)? {
+  ) async -> (identity: MediaInfo?, title: String?, type: String, itemID: String)? {
     guard scope.canContinue,
       let catalog = try? await serverPool.catalog(),
       let server = try? catalog.serverForDirectItem(named: serverName, destination: destination)
     else { return nil }
     guard scope.canContinue else { return nil }
-    var verified: (title: String?, type: String)?
+    var verified: (title: String?, type: String, itemID: String)?
     let identity = await PlaybackMetadataLookup.withinTimeout { () -> MediaInfo? in
       let work = try? await self.serverPool.withNamedConnection(to: server) { connection -> ServerMediaItem? in
         let item: ServerMediaItem?
@@ -1793,7 +1807,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       guard let work, self.scope.canContinue else { return nil }
       // 连接池核对条目归属后即可保留片名，后续豆瓣详情只使用本次反查的剩余时间。
       let type = work.kind == .movie ? "电影" : "电视剧"
-      verified = (MediaIdentifier.normalizedString(work.name), type)
+      verified = (MediaIdentifier.normalizedString(work.name), type, work.id)
       guard let query = PlaybackMetadataLookup.lookupMedia(externalIDs: work.externalIDs, type: type)
       else { return nil }
       if let tmdbID = query.tmdb_id {
@@ -1804,7 +1818,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     guard scope.canContinue, let verified,
       serverPool.currentServer(named: serverName, destination: server.destination) != nil
     else { return nil }
-    return (identity, verified.title, verified.type)
+    return (identity, verified.title, verified.type, verified.itemID)
   }
 
   private func findLibraryItem(

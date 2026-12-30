@@ -27,7 +27,7 @@ struct MediaLibraryCard: View {
   @State private var unavailableCover: String?
 
   private var detailText: String {
-    [showsServerName ? library.server.name : nil, library.info.itemCount.map(library.countText)]
+    [showsServerName && !library.isFavorites ? library.server.name : nil, library.info.itemCount.map(library.countText)]
       .compactMap { $0 }.joined(separator: " · ")
   }
 
@@ -58,20 +58,7 @@ struct MediaLibraryCard: View {
   private var cover: some View {
     ZStack(alignment: .bottomLeading) {
       Color(white: 0.12)
-      PageManagedImage(
-        url: imageURL,
-        processor: hasCover
-          ? DownsamplingImageProcessor(size: Self.size)
-          : DownsamplingImageProcessor(size: Self.blurredSize) |> BlurImageProcessor(blurRadius: 5),
-        isEnabled: loadsImage || isFocused,
-        participatesInPageLifecycle: true,
-        skipsMemoryCache: true,
-        onFailure: {
-          if let coverImage { unavailableCover = coverImage }
-        }
-      )
-      .frame(width: Self.size.width, height: Self.size.height)
-      .clipped()
+      if library.isFavorites { favoritesCover } else { artwork }
 
       // 名称和数量两行字压在图上，渐变要盖住两行。
       LinearGradient(gradient: ImageBadgeScrim.textGradient, startPoint: .bottom, endPoint: .top)
@@ -92,5 +79,35 @@ struct MediaLibraryCard: View {
       .padding(.bottom, 20)
     }
     .frame(width: Self.size.width, height: Self.size.height)
+  }
+
+  private var artwork: some View {
+    PageManagedImage(
+      url: imageURL,
+      processor: hasCover
+        ? DownsamplingImageProcessor(size: Self.size)
+        : DownsamplingImageProcessor(size: Self.blurredSize) |> BlurImageProcessor(blurRadius: 5),
+      isEnabled: loadsImage || isFocused,
+      participatesInPageLifecycle: true,
+      skipsMemoryCache: true,
+      onFailure: {
+        if let coverImage { unavailableCover = coverImage }
+      }
+    )
+    .frame(width: Self.size.width, height: Self.size.height)
+    .clipped()
+  }
+
+  /// 「我的收藏」不从收藏里取图，首页不用为它多发请求。
+  private var favoritesCover: some View {
+    LinearGradient(
+      colors: [Color(red: 0.62, green: 0.16, blue: 0.27), Color(red: 0.2, green: 0.07, blue: 0.15)],
+      startPoint: .topLeading, endPoint: .bottomTrailing
+    )
+    .overlay {
+      Image(systemName: AppSymbol.favorited)
+        .font(.system(size: Self.size.height * 0.32))
+        .foregroundStyle(.white.opacity(0.9))
+    }
   }
 }

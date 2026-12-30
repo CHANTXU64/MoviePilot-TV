@@ -48,12 +48,20 @@ struct PlaybackMemoryFiles {
     private let fixture = UUID().uuidString
   #endif
 
-  func transferRecords(profile: String, key: String) -> TransferRecordFiles {
+  private func cacheFolder(profile: String) -> URL {
     var root = folder(for: profile)
     #if TESTING
       if defaults === UserDefaults.standard { root.appendPathComponent(fixture, isDirectory: true) }
     #endif
-    let folder = root.appendingPathComponent("TransferRecords", isDirectory: true)
+    return root
+  }
+
+  func favoriteMappings(profile: String, key: String) -> URL {
+    cacheFolder(profile: profile).appendingPathComponent("FavoriteMappings.v1.\(key).json")
+  }
+
+  func transferRecords(profile: String, key: String) -> TransferRecordFiles {
+    let folder = cacheFolder(profile: profile).appendingPathComponent("TransferRecords", isDirectory: true)
     return TransferRecordFiles(url: folder.appendingPathComponent(key + ".json"))
   }
 
@@ -67,6 +75,7 @@ struct PlaybackMemoryFiles {
       try clearFile(file(kind, profile: profile), key: kind.storageKey(profileKey: profile), clearHistory: true)
     }
     TransferRecordFiles.finishWrites()
+    FavoriteMappingStore.finishWrites()
     try remove(folder(for: profile))
   }
 

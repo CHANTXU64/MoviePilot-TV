@@ -104,18 +104,18 @@ final class PlaybackScope {
 
   let items: PlaybackItemCache
   let strmReachability = STRMReachability()
-  let removedDestinations = PassthroughSubject<Set<PlaybackServer.Destination>, Never>()
+  let removedDestinations = PassthroughSubject<[MediaLibraryServer], Never>()
   fileprivate(set) var catalog: PlaybackServerCatalog? {
     didSet {
       if let catalog { discSearch.updateServers(catalog.servers) }
       let current = Set(catalog?.servers.map(\.destination) ?? [])
       bindings = bindings.filter { current.contains($0.key) }
-      let removed = Set(oldValue?.servers.map(\.destination) ?? []).subtracting(current)
+      let removed = (oldValue?.servers ?? []).filter { !current.contains($0.destination) }
       if !removed.isEmpty {
-        let retired = Set(oldValue?.servers.filter { removed.contains($0.destination) }.map(\.identity) ?? [])
+        let retired = Set(removed.map(\.identity))
         discFallbacks = discFallbacks.filter { !retired.contains($0.key.server) }
         if let hit = recoveredSource, retired.contains(hit.item.server) { recoveredSource = nil }
-        removedDestinations.send(removed)
+        removedDestinations.send(removed.map { MediaLibraryServer(name: $0.name, destination: $0.destination) })
       }
     }
   }
@@ -1379,7 +1379,8 @@ nonisolated struct PlaybackServerCatalog: Equatable, Sendable {
   func origin(forOwner owner: String?) -> LibraryItemOrigin {
     let source: PlaybackServer?
     if let owner { source = server(named: owner) }
-    else { source = playable.first.flatMap { itemIDPolicy(on: $0.name) == .single ? $0 : nil } }
+    else if playable.count == 1, let only = playable.first, itemIDPolicy(on: only.name) == .single { source = only }
+    else { source = nil }
     return source.map { .server($0.destination) } ?? .unconfirmed
   }
 
@@ -1390,7 +1391,8 @@ nonisolated struct PlaybackServerCatalog: Equatable, Sendable {
   fileprivate init(servers: [PlaybackServer]) {
     self.servers = servers
     enabledServerNames = servers.filter(\.isEnabled).map(\.name)
-    requiresStrictMatch = enabledServerNames.count > 1
+    // 内置本地库的条目编号是随机的，不会和其他服务器的撞号。
+    requiresStrictMatch = servers.filter { $0.isEnabled && !$0.isMoviePilotLocal }.count > 1
     playableNames = Set(servers.filter(\.isPlayable).map(\.name))
   }
 

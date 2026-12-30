@@ -405,6 +405,25 @@ public class Paginator<ItemType: Identifiable>: ObservableObject {
     items = items.map(revise)
   }
 
+  /// 自管游标的列表就地删减时保留分页状态。重新读完已展示的各页时，同时替换旧的终页结论。
+  func replaceItems(with newItems: [ItemType], hasMore more: Bool? = nil) {
+    guard !isRetired else { return }
+    if let more {
+      cancel()
+      clearErrorState()
+      total = nil
+      sourceOffset = newItems.count
+      // 请求方自己维护页码，这里只区分首屏与追加加载。
+      page = max(2, page)
+      duplicateBatchesInARow = 0
+      consecutiveErrorCount = 0
+      lastLoadWasCancelled = false
+      lastAutoRetryAt = nil
+      hasMore = more
+    }
+    items = newItems
+  }
+
   /// 将下一次加载的页游标向后推进指定页数。
   /// 适用于外部已通过其它方式消费了最新若干页的场景（如增量轮询）。
   /// 仅调整游标，不触发实际请求。

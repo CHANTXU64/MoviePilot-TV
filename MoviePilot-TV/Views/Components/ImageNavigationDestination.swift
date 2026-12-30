@@ -86,6 +86,7 @@ struct ImageNavigationDestination: View {
           mediaInfo: request.mediaInfo,
           initialSeason: request.initialSeason,
           initialEpisodeGroup: request.initialEpisodeGroup,
+          seriesSource: request.seriesSource,
           imageLifecycle: lifecycle
         )
 
@@ -93,7 +94,11 @@ struct ImageNavigationDestination: View {
         MediaEpisodeGridView(request: request, imageLifecycle: lifecycle, allowsRequests: allowsRequests)
 
       case .mediaLibrary(let request):
-        MediaLibraryBrowseView(apiService: apiService, request: request, imageLifecycle: lifecycle)
+        if request.library.isFavorites {
+          MediaFavoritesView(apiService: apiService, imageLifecycle: lifecycle)
+        } else {
+          MediaLibraryBrowseView(apiService: apiService, request: request, imageLifecycle: lifecycle)
+        }
       }
     }
     .environment(\.pageImageLifecycle, lifecycle)

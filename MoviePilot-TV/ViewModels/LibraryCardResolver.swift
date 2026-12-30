@@ -31,6 +31,7 @@ final class LibraryCardResolver: ObservableObject {
     /// 条目自己的编号可以确认跳转，标题匹配的结果仍需详情页核对。
     let isConfirmedByItem: Bool
     var input: MediaRecognitionOrigin?
+    var seriesItemID: String?
   }
 
   private struct Key: Hashable {
@@ -131,20 +132,23 @@ final class LibraryCardResolver: ObservableObject {
   /// 单集卡片和续播卡片都需要作品编号。已做过预热的只补查尚未读取的所属剧。
   private func workLink(
     itemID: String?, on server: PlaybackServer, type: String?, resume: Bool, trigger: Trigger
-  ) async -> LibraryItemLink? {
+  ) async -> Result? {
     guard let itemID else { return nil }
     let file: ServerMediaItem?
     if resume, case .focus(let media) = trigger {
-      if let id = media?.knownWorkID { return .detail(tmdbID: id, mediaType: type ?? "") }
+      if let id = media?.knownWorkID {
+        return Result(link: .detail(tmdbID: id, mediaType: type ?? ""), isConfirmedByItem: true)
+      }
       guard case .item(let raw) = media else { return nil }
       file = raw
     } else {
       file = nil
     }
-    guard let info = await api.sessionScope.playbackCoordinator.resumeItemIdentity(
+    guard let work = await api.sessionScope.playbackCoordinator.lookupServerWork(
       serverName: server.name, itemID: itemID, destination: server.destination, focusedItem: file),
-      let id = MediaIdentifier.validNumericIdentifier(info.tmdb_id) else { return nil }
-    return .detail(tmdbID: id, mediaType: info.type ?? type ?? "")
+      let info = work.identity, let id = MediaIdentifier.validNumericIdentifier(info.tmdb_id) else { return nil }
+    return Result(link: .detail(tmdbID: id, mediaType: info.type ?? type ?? ""), isConfirmedByItem: true,
+      seriesItemID: work.type == "电视剧" ? work.itemID : nil)
   }
 
   func resolve(
@@ -186,7 +190,7 @@ final class LibraryCardResolver: ObservableObject {
       let work = await workLink(itemID: itemID, on: server, type: input.type, resume: resume, trigger: trigger)
       try validate()
       if let result = confirmed() { return result }
-      if let work { return publish(Result(link: work, isConfirmedByItem: true)) }
+      if let work { return publish(work) }
     } else if let itemID, batchItems[key] == nil || trigger.refreshesServerItem {
       let raw = await coordinator.libraryCardItem(server: server, itemID: itemID)
       try validate()

@@ -101,11 +101,31 @@ extension APIService {
   /// 普通账号只读启用的服务器名称和类型。跳转和播放目录共用资格和数据来源。
   func playbackServers(forceRefresh: Bool = false) async throws -> [MediaServerConf] {
     guard playbackAvailability.canReadMediaRows else { return [] }
-    let servers = canRequestSuperUserEndpoints
-      ? try await fetchCachedMediaServers(forceRefresh: forceRefresh)
-      : try await fetchMediaServerClients(forceRefresh: forceRefresh)
-    if supportsLocalMediaServer { return servers }
-    return servers.filter { !PlaybackServer.isMoviePilotLocal(name: $0.name, type: $0.type) }
+    func isLocal(_ server: MediaServerConf) -> Bool {
+      PlaybackServer.isMoviePilotLocal(name: server.name, type: server.type)
+    }
+    guard canRequestSuperUserEndpoints else {
+      let servers = try await fetchMediaServerClients(forceRefresh: forceRefresh)
+      return supportsLocalMediaServer ? servers : servers.filter { !isLocal($0) }
+    }
+    // 内置本地库不在系统设置的服务器列表里，管理员也要从 /clients 补上。读不到时不影响其他服务器。
+    async let clients = supportsLocalMediaServer ? localLibraryClients(forceRefresh: forceRefresh) : []
+    let configured = try await fetchCachedMediaServers(forceRefresh: forceRefresh)
+    let local = try await clients.filter(isLocal)
+    return configured.filter { !isLocal($0) } + (supportsLocalMediaServer ? local : [])
+  }
+
+  private func localLibraryClients(forceRefresh: Bool) async throws -> [MediaServerConf] {
+    // 强刷失败时沿用还没过期的上一份，偶发失败不把本地库从首页撤下。
+    let previous = mediaServerConfigCache.cachedValue(for: "clients")
+    do {
+      return try await fetchMediaServerClients(forceRefresh: forceRefresh)
+    } catch is CancellationError {
+      throw CancellationError()
+    } catch {
+      Logger.warning("读取内置本地库失败: \(APIError.diagnosticCategory(error))")
+      return (error as? APIError)?.isTemporary == true ? previous ?? [] : []
+    }
   }
 
   /// /clients 只列启用的服务器。即使回包多给了配置字段，也不把它带入非管理员的目录。
@@ -137,11 +157,14 @@ extension APIService {
   /// - 对应前端: MoviePilot-Frontend/src/views/dashboard/MediaServerLatest.vue
   /// - 应用场景: 首页仪表盘展示最近添加的影片
   func fetchMediaServerLatest(server: String) async throws -> [MediaServerPlayItem] {
+    let requestedAt = ContinuousClock.now
     let data = try await bearerRequest {
       guard self.accessPolicy.canReadLatestMedia else { throw CancellationError() }
       return try self.buildEndpoint(path: "/mediaserver/latest", params: ["server": server])
     }
-    return try await decodeOrUnwrap([MediaServerPlayItem].self, from: data)
+    let rows = try await decodeOrUnwrap([MediaServerPlayItem].self, from: data)
+    reconcileFavorites(rows, server: server, requestedAt: requestedAt)
+    return rows
   }
 
   /// 获取媒体服务器「继续观看」（后端叫正在播放）条目
@@ -150,10 +173,22 @@ extension APIService {
   ///   剧集的 `title` 是剧名、`subtitle` 是「S2:5 - 集名」（Plex 为「S2:E5 - 集名」），不是年份。
   /// - 备注: 接口与字段自 v3.0.4 起未变，各台已启用服务器分别读取，由调用方按行选择服务器。
   func fetchMediaServerPlaying(server: String, count: Int) async throws -> [MediaServerPlayItem] {
+    let requestedAt = ContinuousClock.now
     let endpoint = try buildEndpoint(
       path: "/mediaserver/playing", params: ["server": server, "count": String(count)])
     let data = try await bearerRequest(endpoint: endpoint)
-    return try await decodeOrUnwrap([MediaServerPlayItem].self, from: data)
+    let rows = try await decodeOrUnwrap([MediaServerPlayItem].self, from: data)
+    reconcileFavorites(rows, server: server, requestedAt: requestedAt)
+    return rows
+  }
+
+  private func reconcileFavorites(_ rows: [MediaServerPlayItem], server: String, requestedAt: ContinuousClock.Instant) {
+    guard canUseFavorites, !Task.isCancelled else { return }
+    let favorites = sessionScope.favorites
+    for item in rows {
+      let target = item.favoriteTarget(on: server)
+      favorites.reconcileCard(item.favorite, for: target, requestedAt: requestedAt)
+    }
   }
 
   func canBrowseLibrary(on server: MediaLibraryServer) -> Bool {
@@ -195,8 +230,17 @@ extension APIService {
   /// - 应用场景: 媒体库页每个库的行、库和合集的浏览页
   /// - 备注: v3.2.10 起才有，入口由 `InAppPlaybackAvailability.canBrowseLibraries` 控制。
   func browseMediaServer(_ query: MediaServerBrowseQuery) async throws -> MediaServerBrowsePage {
+    let requestedAt = ContinuousClock.now
     let data = try await libraryData(on: query.server, path: "/mediaserver/browse", params: query.params)
-    return try await decodeOrUnwrap(MediaServerBrowsePage.self, from: data)
+    let page = try await decodeOrUnwrap(MediaServerBrowsePage.self, from: data)
+    if canUseFavorites, canBrowseLibrary(on: query.server), !Task.isCancelled {
+      for row in page.items where row.server == nil || row.server == query.server.name {
+        let target = FavoriteTarget(server: query.server.name, itemID: row.itemID, serverType: row.serverType,
+          destination: query.server.destination)
+        sessionScope.favorites.reconcileCard(row.favorite, for: target, requestedAt: requestedAt)
+      }
+    }
+    return page
   }
 
   /// 一个库能筛选的风格和年份。

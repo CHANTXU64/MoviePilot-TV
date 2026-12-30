@@ -6250,6 +6250,27 @@ final class PlaybackCoordinatorTests: XCTestCase {
     return model
   }
 
+  func testMovieFavoriteChangesOnlyWhenTheLookupDisprovesTheOriginalCopy() async throws {
+    backendVersion = "v3.4.0"
+    for missing in [false, true] {
+      let service = makeService()
+      let model = makeMovieDetailViewModel(service)
+      defer { model.cancelForPop() }
+      if missing {
+        PlaybackURLProtocol.stub.configure {
+          $0.providerSearch["\(Self.lan)|tmdb.222"] = ""
+          $0.items["\(Self.lan)|a1"] = nil
+          $0.items["\(Self.lan)|a2"] = nil
+        }
+      }
+      await model.waitForMediaServerCheckForTesting()
+      await model.waitForSeriesProgressForTesting()
+      XCTAssertEqual(movieFile(model.moviePlayDecision?.target)?.itemID, "b1")
+      XCTAssertEqual(model.favoriteTarget?.itemID, missing ? "b1" : "a1")
+      XCTAssertEqual(model.favoriteTarget?.server, missing ? "乙" : "甲")
+    }
+  }
+
   func testMovieOptionsAllowTemporaryChoiceWithoutPreferenceAccount() async throws {
     let service = makeService(userID: nil)
     let model = makeMovieDetailViewModel(service)
@@ -21164,6 +21185,8 @@ extension PlaybackCoordinatorTests {
       for: episode, server: "a", origin: origin, using: handler, source: nil))
     XCTAssertEqual(target.tmdb_id, 100)
     XCTAssertNil(target.libraryItemHint)
+    XCTAssertNil(target.libraryJumpSnapshot)
+    XCTAssertEqual(target.libraryCardServer, "a")
     XCTAssertNil(target.nameRecognitionCheck)
     XCTAssertFalse(home.playsDirectly(episode, server: "a"))
   }
@@ -21223,6 +21246,38 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(titleSearchCount(), 0)
   }
 
+  func testContinueWatchingDetailFavoritesTheVerifiedSeriesOnTheCardServer() async throws {
+    backendVersion = "v3.4.0"
+    enableInAppPlaybackPreferenceForTest()
+    configureResumableEpisode()
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServerExists = #"{"success":true,"data":{"item":{"id":"other-show","server":"first"}}}"#
+      $0.mediaServers = "[\(Self.embyServer(name: "first", host: Self.wan)),\(Self.embyServer(name: "emby", host: Self.lan))]"
+    }
+    let api = makeSessionOwnedPlaybackService()
+    services.append(api)
+    let home = HomeViewModel(apiService: api)
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaDetails["/api/v1/mediaserver/playing"] =
+        #"[{"id":"card","item_id":"e1","title":"别名","type":"电视剧","server_type":"emby","image":"https://images.example/still.jpg"}]"#
+    }
+    await home.refreshContinueWatching()
+    let card = try XCTUnwrap(home.continueWatching.first)
+    let owner = try await api.sessionScope.playbackCoordinator.playbackServerCatalog().serverForDirectItem(named: "emby")
+    let target = await home.continueWatchingDetailTarget(
+      for: card, server: "emby", origin: owner.destination, using: MediaActionHandler(apiService: api), source: nil)
+    let route = try XCTUnwrap(target)
+    let model = MediaDetailViewModel(detail: route, apiService: api)
+    defer { model.cancelForPop() }
+    XCTAssertNil(route.libraryJumpSnapshot)
+    XCTAssertNil(route.libraryItemHint)
+    XCTAssertEqual(model.favoriteTarget?.server, "emby")
+    model.applyFullDetail(route)
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertEqual(model.favoriteSeriesSource.target?.itemID, "s1")
+    XCTAssertEqual(model.favoriteTarget?.destination, owner.destination)
+  }
+
   func testManualResumeUsesShowIDAndLeavesAWorkingStillAlone() async throws {
     enableInAppPlaybackPreferenceForTest()
     configureResumableEpisode()
@@ -21250,6 +21305,7 @@ extension PlaybackCoordinatorTests {
     let detail = await home.continueWatchingDetailTarget(
       for: card, server: "emby", origin: origin, using: MediaActionHandler(apiService: api), source: nil)
     XCTAssertEqual(detail?.tmdb_id, 100)
+    XCTAssertEqual(detail?.libraryCardServer, "emby")
     XCTAssertNil(detail?.nameRecognitionCheck)
     XCTAssertEqual(mediaDetailReads(), 0, "已有编号只需打开详情，正常剧照不需要预读背景图")
     home.loadContinueWatchingPosterFallback(for: card, server: "emby")
@@ -21568,6 +21624,22 @@ extension PlaybackCoordinatorTests {
   private func headerEpisode(_ model: MediaDetailViewModel) -> QueuedEpisode? {
     guard case .play(.episode(let queued, _))? = model.seriesPlayAction?.action else { return nil }
     return queued
+  }
+
+  func testSeriesFavoriteUsesTheVerifiedParentWhenTheOriginalServerHasNoCopy() async throws {
+    backendVersion = "v3.4.0"
+    let episode = Self.watchedEpisode("b", episode: 1, tmdb: 11, position: 20)
+    let (model, _) = try makeContinueWatchingDetailViewModel {
+      $0.mediaServers = "[\(Self.embyServer(name: "emby", host: Self.lan)),\(Self.embyServer(name: "second", host: Self.wan))]"
+      $0.providerSearch = ["\(Self.lan)|tmdb.100": "", "\(Self.wan)|tmdb.100": Self.series()]
+      $0.items = ["\(Self.wan)|s1": Self.series(), "\(Self.wan)|b": episode]
+      $0.episodes = ["\(Self.wan)|s1": Self.embyEpisodes(episode)]
+    }
+    defer { model.cancelForPop() }
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertEqual(model.favoriteTarget?.server, "second")
+    XCTAssertEqual(model.favoriteTarget?.itemID, "s1")
+    XCTAssertEqual(model.favoriteSeriesSource.target?.server, "second")
   }
 
   func testSeriesHeaderPlaysBeforeSlowOwnerAndRemembersOnlyActualPlayback() async throws {
@@ -41894,6 +41966,22 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(session.playback.moviePilot?.title, episode.name)
     XCTAssertEqual(mpReads.filter { $0.url.lastPathComponent == "detail" }.compactMap { mpQuery($0)["itemid"] }, ["e1"])
     coordinator.endCurrentSession()
+  }
+
+  func testLocalAndDirectServersDoNotAssignAnUnownedIDToTheFirstServer() async throws {
+    let direct = Self.embyServer(name: "emby", host: Self.lan)
+    let (coordinator, _, _) = mpPlayback(servers: [direct], version: "v3.4.0")
+    PlaybackURLProtocol.stub.configure {
+      $0.users = #"[{"Id":"u-admin","Name":"admin"}]"#
+      $0.clients = #"[{"name":"emby","type":"emby"},{"name":"MoviePilot Local","type":"local"}]"#
+    }
+    let catalog = try await coordinator.playbackServerCatalog()
+    XCTAssertEqual(catalog.playable.map(\.name), ["emby", PlaybackServer.localName])
+    XCTAssertEqual(catalog.itemIDPolicy(on: "emby"), .single)
+    XCTAssertEqual(catalog.origin(forOwner: nil), .unconfirmed)
+    let emby = try XCTUnwrap(catalog.playable.first)
+    XCTAssertEqual(catalog.origin(forOwner: "emby"), .server(emby.destination))
+    XCTAssertEqual(catalog.excludingLocalMediaServer.origin(forOwner: nil), .server(emby.destination))
   }
 
   func testMPScanAndUnownedLibraryDoNotGuessOtherServers() async throws {

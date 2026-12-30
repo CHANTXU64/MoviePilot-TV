@@ -477,6 +477,13 @@ final class AccountDataScope {
     return LibraryRecognitionHistory.digest([account.key, source])
   }
 
+  var favoriteMappingFile: URL? {
+    guard let service = validService, service.session.canMaintainAccount,
+      let account = service.session.account else { return nil }
+    let key = LibraryRecognitionHistory.digest([account.key]).replacingOccurrences(of: "/", with: "_")
+    return store.playbackMemory.favoriteMappings(profile: account.profileKey, key: key)
+  }
+
   func transferRecords(for key: String) -> TransferRecordFiles? {
     guard let partition = transferPartition, let profile = preferencePartitionID else { return nil }
     let name = LibraryRecognitionHistory.digest([partition, key]).replacingOccurrences(of: "/", with: "_")

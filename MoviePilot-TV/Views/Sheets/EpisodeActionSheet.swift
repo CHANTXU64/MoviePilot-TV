@@ -189,6 +189,9 @@ struct EpisodeActionSheet: View {
   let loadFile: (EpisodeFileCandidate?) async -> EpisodeFileDetails?
   let onRemember: (EpisodeFileCandidate) async throws -> Void
   let onAction: (EpisodeEntry.PanelButton, EpisodePlaybackChoice) -> Void
+  var favorites: MediaFavorites?
+  /// 这一集在对应媒体库里的条目，nil 时没有收藏按钮。
+  var favoriteChild: FavoriteChild?
 
   @FocusState private var focusedButton: Int?
   @State private var file: EpisodePanelFile?
@@ -441,6 +444,9 @@ struct EpisodeActionSheet: View {
               .frame(maxWidth: .infinity, alignment: .leading)
               .fixedSize(horizontal: false, vertical: true)
           }
+        }
+        if let favorites, let favoriteChild, !pendingFiles.catalogUnavailable {
+          ChildFavoriteButton(favorites: favorites, child: favoriteChild.selecting(presentation.choice.file))
         }
       }
     }

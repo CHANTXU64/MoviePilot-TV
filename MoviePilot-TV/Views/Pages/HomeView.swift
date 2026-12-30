@@ -971,6 +971,7 @@ private struct MediaSectionView: View {
         viewModel.loadContinueWatchingPosterFallback(for: item, server: server)
       }
     )
+    .prepareFocusedFavorite(focus, using: apiService)
     .task(id: focus) {
       guard let focus else { return }
       await viewModel.focusCard(focus.item, server: focus.server, origin: focus.origin, resume: true)
@@ -978,6 +979,7 @@ private struct MediaSectionView: View {
     .accessibilityHint(action.accessibilityHint)
     .compositingGroup()
     .contextMenu {
+      MediaFavoriteMenuButton(card: LibraryCardFocus(item: item, server: server, origin: origin), continuing: true)
       // 按下做的那一种不再重复列出。
       if action != .detail && navigationCoordinator.canViewDetails {
         Button {

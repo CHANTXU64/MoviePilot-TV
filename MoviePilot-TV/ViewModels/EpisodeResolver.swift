@@ -859,6 +859,8 @@ final class EpisodeResolver {
     let choice: SeriesContinuation.Choice?
     /// 只有先决定按原文件播、再为它补齐队列时才携带。按集找下一集始终要核对目标编号。
     var originalFile: EpisodeFileJudgement?
+    /// 仅在本轮查找确认原整剧已失效时提供。
+    var replacement: MediaServerItemRef?
   }
 
   /// 按完成顺序消费，目录顺序保留给单集匹配。到期或用户已按播放后，不等待未响应的连接退出。
@@ -979,6 +981,7 @@ final class EpisodeResolver {
     let progressRead = reporter.progressRead
     var lookups = servers.map(Self.timedOut).map(Optional.some)
     var winner: (result: SeriesResult, index: Int)?
+    var replacement: MediaServerItemRef?
     var serversWithHistory = Set<String>()
     var sameEpisodeResumes: [Int: (progress: SeriesProgress, rank: (Int, Int, Int))] = [:]
     var published: (progress: SeriesProgress, server: String)?
@@ -1024,6 +1027,10 @@ final class EpisodeResolver {
       currentDecision = nil
       lookups[index] = result.lookup
       if var snapshot = result.snapshot {
+        if let original = context.libraryItem, original.server == snapshot.server.name,
+          snapshot.series.failures.isEmpty, !snapshot.series.copies.contains(where: { $0.id == original.itemID }) {
+          replacement = snapshot.libraryItem
+        }
         if winner == nil { onAvailability(.available(snapshot.libraryItem)) }
         // 同一轮按完成顺序消费各服结果，共用详情页已经在读的集表。比较时间、可信度和发布按钮都用同一份进度。
         if let original = snapshot.progress.watched, case .loaded(let source) = result.lookup,
@@ -1086,8 +1093,15 @@ final class EpisodeResolver {
       onAvailability(lookups.allSatisfy { $0 == nil } ? .unavailable : .retryable)
       return nil
     }
-    if let currentDecision { return currentDecision }
-    return try await resolve(snapshot, provisional: false)
+    var final: SeriesContinuationRead
+    if let currentDecision { final = currentDecision }
+    else { final = try await resolve(snapshot, provisional: false) }
+    // nil 表示该服已确认无此剧。超时、未完成和读取失败都有独立的占位结果。
+    if let index = servers.firstIndex(where: { $0.name == context.libraryItem?.server }), lookups[index] == nil {
+      replacement = snapshot.libraryItem
+    }
+    final.replacement = replacement
+    return final
   }
 
   /// 目录变化时，从选观看记录的服务器重新开始，不混用两轮结果。

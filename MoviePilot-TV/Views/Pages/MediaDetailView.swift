@@ -420,13 +420,13 @@ struct MediaDetailView: View {
   }
   @FocusState private var focusedButton: ButtonField?
   @State private var singleSeasonAction: Task<Void, Never>?
-  /// Hero 里另外几个可聚焦按钮：播放选项、TMDB、豆瓣、来源条目（Bangumi / AniList）、跳转媒体库。
+  /// Hero 里另外几个可聚焦按钮：播放选项、收藏、TMDB、豆瓣、来源条目（Bangumi / AniList）、跳转媒体库。
   ///
   /// 它们不进 `ButtonField`：那个枚举是「首选焦点 / 播放后焦点恢复」的目标集合，TMDB 识别期与
   /// 播放返回都不该把焦点写到这些按钮上。但判断「焦点是否还在头部按钮上」时必须算上它们，
   /// 否则焦点停在这些按钮上时第二页会被误锁。
   enum AuxiliaryHeaderField {
-    case playbackOptions, discSearch, tmdb, douban, source, library
+    case playbackOptions, favorite, discSearch, tmdb, douban, source, library
   }
   @FocusState private var focusedAuxiliaryHeader: AuxiliaryHeaderField?
   @Environment(\.playbackFocusHandoff) private var playbackFocusHandoff
@@ -524,7 +524,7 @@ struct MediaDetailView: View {
   /// 从 Tab 栏下移时，落点是按几何在正下方找最近的可聚焦项：第二页的行横贯整宽，任何 x 都有东西接；
   /// Hero 的按钮只占左侧一串。不挡住的话，Tab 停在这串按钮之外时下移会越过 Hero 直接落到第二页首行，
   /// 再被 `isContentFocused` 当成「要翻页」把整页翻走。挡住后下移只剩头部按钮可落。
-  /// 头部按钮有两个焦点来源：`focusedButton` 和 `focusedAuxiliaryHeader`（播放选项、TMDB、豆瓣、来源条目、跳转媒体库），两个都要算，
+  /// 头部按钮有两个焦点来源：`focusedButton` 和 `focusedAuxiliaryHeader`（播放选项、收藏、TMDB、豆瓣、来源条目、跳转媒体库），两个都要算，
   /// 漏一个就会让焦点停在那两个按钮上时下移进不了第二页。
   /// 不用 `isHeroFocused` 判：它挂在不可聚焦的容器上，焦点离开后是否回落没有源码保证。
   private var locksContentPage: Bool {
@@ -766,6 +766,7 @@ struct MediaDetailView: View {
     HeroButtonsAnimationKey(
       showsPlay: showsHeaderPlay,
       playLabel: heroPlayLabel,
+      showsFavorite: heroFavorite != nil,
       showsLibraryApp: viewModel.libraryJumpState != .hidden,
       showsDouban: viewModel.doubanJumpButtonState != .hidden,
       showsSource: viewModel.sourceJumpTarget != nil,
@@ -969,6 +970,7 @@ struct MediaDetailView: View {
                             panelRequest: viewModel.episodePanelRequest,
                             defaultSeasons: viewModel.episodeSeasons,
                             onDefaultSeasonsLoaded: { viewModel.receivedEpisodeSeasons($0, tmdbID: episodeTMDBID) },
+                            seriesSource: viewModel.favoriteSeriesSource,
                             allowsRequests: allowsRequests,
                             isContentVisible: showContentPage,
                             showsHeader: showContentPage || firstVisibleRow != "episodes",
@@ -1697,6 +1699,7 @@ struct MediaDetailView: View {
   struct HeroButtonsAnimationKey: Equatable {
     let showsPlay: Bool
     let playLabel: HeroPlayLabel?
+    let showsFavorite: Bool
     let showsLibraryApp: Bool
     let showsDouban: Bool
     let showsSource: Bool
@@ -1735,12 +1738,54 @@ struct MediaDetailView: View {
           if showsHeaderPlay { playbackOptionsButton }
           if canSubscribeMedia { heroActionButton(play: false) }
         }
+        favoriteButton
         if !showsHeaderPlay, let movieSearch {
           DiscSearchButton(search: movieSearch, compact: true)
             .focused($focusedAuxiliaryHeader, equals: .discSearch)
         }
         other()
       }
+    }
+    // 按钮行一直都在，收藏状态还没读到、按钮没显示时也由它读取。
+    .task(id: favoriteRequest?.requestID) {
+      guard let target = favoriteRequest else { return }
+      await apiService.sessionScope.favorites.refresh(target)
+    }
+  }
+
+  /// 收藏按钮的内容；不能收藏，或入库查询得到的条目还没读到状态时为 nil。
+  private var heroFavorite: (itemID: FavoriteTarget, presentation: MediaFavorites.Presentation)? {
+    guard let itemID = viewModel.favoriteTarget else { return nil }
+    let favorites = apiService.sessionScope.favorites
+    guard viewModel.showsFavoriteWhileLoading || favorites.status(of: itemID) != .unknown,
+      let presentation = favorites.presentation(of: itemID) else { return nil }
+    return (itemID, presentation)
+  }
+
+  private var favoriteRequest: FavoriteTarget? {
+    pageRequestsAllowed && scenePhase == .active ? viewModel.favoriteTarget : nil
+  }
+
+  @ViewBuilder
+  private var favoriteButton: some View {
+    if let (itemID, presentation) = heroFavorite {
+      Button {
+        guard allowsRequests, !isEntryLoading else { return }
+        let favorites = apiService.sessionScope.favorites
+        Task {
+          guard let problem = await favorites.perform(presentation, on: itemID) else { return }
+          notificationManager.show(message: problem, type: .error)
+        }
+      } label: {
+        LoadingIcon(systemImage: presentation.systemImage, isLoading: presentation.isLoading)
+          .foregroundStyle(.primary)
+          .opacity(isEntryLoading ? 0.35 : 1)
+      }
+      .buttonBorderShape(.circle)
+      .focused($focusedAuxiliaryHeader, equals: .favorite)
+      .transition(.opacity)
+      .accessibilityLabel(presentation.title)
+      .accessibilityValue(isEntryStillLoading || presentation.isLoading ? "加载中" : "")
     }
   }
 
@@ -2425,11 +2470,13 @@ struct MediaDetailView: View {
           loadsImages: true,
           seasonEntry: $requestsSeasonFocus,
           hostsSubscriptionActions: false,
+          favoriteSeries: viewModel.favoriteTarget,
           onSeasonTap: { season in
             let request = SubscribeSeasonRequest(
               mediaInfo: viewModel.detail,
               initialSeason: season.season_number,
-              initialEpisodeGroup: seasonVM.selectedGroupId
+              initialEpisodeGroup: seasonVM.selectedGroupId,
+              seriesSource: viewModel.favoriteSeriesSource
             )
             navigateFromSecondPage(to: request)
           },
@@ -2437,7 +2484,8 @@ struct MediaDetailView: View {
             let request = SubscribeSeasonRequest(
               mediaInfo: viewModel.detail,
               initialSeason: nil,
-              initialEpisodeGroup: seasonVM.selectedGroupId
+              initialEpisodeGroup: seasonVM.selectedGroupId,
+              seriesSource: viewModel.favoriteSeriesSource
             )
             navigateFromSecondPage(to: request)
           }
