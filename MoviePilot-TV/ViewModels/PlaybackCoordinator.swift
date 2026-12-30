@@ -76,6 +76,14 @@ indirect enum PlaybackTarget: Equatable {
     }
   }
 
+  var allowsMovieCopyFallback: Bool {
+    switch self {
+    case .libraryItem: true
+    case .movieFile(let movie, .some): movie.localDisc == nil && movie.pick == nil
+    default: false
+    }
+  }
+
   var movieFile: MovieFileTarget? {
     if case .movieFile(let movie, _) = self { return movie }
     return nil
@@ -1313,11 +1321,13 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   func movieSelection(
     for target: PlaybackTarget, resuming: MovieFileTarget? = nil,
+    onDiscOnly: ((MediaServerItemRef?) -> Void)? = nil,
     onAvailability: (@MainActor (HeaderAvailability) -> Void)? = nil,
     onDecision: MovieDecisionHandler? = nil
   ) async -> MoviePlayDecision? {
     guard let (list, resumed) = await readMovieFiles(
       target, resuming: resuming, onAvailability: onAvailability, onDecision: onDecision) else { return nil }
+    onDiscOnly?(list.discOnly)
     guard let file = resumed ?? list.automatic(in: list.options)?.file else {
       // 确认所有服务器都没有才收起入口。未读到时仍可按入库线索重试。
       onAvailability?(list.unreadServers.isEmpty ? .unavailable : .available(nil))
@@ -1420,6 +1430,9 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
           let (found, connection) = try await self.serverPool.withConnection(to: server, panel: panel?.read) { connection in
             let found = try await self.libraryItems(lookup, catalog: catalog, includingMediaSources: true, on: connection)
             return (found, connection)
+          }
+          if let id = found.discOnlyID, list.discOnly == nil || lookup.owner == server.name {
+            list.discOnly = MediaServerItemRef(itemID: id, server: server.name, origin: .server(server.destination))
           }
           // 直连在建连时已确认身份。中转只按入库 ID 读一项，核对归属不挡住文件展示。
           var owner: FileMemoryOwner?
@@ -1887,12 +1900,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     case .localDisc(let inventory, let episode):
       return (try await prepareLocal(inventory, episode: episode, media: media, read: read), nil)
     case .episode(let queued, let acceptance):
-      var plan = try await episodeResolver.prepareEpisode(
-        queued, accepting: acceptance, catalog: catalog, certificateFailures: &certificateFailures)
-      if findDisc {
-        plan.findDisc = true
-        plan.searchLibrary = true
-      }
+      let plan = try await episodeResolver.prepareEpisode(
+        queued, accepting: acceptance, catalog: catalog, findDisc: findDisc, certificateFailures: &certificateFailures)
       var playback = try await plan.prepareStream(using: read)
       playback.playbackDestination = catalog.playableServer(named: playback.connection.serverName)?.destination
       return (playback, nil)
@@ -1965,7 +1974,9 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         }
       } catch {
         try PlaybackServerPool.rethrowIfInterrupted(error)
-        if error is DiscError { throw error }
+        if let disc = error as? DiscError {
+          guard !findDisc, disc.canTryMovieCopy, target.allowsMovieCopyFallback else { throw error }
+        }
         if firstError == nil { firstError = error }
         continue
       }
@@ -2038,7 +2049,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       } catch {
         try PlaybackServerPool.rethrowIfInterrupted(error)
         try scope.check()
-        if error is DiscError || target.movieFile != nil || (error as? MediaServerError)?.reason.isServerWide == true { throw error }
+        if target.movieFile != nil || (error as? MediaServerError)?.reason.isServerWide == true { throw error }
+        if let disc = error as? DiscError, !disc.canTryMovieCopy { throw disc }
         if firstError == nil { firstError = error }
       }
     }

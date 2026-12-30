@@ -199,6 +199,7 @@ final class DiscAccess {
         if loss != nil { self?.revoke() }
       }.store(in: &subscriptions)
     }
+    authorizationChanged()
   }
 
   nonisolated deinit { recoveryTimer?.cancel(); lifetime.revoke() }
@@ -256,7 +257,7 @@ final class DiscAccess {
   func episodeLoader(at root: DiscPath, target: VerifiedPlaybackTarget, in roots: Set<DiscPath>, selected: Bool = true) async throws -> MoviePilotDiscDirectoryLoader? {
     let folders = root.episodeFolders(in: Array(roots))
     guard !folders.isEmpty, target.item.kind == .episode else { return nil }
-    let path = DiscPath.root(target.version.source.discHint.path, directory: true)
+    let path = target.version.episodeDiscPath
     let exact = try path.map { try settings.mapped($0, server: target.connection.serverName) } == root
     guard exact || target.work != nil else { return nil }
     let top = try await openingChildren(root, selected: selected)

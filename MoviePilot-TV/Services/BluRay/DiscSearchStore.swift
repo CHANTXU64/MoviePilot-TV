@@ -61,11 +61,13 @@ final class DiscSearchStore {
   private(set) var hasMoviePilotLibrary = false
   let changes = PassthroughSubject<Void, Never>()
   private var archive: Archive?
-  private var latestDisc: (work: DiscWork, entry: DiscInventory.Entry, id: String)?
+  private var confirmed: [(work: DiscWork, entry: DiscInventory.Entry, id: String)] = []
 
   func confirm(work: DiscWork, entry: DiscInventory.Entry, discID: String) {
     guard entry.range != nil, entry.range?.season == work.season else { return }
-    latestDisc = (work, entry, discID)
+    confirmed.removeAll { $0.work == work && $0.entry.root == entry.root }
+    confirmed.append((work, entry, discID))
+    if confirmed.count > 64 { confirmed.removeFirst() }
     changes.send()
   }
 
@@ -89,6 +91,7 @@ final class DiscSearchStore {
   private func load(_ api: APIService) -> Archive? {
     guard api.canReadLocalDisc, let account = api.discAccount else { return nil }
     if archive?.account != account {
+      if archive != nil { confirmed.removeAll() }
       let saved = api.accountData.decoded(Archive.self, for: .discSearchResults)
       archive = saved?.account == account ? saved : Archive(account: account)
     }
@@ -96,7 +99,8 @@ final class DiscSearchStore {
   }
 
   func hasChoices(_ api: APIService) -> Bool {
-    latestDisc != nil || load(api)?.choices?.isEmpty == false
+    guard let data = load(api) else { return false }
+    return !confirmed.isEmpty || data.choices?.isEmpty == false
   }
 
   func clearChoices(_ api: APIService) -> Bool {
@@ -105,7 +109,7 @@ final class DiscSearchStore {
       guard api.accountData.save(data, for: .discSearchResults) else { return false }
       archive = data
     }
-    latestDisc = nil
+    confirmed.removeAll()
     changes.send()
     return true
   }
@@ -165,19 +169,22 @@ final class DiscSearchStore {
       return entries.count == 1 && edition.number == nil
     }
     let skipPicker = confirmed || complete
-    var result = DiscInventory(work: work, entries: entries, partial: partial, singleCandidate: skipPicker)
-    if let latestDisc, work == latestDisc.work, !result.partial,
-      let index = entries.firstIndex(where: { $0.root == latestDisc.entry.root && $0.range == latestDisc.entry.range }) {
-      entries[index] = .init(root: entries[index].root, range: entries[index].range, verified: true)
-      result = DiscInventory(work: work, entries: entries, partial: false, singleCandidate: skipPicker,
-        confirmedDiscID: latestDisc.id)
+    var discs: [DiscPath: String] = [:]
+    for disc in self.confirmed where !partial && work == disc.work {
+      guard let index = entries.firstIndex(where: { $0.root == disc.entry.root && $0.range == disc.entry.range }) else { continue }
+      entries[index] = .init(root: disc.entry.root, range: disc.entry.range, verified: true)
+      discs[disc.entry.root] = disc.id
     }
-    return result
+    return DiscInventory(work: work, entries: entries, partial: partial, singleCandidate: skipPicker, confirmedDiscs: discs)
   }
 
   func remember(_ inventory: DiscInventory, api: APIService) {
     guard !inventory.partial || !inventory.entries.isEmpty, var data = load(api) else { return }
-    if latestDisc?.work == inventory.work { latestDisc = nil }
+    if !inventory.partial {
+      confirmed.removeAll { disc in
+        disc.work == inventory.work && !inventory.entries.contains { $0.root == disc.entry.root && $0.range == disc.entry.range }
+      }
+    }
     // 用户重新完整查找时允许改选，失败或只查到部分目录不能抹掉原来的选择。
     if !inventory.partial { data.choices?.removeAll { $0.work == inventory.work } }
     var entries = inventory.entries

@@ -75,11 +75,18 @@ nonisolated struct DiscNFOQuery: Sendable {
         tagged.append(folder)
       } else if names.contains(where: { title in
         guard title.count <= 3 else { return key.contains(title) }
+        if title.count >= 2, title.unicodeScalars.allSatisfy({ $0.properties.isIdeographic }), key.hasPrefix(title) {
+          let suffix = String(key.dropFirst(title.count))
+          if ["4k", "8k", "uhd", "1080p", "2160p", "蓝光", "原盘", "第", "season"].contains(where: suffix.hasPrefix) {
+            return true
+          }
+        }
         let words = name.lowercased().split { !$0.isLetter && !$0.isNumber }
         return key == title || words.contains(where: { $0 == title })
       }) {
         named.append(folder)
-      } else if name.count <= 32, !name.contains(where: \.isNumber), !name.hasPrefix(".") {
+      } else if name.count <= 32, !name.hasPrefix("."),
+        !name.contains(where: \.isNumber) || ["4k", "8k", "1080p", "2160p", "3d"].contains(key) {
         other.append(folder)
       }
     }
@@ -148,7 +155,7 @@ final class DiscNFOFinder {
     self.read = read
   }
 
-  private func list(_ path: DiscPath) async throws -> [String: DiscFileItem] {
+  private func list(_ path: DiscPath, historyRoot: Bool = false) async throws -> [String: DiscFileItem] {
     try Task.checkCancellation()
     if let known = listings[path] { return known }
     guard remaining > 0 else { partial = true; return [:] }
@@ -164,7 +171,10 @@ final class DiscNFOFinder {
         denied = true
         partial = true
         return [:]
-      case .malformed, .http(404):
+      case .http(404):
+        if !historyRoot { partial = true }
+        return [:]
+      case .malformed:
         partial = true
         return [:]
       default: throw error
@@ -249,6 +259,7 @@ final class DiscNFOFinder {
 
   /// 目录标记不能覆盖任一层的反证。
   private func movieAnchor(_ root: DiscPath, parent: DiscPath?, auxiliary: Bool = false) async throws -> DiscNFOAnchor? {
+    denied = false
     let local = try await verify(in: root, auxiliary: auxiliary)
     guard local != .rejected, let bdmv = listings[root]?["bdmv"], bdmv.type == "dir",
       let path = DiscPath(bdmv.path) else { return nil }
@@ -332,7 +343,7 @@ final class DiscNFOFinder {
     func inspectDisc(_ root: DiscPath, range: DiscEpisodeRange?, verified: Bool) async throws {
       guard remaining > 0, results.count < 16 else { partial = true; return }
       guard !seen.contains(root), libraries.contains(where: { root.inside($0) }) else { return }
-      let top = try await list(root)
+      let top = try await list(root, historyRoot: groups[root] != nil)
       guard let folder = top["bdmv"], folder.type == "dir", let path = DiscPath(folder.path),
         try await MoviePilotDiscDirectoryLoader.validLayout(list(path)) else { return }
       var confirmed = verified

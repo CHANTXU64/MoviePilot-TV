@@ -138,6 +138,34 @@ extension BluRayPlaybackTests {
       "仅有连续的播放列表编号不能证明分集顺序")
   }
 
+  func testPlayAllRejectsOpeningAsEpisodeAndSingleFeatureDoesNotPickShorterBonus() throws {
+    func title(_ id: Int, _ seconds: Double, _ clips: [String]) -> TitleInfo {
+      TitleInfo(id: id, name: "program", durationSeconds: seconds, chapterCount: 1, playlist: "\(id).mpls",
+        clips: clips.map { DiscClipInfo(clipID: $0, inTicks: 0, outTicks: 45000, stcID: 0, connectionCondition: 1) })
+    }
+    let pair = try XCTUnwrap(DiscEpisodeRange(season: 1, numbers: [1, 2]))
+    let body = title(1, 1350, ["00002"])
+    let misleading = [title(0, 90, ["00001"]), body, title(2, 1440, ["00001", "00002"])]
+    var selector = DiscEpisodeSelector(number: 2, range: pair, runtime: 1440)
+    XCTAssertNil(selector.automatic(misleading, complete: true))
+    XCTAssertNil(DiscEpisodeSelector(number: 2, range: pair, runtime: nil).automatic(misleading, complete: true))
+    XCTAssertNil(DiscEpisodeSelector(number: 1, range: pair, runtime: 90).automatic(misleading, complete: true))
+    selector.runtimes = [1: 90, 2: 1350]
+    XCTAssertEqual(selector.automatic(misleading, complete: true), body)
+    let single = DiscEpisodeSelector(number: 1, range: DiscEpisodeRange(season: 1, numbers: [1]), runtime: 2700)
+    XCTAssertNil(single.automatic([title(1, 3600, ["00001"]), title(2, 2400, ["00002"])], complete: true))
+  }
+
+  func testShortChineseTitlesAndNumberedCategoriesKeepDistinctMatches() async throws {
+    let query = DiscNFOQuery(ids: [:], titles: ["三体", "沙丘", "庆余年", "It"], year: nil)
+    let paths = ["三体4K", "沙丘蓝光原盘", "庆余年第一季", "三体人", "Items", "1080P", "4K", "3D", "2026"]
+      .compactMap { DiscPath("/movies/" + $0) }
+    let ranked = try await query.ranked(paths)
+    XCTAssertEqual(Set(ranked.movies.map(\.name)), ["三体4K", "沙丘蓝光原盘", "庆余年第一季"])
+    XCTAssertTrue(Set(["1080P", "4K", "3D"]).isSubset(of: Set(ranked.categories.map(\.name))))
+    XCTAssertFalse(ranked.categories.contains { $0.name == "2026" })
+  }
+
   func testCombinedDiscUsesMatchedEpisodeInFileOrderWithoutInventingNextEpisode() throws {
     let ids = [916, 317, 118, 219]
     let path = "/library/Show/Season 04/S04E16-E19"
@@ -704,7 +732,7 @@ extension BluRayPlaybackTests {
     for start: UInt64 in [0, 69000] {
       let part = DiscClipInfo(clipID: "00001", inTicks: start, outTicks: 88125, stcID: 0, connectionCondition: 1)
       XCTAssertTrue(tail.covers(part, allowingCuts: true))
-      XCTAssertFalse(tail.covers(part, allowingCuts: false))
+      XCTAssertEqual(tail.covers(part, allowingCuts: false), start == 0)
     }
     let short = TitleInfo(id: 2, name: "Short", durationSeconds: 0.49, chapterCount: 0, clips: [
       DiscClipInfo(clipID: "00001", inTicks: 23000, outTicks: 45000, stcID: 0, connectionCondition: 1)
@@ -722,6 +750,10 @@ extension BluRayPlaybackTests {
     XCTAssertThrowsError(try missing.validate(repeated))
     let ids = (1...257).map { String(format: "%05d", $0) }
     XCTAssertNoThrow(try snapshot(ids: ids).validate(title(ids)))
+    let nearEnd = TitleInfo(id: 0, name: "Feature", durationSeconds: 503, chapterCount: 0, clips:
+      ids.map { DiscClipInfo(clipID: $0, inTicks: 0, outTicks: 88125, stcID: 0, connectionCondition: 1) })
+    XCTAssertNoThrow(try snapshot(ids: ids, end: 90000).validate(nearEnd))
+    XCTAssertThrowsError(try snapshot(ids: ids, end: 92000).validate(nearEnd))
     XCTAssertThrowsError(try snapshot(ids: ids, end: 90000).validate(title(ids)))
     XCTAssertNoThrow(try snapshot(ids: Array(ids.prefix(256)), end: 90000).validate(title(Array(ids.prefix(256)))))
     XCTAssertNoThrow(try disc.validate(title(Array(repeating: "00001", count: 257))))

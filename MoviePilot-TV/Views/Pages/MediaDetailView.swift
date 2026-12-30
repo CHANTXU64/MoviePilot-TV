@@ -426,7 +426,7 @@ struct MediaDetailView: View {
   /// 播放返回都不该把焦点写到这些按钮上。但判断「焦点是否还在头部按钮上」时必须算上它们，
   /// 否则焦点停在这些按钮上时第二页会被误锁。
   enum AuxiliaryHeaderField {
-    case playbackOptions, tmdb, douban, source, library
+    case playbackOptions, discSearch, tmdb, douban, source, library
   }
   @FocusState private var focusedAuxiliaryHeader: AuxiliaryHeaderField?
   @Environment(\.playbackFocusHandoff) private var playbackFocusHandoff
@@ -1311,7 +1311,11 @@ struct MediaDetailView: View {
       )
     }
     .onReceive(apiService.sessionScope.playbackCoordinator.discSearch.changes) {
+      let handingOff = focusedAuxiliaryHeader == .discSearch && !showsHeaderPlay
       viewModel.refreshMovieDiscs()
+      if handingOff, showsHeaderPlay, navigationCoordinator.topEntryID == routeID {
+        focusedButton = .play
+      }
     }
     .onChange(of: viewModel.inAppPlaybackTarget) { old, _ in
       guard old != nil else { return }
@@ -1733,6 +1737,7 @@ struct MediaDetailView: View {
         }
         if !showsHeaderPlay, let movieSearch {
           DiscSearchButton(search: movieSearch, compact: true)
+            .focused($focusedAuxiliaryHeader, equals: .discSearch)
         }
         other()
       }
@@ -1741,7 +1746,7 @@ struct MediaDetailView: View {
 
   private var movieSearch: DiscSearch? {
     guard allowsRequests, !isEntryLoading, viewModel.detail.type == "电影" else { return nil }
-    let serverItem = viewModel.moviePlayDecision?.target ?? viewModel.inAppPlaybackTarget
+    let serverItem = viewModel.moviePlayDecision?.target ?? viewModel.inAppPlaybackTarget ?? viewModel.movieDiscSearchTarget
     return DiscSearch(apiService, media: viewModel.detail, available: viewModel.movieDisc, hasServerItem: serverItem != nil) { inventory in
       let snapshot = apiService.sessionSnapshot()
       let play = {
@@ -1751,7 +1756,7 @@ struct MediaDetailView: View {
         if let inventory, let local = inventory.target(),
           viewModel.movieDisc == inventory || coordinator.cachedDiscs(for: viewModel.detail) == inventory {
           target = local
-        } else if inventory == nil, let serverItem, serverItem == (viewModel.moviePlayDecision?.target ?? viewModel.inAppPlaybackTarget) {
+        } else if inventory == nil, let serverItem, serverItem == (viewModel.moviePlayDecision?.target ?? viewModel.inAppPlaybackTarget ?? viewModel.movieDiscSearchTarget) {
           target = serverItem
         } else {
           coordinator.inform("原盘已变化，请重新进入详情页")

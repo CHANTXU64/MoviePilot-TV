@@ -74,6 +74,8 @@ nonisolated struct ServerEpisodeRead: Sendable {
 /// 已返回的副本和后续页的读取状态。只有主动翻页的面板才把未读全作为重试提示。
 nonisolated struct ServerItemSearch: Sendable {
   var items: [ServerMediaItem] = []
+  /// 本人能看到但没有普通流的电影，仅供显式查找原盘时复核。
+  var discOnlyID: String?
   var hasMore = false
   /// 搜索失败或分页未读全时，只能确认本次查过的条目。nil 表示清单完整。
   var checkedIDs: Set<String>?
@@ -267,7 +269,7 @@ struct PlaybackVersion: Sendable {
     fallbackDuration = Self.fallbackDuration(for: item, source: sources[choice.index], sources: sources)
   }
 
-  /// 电影级找盘没有媒体服务器版本。仅为现有播放器提供展示信息，空 ID 不参加请求、记忆或上报。
+  /// 条目级找盘没有媒体服务器版本。仅为现有播放器提供展示信息，空 ID 不参加请求、记忆或上报。
   init(discOnly item: ServerMediaItem) {
     self.item = item
     firstFile = .primary

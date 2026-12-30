@@ -24,7 +24,8 @@ final class AdminSessionProxy {
   private weak var member: APIService?
   private weak var manager: SessionManager?
   private var login: BackgroundAdminLogin?
-  private var selected = false
+  private var selectedAccountID: UUID?
+  private var selected: Bool { selectedAccountID != nil }
   private var stopped = false
   private var rejected: Set<UUID> = []
   private var checking: SharedAttempt<Void>?
@@ -160,7 +161,7 @@ final class AdminSessionProxy {
       status = selected ? .signInRequired : .checking
       if !selected { _ = begin(.startup) }
     } else if source.ready {
-      selected = true
+      selectedAccountID = source.row.id
       status = .ready
     } else if selected {
       status = .unavailable
@@ -169,7 +170,7 @@ final class AdminSessionProxy {
 
   func removingAccount(_ id: UUID) {
     rejected.insert(id)
-    if login?.row.id == id || (!selected && login == nil && !candidates.contains(where: { $0.id != id })) {
+    if selectedAccountID == id || login?.row.id == id || (!selected && login == nil && !candidates.contains(where: { $0.id != id })) {
       stop(removed: true)
     }
   }

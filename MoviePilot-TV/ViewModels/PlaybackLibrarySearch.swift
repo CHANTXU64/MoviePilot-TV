@@ -22,10 +22,15 @@ extension PlaybackServerPool {
     includingMediaSources: Bool = false, findDisc: Bool = false, knownIDs: () -> Set<String> = { [] },
     verifyCopy: ((ServerMediaItem) -> Bool)? = nil
   ) async throws -> ServerItemSearch {
-    func accepts(_ item: ServerMediaItem, strict: Bool) -> Bool {
-      expected.accepts(item, strict: strict) && (expected.kind != .movie || ((item.hasFile || findDisc) && item.id.nilIfBlank != nil))
-    }
     var result = ServerItemSearch()
+    func accepts(_ item: ServerMediaItem, strict: Bool) -> Bool {
+      guard expected.accepts(item, strict: strict) else { return false }
+      guard expected.kind == .movie else { return true }
+      guard item.id.nilIfBlank != nil else { return false }
+      if item.hasFile || findDisc { return true }
+      if !item.discMetadata.denied, result.discOnlyID == nil { result.discOnlyID = item.id }
+      return false
+    }
     if connection.capabilities.contains(.externalIDSearch) {
       switch try await recovering({
         try await connection.searchItems(matching: expected, includingMediaSources: includingMediaSources)

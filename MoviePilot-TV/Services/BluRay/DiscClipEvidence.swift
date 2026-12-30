@@ -62,9 +62,12 @@ nonisolated struct DiscClipEvidence: Sendable {
   func covers(_ clip: DiscClipInfo, allowingCuts: Bool) -> Bool {
     guard clip.stcID == 0, clip.inTicks >= start, clip.outTicks <= end, clip.inTicks < clip.outTicks else { return false }
     if clip.inTicks == start, clip.outTicks == end { return true }
-    guard allowingCuts, let last = keyframes.last else { return false }
-    // EP 表只记录 GOP 起点。末组内没有后继关键帧，引擎从末帧组起点读至物理片尾。
-    if clip.outTicks >= last { return true }
+    guard let last = keyframes.last else { return false }
+    // 超过引擎裁剪上限时只能整段读取。起点必须不变，尾差最多一个 23.976 fps 帧，
+    // 且已越过最后访问点的 256 tick 量化范围，不能放行实际需要结束切点的区间。
+    if !allowingCuts {
+      return clip.inTicks == start && clip.outTicks >= last + 256 && end - clip.outTicks <= 1877
+    }
     func boundary(at time: UInt64) -> Int {
       var low = 0, high = keyframes.count
       while low < high {
@@ -73,8 +76,10 @@ nonisolated struct DiscClipEvidence: Sendable {
       }
       return low
     }
-    let lower = boundary(at: clip.inTicks)
-    guard lower < keyframes.count, keyframes[lower] < clip.outTicks else { return false }
+    // 对齐 PlayItemRanges.cut，末 GOP 内切入时从最后一个访问点起播。
+    let lower = min(boundary(at: clip.inTicks), keyframes.count - 1)
+    guard keyframes[lower] < clip.outTicks else { return false }
+    if clip.outTicks >= last { return true }
     // 两端量化到同一访问点时引擎没有结束字节，会一直读到物理文件结尾。
     let upper = boundary(at: clip.outTicks)
     return upper < keyframes.count && upper > lower

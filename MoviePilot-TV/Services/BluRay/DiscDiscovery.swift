@@ -111,13 +111,13 @@ nonisolated struct DiscInventory: Codable, Equatable, Sendable {
   /// 只用于从本机继续观看卡打开该盘，不写入搜索缓存，也不传给下一集。
   var resume: DiscHomeBookmark.Selection?
   // 只来自本会话已经开过且节目范围明确的盘，不能从整理记录、持久化查找结果恢复。
-  var confirmedDiscID: String?
+  var confirmedDiscs: [DiscPath: String] = [:]
 
   func fillsGap(_ episode: MoviePilotEpisode, entry: EpisodeEntry, hasServer: Bool) -> Bool {
-    guard confirmedDiscID != nil, !partial, !entry.offersPlayback, !entry.trial.isInProgress,
+    guard !confirmedDiscs.isEmpty, !partial, !entry.offersPlayback, !entry.trial.isInProgress,
       !hasServer || (entry.availability == .notOnServer && !entry.isCheckingAvailability) else { return false }
     let options = candidates(for: episode)
-    return options.count == 1 && options[0].verified && options[0].range != nil
+    return options.count == 1 && options[0].verified && options[0].range != nil && confirmedDiscs[options[0].root] != nil
   }
 
   private enum CodingKeys: String, CodingKey { case work, entries, partial, singleCandidate }
@@ -136,6 +136,9 @@ nonisolated struct DiscInventory: Codable, Equatable, Sendable {
 
   func queueStatus(_ episode: MoviePilotEpisode) -> EpisodeQueueStatus {
     let candidates = candidates(for: episode)
+    if !partial, candidates.isEmpty, episode.tmdbEpisodeID != nil, episode.seasonNumber == work.season,
+      let number = episode.episodeNumber, number > 0, !entries.isEmpty,
+      entries.allSatisfy({ $0.verified && $0.range?.season == work.season }) { return .absent }
     guard !partial, candidates.count == 1, let disc = candidates.first, disc.verified, disc.range != nil else {
       return .unknown("无法确定下一集的蓝光节目，请在详情页选集")
     }
@@ -172,7 +175,7 @@ final class DiscLibraryConnection: MediaServerConnection {
   func confirm(_ entry: DiscInventory.Entry, discID: String, range: DiscEpisodeRange?, fromQueue: Bool) throws {
     guard let inventory, inventory.entries.contains(where: { $0.root == entry.root }) else { throw DiscError.changed }
     if !fromQueue {
-      if entry.verified, let expected = inventory.confirmedDiscID, expected != discID { throw DiscError.changed }
+      if entry.verified, let expected = inventory.confirmedDiscs[entry.root], expected != discID { throw DiscError.changed }
       selected = entry
       if let range, range == entry.range, range.season == inventory.work.season, !inventory.partial {
         scope.discSearch.confirm(work: inventory.work, entry: entry, discID: discID)

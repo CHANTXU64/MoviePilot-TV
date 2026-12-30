@@ -2699,7 +2699,7 @@ final class EpisodeResolver {
   /// 以编号为准：先只试确定的文件，各台都没有确定能播的，才按服务器顺序试只按季号集号对上的。
   /// 每台服务器的读取和起播都在 `PlaybackServerPool.withConnection` 里，缓存的地址连不上时换地址重试。
   func prepareEpisode(
-    _ queued: QueuedEpisode, accepting acceptance: EpisodeMatchAcceptance, catalog: PlaybackServerCatalog,
+    _ queued: QueuedEpisode, accepting acceptance: EpisodeMatchAcceptance, catalog: PlaybackServerCatalog, findDisc: Bool = false,
     certificateFailures: inout [String: MediaServerError]
   ) async throws -> PlaybackPlan {
     guard let tmdbEpisodeID = queued.episode.tmdbEpisodeID else {
@@ -2745,7 +2745,7 @@ final class EpisodeResolver {
         return try await PlaybackPreparation.prepare(
           fresh, on: connection, read: self.reporter.progressRead,
           preferredSourceID: queued.pick?.versionID(for: file), episode: selected,
-          groupEvidence: index.recoveryEvidence[file.itemID])
+          groupEvidence: index.recoveryEvidence[file.itemID], findDisc: findDisc)
       }
     }
     var preferred = queued.preferredFile
@@ -2920,7 +2920,7 @@ final class EpisodeResolver {
               let attempt = try await self.prepareFirstPlayable(
                 Self.preferringFile(index.rememberedOrder[tmdbEpisodeID] == nil ? queued.preferredFile : nil,
                                     in: files, on: connection.serverName), on: connection,
-                episode: queued, tmdbEpisodeID: tmdbEpisodeID, index: index, forCard: acceptance == .confirmedOnly)
+                episode: queued, tmdbEpisodeID: tmdbEpisodeID, index: index, forCard: acceptance == .confirmedOnly, findDisc: findDisc)
               // 按季号集号对上的文件起播前核对不过（重新刮削换了外部编号、季号集号或路径）：按新证据重建这台的索引，
               // 用同样的许可再试一次。这一轮已经重建过的不再重读。
               guard attempt.prepared == nil, attempt.foundStale, pass == .credible || pass == .uncertain,
@@ -3025,7 +3025,7 @@ final class EpisodeResolver {
   /// 未提供索引时候选只是条目 ID（播放中换集），条目上没有编号时留给调用方按集索引核对。
   private func prepareFirstPlayable(
     _ candidates: [ServerMediaItem], on connection: any MediaServerConnection, episode: QueuedEpisode,
-    tmdbEpisodeID: Int, index: ServerEpisodeIndex? = nil, forCard: Bool = false
+    tmdbEpisodeID: Int, index: ServerEpisodeIndex? = nil, forCard: Bool = false, findDisc: Bool = false
   ) async throws -> EpisodeAttempt {
     var attempt = EpisodeAttempt()
     for candidate in candidates {
@@ -3045,7 +3045,7 @@ final class EpisodeResolver {
           selected.coverage = judgement.coverage
           return .prepared(try await PlaybackPreparation.prepare(
             fresh.admitted(as: judgement), on: connection, read: reporter.progressRead,
-            episode: selected, groupEvidence: judgement.recovery))
+            episode: selected, groupEvidence: judgement.recovery, findDisc: findDisc))
         case .changed: return .stale(nil)
         case .recoveryDateConflict: return .stale(Self.recoveryDateChanged)
         case .lostEpisodeID: return .missingEpisodeID

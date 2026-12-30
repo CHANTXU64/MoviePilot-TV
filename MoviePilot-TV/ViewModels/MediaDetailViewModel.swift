@@ -101,6 +101,7 @@ class MediaDetailViewModel: ObservableObject {
   var libraryAppURL: URL? { libraryJumpState.url }
   /// 条目在（或无法确认不在）可在应用内播放的服务器上时，应用内播放的目标。
   @Published private(set) var inAppPlaybackTarget: PlaybackTarget?
+  @Published private(set) var movieDiscSearchTarget: PlaybackTarget?
   @Published private(set) var movieDisc: DiscInventory?
   var displayedPlaybackTarget: PlaybackTarget? { inAppPlaybackTarget ?? movieDisc?.target() }
   /// 电视剧集列表的按集播放和试看，应用内播放可用时才有；这部剧不在媒体库里时也有（每集都可以试看）。
@@ -603,6 +604,7 @@ class MediaDetailViewModel: ObservableObject {
     if !apiService.playbackAvailability.isEnabled() {
       episodePlayback = nil
       inAppPlaybackTarget = nil
+      movieDiscSearchTarget = nil
       movieDisc = nil
       endPlayButtonPlaceholder()
       seriesPlayAction = nil
@@ -2439,6 +2441,7 @@ class MediaDetailViewModel: ObservableObject {
     cardHit: CardHit? = nil
   ) async {
     let coordinator = apiService.sessionScope.playbackCoordinator
+    movieDiscSearchTarget = nil
     defer {
       if !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot) { endPlayButtonPlaceholder() }
     }
@@ -2643,7 +2646,12 @@ class MediaDetailViewModel: ObservableObject {
         && self.apiService.isSessionUnchanged(from: snapshot)
     }
     var missing = false
-    let decision = await coordinator.movieSelection(for: target, resuming: resuming, onAvailability: { [weak self] availability in
+    let decision = await coordinator.movieSelection(for: target, resuming: resuming, onDiscOnly: { [weak self] ref in
+      guard let self, isCurrent() else { return }
+      self.movieDiscSearchTarget = ref.map {
+        .libraryItem(itemID: $0.itemID, expected: LibraryItemExpectation(media: self.detail), owner: $0.server, origin: $0.origin)
+      }
+    }, onAvailability: { [weak self] availability in
       guard let self, isCurrent(), locating || verifying else { return }
       switch availability {
       case .available, .retryable:

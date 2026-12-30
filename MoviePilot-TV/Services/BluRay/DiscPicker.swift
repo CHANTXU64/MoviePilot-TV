@@ -121,12 +121,21 @@ struct DiscPickerHost: ViewModifier {
           presented = nil
           return
         }
-        presentingID = next.id
-        presented = next
+        if presentingID == nil {
+          presentingID = next.id
+          presented = next
+        } else if presentingID != next.id {
+          // 旧面板退场后再接下一张，避免它的 onDismiss 结束新请求。
+          presented = nil
+        }
       }
       .sheet(item: $presented, onDismiss: {
         if let id = presentingID { picker.finish(id) }
         presentingID = nil
+        if let next = picker.request, next.host == host {
+          presentingID = next.id
+          presented = next
+        }
       }) { request in
         choices(request) { presented = nil }
       }

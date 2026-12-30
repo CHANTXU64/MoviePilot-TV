@@ -293,7 +293,7 @@ final class MediaSession {
   /// 只在首次起播时盖住播放界面。揭开后换集、换版本保留当前画面和控制条。
   private(set) var isWaitingForFirstFrame = true
   var isPresentingPlaybackSheet: Bool {
-    interruptionMessage != nil || trialReminder.editing != nil
+    interruptionMessage != nil || trialReminder.editing != nil || choosingDisc
   }
 
   /// 起播遮挡或面板盖在播放器上时，底层不接焦点、按键和无障碍，提示也等揭开后再出。
@@ -322,6 +322,8 @@ final class MediaSession {
   @ObservationIgnored private var nextLookupTask: Task<Void, Never>?
   /// 当前条目已经播完（之后要么接着播下一集，要么退出）。这时换集失败，就没有画面可以留在原处。
   @ObservationIgnored private var currentItemEnded = false
+  @ObservationIgnored private var discObservation: AnyCancellable?
+  private var choosingDisc = false
 
   init(
     session: PlaybackSession,
@@ -346,6 +348,15 @@ final class MediaSession {
     }
     session.onInterruption = { [weak self] event in self?.presentInterruption(event) }
     session.onNotice = { [weak self] in self?.postNotice($0) }
+    discObservation = session.scope.discPicker.$request.map { $0 != nil }.removeDuplicates().sink { [weak self] showing in
+      guard let self else { return }
+      choosingDisc = showing
+      guard !showing, currentItemEnded, !isSwitchingItem else { return }
+      Task { @MainActor [weak self] in
+        guard let self, !isStopped, !choosingDisc, currentItemEnded, !isSwitchingItem else { return }
+        ended()
+      }
+    }
   }
 
   private func postNotice(_ message: String) {
@@ -688,6 +699,7 @@ final class MediaSession {
 
   private func ended() {
     currentItemEnded = true
+    guard !choosingDisc else { return }
     // 连按合并期间也已选定要切换的文件，不能让旧段的结束事件抢先接段或退出。
     if case .part = pendingSeek { return }
     let nextPart = session.playback.currentPartIndex.flatMap {

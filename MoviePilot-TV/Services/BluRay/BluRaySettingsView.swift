@@ -13,6 +13,16 @@ struct BluRaySettingsView: View {
   @State private var message: String?
   @State private var loaded = false
   @State private var retry = 0
+  private struct LoadKey: Equatable {
+    let account: String?
+    let admin: Bool
+    let canRead: Bool
+    let retry: Int
+  }
+  @State private var loadedKey: LoadKey?
+  private var loadKey: LoadKey {
+    LoadKey(account: api.discAccount, admin: admin, canRead: api.canReadLocalDisc, retry: retry)
+  }
   @State private var hasMemory = false
   @Environment(\.accountBook) private var accountBook
   @AppStorage(PlaybackPreferences.discSearchModeKey) private var mode = PlaybackPreferences.DiscSearchMode.automatic
@@ -69,7 +79,11 @@ struct BluRaySettingsView: View {
       .frame(width: 800, alignment: .leading)
       .padding(56)
       .applySheetStyles()
-      .task(id: retry) { await load() }
+      .onReceive(api.automaticWriteConditionsChanged) {
+        if loadedKey != loadKey { loadedKey = loadKey }
+      }
+      .task(id: loadedKey ?? loadKey) { await load() }
+      .onChange(of: loadKey) { _, key in loadedKey = key }
     }
   }
 
@@ -122,13 +136,16 @@ struct BluRaySettingsView: View {
   }
 
   private func load() async {
+    loaded = false
+    servers = []
+    server = ""
+    message = nil
+    settings = api.verifiedDiscSettings
     hasMemory = api.sessionScope.playbackCoordinator.discSearch.hasChoices(api)
       || api.accountData.decoded([DiscMemory].self, for: .bluRayMemory)?.isEmpty == false
       || api.accountData.decoded([String: String].self, for: .bluRayPlaylists)?.isEmpty == false
     guard admin else { return }
-    settings = api.verifiedDiscSettings
     let snapshot = api.sessionSnapshot()
-    message = nil
     do {
       let clients = try await api.fetchMediaServerClients()
       guard api.isSessionUnchanged(from: snapshot), !Task.isCancelled, admin else { return }
@@ -182,9 +199,10 @@ struct DiscSearchButton: View {
   var body: some View {
     let available = compact ? nil : search.available
     Button {
-      if !running, let available { search.play(available) }
+      if running { running = false }
+      else if let available { search.play(available) }
       else if search.viaServer { search.play(nil) }
-      else { running.toggle() }
+      else { running = true }
     } label: {
       Label {
         Text(running ? "取消查找" : available == nil ? searchTitle : "播放蓝光原盘")
@@ -202,7 +220,7 @@ struct DiscSearchButton: View {
     }
     if available != nil, search.coordinator.offersDiscSearch {
       Button(searchTitle, systemImage: "arrow.clockwise") {
-        if search.viaServer { search.play(nil) } else { running = true }
+        running = true
       }
         .disabled(running)
     }
@@ -219,7 +237,10 @@ struct DiscSearchButton: View {
       let count = found.candidates(for: search.episode).count
       if count == 0 {
         result = found.partial ? "部分目录无法核实，暂未找到可用原盘" : missing
-      } else if count > 1, let current = coordinator.cachedDiscs(for: search.media,
+      } else if count == 1 {
+        if !compact { result = "已找到这部作品的原盘，选择“播放蓝光原盘”即可播放" }
+        else if search.available != nil { result = "已更新原盘，选择“播放”即可播放" }
+      } else if let current = coordinator.cachedDiscs(for: search.media,
         season: search.episode?.seasonNumber, group: search.group), current.candidates(for: search.episode).count > 1 {
         search.play(current)
       }

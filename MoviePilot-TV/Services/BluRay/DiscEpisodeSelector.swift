@@ -28,6 +28,18 @@ nonisolated struct DiscEpisodeSelector: Sendable {
   var sameOrder = true
   var unresolvedOrder = false
   var matchingGroups = Set<String>()
+  var runtimes = [Int: Double]()
+
+  /// 只按已对齐的季集号或本文件核实过的编号取片长，跨编排时不按显示顺序推算。
+  mutating func includeRuntimes(_ queued: QueuedEpisode?, native: [Int: Int]? = nil) {
+    guard let queued else { return }
+    for episode in queued.seasonEpisodes {
+      let mapped = episode.tmdbEpisodeID.flatMap { native?[$0] }
+      guard let number = mapped ?? (sameOrder ? episode.episodeNumber : nil),
+        let minutes = episode.runtimeMinutes, minutes > 0 else { continue }
+      runtimes[number] = Double(minutes) * 60
+    }
+  }
 
   func matchesOtherGroup(_ record: DiscSearchStore.Record) -> Bool {
     guard let group = record.group, matchingGroups.contains(group) else { return false }
@@ -63,9 +75,11 @@ nonisolated struct DiscEpisodeSelector: Sendable {
     // MP 详情有时只给起始集号，找到目录后才知道它是合盘。
     let unresolved = matched == nil && !knownFirst && display != nil && (!aligned || displayed == nil)
     let sameOrder = aligned && (display == nil || displayed == number) && !unresolved
-    return (list, Self(number: number, range: range, runtime: display?.runtimeMinutes.map { Double($0) * 60 },
+    var selector = Self(number: number, range: range, runtime: display?.runtimeMinutes.map { Double($0) * 60 },
       fromQueue: fromQueue, displayNumber: displayed, sameOrder: sameOrder, unresolvedOrder: unresolved,
-      matchingGroups: matched == nil ? [] : numbering?.matchingGroups ?? []))
+      matchingGroups: matched == nil ? [] : numbering?.matchingGroups ?? [])
+    selector.includeRuntimes(queued, native: matched == nil ? nil : numbering?.numbers)
+    return (list, selector)
   }
 
   private struct Clip: Hashable {
@@ -86,8 +100,10 @@ nonisolated struct DiscEpisodeSelector: Sendable {
     let valid = titles.filter { $0.durationSeconds.isFinite && $0.durationSeconds > 0 && $0.playlist != nil }
     guard valid.count == titles.count else { return nil }
     if numbers.count == 1 {
-      let candidates = valid.filter { fits($0) }
-      return candidates.count == 1 ? candidates.first : nil
+      let candidates = valid.filter { fits($0, runtime: runtime) }
+      guard candidates.count == 1, let title = candidates.first,
+        !valid.contains(where: { $0.durationSeconds > title.durationSeconds }) else { return nil }
+      return title
     }
     // 参考 Kodi 的 Play All 匹配。用片段及其裁剪区间反推顺序，忽略合集把首段接入时的连接标记。
     let clips = valid.map { $0.clips.map(Clip.init) }
@@ -106,13 +122,27 @@ nonisolated struct DiscEpisodeSelector: Sendable {
       if offset == clips[all].count, order.count == numbers.count { orders.insert(order) }
     }
     if orders.count == 1, let order = orders.first {
-      let title = valid[order[index]]
-      return fits(title) ? title : nil
+      // 连续片段也可能只是片头和正片。逐集检查，缺片长时只接受组内长度相近的节目。
+      var known = [Double]()
+      var unknown = [Double]()
+      for (episode, slot) in zip(numbers, order) {
+        let expected = runtimes[episode] ?? (episode == number ? runtime : nil)
+        let title = valid[slot]
+        guard fits(title, runtime: expected) else { return nil }
+        if (expected ?? 0) > 0 { known.append(title.durationSeconds) }
+        else { unknown.append(title.durationSeconds) }
+      }
+      if !unknown.isEmpty {
+        let lengths = (known.isEmpty ? unknown : known).sorted()
+        let reference = lengths[lengths.count / 2]
+        guard unknown.allSatisfy({ (reference * 0.5 ... reference * 2).contains($0) }) else { return nil }
+      }
+      return valid[order[index]]
     }
     return nil
   }
 
-  private func fits(_ title: TitleInfo) -> Bool {
+  private func fits(_ title: TitleInfo, runtime: Double?) -> Bool {
     guard let runtime, runtime > 0 else { return true }
     return abs(runtime - title.durationSeconds) <= max(90, runtime * 0.2)
   }

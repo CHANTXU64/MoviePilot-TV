@@ -38,7 +38,33 @@ struct LocalWatchPositions {
     account.decoded(Library.self, for: .localWatchPositions)?.keys.contains { $0.hasPrefix(serverPrefix) } == true
   }
 
-  private var saved: Library { account.decoded(Library.self, for: storage) ?? [:] }
+  private func readLibrary() throws -> Library {
+    guard let data = try account.readData(for: storage) else { return [:] }
+    return try JSONDecoder().decode(Library.self, from: data)
+  }
+
+  private var saved: Library { (try? readLibrary()) ?? [:] }
+
+  /// 按账号限制所有来源的未完成记录，避免失效分区留下无界书签。
+  static let maximumPositions = 512
+  private func save(_ library: Library, newestKey: String) -> Bool {
+    guard storage == .localWatchPositions else { return account.save(library, for: storage) }
+    let count = library.values.reduce(0) { $0 + $1.count }
+    var kept = library
+    if count > Self.maximumPositions {
+      var oldest: [(String, String, Date)] = []
+      for (source, positions) in library {
+        for (key, position) in positions where source != server || key != newestKey {
+          oldest.append((source, key, position.updatedAt ?? .distantPast))
+        }
+      }
+      for (source, key, _) in oldest.sorted(by: { $0.2 < $1.2 }).prefix(count - Self.maximumPositions) {
+        kept[source]?[key] = nil
+        if kept[source]?.isEmpty == true { kept[source] = nil }
+      }
+    }
+    return account.save(kept, for: storage)
+  }
   var all: [String: Position] { saved[server] ?? [:] }
 
   func latest(for itemID: String, identity: String) -> Position? {
@@ -50,7 +76,7 @@ struct LocalWatchPositions {
   func record(_ progress: WatchProgress, context: Context? = nil) -> Bool {
     guard !server.isEmpty, !progress.itemID.isEmpty, progress.positionSeconds.isFinite,
       progress.positionSeconds >= 0, progress.durationSeconds.map({ $0.isFinite && $0 > 0 }) ?? true else { return false }
-    var library = saved
+    guard var library = try? readLibrary() else { return false }
     var positions = library[server] ?? [:]
     if let date = positions[progress.itemID]?.updatedAt, date > progress.playedAt { return false }
     let seconds = progress.completed ? nil : PlaybackResumePolicy.resumePosition(
@@ -60,7 +86,7 @@ struct LocalWatchPositions {
         updatedAt: progress.playedAt, context: context)
     } else if positions.removeValue(forKey: progress.itemID) == nil { return true }
     library[server] = positions.isEmpty ? nil : positions
-    return account.save(library, for: storage, policy: .userIntent)
+    return save(library, newestKey: progress.itemID)
   }
 
   /// 只移除首页入口。下次主动从详情页播放仍可续播并生成新书签。

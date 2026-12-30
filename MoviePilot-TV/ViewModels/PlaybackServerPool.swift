@@ -7,16 +7,17 @@ import Foundation
 final class PlaybackScope {
   let discPicker = DiscPicker()
   let discSearch = DiscSearchStore()
-  private var recoveredSource: (connection: UUID, item: String, source: String, edition: String, date: Date)?
+  private var recoveredSource: (connection: UUID, item: DiscItem, source: String, edition: String, date: Date)?
 
   func rememberDiscRecovery(_ version: PlaybackVersion, on connection: any MediaServerConnection) {
     guard let source = version.uniqueSourceID, version.source.isBluRayFolder else { return }
-    recoveredSource = (connection.cacheIdentity, version.item.id, source,
+    recoveredSource = (connection.cacheIdentity, discItem(version.item.id, on: connection), source,
       DiscMemory.editionKey(for: version.source, additionalIDs: [:]), now())
   }
 
   func prefersDisc(_ version: PlaybackVersion, on connection: any MediaServerConnection) -> Bool {
-    guard let hit = recoveredSource, hit.connection == connection.cacheIdentity, hit.item == version.item.id,
+    guard let hit = recoveredSource, hit.connection == connection.cacheIdentity,
+      hit.item == discItem(version.item.id, on: connection),
       hit.source == version.uniqueSourceID, now().timeIntervalSince(hit.date) < 600,
       hit.edition == DiscMemory.editionKey(for: version.source, additionalIDs: [:]) else { return false }
     return true
@@ -113,6 +114,7 @@ final class PlaybackScope {
       if !removed.isEmpty {
         let retired = Set(oldValue?.servers.filter { removed.contains($0.destination) }.map(\.identity) ?? [])
         discFallbacks = discFallbacks.filter { !retired.contains($0.key.server) }
+        if let hit = recoveredSource, retired.contains(hit.item.server) { recoveredSource = nil }
         removedDestinations.send(removed)
       }
     }
@@ -177,7 +179,10 @@ final class PlaybackScope {
     } else {
       changed = false
     }
-    if changed || invalid { discFallbacks = discFallbacks.filter { $0.key.server != server.identity } }
+    if changed || invalid {
+      discFallbacks = discFallbacks.filter { $0.key.server != server.identity }
+      if recoveredSource?.item.server == server.identity { recoveredSource = nil }
+    }
     if changed || (current.loss != nil && !invalid) {
       // 旧流始终保留旧对象。只有已确认的用户变化才替换目录目标，恢复读取不复活旧流。
       if current.loss == nil { current.loss = invalid ? .invalid : .changed }

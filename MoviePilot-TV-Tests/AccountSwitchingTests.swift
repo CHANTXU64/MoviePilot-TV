@@ -421,7 +421,7 @@ final class AccountSwitchingTests: XCTestCase {
   func testFamilyRejectsWrongIdentityAndDoesNotSwitchAfterSelection() async throws {
     let manager = launch()
     try login(manager, id: 3, administrator: true)
-    try login(manager, id: 1)
+    let admin = try login(manager, id: 1)
     try login(manager, id: 2)
     await configureLogin(id: 1, name: "same")
     let proxy = try XCTUnwrap(manager.current.adminSessionProxy)
@@ -441,6 +441,9 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertEqual(all.count, 3)
     XCTAssertTrue(manager.current.isValid)
     XCTAssertEqual(manager.current.token, "token-2")
+    XCTAssertTrue(manager.removeAccount(admin))
+    XCTAssertTrue(proxy.removed)
+    XCTAssertEqual(proxy.availability, .absent)
   }
 
   func testFamilyBrokenMarkerCannotLoadOrRepairCredentials() throws {
@@ -1794,6 +1797,40 @@ final class AccountSwitchingTests: XCTestCase {
     current.clearPlaybackMemory(for: manager.current.sessionSnapshot())
     XCTAssertNil(manager.current.accountData.data(for: .episodeFileMemory))
     XCTAssertEqual(defaults.data(forKey: firstKey), firstData)
+  }
+
+  func testDiscPositionMigrationBoundsAndCorruptionPreserveAccountData() throws {
+    let manager = launch()
+    let admin = try login(manager, id: 1)
+    let kind = AccountPreferenceID.localWatchPositions
+    let key = kind.storageKey(profileKey: admin.profileKey)
+    let files = manager.accountData.playbackMemory
+    let store = LocalWatchPositions(account: manager.current.accountData, server: "local")
+    var entries: [String: LocalWatchPositions.Position] = [:]
+    for i in 0..<LocalWatchPositions.maximumPositions {
+      entries[String(i)] = .init(seconds: 120, duration: 3600, updatedAt: Date(timeIntervalSince1970: Double(i)))
+    }
+    let data = try JSONEncoder().encode(["local": entries])
+    defaults.set(data, forKey: key)
+    files.migrateLegacy()
+    XCTAssertNil(defaults.object(forKey: key))
+    XCTAssertEqual(try files.read(kind, profile: admin.profileKey), data)
+    let progress = WatchProgress(itemID: "new", completed: false, positionSeconds: 200,
+      durationSeconds: 3600, playedAt: Date())
+    XCTAssertTrue(store.record(progress))
+    XCTAssertNil(store.all["0"])
+    XCTAssertEqual(store.all["new"]?.seconds, 200)
+    XCTAssertEqual(store.all.count, LocalWatchPositions.maximumPositions)
+    XCTAssertNil(defaults.object(forKey: key))
+    let url = files.file(kind, profile: admin.profileKey)
+    let bad = Data([0, 1])
+    try bad.write(to: url, options: .atomic)
+    XCTAssertFalse(store.record(progress))
+    XCTAssertEqual(try Data(contentsOf: url), bad)
+    try login(manager, id: 2)
+    XCTAssertTrue(LocalWatchPositions(account: manager.current.accountData, server: "local").all.isEmpty)
+    XCTAssertTrue(manager.removeAccount(admin))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
   }
 
   func testPlaybackMemoryFilesStayIsolatedAcrossSwitchClearAndRemoval() throws {

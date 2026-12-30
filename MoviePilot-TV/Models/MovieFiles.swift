@@ -144,6 +144,7 @@ nonisolated struct MovieFileList: Equatable, Sendable {
   var preferred: MovieFilePreference?
   var lastPlayed: MovieFilePreference?
   var firstServer: String?
+  var discOnly: MediaServerItemRef?
   var searching: Set<PlaybackServer.Destination> = []
   var verifying: Set<String> = []
 

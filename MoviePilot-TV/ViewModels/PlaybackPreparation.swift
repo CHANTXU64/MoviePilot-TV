@@ -115,7 +115,7 @@ enum PlaybackPreparation {
       !item.hasFile || connection is EmbyServerConnection {
       let available: PlaybackVersions?
       if item.hasFile, let emby = connection as? EmbyServerConnection {
-        available = try await emby.versionsAllowingDisc(for: item, resumingDisc: localDisc != nil)
+        available = try await emby.versionsAllowingDisc(for: item, discRequested: localDisc != nil)
       } else { available = nil }
       guard let available else {
         let details = await lookup
@@ -145,14 +145,18 @@ enum PlaybackPreparation {
       workTMDBID: episode?.context.tmdbID ?? workTMDBID,
       preferredSourceID: pick?.versionID(for: ServerFileRef(server: connection.serverName, itemID: item.id)),
       localDisc: localDisc)
-    let resumeLookup = localDisc != nil && pick == nil && selection.version.choice.reason != .remembered
+    let version = selection.version
+    let resumeDirectory = localDisc?.readsDirectory == true && pick == nil
+      && localDisc?.matchesDirectory(version) == true
+    let resumeLookup = localDisc != nil && pick == nil && !resumeDirectory
+      && (localDisc?.readsDirectory == true || version.choice.reason != .remembered)
       && scope.apiService?.canOfferDiscSearch == true
     let prepared = PlaybackPlan(
       connection: connection, selection: selection,
       recentAlternative: localDisc == nil && pick == nil
         ? scope.recentAlternative(for: selection.version, in: versions, on: connection) : nil,
       resumeDiscWithOriginal: resumeLookup,
-      resumeDirectory: localDisc?.readsDirectory == true && localDisc?.sourceID == selection.version.uniqueSourceID && pick == nil,
+      resumeDirectory: resumeDirectory,
       discExpectation: item.kind == .movie ? target.discExpectation(media: media) : nil,
       episode: episode, moviePilot: details.resolution?.metadata,
       workTMDBID: workTMDBID, pick: pick)
@@ -271,23 +275,36 @@ enum PlaybackPreparation {
   /// 按集播放（`episode` 不为 nil）时条目信息来自集列表；换版本时由调用方沿用原来的。
   static func prepare(
     _ requested: ServerMediaItem, on connection: any MediaServerConnection, read: PlaybackProgressRead,
-    preferredSourceID: String? = nil, episode: QueuedEpisode? = nil, groupEvidence: EpisodeGroupRecovery.Evidence? = nil
+    preferredSourceID: String? = nil, episode: QueuedEpisode? = nil, groupEvidence: EpisodeGroupRecovery.Evidence? = nil,
+    findDisc: Bool = false
   ) async throws -> PlaybackPlan {
     try groupEvidence?.check()
     let scope = read.scope
     let item = try await scope.run {
       try await playableItem(requested, on: connection, read: read, workTMDBID: episode?.context.tmdbID)
     }
-    let versions = try await connection.playbackVersions(for: item, isPlayback: true)
-    let selection = try await selectForPlayback(
-      from: versions, item: item, on: connection, scope: scope,
-      workTMDBID: episode?.context.tmdbID, preferredSourceID: preferredSourceID ?? episode?.discProgram?.sourceID,
-      useMemory: episode?.isManualOnly != true)
+    let versions: PlaybackVersions?
+    if findDisc, item.kind == .episode, let emby = connection as? EmbyServerConnection {
+      versions = try await emby.versionsAllowingDisc(for: item, discRequested: true, isPlayback: false)
+    } else {
+      versions = try await connection.playbackVersions(for: item, isPlayback: true)
+    }
+    let selection: PlaybackSelection
+    if let versions {
+      selection = try await selectForPlayback(
+        from: versions, item: item, on: connection, scope: scope,
+        workTMDBID: episode?.context.tmdbID, preferredSourceID: preferredSourceID ?? episode?.discProgram?.sourceID,
+        useMemory: episode?.isManualOnly != true)
+    } else {
+      guard preferredSourceID == nil, episode?.discProgram == nil else { throw DiscError.changed }
+      selection = PlaybackPlan.discOnly(item, on: connection).selection
+    }
     guard let api = scope.apiService else { throw CancellationError() }
     return PlaybackPlan(
       connection: connection, selection: selection,
-      recentAlternative: episode?.isManualOnly == true || episode?.pick != nil
-        ? nil : scope.recentAlternative(for: selection.version, in: versions, on: connection),
+      recentAlternative: findDisc || episode?.isManualOnly == true || episode?.pick != nil
+        ? nil : versions.flatMap { scope.recentAlternative(for: selection.version, in: $0, on: connection) },
+      findDisc: findDisc, searchLibrary: findDisc,
       episode: episode, moviePilot: episode.map { PlaybackMetadataLookup.metadata(for: $0, api: api) }, pick: episode?.pick,
       groupEvidence: groupEvidence)
   }

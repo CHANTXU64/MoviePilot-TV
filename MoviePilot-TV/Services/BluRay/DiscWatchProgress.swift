@@ -1,6 +1,16 @@
 import AetherEngine
 import Foundation
 
+extension LocalWatchPositions.Context {
+  /// 无片源编号的旧书签只能用唯一碟标恢复。普通文件的关联原盘由选盘记忆核实。
+  @MainActor func matchesDirectory(_ version: PlaybackVersion) -> Bool {
+    guard version.source.isBluRayFolder else { return false }
+    if let sourceID { return version.uniqueSourceID == sourceID }
+    guard let label, version.source.discEdition.label == label else { return false }
+    return version.sources.filter { $0.isBluRayFolder && $0.discEdition.label == label }.count == 1
+  }
+}
+
 /// 服务器条目只用于在首页找回入口。最终起点始终由本次重新核实的盘和正片时间轴决定。
 nonisolated struct DiscWatchProgress: Sendable {
   let server: String

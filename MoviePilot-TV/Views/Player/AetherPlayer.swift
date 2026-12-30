@@ -1071,7 +1071,9 @@ final class AetherPlayer {
             try disc.verify(engine.selectedDiscTitle, expected: title)
             if let failure = reader.failure.error { throw failure }
             self?.active.validatingDisc = false
-            if self?.active.autoplay == true { engine.play() } else { self?.setStatus(.paused) }
+            if case .ended = engine.state {
+              self?.engineStateWillChange(to: .ended)
+            } else if self?.active.autoplay == true { engine.play() } else { self?.setStatus(.paused) }
           case .url(let url, _):
             if !url.isFileURL, payload.checksSTRMRedirects || self?.routeCredentials != nil
               || !options.httpHeaders.isEmpty || !payload.otherVersionSizes.isEmpty {
