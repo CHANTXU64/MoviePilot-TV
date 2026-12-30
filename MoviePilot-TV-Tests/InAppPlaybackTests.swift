@@ -33540,7 +33540,74 @@ extension PlaybackCoordinatorTests {
       XCTAssertEqual(model.buildSubscribeRequest().addRequest.best_version, 1)
       if cached {
         XCTAssertEqual(api.sessionScope.mediaCardStatuses.cachedValue(for: key)?.item?.server, "plex")
-        XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/mediaserver/exists") })
+        XCTAssertEqual(PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/mediaserver/exists") }.count, 1)
+      }
+    }
+  }
+
+  func testNonPlayableMovieCardRechecksOtherCopiesWithoutRejectingTheCard() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let detail = MediaInfo(tmdb_id: 100, source: "themoviedb", title: "电影", type: "电影")
+    let key = try XCTUnwrap(MediaStatusQuery(detail))
+    let first = Self.embyServer(name: "甲", host: Self.lan)
+    let second = Self.embyServer(name: "乙", host: Self.wan)
+    let stub = PlaybackURLProtocol.stub
+    for servers in [[first], [first, second]] {
+      for available in [true, false] {
+        stub.reset()
+        let (_, api, _) = mpPlayback(servers: servers + [Self.plexServer], version: "v3.3.1")
+        stub.configure {
+          $0.users = #"[{"Id":"u-admin","Name":"admin"}]"#
+          $0.mediaDetails["/api/v1/media/status"] = #"[{"item_id":"42","server":"plex"}]"#
+          $0.mediaServerExists = #"{"success":true,"data":{"item":{"id":"42","server":"甲"}}}"#
+          // 甲服没有可供搜索的外部编号，只能按补查返回的服务器和本地编号找。
+          if available { $0.items["\(Self.lan)|42"] = Self.movie(id: "42", tmdb: nil) }
+        }
+        let cached = try await api.mediaCardStatus(for: key)
+        let model = MediaDetailViewModel(detail: detail, apiService: api, allowsLibraryJump: false)
+        defer { model.cancelForPop() }
+        model.applyFullDetail(detail)
+        await model.waitForMediaServerCheckForTesting()
+        await model.waitForSeriesProgressForTesting()
+        XCTAssertEqual(stub.requests().filter { $0.url.path.hasSuffix("/mediaserver/exists") }.count, 1)
+        XCTAssertTrue(stub.requests().contains { $0.url.host == Self.lan && $0.url.path.hasSuffix("/Items/42") })
+        XCTAssertEqual(movieFile(model.moviePlayDecision?.target), available ? ServerFileRef(server: "甲", itemID: "42") : nil)
+        XCTAssertEqual(api.sessionScope.mediaCardStatuses.cachedValue(for: key), cached)
+        XCTAssertEqual(model.buildSubscribeRequest().addRequest.best_version, 1, "甲服同号条目失效不能否定 Plex 副本")
+      }
+    }
+  }
+
+  func testRejectedMovieCopiesStayRejectedAcrossCardRecheckAndRefresh() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let detail = MediaInfo(tmdb_id: 100, source: "themoviedb", title: "电影", type: "电影")
+    let key = try XCTUnwrap(MediaStatusQuery(detail))
+    let stub = PlaybackURLProtocol.stub
+    for servers in [[Self.mpLibrary], [Self.mpLibrary, Self.plexServer]] {
+      stub.reset()
+      let (_, api, _) = mpPlayback(servers: servers, version: "v3.4.0")
+      stub.configure {
+        $0.mediaDetails["/api/v1/media/status"] = #"[{"item_id":"old","server":"mp"}]"#
+        $0.mediaServerExists = #"{"success":true,"data":{"item":{"id":"42","server":"mp"}}}"#
+        $0.browse["mp|detail|old"] = Self.mpMovie
+        $0.browseStatus["mp|detail|old"] = 404
+        $0.browseStatus["mp|detail|42"] = 404
+      }
+      _ = try await api.mediaCardStatus(for: key)
+      let model = MediaDetailViewModel(detail: detail, apiService: api, allowsLibraryJump: false)
+      defer { model.cancelForPop() }
+      model.applyFullDetail(detail)
+      await model.waitForMediaServerCheckForTesting()
+      await model.waitForSeriesProgressForTesting()
+      XCTAssertEqual(mpReads.compactMap { mpQuery($0)["itemid"] }, ["old", "42"])
+      XCTAssertEqual(stub.requests().filter { $0.url.path.hasSuffix("/mediaserver/exists") }.count, 1)
+      XCTAssertNil(api.sessionScope.mediaCardStatuses.cachedValue(for: key))
+      XCTAssertFalse(model.offersMovieUpgrade)
+      for id in ["old", "42", "new"] {
+        stub.configure { $0.mediaServerExists = #"{"success":true,"data":{"item":{"id":"\#(id)","server":"mp"}}}"# }
+        let refresh = try XCTUnwrap(model.refreshMovieLibraryForSubscription())
+        await refresh.value
+        XCTAssertEqual(model.buildSubscribeRequest().addRequest.best_version, id == "new" ? 1 : nil, id)
       }
     }
   }
