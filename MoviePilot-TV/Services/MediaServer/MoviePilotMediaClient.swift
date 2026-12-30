@@ -594,7 +594,9 @@ struct MoviePilotMediaClient: Sendable {
     for file in files {
       if let first = file.episodeNumber, let last = file.episodeNumberEnd, last > first, covers(first...last) { ranges[file.id] = first...last }
     }
-    defer { scope.items.setCombined(ranges, of: numbers.keys, on: server) }
+    // 没有读映射时只撤掉被单独文件取代的范围。更早读到的清单不带范围，不能抹掉同时进行的查询刚认出的结果。
+    let split = files.filter { $0.episodeNumberEnd != nil && ranges[$0.id] == nil }.map(\.id)
+    scope.items.setCombined([:], of: split, on: server)
     let followers = Set(listed.map { $0 + 1 }).subtracting(listed)
     guard try await needs(season.number, followers) else { return ranges }
     let map: PlaybackItemCache.SeasonMap
@@ -620,6 +622,7 @@ struct MoviePilotMediaClient: Sendable {
       else { return }
       result[file.key] = file.value...last
     }
+    scope.items.setCombined(ranges, of: numbers.keys, on: server)
     return ranges
   }
 

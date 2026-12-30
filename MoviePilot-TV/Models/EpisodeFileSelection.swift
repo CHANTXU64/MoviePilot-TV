@@ -14,6 +14,8 @@ nonisolated struct EpisodeFileCandidate: Equatable, Sendable, Identifiable {
   var presentedInstance: String?
   var listedSeriesID: String?
   var recoveryDates = EpisodeGroupRecovery.Dates()
+  /// 合并文件的首集。中转详情给出的是首集编号，收藏后续集时按它复核。
+  var firstCoveredID: Int?
   var ownerID: String? { item.seriesID ?? listedSeriesID }
 
   /// 只用于当前单集面板。文件、轨道和播放许可始终按媒体库的原始候选复核。
@@ -163,7 +165,7 @@ extension ServerEpisodeIndex {
         episode: id, item: item, coverage: coverageByFile[item.id] ?? [], match: match,
         remembered: rememberedOrder[id] != nil && confirmedEpisodes(tmdbEpisodeID: id).first?.id == item.id,
         presentedInstance: presentedInstance, listedSeriesID: item.seriesID == nil ? listedSeriesIDs[item.id] : nil,
-        recoveryDates: recoveryEvidence[item.id]?.dates ?? .init()))
+        recoveryDates: recoveryEvidence[item.id]?.dates ?? .init(), firstCoveredID: coverage(of: item).firstID))
     }
     for item in confirmedEpisodes(tmdbEpisodeID: id) { append(item, match: numberMatches[item.id]?[id]) }
     for file in additionalCandidates[id].map(orderedCandidates) ?? uncertainEpisodes(tmdbEpisodeID: id) { append(file.item, match: file.match) }

@@ -38862,6 +38862,34 @@ extension PlaybackCoordinatorTests {
     }
   }
 
+  /// 同时进行的另一次读取拿到清单更早，还不带合并范围，自己又不用查映射。它后完成时不能抹掉已认出的范围。
+  func testMPOlderListingWithoutAMapReadKeepsTheCombinedRange() async throws {
+    let (coordinator, _, streams) = mpPlayback(admin: false)
+    defer { coordinator.endCurrentSession() }
+    let target = try mpCombined()
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|e1"] = String(Self.mpEpisode.dropLast()) + #","media_sources":[{"id":"source1"},{"id":"other"}]}"#
+      $0.mediaDetails["/api/v1/media/100"] = #"{"tmdb_id":100,"source":"themoviedb","title":"长风渡","type":"电视剧"}"#
+    }
+    await run(coordinator, .episode(target, accepting: .confirmedOnly))
+    let session = try XCTUnwrap(coordinator.session, String(describing: coordinator.failure))
+    await session.episodeContextLoad?.value
+    XCTAssertEqual(session.item.episodeNumberEnd, 2)
+
+    let catalog = try await coordinator.playbackServerCatalog()
+    let older = ServerMediaItem(id: "e1", kind: .episode, seasonNumber: 1, episodeNumber: 1, seriesID: "s1")
+    try await coordinator.serverPoolForTesting.withConnection(to: XCTUnwrap(catalog.server(named: "mp"))) { connection in
+      let client = try XCTUnwrap(connection as? MoviePilotServerConnection).client
+      _ = try await client.combining([older]) { _, _ in false }
+    }
+
+    let other = session.mediaSource.id == "source1" ? "other" : "source1"
+    coordinator.switchItem(to: "e1", mediaSourceID: other, in: session)
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(session.mediaSource.id, other)
+    XCTAssertEqual(streams.selected.last, "mp|e1|\(other)")
+  }
+
   func testMPHeaderContinuesAfterTheWholeCombinedFile() async throws {
     let (coordinator, api, streams) = mpPlayback()
     defer { coordinator.endCurrentSession() }

@@ -199,12 +199,13 @@ final class MediaFavorites {
   struct ChildChanged: Error {}
 
   private func checkedEpisode(
-    _ target: FavoriteTarget, seriesID: String, tmdbID: Int, recorded: ServerMediaItem,
+    _ target: FavoriteTarget, seriesID: String, judgement: EpisodeFileJudgement,
     api: APIService, beforeSaving: Bool
   ) async throws -> ServerMediaItem? {
+    guard let recorded = judgement.file else { return nil }
     let fresh: ServerMediaItem?
     if recorded.episodeNumberEnd != nil {
-      // MP 详情不提供结束集号。中转文件的范围来自按季映射，直连文件的范围回原服务器核对，不能把旧范围补给新文件。
+      // MP 详情不提供结束集号。中转文件用已读到的按季映射，直连文件回原服务器核对范围。
       let coordinator = api.sessionScope.playbackCoordinator
       guard let server = coordinator.favoriteCatalog?.server(named: target.server),
         server.destination == target.destination, api.canFavorite(target) else { throw CancellationError() }
@@ -223,7 +224,7 @@ final class MediaFavorites {
       fresh = try await checkDetail(target, api: api).item()
     }
     guard let fresh, fresh.kind == .episode, fresh.seriesID == nil || fresh.seriesID == seriesID,
-      ServerEpisodeIndex.recheck(fresh.usingListing(recorded), recorded: recorded, tmdbEpisodeID: tmdbID) == .same
+      ServerEpisodeIndex.admit(fresh.usingListing(recorded), as: judgement) == .same
     else { return nil }
     return fresh
   }
@@ -237,9 +238,9 @@ final class MediaFavorites {
         guard let series = target.child(seriesID) else { throw ChildChanged() }
         let ids = try await api.fetchFavoriteSeasons(series)
         guard ids[number] == target.itemID else { throw ChildChanged() }
-      case .episode(let seriesID, let tmdbID, let recorded):
+      case .episode(let seriesID, let judgement):
         guard try await checkedEpisode(
-          target, seriesID: seriesID, tmdbID: tmdbID, recorded: recorded, api: api, beforeSaving: true
+          target, seriesID: seriesID, judgement: judgement, api: api, beforeSaving: true
         ) != nil else { throw ChildChanged() }
       }
     } catch let error as APIError where error.isNotFound {
@@ -496,7 +497,7 @@ final class MediaFavorites {
         store.episode(for: key) == id, item.kind == .episode, item.seriesID == series.itemID, item.seasonNumber == key.season,
         ServerEpisodeIndex.recheck(item, recorded: nil, tmdbEpisodeID: key.tmdbEpisode) == .same {
         if !series.isLocal {
-          target.childCheck = .episode(series: series.itemID, tmdbID: key.tmdbEpisode, recorded: item)
+          target.childCheck = .episode(series: series.itemID, judgement: .init(file: item, tmdbEpisodeID: key.tmdbEpisode))
         }
         return FileMatch(target: target, seasonID: item.episodeSeasonID, confirmed: true)
       }
@@ -613,9 +614,11 @@ final class MediaFavorites {
   ) async throws -> FileMatch? {
     guard file.belongsToFavoriteSeries(series, on: server),
       !file.isManualOnly, var target = series.child(file.id.itemID) else { return nil }
-    if !series.isLocal {
-      target.childCheck = .episode(series: series.itemID, tmdbID: file.episode, recorded: file.item)
-    }
+    // 中转详情不带路径，合并文件按覆盖的集复核。直连清单仍按文件自己的编号和集号范围复核。
+    let coverage = file.item.isEpisodeSummary
+      ? EpisodeCoverage(ids: file.coverage, firstID: file.firstCoveredID) : EpisodeCoverage()
+    let judgement = EpisodeFileJudgement(file: file.item, tmdbEpisodeID: file.episode, coverage: coverage)
+    if !series.isLocal { target.childCheck = .episode(series: series.itemID, judgement: judgement) }
     let seasonID = file.item.episodeSeasonID.map(server.playbackItemID)
     if file.confirmed { return FileMatch(target: target, seasonID: seasonID, confirmed: true) }
     // 合并文件不一定允许快捷起播。只接受索引明确覆盖的集，随后再比对当前文件的实际范围。
@@ -623,7 +626,7 @@ final class MediaFavorites {
     guard let match = file.match, match.hasNoContraryEvidence, !match.numberingConflict,
       match.acceptsCardPlayback || fromGroupPanel || covered else { return nil }
     guard let fresh = try await checkedEpisode(
-      target, seriesID: series.itemID, tmdbID: file.episode, recorded: file.item, api: api, beforeSaving: false
+      target, seriesID: series.itemID, judgement: judgement, api: api, beforeSaving: false
     ) else { return nil }
     return FileMatch(target: target, seasonID: seasonID ?? fresh.episodeSeasonID.map(server.playbackItemID),
       confirmed: fresh.tmdbEpisodeID == file.episode)

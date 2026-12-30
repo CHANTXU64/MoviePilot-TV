@@ -47,7 +47,7 @@ final class PlaybackItemCache {
 
   let episodeMaps: CoalescingCache<SeasonKey, SeasonMap>
 
-  /// 合并文件包含的集号，由 `MoviePilotMediaClient.combining` 核对后整季替换。清单和详情都补上同一份，起播前复核才对得上。
+  /// 合并文件包含的集号，由 `MoviePilotMediaClient.combining` 读到映射后整季替换。清单和详情都补上同一份，起播前复核才对得上。
   /// 它描述文件本身，不随详情缓存过期，否则播放中途换版会把同一份文件当成已变化。
   private var combinedEpisodes: [Key: ClosedRange<Int>] = [:]
 
