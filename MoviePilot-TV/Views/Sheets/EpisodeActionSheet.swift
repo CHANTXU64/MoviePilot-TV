@@ -186,6 +186,7 @@ struct EpisodeActionSheet: View {
   let candidates: [EpisodeFileCandidate]
   var episodeNumbers: [Int: Int] = [:]
   var onSelectFile: () -> Void = {}
+  var searchDisc: DiscSearch? = nil
   var onPlayDisc: (() -> Void)? = nil
   let loadFile: (EpisodeFileCandidate?) async -> EpisodeFileDetails?
   let onRemember: (EpisodeFileCandidate) async throws -> Void
@@ -252,12 +253,12 @@ struct EpisodeActionSheet: View {
     ReadingSheet(
       title: episode.cardTitle, blocks: Self.blocks(for: episode),
       // 能播时一打开就用大一号的，文件信息读到后面板不再变大。
-      focusesBodyByDefault: panel.defaultButtonIndex == nil, size: presentation.offersPlayback || onPlayDisc != nil ? .expanded : .compact,
-      minimumReadingHeight: presentation.offersPlayback || onPlayDisc != nil ? 160 : nil
+      focusesBodyByDefault: panel.defaultButtonIndex == nil, size: presentation.offersPlayback || onPlayDisc != nil || searchDisc != nil ? .expanded : .compact,
+      minimumReadingHeight: presentation.offersPlayback || onPlayDisc != nil || searchDisc != nil ? 160 : nil
     ) {
       sidebar(panel)
     } footer: {
-      if (presentation.offersPlayback && entry.localDisc == nil) || onPlayDisc != nil {
+      if (presentation.offersPlayback && entry.localDisc == nil) || onPlayDisc != nil || searchDisc != nil {
         fileControls
       } else if entry.isCheckingAvailability || isSearching {
         PlaybackFileLoading(message: "正在查找播放文件")
@@ -325,6 +326,7 @@ struct EpisodeActionSheet: View {
 
   private var fileControls: some View {
     VStack(alignment: .leading, spacing: 16) {
+      if let searchDisc { DiscSearchButton(search: searchDisc) }
       if let onPlayDisc {
         Button("播放蓝光原盘", systemImage: "opticaldisc", action: onPlayDisc)
           .applySheetStyles().disabled(isRechecking || saving != nil)

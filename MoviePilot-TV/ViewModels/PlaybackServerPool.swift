@@ -6,6 +6,7 @@ import Foundation
 @MainActor
 final class PlaybackScope {
   let discPicker = DiscPicker()
+  let discIndex = DiscIndex()
   let discRecords = CoalescingCache<DiscWorkKey, [DiscHistory]>(
     ttl: 60, capacity: 16, renewsTTLOnAccess: false, cancelsAbandonedLoads: true)
   let discInventories = CoalescingCache<DiscWork, DiscInventory>(
@@ -37,6 +38,7 @@ final class PlaybackScope {
   let removedDestinations = PassthroughSubject<Set<PlaybackServer.Destination>, Never>()
   fileprivate(set) var catalog: PlaybackServerCatalog? {
     didSet {
+      if let catalog { discIndex.updateServers(catalog.servers) }
       let current = Set(catalog?.servers.map(\.destination) ?? [])
       bindings = bindings.filter { current.contains($0.key) }
       let removed = Set(oldValue?.servers.map(\.destination) ?? []).subtracting(current)
@@ -397,6 +399,7 @@ final class PlaybackServerPool {
     adminProxyChanges = nil
     cancelConnectionChecks()
     scope.discRecords.invalidateAll()
+    scope.discIndex.cancel()
     scope.discInventories.invalidateAll()
     scope.items.invalidateAll()
     scope.strmReachability.reset()

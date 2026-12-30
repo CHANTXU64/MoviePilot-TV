@@ -177,6 +177,20 @@ enum PlaybackPreparation {
     switch action {
     case .stop:
       throw PlaybackError.server(reason)
+    case .disc:
+      guard original.versionSource.isBluRayFolder, original.stream.discAttempt == nil else { throw DiscError.changed }
+      // 保留失败版本，定位时重新核实条目和片源。此恢复路径不能再次打开相同的静态流。
+      let discSelection = PlaybackSelection(version: original.version, discReporting: original.stream.reporting) {
+        throw DiscError.missing
+      }
+      let plan = PlaybackPlan(connection: connection, selection: discSelection, discExpectation: original.discExpectation,
+        episode: original.episode, moviePilot: original.moviePilot, workTMDBID: original.workTMDBID)
+      do {
+        guard let opened = try await plan.prepareDiscIfNeeded(using: read, for: original.transition, recovering: true)
+        else { throw DiscError.missing }
+        return opened
+      } catch is CancellationError { throw CancellationError() }
+      catch { throw PlaybackError.server(reason + "。蓝光原盘读取失败，" + PlaybackError.message(for: error)) }
     case .next(var tried):
       let remaining = PlaybackVersionPolicy.playable(original.versionSources).contains {
         $0.role != .extra && $0.source.versionHint != .extra && !tried.contains($0.source.id)
@@ -229,7 +243,7 @@ enum PlaybackPreparation {
   ) async throws -> PlaybackSelection {
     let selected = try selectVersion(from: versions, item: item, server: connection.serverName,
       scope: scope, workTMDBID: workTMDBID, preferredSourceID: preferredSourceID, useMemory: useMemory)
-    guard item.kind == .movie, useMemory, preferredSourceID == nil, selected.version.choice.reason != .remembered
+    guard item.kind == .movie, useMemory, preferredSourceID == nil, localDisc != nil || selected.version.choice.reason != .remembered
     else { return selected }
     let context: LocalWatchPositions.Context?
     if let localDisc {
@@ -419,6 +433,7 @@ struct PlaybackTransition {
 enum PlaybackSwitch {
   case item(String, sourceID: String?, position: Double, episode: QueuedEpisode?)
   case part(String, PartStart)
+  case searchDisc
   case recovery(Recovery, reason: String)
   /// 中断后由用户发起。nil 重取当前文件，指定版本时按手动选版处理。
   case restart(versionID: String?)
@@ -450,6 +465,7 @@ enum PlaybackSwitch {
   enum Recovery {
     case next(attempted: Set<String>)
     case previous(ReturnTarget)
+    case disc
     case stop
 
     /// 后续段禁止自动试其他版本。手动换版失败后恢复原文件由 previous 独立决定。
@@ -525,6 +541,7 @@ enum PlaybackSwitch {
     case .item(let id, let sourceID, _, _): sourceID != nil && id == original.item.id
     case .recovery(.previous(let target), _): target.item.id == original.item.id
     case .part, .restart, .recovery: true
+    case .searchDisc: false
     }
   }
 
@@ -556,6 +573,23 @@ enum PlaybackSwitch {
     let original = origin.playback
     if original.isManualOnly, !continues(original) { throw PlaybackError.notFound }
     switch self {
+    case .searchDisc:
+      guard let api = read.scope.apiService, read.scope.discIndex.offersSearch(api),
+        let work = DiscWork(playing: original) else { throw DiscError.unavailable }
+      let inventory = try await MoviePilotDiscLocator.inventory(work, scope: read.scope)
+      try read.scope.check()
+      guard read.scope.discIndex.offersSearch(api) else { throw CancellationError() }
+      guard !inventory.candidates(for: original.episode?.episode).isEmpty else {
+        throw inventory.partial ? DiscError.incompleteSearch : DiscError.missing
+      }
+      read.scope.discIndex.remember(inventory, api: api)
+      // 播放中即使只有一个结果也先让用户选，取消时原播放不动。
+      let options = inventory.entries.map { DiscInventory.Entry(root: $0.root, range: $0.range, verified: false) }
+      let local = try DiscLibraryConnection(scope: read.scope,
+        inventory: DiscInventory(work: work, entries: options, partial: inventory.partial))
+      var plan = try await local.plan(for: original.episode)
+      plan.moviePilot = original.moviePilot
+      return try await plan.prepareStream(using: read)
     case .restart(let versionID):
       if let versionID {
         guard Self.alternatives(to: original).contains(where: { $0.id == versionID }) else {

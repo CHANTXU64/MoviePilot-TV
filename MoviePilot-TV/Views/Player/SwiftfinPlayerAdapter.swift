@@ -1037,6 +1037,17 @@ final class MediaSession {
       position: intent.configuration.startSeconds?.seconds ?? 0, episode: intent.item.queuedEpisode))
   }
 
+  var canSearchDisc: Bool {
+    guard !isStopped, !isSwitchingItem, interruptionMessage == nil, let api = session.scope.apiService,
+      session.scope.discIndex.offersSearch(api) else { return false }
+    return DiscWork(playing: session.playback) != nil
+  }
+
+  func searchDisc() {
+    guard canSearchDisc else { return }
+    switchPlayback(.searchDisc)
+  }
+
   private func switchPlayback(_ request: PlaybackSwitch) {
     nextLookupTask?.cancel()
     nextLookupTask = nil

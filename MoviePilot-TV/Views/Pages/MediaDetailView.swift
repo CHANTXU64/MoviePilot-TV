@@ -1310,6 +1310,9 @@ struct MediaDetailView: View {
         avatarURL: apiService.getDoubanCommentAvatarImageUrl(entry.avatar)
       )
     }
+    .onReceive(apiService.sessionScope.playbackCoordinator.discIndex.changes) {
+      viewModel.refreshMovieDiscs()
+    }
     .onChange(of: viewModel.inAppPlaybackTarget) { old, _ in
       guard old != nil else { return }
       afterPlaybackOptions = nil
@@ -1321,6 +1324,7 @@ struct MediaDetailView: View {
         header: viewModel.moviePlayDecision?.target.movieFile,
         loadFiles: { await viewModel.movieFileOptions(onUpdate: $0) },
         setPreferred: viewModel.movieFilePreferenceWriter,
+        searchDisc: movieSearch,
         onPlayDisc: viewModel.movieDisc?.target().map { target in
           {
             let snapshot = apiService.sessionSnapshot()
@@ -1740,16 +1744,26 @@ struct MediaDetailView: View {
           if showsHeaderPlay { playbackOptionsButton }
           if canSubscribeMedia { heroActionButton(play: false) }
         }
+        if !showsHeaderPlay, let movieSearch {
+          DiscSearchButton(search: movieSearch, compact: true)
+        }
         other()
       }
     }
+  }
+
+  private var movieSearch: DiscSearch? {
+    guard allowsRequests, !isEntryLoading, viewModel.detail.type == "电影" else { return nil }
+    return DiscSearch(apiService, media: viewModel.detail)
   }
 
   @ViewBuilder
   private var playbackOptionsButton: some View {
     let playbackTarget = viewModel.inAppPlaybackTarget
     // 剧在集列表里逐集选。
-    if viewModel.detail.type == "电影", playbackTarget != nil || viewModel.movieDisc == nil {
+    if viewModel.detail.type == "电影", playbackTarget == nil, viewModel.movieDisc != nil {
+      if let movieSearch { DiscSearchButton(search: movieSearch, compact: true) }
+    } else if viewModel.detail.type == "电影" {
       Button {
         guard allowsRequests, !isEntryLoading, playbackTarget != nil else { return }
         viewModel.freezeHeaderSelection()

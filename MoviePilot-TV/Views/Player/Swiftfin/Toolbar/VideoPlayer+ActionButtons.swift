@@ -164,6 +164,13 @@ extension VideoPlayer.PlaybackControls.Toolbar {
         }
 
         @ViewBuilder
+        private var discSearch: some View {
+            if mediaSession.canSearchDisc {
+                Button("查找蓝光原盘", systemImage: "opticaldisc") { mediaSession.searchDisc() }
+            }
+        }
+
+        @ViewBuilder
         private var compactView: some View {
             let barButtons = barActionButtons
             let menuButtons = menuActionButtons.subtracting(barActionButtons + [.videoScale])
@@ -171,6 +178,7 @@ extension VideoPlayer.PlaybackControls.Toolbar {
             Menu {
                 VideoScaleMenu()
                 segmentMenuItems
+                discSearch
                 ForEach(
                     barButtons,
                     content: view(for:)
@@ -199,10 +207,11 @@ extension VideoPlayer.PlaybackControls.Toolbar {
                         .coordinatedFocus(ViewState.Focus.action(button.rawValue), selection: $focusedButton)
                 }
 
-                if menuActionButtons.isNotEmpty || mediaSession.segments.hasMenuItems {
+                if menuActionButtons.isNotEmpty || mediaSession.segments.hasMenuItems || mediaSession.canSearchDisc {
                     Menu {
                         VideoScaleMenu()
                         segmentMenuItems
+                        discSearch
                         ForEach(
                             menuActionButtons.subtracting([.videoScale]),
                             content: view(for:)

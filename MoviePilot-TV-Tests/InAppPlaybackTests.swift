@@ -33076,6 +33076,10 @@ extension PlaybackCoordinatorTests {
     }
     let api = makeService(superUser: admin,
       permissions: canReadHistory ? ["manage": true, "manage.history": true] : canExplore ? ["discovery": true] : nil)
+    if services.isEmpty {
+      api.accountData.setData(nil, for: .discIndex)
+      api.accountData.setData(nil, for: .discSearchMode)
+    }
     let streams = MPStreamRequests()
     api.makePlaybackCoordinatorForTesting = {
       let coordinator = PlaybackCoordinator(
@@ -34085,7 +34089,34 @@ extension PlaybackCoordinatorTests {
     XCTAssertTrue(ordinary.mediaSource.isBluRayFolder)
     XCTAssertNil(ordinary.playback.stream.discAttempt)
     XCTAssertNil(app.discPicker.request)
-    XCTAssertGreaterThan(episodeStorageReads, 0)
+    XCTAssertEqual(episodeStorageReads, 0, "切到一集一盘的可用原流也不提前读存储")
+  }
+
+  func testBluRayCombinedEpisodePanelsShareOnlyTheDeclaredRangeWithoutOpeningStorage() async throws {
+    configureMultiEpisodeFile()
+    PlaybackURLProtocol.stub.configure {
+      $0.playbackInfoByItem["\(Self.lan)|e-s2e3-4"] = #"""
+        {"PlaySessionId":"ps","MediaSources":[{"Id":"disc","Container":"bluray","VideoType":"BluRay",
+        "Protocol":"File","Path":"/library/Show/Season 02/S02E03-E04 - BluRay","RunTimeTicks":36000000000}]}
+        """#
+    }
+    let app = makeCoordinator(makeService())
+    defer { app.endCurrentSession() }
+    let season = try defaultSeason2Episodes()
+    let context = context(group: nil)
+    let lookup = await app.episodePlaybackLookup(for: season, context: context)
+    for episode in season[1...2] {
+      let id = try XCTUnwrap(episode.tmdbEpisodeID)
+      let candidate = try XCTUnwrap(lookup?.candidates[id]?.first)
+      let read = await app.episodeFileDetails(for: episode, context: context, candidate: candidate)
+      let details = try XCTUnwrap(read)
+      XCTAssertEqual(details.file, ServerFileRef(server: "emby", itemID: "e-s2e3-4"))
+      XCTAssertEqual(details.candidate?.episode, id)
+      XCTAssertEqual(details.sources.filter(\.isBluRayFolder).map(\.id), ["disc"])
+    }
+    XCTAssertNil(lookup?.candidates[557]?.first, "同盘范围外的下一集不能被认领")
+    XCTAssertEqual(episodeStorageReads, 0)
+    XCTAssertNil(app.session)
   }
 
   func testBluRayProgramNavigationKeepsOneServerIDAndTwoEpisodeChoices() async throws {
@@ -34132,7 +34163,7 @@ extension PlaybackCoordinatorTests {
     } catch { XCTAssertEqual(error as? DiscError, .changed) }
   }
 
-  func testBluRayDetailsExposePlaybackWithoutServerFileOrSidecar() async throws {
+  func testBluRayDetailsDoNotScanAndManualSearchWorksWithoutServerFileOrSidecar() async throws {
     enableInAppPlaybackPreferenceForTest()
     let (app, api, streams) = mpPlayback(servers: [], version: "v3.3.9")
     PlaybackURLProtocol.stub.configure { $0.mediaServerExists = #"{"success":true,"data":{}}"# }
@@ -34143,6 +34174,11 @@ extension PlaybackCoordinatorTests {
     model.applyFullDetail(media)
     await model.waitForMediaServerCheckForTesting()
     XCTAssertNil(model.inAppPlaybackTarget)
+    XCTAssertNil(model.displayedPlaybackTarget)
+    XCTAssertEqual(episodeStorageReads, 0)
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/history/transfer") })
+    _ = try await app.searchDiscs(for: media)
+    model.refreshMovieDiscs()
     let target = try XCTUnwrap(model.displayedPlaybackTarget)
     guard case .localDisc(let inventory, nil) = target else { return XCTFail("应从详情页直接提供本地蓝光播放") }
     XCTAssertEqual(inventory.entries.map(\.root), [root])
@@ -34151,8 +34187,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertTrue(streams.selected.isEmpty)
     XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/storage/download") })
     PlaybackURLProtocol.stub.configure { $0.discListings[root.value + "/BDMV/"] = (200, "[]") }
-    model.playFromHeader(target)
-    await app.resolveTaskForTesting?.value
+    await run(app, target)
     XCTAssertEqual(app.failure?.message, DiscError.changed.localizedDescription)
     XCTAssertNil(app.session)
   }
@@ -34180,6 +34215,70 @@ extension PlaybackCoordinatorTests {
       XCTAssertNil(app.discPicker.request)
       XCTAssertEqual(episodeStorageReads, 0)
     }
+  }
+
+  func testBluRayPlayerSearchCancellationKeepsCurrentMovieAndResume() async throws {
+    let (app, _, streams) = mpPlayback(version: "v3.3.9")
+    _ = try stubAutomaticFolder(["电影 (2024) {tmdb-42}"])
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|42"] = Self.mpMovie.replacingOccurrences(of: #""title":"电影""#,
+        with: #""title":"电影","tmdb_id":"42""#)
+    }
+    await run(app, .serverItem(serverName: "mp", itemID: "42"))
+    defer { app.endCurrentSession() }
+    let session = try XCTUnwrap(app.session)
+    XCTAssertEqual(episodeStorageReads, 0)
+    XCTAssertTrue(app.offersDiscSearch)
+    var outcome: PlaybackCoordinator.SwitchResult?
+    app.switchItem(.searchDisc, in: session) { outcome = $0 }
+    try await waitUntil { app.discPicker.request != nil || outcome != nil }
+    let request = try XCTUnwrap(app.discPicker.request)
+    XCTAssertEqual(request.options.count, 1)
+    app.discPicker.finish(request.id, cancelled: true)
+    await app.switchTaskForTesting?.value
+    guard case .discarded = outcome else { return XCTFail("取消选盘不能换源") }
+    XCTAssertTrue(app.session === session)
+    XCTAssertEqual(session.startSeconds, 61)
+    XCTAssertEqual(session.mediaSource.id, "v42")
+    XCTAssertEqual(streams.selected, ["mp|42|v42"])
+  }
+
+  func testBluRayPlexBuildsOneHistoryIndexWithoutStorageAndKeepsItOnRefreshFailure() async throws {
+    let (app, api, _) = mpPlayback(servers: [#"{"name":"mp","type":"plex","enabled":true}"#], version: "v3.3.9")
+    _ = try await app.playbackServerCatalog()
+    XCTAssertTrue(app.offersDiscSearch)
+    let media = MediaInfo(tmdb_id: 42, source: "themoviedb", media_id: "42", title: "电影", type: "电影")
+    PlaybackURLProtocol.stub.configure {
+      $0.transferHistoryPages = ["|1": #"{"list":[{"id":1,"type":"电影","status":true,"media_source":"themoviedb","media_id":"42","dest_storage":"local","dest":"/library/Movie/DISC1/"}],"total":1}"#]
+    }
+    XCTAssertNil(app.cachedDiscs(for: media))
+    try await waitUntil { !app.discIndex.updating }
+    let first = try XCTUnwrap(app.cachedDiscs(for: media))
+    XCTAssertEqual(first.entries.map(\.root.name), ["DISC1"])
+    XCTAssertFalse(first.entries[0].verified)
+    let reopened = DiscIndex()
+    XCTAssertEqual(reopened.candidates(first.work, api: api), first)
+    XCTAssertEqual(PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/history/transfer") }.count, 1)
+    PlaybackURLProtocol.stub.configure { $0.transferHistoryPages = ["|1": "invalid"] }
+    app.updateDiscIndex()
+    try await waitUntil { !app.discIndex.updating }
+    XCTAssertEqual(app.cachedDiscs(for: media), first)
+    XCTAssertEqual(episodeStorageReads, 0)
+    XCTAssertTrue(api.accountData.save(DiscIndex.Mode.hide, for: .discSearchMode))
+    XCTAssertFalse(app.offersDiscSearch)
+  }
+
+  func testBluRayEmbyOnlyDoesNotIndexOrShowSearchUntilRequested() async throws {
+    let (app, api, _) = mpPlayback(servers: [#"{"name":"mp","type":"emby","enabled":true}"#], version: "v3.3.9")
+    _ = try await app.playbackServerCatalog()
+    XCTAssertFalse(app.offersDiscSearch)
+    let media = MediaInfo(tmdb_id: 42, source: "themoviedb", media_id: "42", title: "电影", type: "电影")
+    XCTAssertNil(app.cachedDiscs(for: media))
+    XCTAssertFalse(app.discIndex.updating)
+    XCTAssertTrue(api.accountData.save(DiscIndex.Mode.show, for: .discSearchMode))
+    XCTAssertTrue(app.offersDiscSearch)
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/history/transfer") })
+    XCTAssertEqual(episodeStorageReads, 0)
   }
 
   func testBluRayMoviePlaybackChecksParentOnHistoryAndDirectPath() async throws {
@@ -34229,10 +34328,10 @@ extension PlaybackCoordinatorTests {
       $0.transferHistory = #"[{"id":2,"status":true,"type":"电影","media_source":"themoviedb","media_id":42,"dest_storage":"local","dest":"/library/电影 (2024)/DISC2/"}]"#
     }
     let media = MediaInfo(tmdb_id: 42, source: "themoviedb", media_id: "42", title: "电影", type: "电影")
-    let result = await app.discoverDiscs(for: media)
+    let result = try? await app.searchDiscs(for: media)
     XCTAssertEqual(result?.entries.map(\.root.name), ["DISC2"])
     try stubMovieNFO(tmdb: 43)
-    let changed = await app.discoverDiscs(for: media, forceRefresh: true)
+    let changed = try? await app.searchDiscs(for: media, forceRefresh: true)
     XCTAssertNil(changed)
   }
 
@@ -34240,7 +34339,7 @@ extension PlaybackCoordinatorTests {
     let (app, _, streams) = mpPlayback(version: "v3.3.9")
     let path = try stubAutomaticFolder(["动作", "电影 (2024) {tmdb-42}", "DISC1"])
     let media = MediaInfo(tmdb_id: 42, source: "themoviedb", media_id: "42", title: "电影", type: "电影")
-    let found = await app.discoverDiscs(for: media)
+    let found = try? await app.searchDiscs(for: media)
     let inventory = try XCTUnwrap(found)
     XCTAssertEqual(inventory.entries.map(\.root), [path])
     XCTAssertTrue(try XCTUnwrap(inventory.entries.first).verified)
@@ -34248,8 +34347,9 @@ extension PlaybackCoordinatorTests {
     XCTAssertNil(app.discPicker.request)
     XCTAssertTrue(streams.selected.isEmpty)
     let reads = episodeStorageReads
-    let second = await app.discoverDiscs(for: media)
-    XCTAssertEqual(inventory, second)
+    let second = app.cachedDiscs(for: media)
+    XCTAssertEqual(inventory.entries.map(\.root), second?.entries.map(\.root))
+    XCTAssertEqual(second?.entries.first?.verified, false)
     XCTAssertEqual(episodeStorageReads, reads)
     XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/storage/download") })
     await run(app, .serverItem(serverName: "mp", itemID: "42"))
@@ -34285,6 +34385,11 @@ extension PlaybackCoordinatorTests {
       let app = makeCoordinator(makeService())
       defer { app.endCurrentSession() }
       await run(app, .serverEpisode(serverName: "emby", itemID: "e-s2e3"))
+      let first = try XCTUnwrap(app.session)
+      XCTAssertNil(first.playback.stream.discAttempt, "可用原流先交给服务器")
+      first.itemDidLoadForTesting()
+      first.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 404, message: "")))
+      await app.switchTaskForTesting?.value
       let requests = PlaybackURLProtocol.stub.requests()
       let folders = requests.filter { $0.url.path.hasSuffix("/storage/list") }
         .compactMap { try? JSONDecoder().decode(DiscFileItem.self, from: $0.body).path }
@@ -34344,10 +34449,16 @@ extension PlaybackCoordinatorTests {
       let app = makeCoordinator(makeService())
       defer { app.endCurrentSession() }
       await run(app, .episode(queued, accepting: .confirmedOnly))
+      let first = try XCTUnwrap(app.session)
+      XCTAssertNil(first.playback.stream.discAttempt, "可用原流先交给服务器")
+      first.itemDidLoadForTesting()
+      first.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 404, message: "")))
+      await app.switchTaskForTesting?.value
       let requests = PlaybackURLProtocol.stub.requests()
       let folders = requests.filter { $0.url.path.hasSuffix("/storage/list") }
         .compactMap { try? JSONDecoder().decode(DiscFileItem.self, from: $0.body).path }
-      XCTAssertTrue(requests.contains { $0.url.path.hasSuffix("/storage/download") }, "未读整剧 NFO，id=\(id)")
+      XCTAssertEqual(requests.contains { $0.url.path.hasSuffix("/storage/download") }, !onlyDetailID,
+        "只有详情页编号命中时不应为了找盘扫描整剧目录，id=\(id)")
       if history && (source != root.value || id == 999) {
         XCTAssertTrue(requests.contains { $0.url.path.hasSuffix("/history/transfer") })
       }
@@ -34363,7 +34474,7 @@ extension PlaybackCoordinatorTests {
       _ = try stubAutomaticFolder(["Example Show (2016) {tmdb-42}", name, "S04E05-E06"])
       let media = MediaInfo(tmdb_id: 42, source: "themoviedb", media_id: "42",
         title: "Example Show", type: "电视剧", year: "2016")
-      let result = await app.discoverDiscs(for: media, season: 4)
+      let result = try? await app.searchDiscs(for: media, season: 4)
       let episode = MoviePilotEpisode(TmdbEpisode(id: 123, episodeNumber: 6), season: 4, index: 5)
       XCTAssertTrue(result?.covers(episode) == true, name)
     }
@@ -34389,12 +34500,12 @@ extension PlaybackCoordinatorTests {
       }
       let media = MediaInfo(tmdb_id: 42, source: "themoviedb", media_id: "42", title: "Example Show", type: "电视剧")
       let episode = MoviePilotEpisode(TmdbEpisode(id: 123, episodeNumber: 6), season: 1, index: 5)
-      let conflict = await app.discoverDiscs(for: media, season: 1)
+      let conflict = try? await app.searchDiscs(for: media, season: 1)
       XCTAssertFalse(conflict?.covers(episode) ?? false)
       if case .playable? = conflict?.queueStatus(episode) { XCTFail("冲突目录不能自动连播") }
       XCTAssertEqual(PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/storage/download") }.count, 1)
       PlaybackURLProtocol.stub.configure { $0.nfoFiles[file.path] = xml.replacingOccurrences(of: "99", with: "42") }
-      let valid = await app.discoverDiscs(for: media, season: 1, forceRefresh: true)
+      let valid = try? await app.searchDiscs(for: media, season: 1, forceRefresh: true)
       XCTAssertTrue(valid?.covers(episode) == true)
       guard case .playable? = valid?.queueStatus(episode) else { return XCTFail("应保留唯一已核实原盘的连播") }
     }
@@ -34414,10 +34525,10 @@ extension PlaybackCoordinatorTests {
       $0.nfoFiles[file.path] = xml
     }
     let media = MediaInfo(tmdb_id: 42, source: "themoviedb", media_id: "42", title: "Example", type: "电影")
-    let found = await app.discoverDiscs(for: media)
+    let found = try? await app.searchDiscs(for: media)
     XCTAssertNil(found?.entries.first)
     PlaybackURLProtocol.stub.configure { $0.nfoFiles[file.path] = xml.replacingOccurrences(of: "99", with: "42") }
-    let valid = await app.discoverDiscs(for: media, forceRefresh: true)
+    let valid = try? await app.searchDiscs(for: media, forceRefresh: true)
     XCTAssertEqual(valid?.entries.first?.verified, true)
   }
 
@@ -34425,7 +34536,7 @@ extension PlaybackCoordinatorTests {
     let (app, _, streams) = mpPlayback(servers: [], version: "v3.3.9")
     let path = try stubAutomaticFolder(["美剧", "Example Show (2024) {tmdb-42}", "Season 01", "S01E05-E06"])
     let media = MediaInfo(tmdb_id: 42, source: "themoviedb", media_id: "42", title: "示例", original_name: "Example Show", type: "电视剧")
-    let found = await app.discoverDiscs(for: media, season: 1)
+    let found = try? await app.searchDiscs(for: media, season: 1)
     let inventory = try XCTUnwrap(found)
     XCTAssertEqual(inventory.entries.map(\.root), [path])
     XCTAssertEqual(inventory.entries.first?.range?.numbers, [5, 6])
@@ -34433,9 +34544,9 @@ extension PlaybackCoordinatorTests {
     let context = try XCTUnwrap(EpisodePlaybackContext(media: media, episodeGroup: nil, seasons: [1], libraryItem: nil))
     let queued = QueuedEpisode(context: context, episode: episode, seasonEpisodes: [episode])
     let target = try XCTUnwrap(inventory.target(queued))
-    let wrong = await app.discoverDiscs(for: media, season: 2)
+    let wrong = try? await app.searchDiscs(for: media, season: 2)
     XCTAssertNil(wrong)
-    let regrouped = await app.discoverDiscs(for: media, season: 1, group: "alternate")
+    let regrouped = try? await app.searchDiscs(for: media, season: 1, group: "alternate")
     XCTAssertNil(regrouped)
     PlaybackURLProtocol.stub.configure { $0.discListings[path.value + "/BDMV/"] = (200, "[]") }
     await run(app, target)
@@ -34452,10 +34563,10 @@ extension PlaybackCoordinatorTests {
       $0.transferHistory = #"[{"id":1,"status":true,"type":"电视剧","media_source":"themoviedb","media_id":"42","seasons":"S01","src":"/old/Show.S01E05-E08","dest_storage":"local","dest_fileitem":{"type":"dir","path":"\#(path.value)"}}]"#
     }
     let media = MediaInfo(tmdb_id: 42, source: "themoviedb", media_id: "42", title: "示例", type: "电视剧")
-    let found = await app.discoverDiscs(for: media, season: 1)
+    let found = try? await app.searchDiscs(for: media, season: 1)
     XCTAssertEqual(found?.entries.first?.range?.numbers, [5, 6, 7, 8])
     let movie = MediaInfo(tmdb_id: 42, source: "themoviedb", media_id: "42", title: "示例", type: "电影")
-    let wrong = await app.discoverDiscs(for: movie)
+    let wrong = try? await app.searchDiscs(for: movie)
     XCTAssertNil(wrong)
   }
 
@@ -34463,7 +34574,7 @@ extension PlaybackCoordinatorTests {
     let (app, _, _) = mpPlayback(admin: false, version: "v3.3.9")
     _ = try stubAutomaticFolder(["电影 {tmdb-42}"])
     let media = MediaInfo(tmdb_id: 42, source: "themoviedb", media_id: "42", title: "电影", type: "电影")
-    let result = await app.discoverDiscs(for: media)
+    let result = try? await app.searchDiscs(for: media)
     XCTAssertNil(result)
     XCTAssertEqual(episodeStorageReads, 0)
   }
@@ -34598,7 +34709,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertTrue(choice.sharesTrackDraft(with: same))
     let reads = episodeStorageReads
     let target = QueuedEpisode(context: show, episode: season[1], seasonEpisodes: season, preferredFile: choice.id,
-      pick: pick, chosenFile: choice)
+      intent: .file(choice, pick: pick))
     await run(app, .episode(target, accepting: .confirmedOnly))
     let session = try XCTUnwrap(app.session)
     XCTAssertEqual(session.mediaSource.id, "dvd")
@@ -34648,7 +34759,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(matched.sidecar, .matched)
     XCTAssertEqual(result?.availability, initial?.availability)
     let entry = EpisodeEntry(availability: result?.availability[1])
-    let panel = EpisodeActionSheet.panel(for: entry, chosen: nil, current: matched)
+    let panel = EpisodePanelSelection.panel(for: entry, chosen: nil, current: matched)
     XCTAssertEqual(panel.tone, .ready)
     XCTAssertTrue(panel.detail?.contains("NFO") == true)
     XCTAssertTrue(panel.buttons.contains(.recheck))
@@ -34754,14 +34865,11 @@ extension PlaybackCoordinatorTests {
       $0.browse["mp|detail|42"] = #"{"item_id":"42","item_type":"Movie","title":"电影","year":"2024","imdb_id":"tt1234"}"#
       $0.transferHistory = "[]"
     }
-    let target = PlaybackTarget.libraryItem(itemID: "42", expected: expectation(tmdb: "42"), owner: "mp")
-    app.play(target, findDisc: true)
-    let choice = try await waitForDiscChoice(app)
-    XCTAssertEqual(choice.options.count, 1)
+    let media = MediaInfo(tmdb_id: 42, source: "themoviedb", media_id: "42", title: "电影", type: "电影")
+    let inventory = try await app.searchDiscs(for: media)
+    XCTAssertEqual(inventory.entries.count, 1)
     try stubMovieNFO(tmdb: 43)
-    app.discPicker.pick(try XCTUnwrap(choice.options.first), remember: false, for: choice.id)
-    app.discPicker.finish(choice.id)
-    await app.resolveTaskForTesting?.value
+    await run(app, try XCTUnwrap(inventory.target()))
     XCTAssertEqual(app.failure?.message, DiscError.changed.localizedDescription)
     XCTAssertNil(app.session)
     XCTAssertEqual(PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/storage/download") }.count, 2)
@@ -34801,13 +34909,18 @@ extension PlaybackCoordinatorTests {
       PlaybackURLProtocol.stub.configure {
         let good = String(($0.transferHistory ?? "[]").dropFirst().dropLast())
         $0.transferHistory = order == "only" ? "[\(stale)]" : order == "first" ? "[\(stale),\(good)]" : "[\(good),\(stale)]"
+        $0.localRoots = #"[{"library_storage":"local","library_path":"/library"}]"#
+        if order != "only" { $0.discListings["/library/"] = (200, "[]") }
         $0.discListings["/library/old/"] = (403, "{}")
       }
-      app.play(.serverItem(serverName: "mp", itemID: "42"), findDisc: true)
-      let choice = try await waitForDiscChoice(app)
-      XCTAssertTrue(choice.partial)
-      XCTAssertEqual(choice.options.count, 1)
-      XCTAssertTrue(choice.options.first?.label.contains(order == "only" ? "NFO" : "整理记录") == true)
+      let media = MediaInfo(tmdb_id: 42, source: "themoviedb", media_id: "42", title: "电影", type: "电影")
+      let inventory = try await app.searchDiscs(for: media)
+      XCTAssertTrue(inventory.partial)
+      XCTAssertEqual(inventory.entries.count, 1)
+      XCTAssertEqual(inventory.entries.first?.root.name, "DISC2")
+      if order == "only" {
+        XCTAssertTrue(PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/storage/download") })
+      }
     }
   }
 
@@ -35094,14 +35207,13 @@ extension PlaybackCoordinatorTests {
     }
     let app = makeCoordinator(makeService())
     defer { app.cancelResolving() }
-    app.play(.serverItem(serverName: "emby", itemID: "m1"))
-    let prompt = try await waitForDiscChoice(app)
-    XCTAssertTrue(prompt.options.isEmpty)
+    defer { app.endCurrentSession() }
+    await run(app, .serverItem(serverName: "emby", itemID: "m1"))
+    XCTAssertNil(app.discPicker.request, "自动定位没有候选时不能弹空选盘框")
     XCTAssertTrue(PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/storage/download") })
     XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { String(decoding: $0.body, as: UTF8.self).contains("PLAYLIST") })
-    app.discPicker.finish(prompt.id)
-    await app.resolveTaskForTesting?.value
-    XCTAssertNil(app.session)
+    XCTAssertEqual(app.session?.mediaSource.id, "two", "被否决的是目录候选，仍可尝试用户选中的服务器原流")
+
   }
 
   func testBluRayAmbiguousMountsAskInlineAndAllowOriginalOrCancel() async throws {
@@ -35201,7 +35313,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(app.session?.startSeconds, 360)
     app.endCurrentSession()
     let other = ServerFileRef(server: "emby", itemID: "other")
-    XCTAssertTrue(files.setPreferred(other, for: expected))
+    XCTAssertTrue(files.setPreferred(.init(file: other, owner: option.file.memoryOwner), for: expected))
     let preferred = await app.movieSelection(for: target)
     XCTAssertEqual(preferred?.target.movieFile?.file, other)
     XCTAssertNil(preferred?.watchState.localDisc)
@@ -35461,7 +35573,7 @@ extension PlaybackCoordinatorTests {
       sourceID: source, label: "DISC 2", title: item.name, partition: store.server, independent: true)
   }
 
-  func testBluRayLocalCardFollowsSelectedDiscInMixedVersionsAndHonorsManualMemory() async throws {
+  func testBluRayLocalCardOverridesRememberedMKVOnlyForExplicitDiscResume() async throws {
     configureMovie(playbackInfo: #"""
       {"MediaSources":[{"Id":"file","Container":"mkv","Protocol":"File"},
       {"Id":"one","Name":"DISC1/Bluray","Container":"bluray","RunTimeTicks":72000000000},
@@ -35485,7 +35597,10 @@ extension PlaybackCoordinatorTests {
     let context = try await discTwoCard(app, source: "two")
     app.play(target, localDisc: context)
     await app.resolveTaskForTesting?.value
-    XCTAssertEqual(app.session?.mediaSource.id, "file")
+    XCTAssertEqual(app.session?.mediaSource.id, "two", "点原盘续播卡不能被旧 MKV 记忆带走")
+    app.endCurrentSession()
+    await run(app, target)
+    XCTAssertEqual(app.session?.mediaSource.id, "file", "普通入口仍尊重原来选过的 MKV")
   }
 
   func testBluRayMovieLevelResumeCanLookUpDiscWithoutCompatibleEmbyStream() async throws {
@@ -35625,7 +35740,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(streams.selected.count, 1)
   }
 
-  func testBluRayFallbackRequiresOriginalWritableSessionForResume() async throws {
+  func testBluRaySingleServerStreamKeepsOrdinaryResumeAndRequiresRealSessionForDiscReporting() async throws {
     let (coordinator, _, _) = mpPlayback(version: "v3.3.9")
     coordinator.serverPoolForTesting.moviePilotConnector = MoviePilotConnector()
     let target = PlaybackTarget.serverItem(serverName: "mp", itemID: "42")
@@ -35643,9 +35758,14 @@ extension PlaybackCoordinatorTests {
       }
       await run(coordinator, target)
       let playback = try XCTUnwrap(coordinator.session)
-      XCTAssertEqual(playback.playback.stream.discAttempt?.independent, independent)
-      XCTAssertEqual(playback.playback.stream.playSessionID, independent ? nil : "p42")
-      XCTAssertEqual(playback.startSeconds, independent ? 0 : 61)
+      XCTAssertNil(playback.playback.stream.discAttempt)
+      XCTAssertEqual(playback.startSeconds, 61)
+      XCTAssertEqual(episodeStorageReads, 0)
+      let stream = playback.playback.stream
+      XCTAssertEqual(stream.version.canReportDisc(using: stream.reporting), !independent)
+      var fallback = stream
+      fallback.applyDiscFallback(.init(independent: false, fallbackReason: .missing), on: playback.connection)
+      XCTAssertEqual(fallback.discAttempt?.independent, independent)
       coordinator.endCurrentSession()
     }
   }

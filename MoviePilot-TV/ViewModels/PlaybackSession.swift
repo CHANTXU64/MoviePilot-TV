@@ -829,7 +829,11 @@ final class PlaybackSession: Identifiable {
       let canRestart = isItemLoaded && (!beforeFirstFrame || mainProgress.isRestarting)
       var recovery = isItemLoaded ? mainProgress.fail() : nil
       // 菜单切到花絮失败仍可回切原版本。没有可回切目标时，不把正片当作花絮的替代品。
-      if case .next = recovery {
+      if isItemLoaded, beforeFirstFrame, !isPlayingExtra, !mainProgress.isRestarting, player?.firstFrameAt == nil,
+        resolved.kind == "sourceRefused", resolved.underlyingCode == 404, prepared.stream.discAttempt == nil,
+        prepared.partIndex == 0, prepared.versionSource.isBluRayFolder, scope.apiService?.canOfferDiscSearch == true {
+        recovery = .disc
+      } else if case .next = recovery {
         if !isPlayingExtra && prepared.stream.discAttempt == nil { forgetRememberedVersionIfNeeded(resolved) }
         if isPlayingExtra || policy != .switchVersion || prepared.stream.discAttempt != nil { recovery = nil }
       }
@@ -1107,7 +1111,7 @@ extension PlaybackSession {
           disc: disc, discAttempt: playback.stream.discAttempt))
       case .starting(let policy), .failedBeforeFrame(let policy):
         switch policy {
-        case .stop: return .stop
+        case .stop, .disc: return .stop
         case .previous(let target):
           if target.disc != nil || next.stream.primary.payload.disc != nil { return policy }
           return target.identity.sourceID == next.versionSource.id ? .stop : policy

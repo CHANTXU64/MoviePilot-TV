@@ -262,6 +262,8 @@ struct PreparedPlayback {
       self.transition = transition
     } else if discOnly, case .restart(.sameFile) = transition.operation {
       self.transition = transition
+    } else if discOnly, case .fixed(.carryOver(0)) = transition.start {
+      self.transition = transition
     } else if discOnly {
       self.transition = .init(operation: transition.operation, start: .resume(.item))
     } else {
@@ -474,6 +476,23 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   private var scope: PlaybackScope { serverPool.scope }
   var discPicker: DiscPicker { scope.discPicker }
+  var discIndex: DiscIndex { scope.discIndex }
+
+  var offersDiscSearch: Bool {
+    guard allowsPlayback, let api = scope.apiService else { return false }
+    return discIndex.offersSearch(api)
+  }
+
+  func updateDiscIndex() {
+    if allowsPlayback { discIndex.refresh(scope, manual: true) }
+  }
+
+  func cachedDiscs(for media: MediaInfo, season: Int? = nil, group: String? = nil) -> DiscInventory? {
+    guard allowsPlayback, let api = scope.apiService, api.canReadLocalDisc,
+      let work = DiscWork(media, season: season, group: group) else { return nil }
+    discIndex.refresh(scope)
+    return discIndex.candidates(work, api: api)
+  }
   private var apiService: APIService? { scope.apiService }
   /// 所有播放会话共用的上报队列：上一次播放的写回不会晚于下一次播放的上报和写回。
   private let reporter: PlaybackReporter
@@ -612,19 +631,19 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     apiService?.playbackAvailability.isEnabled(userEnabled: isEnabledInSettings()) == true
   }
 
-  /// 发现任务由当前页面持有。只缓存目录候选，不缓存播放器、代理或可复用的读权限。
-  func discoverDiscs(for media: MediaInfo, season: Int? = nil, group: String? = nil,
-    forceRefresh: Bool = false) async -> DiscInventory? {
+  func searchDiscs(for media: MediaInfo, season: Int? = nil, group: String? = nil,
+    forceRefresh: Bool = true) async throws -> DiscInventory {
     guard allowsPlayback, let api = scope.apiService, api.canReadLocalDisc,
-      let work = DiscWork(media, season: season, group: group) else { return nil }
-    do {
-      let result = try await scope.discInventories.value(for: work, forceRefresh: forceRefresh,
-        validate: { try self.scope.check() }) {
-        try await MoviePilotDiscLocator.inventory(work, scope: self.scope)
-      }
-      guard allowsPlayback, api.canReadLocalDisc, !result.entries.isEmpty else { return nil }
-      return result
-    } catch { return nil }
+      let work = DiscWork(media, season: season, group: group) else { throw DiscError.unavailable }
+    let result = try await scope.discInventories.value(for: work, forceRefresh: forceRefresh,
+      validate: { try self.scope.check() }) {
+      try await MoviePilotDiscLocator.inventory(work, scope: self.scope)
+    }
+    try scope.check()
+    guard allowsPlayback, api.canReadLocalDisc else { throw DiscError.unavailable }
+    guard !result.entries.isEmpty else { throw result.partial ? DiscError.incompleteSearch : DiscError.missing }
+    scope.discIndex.remember(result, api: api)
+    return result
   }
 
   private func prepareLocal(_ inventory: DiscInventory, episode: QueuedEpisode?, media: MediaInfo?,
@@ -1186,7 +1205,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       return try await withPlaybackAccess {
         try local.validateForReading()
         return try await EpisodeNavigator.adjacent(direction, from: queued, currentItemID: playback.item.id,
-          loadSeason: { $0 == inventory.work.season ? queued.seasonEpisodes : [] },
+          currentSeasonOnly: true, loadSeason: { _ in queued.seasonEpisodes },
           status: { inventory.queueStatus($0) })
       }
     }
@@ -1836,6 +1855,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       case plan(PlaybackPlan)
     }
     var firstError = initialError
+    var deferredDisc: (PlaybackPlan, PlaybackServer.Destination)?
     for server in candidates {
       let prepared: (candidate: Candidate, prewarm: PlaybackPrewarmState?)?
       do {
@@ -1856,7 +1876,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
           if expected?.kind == .movie, !findDisc {
             let result = try await self.prepareMovie(
               items, on: connection, server: server, target: target, excluding: failed,
-              media: media, read: read, prewarm: request)
+              media: media, read: read, prewarm: request, deferredDisc: &deferredDisc)
             return result.map { (.movie($0.playback), $0.prewarm) }
           }
           let found = items.first
@@ -1920,14 +1940,11 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         certificateFailures: &certificateFailures, excluding: movie, initialError: firstError)
     }
     if firstError == nil { try checkLibraryTarget(target) }
-    if firstError == nil, !findDisc, case .libraryItem = target, expected?.kind == .movie,
-      scope.apiService?.canOfferDiscSearch == true {
-      // 优先尝试过所有普通文件。只在 MP 的条目缺单流时放开文件标志，仍按本人身份查证。
-      if let media, let inventory = await discoverDiscs(for: media) {
-        return (try await prepareLocal(inventory, episode: nil, media: media, read: read), nil)
-      }
-      return try await prepare(target, catalog: catalog, media: media, prewarm: request, read: read,
-        certificateFailures: &certificateFailures, findDisc: true)
+    if firstError == nil, let (plan, destination) = deferredDisc {
+      try serverPool.checkDestination(destination)
+      var playback = try await plan.prepareStream(using: read)
+      playback.playbackDestination = destination
+      return (playback, nil)
     }
     throw firstError ?? PlaybackError.notFound
   }
@@ -1935,7 +1952,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   private func prepareMovie(
     _ items: [ServerMediaItem], on connection: any MediaServerConnection, server: PlaybackServer,
     target: PlaybackTarget, excluding failed: MovieFileTarget?, media: MediaInfo?, read: PlaybackProgressRead,
-    prewarm: PlaybackPrewarmRequest
+    prewarm: PlaybackPrewarmRequest, deferredDisc: inout (PlaybackPlan, PlaybackServer.Destination)?
   ) async throws -> (playback: PreparedPlayback, prewarm: PlaybackPrewarmState?)? {
     var seen = Set<String>()
     if let failed, failed.destination == server.destination { seen.insert(failed.file.itemID) }
@@ -1952,7 +1969,12 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         // 自动选副本时先试完普通流。无兼容流的副本不能抢先弹出选盘，或挡住另一个可续播的文件。
         if result.playback.findDisc, target.movieFile?.localDisc == nil {
           switch target {
-          case .libraryItem, .movieFile(_, .some): continue
+          case .libraryItem:
+            if deferredDisc == nil, !item.discMetadata.movieRoots.isEmpty {
+              deferredDisc = (result.playback, server.destination)
+            }
+            continue
+          case .movieFile(_, .some): continue
           default: break
           }
         }
@@ -2029,7 +2051,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
           session.onNotice?(PlaybackFailureMessage.versionSwitched(to: session.playback.versionSource.name))
         case .previous(let target):
           session.onNotice?(PlaybackFailureMessage.versionSwitchedBack(from: oldName, to: target.name))
-        case .stop: break
+        case .stop, .disc: break
         }
       }
     }

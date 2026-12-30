@@ -605,10 +605,13 @@ private struct EpisodeBrowser: View {
     }
     .task(id: availabilityRequest) {
       guard let request = availabilityRequest, canPublish(request.session) else { return }
-      let result = await apiService.sessionScope.playbackCoordinator.discoverDiscs(
-        for: media, season: request.season, group: groupID, forceRefresh: request.retry > 0)
-      guard canPublish(request.session), request.groupID == groupID else { return }
-      group.discs[request.season] = result
+      group.discs[request.season] = apiService.sessionScope.playbackCoordinator.cachedDiscs(
+        for: media, season: request.season, group: groupID)
+    }
+    .onReceive(apiService.sessionScope.playbackCoordinator.discIndex.changes) {
+      guard let request = availabilityRequest, canPublish(request.session) else { return }
+      group.discs[request.season] = apiService.sessionScope.playbackCoordinator.cachedDiscs(
+        for: media, season: request.season, group: groupID)
     }
     // 一集一个刷新任务：一集开始或结束试看时，别的集的刷新不会被取消重来。
     .background {
@@ -1269,6 +1272,7 @@ private struct EpisodeBrowser: View {
       incompleteServers: availability?.issues.servers(for: episode.tmdbEpisodeID) ?? [], retry: availability?.retry ?? 0,
       candidates: candidates, episodeNumbers: numbers,
       onSelectFile: { panelRead?.selectedTracks = apiService.sessionScope.playbackCoordinator.beginPanelRead() },
+      searchDisc: playback == nil ? nil : DiscSearch(apiService, media: media, episode: episode, group: groupID),
       onPlayDisc: alternateDisc == nil ? nil : {
         let session = apiService.sessionSnapshot()
         afterPanelDismiss = {

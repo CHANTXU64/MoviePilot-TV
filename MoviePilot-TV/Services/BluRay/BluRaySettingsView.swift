@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 /// 管理员可为特别的挂载方式覆盖自动匹配。
@@ -13,6 +14,7 @@ struct BluRaySettingsView: View {
   @State private var loaded = false
   @State private var retry = 0
   @State private var hasMemory = false
+  @State private var mode = DiscIndex.Mode.automatic
 
   private var admin: Bool { api.canRequestSuperUserEndpoints && api.canReadLocalDisc }
 
@@ -20,10 +22,21 @@ struct BluRaySettingsView: View {
     NavigationStack {
       List {
         Section {
-          Text("自动识别 MoviePilot 本地媒体库中的完整、未加密蓝光文件夹。电影和剧集的播放选项会列出已发现的原盘。")
+          Text("已有片源照常播放。仅使用 Emby 时默认隐藏手动查找，接入其他媒体库时自动显示。")
             .fixedSize(horizontal: false, vertical: true)
-          Text("可根据整理记录、目录名和作品编号识别。NFO 文件可帮助核对，未保存 NFO 也能使用。分集范围不明确时可在播放时选择节目。")
-            .fixedSize(horizontal: false, vertical: true)
+          if api.canReadLocalDisc {
+            Picker("手动查找蓝光原盘", selection: Binding(get: { mode }, set: { next in
+              if api.accountData.save(next, for: .discSearchMode) {
+                mode = next
+                api.sessionScope.playbackCoordinator.discIndex.changes.send()
+              } else { message = "无法保存，请核实当前账号" }
+            })) {
+              ForEach(DiscIndex.Mode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+            }
+            if api.accessPolicy.canViewHistory {
+              DiscIndexSettings(api: api, index: api.sessionScope.playbackCoordinator.discIndex)
+            }
+          }
           Button("清除我的选盘记忆") {
             if api.accountData.save([DiscMemory](), for: .bluRayMemory) {
               hasMemory = false
@@ -98,6 +111,7 @@ struct BluRaySettingsView: View {
   }
 
   private func load() async {
+    mode = api.accountData.decoded(DiscIndex.Mode.self, for: .discSearchMode) ?? .automatic
     hasMemory = api.accountData.decoded([DiscMemory].self, for: .bluRayMemory)?.isEmpty == false
     guard admin else { return }
     settings = api.verifiedDiscSettings
@@ -113,6 +127,73 @@ struct BluRaySettingsView: View {
     } catch {
       guard api.isSessionUnchanged(from: snapshot), !Task.isCancelled else { return }
       message = "无法读取 MoviePilot 的服务器配置"
+    }
+  }
+}
+
+private struct DiscIndexSettings: View {
+  let api: APIService
+  @ObservedObject var index: DiscIndex
+
+  var body: some View {
+    Button(index.updating ? "正在更新蓝光索引…" : "更新蓝光索引") {
+      api.sessionScope.playbackCoordinator.updateDiscIndex()
+    }
+    .disabled(index.updating)
+    if let message = index.message {
+      Text(message)
+    } else if let date = index.lastUpdate(api) {
+      Text("上次更新 \(date.formatted())")
+    } else {
+      Text("只读取 MoviePilot 的成功整理记录。手动查找会访问媒体库目录，可能唤醒存储设备。")
+    }
+  }
+}
+
+/// 在当前页面内查找，选盘仍通过现有的播放入口进行。
+struct DiscSearch {
+  let coordinator: PlaybackCoordinator
+  let media: MediaInfo
+  let episode: MoviePilotEpisode?
+  let group: String?
+
+  init?(_ api: APIService, media: MediaInfo, episode: MoviePilotEpisode? = nil, group: String? = nil) {
+    coordinator = api.sessionScope.playbackCoordinator
+    guard coordinator.offersDiscSearch, DiscWork(media, season: episode?.seasonNumber, group: group) != nil else { return nil }
+    self.media = media
+    self.episode = episode
+    self.group = group
+  }
+}
+
+struct DiscSearchButton: View {
+  let search: DiscSearch
+  var compact = false
+  @State private var running = false
+  @State private var result: String?
+
+  var body: some View {
+    Button(running ? "取消查找" : "查找蓝光原盘", systemImage: "opticaldisc") {
+      running.toggle()
+    }
+    .task(id: running) {
+      guard running else { return }
+      do {
+        let inventory = try await search.coordinator.searchDiscs(for: search.media,
+          season: search.episode?.seasonNumber, group: search.group)
+        try Task.checkCancellation()
+        let count = inventory.candidates(for: search.episode).count
+        if count == 0 { result = inventory.partial ? "部分目录无法核实，暂未找到可用原盘" : "没有找到对应的蓝光原盘" }
+        else if compact { result = "已找到 \(count) 个候选，请在播放选项中选择" }
+        else { result = "已找到 \(count) 个候选，请选择「播放蓝光原盘」" }
+      } catch {
+        guard !Task.isCancelled else { return }
+        result = (error as? DiscError)?.errorDescription ?? "查找失败，请检查媒体库权限和网络"
+      }
+      running = false
+    }
+    .alert(result ?? "", isPresented: Binding(get: { result != nil }, set: { if !$0 { result = nil } })) {
+      Button("好") { result = nil }
     }
   }
 }

@@ -66,14 +66,7 @@ nonisolated struct DiscEpisodeSelector: Sendable {
       let title = valid[order[index]]
       return fits(title) ? title : nil
     }
-    // 没有合集时只信数量吻合、编号连续、时长符合正片的唯一一组。不同剪辑或重复表不猜。
-    guard orders.isEmpty, runtime != nil else { return nil }
-    let group = valid.indices.filter { fits(valid[$0]) }.sorted { (valid[$0].playlist ?? "") < (valid[$1].playlist ?? "") }
-    let ids = group.compactMap { valid[$0].playlist.flatMap { Int($0.prefix(5)) } }
-    guard group.count == numbers.count, ids.count == group.count,
-      zip(ids, ids.dropFirst()).allSatisfy({ $1 == $0 + 1 }),
-      Set(group.map { clips[$0] }).count == group.count else { return nil }
-    return valid[group[index]]
+    return nil
   }
 
   private func fits(_ title: TitleInfo) -> Bool {

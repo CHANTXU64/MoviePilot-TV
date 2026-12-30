@@ -30,7 +30,8 @@ extension BluRayPlaybackTests {
     XCTAssertEqual(first.discTitles.count, 2)
     let range = try XCTUnwrap(DiscEpisodeRange.parse("S01E05-E06", season: 1))
     let selector = DiscEpisodeSelector(number: 6, range: range, runtime: 18)
-    let picked = try XCTUnwrap(selector.automatic(first.discTitles, complete: first.discPlaylistInventory?.isComplete == true))
+    XCTAssertNil(selector.automatic(first.discTitles, complete: first.discPlaylistInventory?.isComplete == true))
+    let picked = try XCTUnwrap(first.discTitles.first { $0.playlist?.lowercased() == "00002.mpls" })
     XCTAssertNotEqual(first.selectedDiscTitleID, picked.id)
     XCTAssertEqual(picked.playlist?.lowercased(), "00002.mpls")
     let next = MoviePilotDiscDirectoryReader(snapshot)
@@ -39,6 +40,39 @@ extension BluRayPlaybackTests {
     XCTAssertEqual(second.selectedDiscTitleID, picked.id)
     XCTAssertEqual(picked.durationSeconds, 12, accuracy: 0.01)
     XCTAssertEqual(picked.clips.map(\.clipID), ["00002"])
+  }
+
+  func testDiscIndexReadsPastOrdinaryFilesAndKeepsOnlyUnverifiedSeasonCandidates() async throws {
+    let first = try JSONDecoder().decode(DiscHistory.Page.self, from: Data(#"""
+      {"total":2,"list":[{"id":1,"type":"电影","status":true,"dest_storage":"local","dest":"/films/foo.mkv"}]}
+      """#.utf8))
+    let next = try JSONDecoder().decode(DiscHistory.Page.self, from: Data(#"""
+      {"total":2,"list":[{"id":2,"type":"电视剧","media_source":"themoviedb","media_id":"42","status":true,
+      "seasons":"S04","episodes":"E16-E19","dest_storage":"local","dest":"/TV/Example/Season 04/S04E16-E19/"}]}
+      """#.utf8))
+    var pages = [Int]()
+    let records = try await DiscIndex.read(pageSize: 1) { page, _ in
+      pages.append(page)
+      return page == 1 ? first : next
+    }
+    XCTAssertEqual(pages, [1, 2])
+    XCTAssertEqual(records.count, 1)
+    let media = MediaInfo(tmdb_id: 42, source: "themoviedb", media_id: "42", title: "Example", type: "电视剧")
+    let record = try XCTUnwrap(records.first)
+    let work = try XCTUnwrap(DiscWork(media, season: 4))
+    let entry = try XCTUnwrap(record.entry(for: work))
+    XCTAssertFalse(entry.verified)
+    XCTAssertEqual(entry.range?.numbers, [16, 17, 18, 19])
+    XCTAssertNil(record.entry(for: try XCTUnwrap(DiscWork(media, season: 3))))
+    XCTAssertNil(record.entry(for: try XCTUnwrap(DiscWork(media, season: 4, group: "alternate"))))
+    let inventory = DiscInventory(work: work, entries: [entry], partial: false)
+    let episode = MoviePilotEpisode(TmdbEpisode(id: 433, episodeNumber: 17), season: 4, index: 16)
+    XCTAssertEqual(inventory.candidates(for: episode), [entry])
+    XCTAssertFalse(inventory.covers(episode))
+    do {
+      _ = try await DiscIndex.read(pageSize: 1) { _, _ in first }
+      XCTFail("重复页不能完成对账")
+    } catch { XCTAssertEqual(error as? DiscError, .incompleteSearch) }
   }
 
   func testKodiPlayAllUsesClipRangesInsteadOfDurationOrPlaylistOrder() throws {
@@ -62,7 +96,8 @@ extension BluRayPlaybackTests {
     XCTAssertNil(DiscEpisodeSelector(number: 6, range: nil, runtime: 2700).automatic(titles, complete: true))
     XCTAssertNil(selection.automatic(titles + [title(4, "00801.mpls", 5400, second.clips + first.clips)], complete: true))
     XCTAssertNil(selection.automatic([first, second], complete: true))
-    XCTAssertEqual(selection.automatic([second, title(5, "00002.mpls", 2650, first.clips)], complete: true)?.id, 5)
+    XCTAssertNil(selection.automatic([second, title(5, "00002.mpls", 2650, first.clips)], complete: true),
+      "仅有连续的播放列表编号不能证明分集顺序")
   }
 
   func testDiscDirectorySearchAndVerificationAgreeOnMoviePilotTags() async throws {

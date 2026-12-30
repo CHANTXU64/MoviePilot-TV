@@ -795,11 +795,12 @@ nonisolated enum EpisodeNavigator {
     from queued: QueuedEpisode,
     currentItemID: String,
     episodeIDsOnServer: Set<Int>? = nil,
+    currentSeasonOnly: Bool = false,
     loadSeason: (Int) async throws -> [MoviePilotEpisode],
     status: (MoviePilotEpisode) async throws -> EpisodeQueueStatus
   ) async throws -> Outcome {
     let current = queued.episode
-    let order = seasonOrder(queued.context.seasons, current: current.seasonNumber)
+    let order = currentSeasonOnly ? [current.seasonNumber] : seasonOrder(queued.context.seasons, current: current.seasonNumber)
     guard var seasonPosition = order.firstIndex(of: current.seasonNumber) else { return .end }
     let loaded: Result<[MoviePilotEpisode], Error>
     do {

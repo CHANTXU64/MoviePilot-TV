@@ -718,6 +718,19 @@ final class EpisodePlaybackModelTests: XCTestCase {
 final class EpisodeNavigatorTests: XCTestCase {
   private struct LoadFailure: Error {}
 
+  func testLocalDiscStopsAtTheBoundaryOfItsSeason() async throws {
+    let episodes = list(season: 2, ids: [20])
+    let current = queued(try XCTUnwrap(episodes.first), seasons: [1, 2, 3], known: episodes)
+    for direction in [EpisodeNavigator.Direction.next, .previous] {
+      let result = try await EpisodeNavigator.adjacent(direction, from: current, currentItemID: "disc",
+        currentSeasonOnly: true, loadSeason: { number in
+          XCTAssertEqual(number, 2)
+          return episodes
+        }, status: { _ in .absent })
+      guard case .end = result else { return XCTFail("当前季结束时不能伪造跨季读取错误") }
+    }
+  }
+
   /// 记下读过哪些季的集列表。
   private final class SeasonLoads {
     var seasons: [Int] = []

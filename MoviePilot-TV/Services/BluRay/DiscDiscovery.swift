@@ -7,7 +7,7 @@ nonisolated struct DiscWorkKey: Hashable, Sendable {
 }
 
 /// 按一部电影或一季复用发现结果。单集 ID 只用于选择节目和续播，不能当整剧 ID 找目录。
-nonisolated struct DiscWork: Hashable, Sendable {
+nonisolated struct DiscWork: Codable, Hashable, Sendable {
   let ids: [String: String]
   let titles: [String]
   let year: String?
@@ -35,6 +35,36 @@ nonisolated struct DiscWork: Hashable, Sendable {
     self.group = group
   }
 
+  @MainActor init?(playing playback: PreparedPlayback) {
+    guard !playback.isManualOnly, !playback.version.isExtra else { return nil }
+    if let local = playback.connection as? DiscLibraryConnection, let work = local.inventory?.work {
+      self = work
+      return
+    }
+    if playback.item.kind == .episode {
+      guard let queued = playback.episode else { return nil }
+      let context = queued.context
+      ids = context.expected.externalIDs
+      titles = context.transferNames
+      year = context.seriesYear
+      season = queued.episode.seasonNumber
+      group = context.episodeGroup
+    } else {
+      guard playback.item.kind == .movie,
+        var known = playback.item.discMetadata.identities(playback.item.externalIDs) else { return nil }
+      if let id = playback.workTMDBID {
+        guard known["tmdb"] == nil || known["tmdb"] == String(id) else { return nil }
+        known["tmdb"] = String(id)
+      }
+      ids = known
+      titles = [playback.item.name, playback.item.discMetadata.originalTitle].compactMap { $0?.nilIfBlank }
+      year = playback.item.discMetadata.year
+      season = nil
+      group = nil
+    }
+    guard !titles.isEmpty, !ids.isEmpty else { return nil }
+  }
+
   var identity: String {
     let sources = ids.keys.sorted().flatMap { [$0, ids[$0] ?? ""] }
     return DiscMemory.digest([type] + (sources.isEmpty ? titles + [year ?? ""] : sources)).base64EncodedString()
@@ -56,7 +86,7 @@ nonisolated struct DiscWork: Hashable, Sendable {
 }
 
 /// 原盘只声明盘号时没有集号范围。不能用盘号、每盘文件数或最长列表推算起始集。
-nonisolated struct DiscEpisodeRange: Hashable, Sendable {
+nonisolated struct DiscEpisodeRange: Codable, Hashable, Sendable {
   let season: Int
   let numbers: [Int]
 
@@ -94,8 +124,8 @@ nonisolated struct DiscEpisodeRange: Hashable, Sendable {
   }
 }
 
-nonisolated struct DiscInventory: Equatable, Sendable {
-  struct Entry: Equatable, Sendable {
+nonisolated struct DiscInventory: Codable, Equatable, Sendable {
+  struct Entry: Codable, Equatable, Sendable {
     let root: DiscPath
     let range: DiscEpisodeRange?
     let verified: Bool
@@ -103,6 +133,8 @@ nonisolated struct DiscInventory: Equatable, Sendable {
   let work: DiscWork
   let entries: [Entry]
   let partial: Bool
+  /// 面板已选定唯一候选。只省掉重复选盘，不能代替读盘核验或开放连播。
+  var singleCandidate = false
 
   func candidates(for episode: MoviePilotEpisode?) -> [Entry] {
     guard let episode else { return work.season == nil ? entries : [] }
@@ -187,8 +219,10 @@ final class DiscLibraryConnection: MediaServerConnection {
   }
 
   func item(id: String, timeout: TimeInterval?) async throws -> ServerMediaItem? { nil }
-  func items(ids: [String]) async throws -> [ServerMediaItem] { [] }
-  func items(matching expected: LibraryItemExpectation, includingMediaSources: Bool) async throws -> [ServerMediaItem] { [] }
+  func items(ids: [String], includingMediaSources: Bool) async throws -> [ServerMediaItem] { [] }
+  func searchItems(matching expected: LibraryItemExpectation, includingMediaSources: Bool) async throws -> ServerItemSearch {
+    ServerItemSearch()
+  }
   func episodes(seriesID: String) async throws -> ServerEpisodeRead { throw PlaybackError.notFound }
   func playbackVersions(for item: ServerMediaItem, isPlayback: Bool) async throws -> PlaybackVersions { throw PlaybackError.notFound }
   func report(_ event: PlaybackReportEvent, for stream: PreparedStream, position: PlaybackReportPosition,

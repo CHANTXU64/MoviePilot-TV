@@ -94,7 +94,7 @@ extension PlaybackPlan {
     return reporting
   }
 
-  func prepareDiscIfNeeded(using read: PlaybackProgressRead, for transition: PlaybackTransition) async throws -> PreparedPlayback? {
+  func prepareDiscIfNeeded(using read: PlaybackProgressRead, for transition: PlaybackTransition, recovering: Bool = false) async throws -> PreparedPlayback? {
     let version = selection.version
     if let local = connection as? DiscLibraryConnection, let inventory = local.inventory, case .item = transition.operation {
       let disc = try await MoviePilotDiscLocator.open(inventory, episode: episode, connection: local, scope: read.scope, fromQueue: fromDiscQueue)
@@ -118,16 +118,24 @@ extension PlaybackPlan {
     case .restart: .interruption
     default: .player
     }
+    let laterEpisode = episode.map { queued in
+      if let first = queued.coverage.firstID, queued.coverage.ids.count > 1 {
+        return first != queued.episode.tmdbEpisodeID
+      }
+      return queued.episode.seasonNumber == version.item.seasonNumber && version.item.episodeNumberEnd != nil
+        && queued.episode.episodeNumber != version.item.episodeNumber
+    } ?? false
+    // 单盘和一集一盘沿用原流。多碟仍保留按盘隔离的本机进度。
+    if !recovering, !findDisc, !resumeDiscWithOriginal, !laterEpisode, episode?.discProgram == nil,
+      version.source.isBluRayFolder, version.source.isDirectlyPlayable, !version.isSeparateDisc,
+      version.source.supportsDirectPlay != false, version.item.hasFile {
+      return nil
+    }
     if version.item.kind == .episode {
       let program = fromDiscQueue ? episode?.discProgram : nil
       if let program, program.itemID != version.item.id || program.sourceID != version.uniqueSourceID
         || !version.source.isBluRayFolder { throw DiscError.changed }
       guard version.source.isBluRayFolder else { return nil }
-      // 原流已有本人的续播位置时继续用该时间轴。同盘已区分的独立节目不得退回合并文件。
-      if program == nil, !findDisc,
-        read.applying(to: version.resolvedItem, on: connection, versionItemID: version.source.itemID).watchState.resumes {
-        return nil
-      }
       let selected: BluRayDisc?
       do {
         selected = try await VerifiedPlaybackTarget.episodeDisc(version, connection: connection, scope: read.scope,
@@ -136,12 +144,15 @@ extension PlaybackPlan {
       catch {
         try read.scope.check()
         try connection.validateForReading()
-        if program != nil || (error as? DiscError).map({ [.scope, .changed, .playbackDenied].contains($0) }) == true { throw error }
+        if recovering || laterEpisode || program != nil || (error as? DiscError).map({ [.scope, .changed, .playbackDenied].contains($0) }) == true { throw error }
         if case .episodeUnavailable? = error as? PlaybackError { throw error }
         return nil
       }
       if let program, selected?.program(for: version) != program { throw DiscError.changed }
-      guard let selected else { return nil }
+      guard let selected else {
+        if laterEpisode { throw PlaybackError.episodeUnavailable("无法定位本集，请从合集的第一集播放") }
+        return nil
+      }
       return try await open(selected, read: read, transition: transition, forceIndependent: true)
     }
     let disc: BluRayDisc
@@ -165,7 +176,7 @@ extension PlaybackPlan {
     } catch let miss as DiscLookupMiss {
       try read.scope.check()
       try connection.validateForReading()
-      guard !findDisc, version.uniqueSourceID != nil || version.sources.count == 1 else { throw miss.reason }
+      guard !recovering, !findDisc, version.uniqueSourceID != nil || version.sources.count == 1 else { throw miss.reason }
       do {
         let original = try await selection.openFile(reopening: version.identity)
         guard original.version.identity == version.identity else { throw DiscError.changed }

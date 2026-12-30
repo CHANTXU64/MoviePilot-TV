@@ -7,7 +7,7 @@ struct PlaybackMemoryFiles {
   private static let legacyKinds: [AccountPreferenceID] = [.trackMemory, .playbackVersionMemory]
   static let kinds = legacyKinds + [.seriesSkipMemory]
   /// 自动积累的历史也按账号存文件、随账号清理，不在播放设置显示丢失日期。
-  static let fileKinds = kinds + [.libraryRecognitionHistory, .lastPlayedMovieFiles, .lastPlayedSeriesServers]
+  static let fileKinds = kinds + [.libraryRecognitionHistory, .lastPlayedMovieFiles, .lastPlayedSeriesServers, .discIndex]
   private let defaults: UserDefaults
   let directory: URL
 

@@ -66,7 +66,17 @@ extension ServerMediaSource {
 }
 
 /// MP 本地路径保持原有大小写和字节，不按 URL 解码，不使用 TV 本机的符号链接解析。
-nonisolated struct DiscPath: Hashable, Sendable {
+nonisolated struct DiscPath: Hashable, Sendable, Codable {
+  init(from decoder: Decoder) throws {
+    guard let path = Self(try decoder.singleValueContainer().decode(String.self)) else { throw DiscError.mapping }
+    self = path
+  }
+
+  func encode(to encoder: Encoder) throws {
+    var value = encoder.singleValueContainer()
+    try value.encode(self.value)
+  }
+
   let value: String
   var name: String { String(value.split(separator: "/").last ?? "") }
   var editionLabel: String { value.split(separator: "/").suffix(2).joined(separator: " ") }
@@ -148,6 +158,13 @@ nonisolated struct DiscSettings: Codable, Equatable, Sendable {
   func verified(for identity: String?) -> Self {
     guard let identity, account == identity else { return DiscSettings(account: identity) }
     return self
+  }
+
+  func hasMapping(for path: DiscPath, server: String) -> Bool {
+    mappings.contains { rule in
+      guard rule.server == server, let source = DiscPath(rule.source) else { return false }
+      return path == source || path.inside(source)
+    }
   }
 
   func mapped(_ path: DiscPath, server: String) throws -> DiscPath {

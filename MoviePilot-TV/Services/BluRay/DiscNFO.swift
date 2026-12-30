@@ -302,7 +302,9 @@ final class DiscNFOFinder {
   private func recheck(_ root: DiscPath, anchor: DiscNFOAnchor, libraries: [DiscPath]) async throws -> Bool {
     if anchor == .tagged || anchor == .named {
       guard !query.delegated else { return false }
-      return try await search(libraries: libraries, explicit: true).contains { $0.root == root && $0.anchor == anchor }
+      let parent = root.movieParent(in: libraries)
+      guard query.directoryID((parent ?? root).name) != nil else { return false }
+      return try await match(root, parent: parent)?.anchor == anchor
     }
     if anchor == .entered || anchor == .mount || anchor == .identifiedMount {
       guard anchor != .entered || !query.delegated else { return false }
@@ -330,7 +332,7 @@ final class DiscNFOFinder {
 
   /// 已经定位到作品的目录才检查结构。目录编号和 NFO 都是可选身份线索。
   func inventory(work: DiscWork, libraries: [DiscPath], history: [DiscInventory.Entry],
-    hints: [DiscPath]) async throws -> DiscInventory {
+    hints: [DiscPath], search allowsSearch: Bool = true) async throws -> DiscInventory {
     var results = [DiscInventory.Entry]()
     var seen = Set<DiscPath>()
     let groups = Dictionary(grouping: history, by: \.root)
@@ -361,6 +363,7 @@ final class DiscNFOFinder {
       let ranges = Set(groups[entry.root]?.compactMap(\.range) ?? [])
       try await inspectDisc(entry.root, range: ranges.count == 1 ? ranges.first : nil, verified: entry.verified)
     }
+    if !allowsSearch { return DiscInventory(work: work, entries: results, partial: partial) }
     // 剧集组的编号不一定与盘面一致，只有整理记录明确给出同组对应关系才能使用。
     if work.season == nil {
       let matches = try await search(libraries: libraries, explicit: true, hints: hints, hasOtherMatches: !results.isEmpty)

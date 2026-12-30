@@ -631,15 +631,17 @@ class MediaDetailViewModel: ObservableObject {
     }
   }
 
+  func refreshMovieDiscs() {
+    guard hasAppliedFullDetail, detail.type == "电影", apiService.isValid else { return }
+    movieDisc = apiService.sessionScope.playbackCoordinator.cachedDiscs(for: detail)
+  }
+
   private func startMediaServerExistsCheck(_ lookup: LibraryLookup = .fresh) {
     mediaServerExistsTask?.cancel()
     mediaServerExistsTask = Task { [weak self] in
       await self?.loadMediaServerExists(lookup)
       if let self, !Task.isCancelled, self.detail.type == "电影", self.hasAppliedFullDetail {
-        let session = self.apiService.sessionSnapshot()
-        let inventory = await self.apiService.sessionScope.playbackCoordinator.discoverDiscs(for: self.detail)
-        guard !Task.isCancelled, self.apiService.isSessionUnchanged(from: session) else { return }
-        self.movieDisc = inventory
+        self.refreshMovieDiscs()
       }
       // 被取代的查询已取消，不能清掉新查询的句柄。
       guard !Task.isCancelled else { return }
