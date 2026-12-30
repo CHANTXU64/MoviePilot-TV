@@ -271,19 +271,21 @@ final class AdminSessionProxy {
       if let failed = failedConfigurations[name], failed.apiKey == config.apiKey,
         failed.candidateBaseURLs == config.candidateBaseURLs { return nil }
       failedConfigurations[name] = nil
-      // 先用本人的凭据核对本轮绑定。未绑定、读取失败和重名时不探测 Emby，也不查用户列表。
+      // 先用本人的凭据核对本轮绑定。没绑定时与 MP 一样，按本人用户名、配置用户名、管理员选用户。
+      // 读取失败和重名时不探测 Emby，也不查用户列表。
       let entries = try await scope.fetchMediaServerBindings(checking: name).filter {
         $0.server == name && $0.serverType == "emby"
       }
       try validate()
-      guard entries.count == 1, let binding = entries.first?.binding, binding.isReadable, binding.isPersonal
+      guard entries.count == 1, let binding = entries.first?.binding, binding.isReadable,
+        binding.isPersonal || binding.status == .unbound
       else { return nil }
       let connector = EmbyConnector(scope: scope, previous: previous, previousServerID: previousServerID,
         authorization: DelegatedPlaybackAuthorization(destination: server.destination, revision: revisions[name]),
         verifiedBinding: binding)
       let connection = try await connector.connect(
         server: MediaServerConf(name: name, type: server.type, enabled: FlexibleBool(true)), config: config,
-        candidateBaseURLs: config.candidateBaseURLs, preferredUserName: nil, session: session, validate: validate)
+        candidateBaseURLs: config.candidateBaseURLs, preferredUserName: scope.apiService?.currentUserName, session: session, validate: validate)
       return connection as? EmbyServerConnection
     }
   }

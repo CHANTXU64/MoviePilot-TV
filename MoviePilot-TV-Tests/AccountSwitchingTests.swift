@@ -391,7 +391,7 @@ final class AccountSwitchingTests: XCTestCase {
     let conflict = try await pool.catalog(forceRefresh: true)
     XCTAssertEqual(conflict.playable.first?.access, .moviePilot)
     await stub.respond("/Users", json: #"[{"Id":"personal","Name":"same"}]"#)
-    for status in ["unbound", "builtin", "unsupported", "unreadable"] {
+    for status in ["builtin", "unsupported", "unreadable"] {
       await stub.respond("/mediaserver/account-bindings",
         json: #"[{"server":"Living","server_type":"emby","status":"\#(status)","remote_username":"same"}]"#)
       let refreshed = try await pool.catalog(forceRefresh: true)
@@ -400,6 +400,69 @@ final class AccountSwitchingTests: XCTestCase {
     await stub.respond("/mediaserver/account-bindings", status: -1)
     let failed = try await pool.catalog(forceRefresh: true)
     XCTAssertEqual(failed.playable.first?.access, .moviePilot)
+  }
+
+  func testFamilyUnboundAccountUsesSameEmbyUserAsMoviePilot() async throws {
+    let manager = launch()
+    try login(manager, id: 1)
+    try login(manager, id: 2)
+    let pool = try await familyPool(manager, status: "unbound")
+    func connect() async throws -> (PlaybackServer, any MediaServerConnection) {
+      let catalog = try await pool.catalog(forceRefresh: true)
+      let server = try XCTUnwrap(catalog.playable.first)
+      XCTAssertEqual(server.access, .embyDirect)
+      let connection = try await pool.withConnection(to: server) { $0 }
+      XCTAssertTrue(connection.usesUserData, "进度照常读写")
+      XCTAssertNil(pool.takeBindingWarning(for: connection))
+      return (server, connection)
+    }
+    let (sameName, personal) = try await connect()
+    XCTAssertEqual(personal.userID, "personal", "先用与 MP 账号同名的 Emby 用户")
+    let (repeated, _) = try await connect()
+    XCTAssertEqual(repeated.destination, sameName.destination, "人没变，已有卡片继续有效")
+
+    await stub.respond("/Users", json: #"[{"Id":"root","Name":"Root","Policy":{"IsAdministrator":true}},{"Id":"admin","Name":"Admin"}]"#)
+    let (configured, shared) = try await connect()
+    XCTAssertEqual(shared.userID, "admin", "没有同名用户时用服务器配置里的用户")
+    XCTAssertNotEqual(configured.destination, sameName.destination, "换了人，旧卡片不能沿用")
+
+    await stub.respond("/Users", json: #"[{"Id":"root","Name":"Root","Policy":{"IsAdministrator":true}}]"#)
+    let (_, fallback) = try await connect()
+    XCTAssertEqual(fallback.userID, "root", "最后用 Emby 管理员")
+
+    await stub.respond("/mediaserver/account-bindings",
+      json: #"[{"server":"Living","server_type":"emby","status":"bound","remote_username":"Mom","updated_at":5}]"#)
+    await stub.respond("/Users", json: #"[{"Id":"root","Name":"Root","Policy":{"IsAdministrator":true}},{"Id":"mom","Name":"Mom"}]"#)
+    let (_, bound) = try await connect()
+    XCTAssertEqual(bound.userID, "mom", "绑定后改用本人")
+  }
+
+  func testBindingReminderShowsOnceAfterOrdinaryLoginOnly() async throws {
+    let unbound = #"{"server":"Living","server_type":"emby","status":"unbound"}"#
+    let bound = #"{"server":"Bedroom","server_type":"plex","status":"bound","remote_username":"A"}"#
+    let builtin = #"{"server":"NAS","server_type":"zspace","status":"builtin"}"#
+    for (admin, entries, expected) in [
+      (false, [unbound, builtin], true), (false, [unbound, bound], false), (false, [builtin], false), (true, [unbound], false),
+    ] {
+      let manager = launch()
+      defer { manager.current.invalidate() }
+      let model = ContentViewModel(manager: manager)
+      await configureLogin(id: 2, name: "same")
+      await stub.respond("/login/access-token", json:
+        #"{"access_token":"fresh","token_type":"bearer","user_id":2,"user_name":"same","super_user":\#(admin)}"#)
+      await stub.respond("/user/current", json: #"{"id":2,"name":"same","is_superuser":\#(admin)}"#)
+      await stub.respond("/mediaserver/account-bindings", json: "[\(entries.joined(separator: ","))]")
+      _ = try await manager.login(username: "same", password: "test", serverURL: server, fromLoginPage: true)
+      await model.bindingReminderTaskForTesting?.value
+      XCTAssertEqual(model.remindsServerBinding, expected, "\(admin) \(entries)")
+      guard expected else { continue }
+      let own = try XCTUnwrap(manager.recordID)
+      try login(manager, id: 1)
+      XCTAssertFalse(model.remindsServerBinding, "换了账号，旧提示要收起")
+      XCTAssertNil(book(manager).switchAccount(to: own))
+      await model.bindingReminderTaskForTesting?.value
+      XCTAssertFalse(model.remindsServerBinding, "切换账号不再提醒")
+    }
   }
 
   func testFamilyRenewalDoesNotUpdateStoredLoginOrStartScope() async throws {

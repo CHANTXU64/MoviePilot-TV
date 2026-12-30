@@ -163,7 +163,7 @@ final class VerifiedPlaybackTarget {
       instance = known.first
       if mp.client.requiresPersonalBinding {
         guard let status = await scope.personalBindingStatus(for: mp.client.server),
-          status == .bound || status == .unbound, let binding = scope.latestBinding(for: connection.serverName),
+          status.hasKnownUser, let binding = scope.latestBinding(for: connection.serverName),
           binding.isReadable else { return nil }
         owner += [status.rawValue, binding.remote_username ?? "", String(binding.updated_at ?? 0)]
       }

@@ -6254,6 +6254,12 @@ final class PlaybackCoordinatorTests: XCTestCase {
     backendVersion = "v3.4.0"
     for missing in [false, true] {
       let service = makeService()
+      // v3.4.0 按绑定读进度，没配绑定时两台都是 0，结果就看谁先返回。
+      PlaybackURLProtocol.stub.configure {
+        $0.bindings = "[" + ["甲", "乙"].map {
+          #"{"server":"\#($0)","server_type":"emby","status":"bound","remote_username":"admin","updated_at":100}"#
+        }.joined(separator: ",") + "]"
+      }
       let model = makeMovieDetailViewModel(service)
       defer { model.cancelForPop() }
       if missing {
@@ -6265,6 +6271,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
       }
       await model.waitForMediaServerCheckForTesting()
       await model.waitForSeriesProgressForTesting()
+      XCTAssertEqual(model.moviePlayDecision?.watchState.fraction, 0.25)
       XCTAssertEqual(movieFile(model.moviePlayDecision?.target)?.itemID, "b1")
       XCTAssertEqual(model.favoriteTarget?.itemID, missing ? "b1" : "a1")
       XCTAssertEqual(model.favoriteTarget?.server, missing ? "乙" : "甲")
@@ -38007,7 +38014,8 @@ extension PlaybackCoordinatorTests {
     let target = PlaybackTarget.serverItem(serverName: "mp", itemID: "42")
     for (response, independent) in [
       (Self.manifest(hasSession: false), true),
-      (Self.manifest(progressSyncMode: "userdata"), true),
+      (Self.manifest(progressSyncMode: "none"), true),
+      (Self.manifest(progressSyncMode: "userdata"), false),
       (Self.manifest(), false),
     ] {
       PlaybackURLProtocol.stub.configure {
@@ -46096,7 +46104,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(mpEvents.suffix(2).compactMap { $0["server"] as? String }, ["mp", "two"])
   }
 
-  func testMPProgressRequiresPersonalPlexBindingForEachStream() async throws {
+  func testMPPlexProgressFollowsBindingForEachStream() async throws {
     for status in ["unbound", "invalid", "bound"] {
       PlaybackURLProtocol.stub.reset()
       configureBinding(#"[{"server":"mp","server_type":"plex","status":"\#(status)","remote_username":"A"}]"#, version: "v3.3.7")
@@ -46116,9 +46124,9 @@ extension PlaybackCoordinatorTests {
       session.handleCurrent(.positionConfirmed(7000, isPlaying: true))
       coordinator.endCurrentSession()
       await coordinator.reporterForTesting.waitForQueued()
-      XCTAssertEqual(mpEventNames, status == "bound" ? ["Start", "Stop"] : [])
+      XCTAssertEqual(mpEventNames, status == "invalid" ? [] : ["Start", "Stop"], status)
       XCTAssertEqual(mpWrites.filter { $0.url.lastPathComponent == "played" }.count, status == "bound" ? 1 : 0)
-      XCTAssertEqual(bindingRequests.count, status == "bound" ? 3 : 2)
+      XCTAssertEqual(bindingRequests.count, status == "invalid" ? 2 : 3, status)
     }
   }
 
@@ -46393,39 +46401,62 @@ extension PlaybackCoordinatorTests {
     }
   }
 
-  func testMPUserdataPromptsAfterFirstFrameAndNeverWritesForEitherRole() async throws {
+  func testMPUnboundPlaybackSavesProgressLikeMoviePilotForEitherRole() async throws {
     for admin in [true, false] {
-      for type in ["emby", "jellyfin", "ugreen"] {
+      for type in ["emby", "jellyfin", "plex", "ugreen"] {
         PlaybackURLProtocol.stub.reset()
-        let (coordinator, _, session) = try await mpProgressSession(mode: "userdata", type: type, admin: admin)
+        let mode = type == "plex" ? "session" : "userdata"
+        let status = type == "ugreen" ? "builtin" : "unbound"
+        PlaybackURLProtocol.stub.configure {
+          $0.bindings = #"[{"server":"mp","server_type":"\#(type)","status":"\#(status)","bound":false}]"#
+          for event in ["Start", "Pause", "Stop"] {
+            // MP 用 API Key 代写时，回执一直建议绑定账号。
+            $0.progressReceipts[event] =
+              #"{"success":true,"data":{"mode":"\#(mode)","reported":true,"needs_account_bind":true}}"#
+          }
+        }
+        let (coordinator, _, session) = try await mpProgressSession(mode: mode, type: type, admin: admin)
         let (screen, engine) = partScreen(coordinator, session)
         defer { screen.stop() }
         let player = screen.enginePlayer
         try await engine.waitUntilEngineTakesOver(player)
         engine.finishReading(chapters: [])
-        XCTAssertNil(screen.consumePlaybackNotice())
         engine.hasFirstFrame = true
         try await waitUntil { player.firstFrameAt != nil && !screen.isPlayerCovered }
         session.handleCurrent(.updated)
-        // 绿联不支持绑定个人账号，不能让人去绑定。
-        let advice = type == "ugreen" ? "" : "，请在 MoviePilot 网页的「个人信息」里绑定媒体服务器账号"
-        XCTAssertEqual(screen.consumePlaybackNotice(), "本次不保存观看进度" + advice)
+        XCTAssertNil(screen.consumePlaybackNotice(), type)
         session.handleCurrent(.positionConfirmed(7000, isPlaying: true))
-        session.handleCurrent(.statusChanged(.paused))
-        session.handleCurrent(.tracksConfirmed(nil))
         session.saveProgress()
-        session.handleCurrent(.statusChanged(.playing))
-        session.handleCurrent(.updated)
-        XCTAssertTrue(session.canKeepPlaying)
-        XCTAssertNil(screen.consumePlaybackNotice())
         let reporter = coordinator.reporterForTesting
-        XCTAssertFalse(reporter.hasPendingProgress)
+        await reporter.waitForQueued()
         coordinator.endCurrentSession()
         await reporter.waitForQueued()
-        XCTAssertTrue(mpWrites.isEmpty, "userdata 不应发送进度或追加已看")
-        XCTAssertTrue(bindingRequests.isEmpty)
+        XCTAssertNil(screen.consumePlaybackNotice(), type)
+        XCTAssertEqual(mpEventNames, ["Start", "Pause", "Stop"], type)
+        let positions = mpEvents.compactMap { $0["position_ms"] as? Int }
+        // `/played` 不收没绑定的账号。能绑定的服务器已到片尾就报到片长，MP 才会记为看完。
+        XCTAssertEqual(positions, [7_000_000, 7_000_000, type == "ugreen" ? 7_000_000 : 7_200_000], type)
+        XCTAssertEqual(mpWrites.count, 3, "没绑定不能调用 /played")
+        XCTAssertEqual(bindingRequests.count, type == "ugreen" ? 0 : 2, type)
         if !admin { assertNoAdministrativePlaybackRequests() }
       }
+    }
+  }
+
+  func testMPInvalidBindingNeverSavesToMoviePilotsFallbackUser() async throws {
+    for (type, mode) in [("emby", "userdata"), ("plex", "session")] {
+      PlaybackURLProtocol.stub.reset()
+      PlaybackURLProtocol.stub.configure {
+        $0.bindings = #"[{"server":"mp","server_type":"\#(type)","status":"invalid","remote_username":"A"}]"#
+      }
+      let (coordinator, _, session) = try await mpProgressSession(mode: mode, type: type, admin: false)
+      XCTAssertEqual(session.playback.stream.progressNotice,
+        "「mp」账号绑定已失效，本次不保存观看进度。请在 MoviePilot 网页重新绑定")
+      session.itemDidLoadForTesting()
+      session.handleCurrent(.positionConfirmed(7000, isPlaying: true))
+      coordinator.endCurrentSession()
+      await coordinator.reporterForTesting.waitForQueued()
+      XCTAssertTrue(mpWrites.isEmpty)
     }
   }
 

@@ -60,7 +60,7 @@ extension MoviePilotServerConnection {
     }
 
     var writeAuthorization: UUID? {
-      guard stopped == nil, binding.loss == nil, !client.requiresPersonalBinding || binding.hasPersonalBinding,
+      guard stopped == nil, binding.loss == nil, !client.requiresPersonalBinding || binding.hasKnownUser,
         hasWriteAccess, (try? client.validate()) != nil else { return nil }
       return authorization
     }
@@ -74,7 +74,7 @@ extension MoviePilotServerConnection {
       return binding.needsCheck(after: latest)
     }
 
-    /// 进度队列串行执行。恢复、结束和过期后的第一笔写入先核对个人绑定，旧流不能接管新绑定。
+    /// 进度队列串行执行。恢复、结束和过期后的第一笔写入先核对绑定，旧流不能接管新绑定。
     private func verifyBinding(for event: PlaybackReportEvent, authorization: UUID) async -> Bool {
       guard client.requiresPersonalBinding else { return true }
       guard event == .stopped || needsBindingCheck else { return true }
@@ -82,7 +82,7 @@ extension MoviePilotServerConnection {
         await client.scope.personalBindingStatus(for: client.server)
       }
       guard !Task.isCancelled, writeAuthorization == authorization else { return false }
-      guard status == .bound, client.scope.binding(for: client.server) === binding else {
+      guard status?.hasKnownUser == true, client.scope.binding(for: client.server) === binding else {
         stopped = .unconfirmed
         return false
       }
@@ -93,8 +93,10 @@ extension MoviePilotServerConnection {
     func send(
       _ event: PlaybackReportEvent, progress: WatchProgress, isPaused: Bool, tracks: PlaybackTrackIndices
     ) async {
+      // `/played` 只接受绑定账号。没绑定时已到片尾就按片长上报，由 MP 记为看完。
+      let marksByPosition = event == .stopped && progress.completed && client.requiresPersonalBinding && !binding.hasPersonalBinding
       guard let authorization = writeAuthorization, progress.itemID == itemID,
-        let position = Self.milliseconds(progress.positionSeconds),
+        let position = Self.milliseconds(marksByPosition ? progress.durationSeconds ?? progress.positionSeconds : progress.positionSeconds),
         await verifyBinding(for: event, authorization: authorization) else { return }
       let duration = progress.durationSeconds.flatMap(Self.milliseconds)
       sequence += 1
@@ -119,7 +121,8 @@ extension MoviePilotServerConnection {
           return
         }
         // MP 可能已经用服务器默认令牌重报。即使本次失败或仍显示 session，也不能继续写。
-        if receipt.data?.needs_account_bind == true { stopped = .invalid }
+        // 没绑定时回执一直带这个标记，只表示建议绑定。
+        if binding.hasPersonalBinding, receipt.data?.needs_account_bind == true { stopped = .invalid }
         guard receipt.success == true, receipt.data?.reported == true,
           receipt.data?.play_session_id == nil || receipt.data?.play_session_id == sessionID else {
           Logger.warning("[Playback] 媒体服务器未确认本次进度上报")
@@ -132,7 +135,7 @@ extension MoviePilotServerConnection {
         return
       }
       guard event == .stopped, progress.completed, writeAuthorization == authorization,
-        client.requiresPersonalBinding else { return }
+        client.requiresPersonalBinding, binding.hasPersonalBinding else { return }
       do {
         try await markPlayed(authorization: authorization)
       } catch is CancellationError {

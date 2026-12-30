@@ -51,7 +51,7 @@ nonisolated struct DiscWatchProgress: Sendable {
         let state = scope.binding(for: mp.client.server)
         guard state.checked(since: scope.returnedToForegroundAt), state.loss == nil,
           let binding = scope.latestBinding(for: connection.serverName), binding.isReadable,
-          binding.status == .bound || binding.status == .unbound else { return nil }
+          binding.status.hasKnownUser else { return nil }
         fields += [binding.status.rawValue, binding.remote_username ?? "", String(binding.updated_at ?? 0)]
       }
     }

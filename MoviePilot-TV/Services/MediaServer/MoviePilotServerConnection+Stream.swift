@@ -239,7 +239,7 @@ extension MoviePilotServerConnection {
 
     func discReporting() async throws -> PlaybackReporting? {
       try checkTarget()
-      guard info.play_session_id?.nilIfBlank != nil, info.progress_sync_mode == "session",
+      guard !target.isMoviePilotLocal, info.play_session_id?.nilIfBlank != nil,
         version.uniqueSourceID != nil, version.sources.count == 1 else { return nil }
       let (reporting, _) = try await reportingForPlayback(version)
       return version.canReportDisc(using: reporting) ? reporting : nil
@@ -280,8 +280,10 @@ extension MoviePilotServerConnection {
     }
 
     private func reportingForPlayback(_ result: PlaybackVersion) async throws -> (PlaybackReporting, String?) {
-      // session 没有标明远端账号。只给确实可播的正片查询个人绑定，后续上报持有这一份绑定。
-      let personal = client.requiresPersonalBinding && info.progress_sync_mode == "session" && !result.isExtra
+      // 外部服务器按 MP 给的方式写进度。没绑定时 MP 会选一个用户，续播位置读的也是这个人。
+      let syncs = !target.isMoviePilotLocal && ["session", "userdata"].contains(info.progress_sync_mode ?? "")
+      // 清单没有标明远端账号。只给确实可播的正片查询绑定，后续上报持有这一份绑定。
+      let personal = client.requiresPersonalBinding && syncs && !result.isExtra
       let bindingStatus: EmbyAccountBinding.Status?
       if personal, client.scope.apiService?.backendVersion.confirmedSupports(InAppPlaybackAvailability.moviePilotMinimumVersion) == true {
         bindingStatus = await client.scope.personalBindingStatus(for: target) ?? .unreadable
@@ -289,11 +291,10 @@ extension MoviePilotServerConnection {
       } else {
         bindingStatus = nil
       }
-      // 只有内置 Local 的 userdata 属于当前 MP 成员。外部服务器的 userdata 可能写到配置用户。
       let canReport = target.isMoviePilotLocal
         ? client.canWriteLocalProgress && info.progress_sync_mode == "userdata"
           && info.play_session_id?.nilIfBlank != nil && result.uniqueSourceID != nil
-        : info.progress_sync_mode == "session" && (!personal || bindingStatus == .bound)
+        : syncs && (!personal || bindingStatus?.hasKnownUser == true)
       let reporting: PlaybackReporting
       let notice: String?
       if !result.isExtra, canReport {
@@ -303,11 +304,10 @@ extension MoviePilotServerConnection {
         reporting = .independent(sessionID: info.play_session_id?.nilIfBlank, capabilities: [])
         if result.isExtra || (personal && bindingStatus == nil) {
           notice = nil
-        } else if personal && bindingStatus != .unbound && bindingStatus != .invalid {
+        } else if bindingStatus == .invalid {
+          notice = EmbyServerConnection.bindingNotice(server: target.name, savesProgress: false)
+        } else if personal {
           notice = type == "plex" ? "无法确认 Plex 账号绑定，本次不保存观看进度" : "无法确认媒体服务器账号绑定，本次不保存观看进度"
-        } else if client.requiresPersonalBinding, info.progress_sync_mode == "userdata" || personal {
-          // 绿联（v3.3.10 起能经 MoviePilot 播放）也是 userdata，但不能绑定个人账号，不提示去绑定。
-          notice = "本次不保存观看进度，请在 MoviePilot 网页的「个人信息」里绑定媒体服务器账号"
         } else {
           notice = "本次不保存观看进度"
         }
