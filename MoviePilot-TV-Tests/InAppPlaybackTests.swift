@@ -34439,8 +34439,31 @@ extension PlaybackCoordinatorTests {
   }
 
   func testBluRayRefusedFolderOnlyFallsThroughToAnotherMovieCopyWhenAutomatic() async throws {
+    try await checkBluRayMovieCopyFallback(.missing)
+  }
+
+  func testBluRayUnavailableReaderTriesAnotherMovieCopyOnlyWhenAutomatic() async throws {
+    try await checkBluRayMovieCopyFallback(.unavailable)
+  }
+
+  func testBluRayHistoryFailureTriesAnotherMovieCopyOnlyWhenAutomatic() async throws {
+    try await checkBluRayMovieCopyFallback(.http(503))
+  }
+
+  func testBluRayHistoryDenialTriesAnotherMovieCopyOnlyWhenAutomatic() async throws {
+    try await checkBluRayMovieCopyFallback(.http(403))
+  }
+
+  func testBluRayServerPlaybackDenialNeverTriesAnotherMovieCopy() async throws {
+    try await checkBluRayMovieCopyFallback(.playbackDenied, expectsFallback: false)
+  }
+
+  private func checkBluRayMovieCopyFallback(_ reason: DiscError, expectsFallback: Bool = true) async throws {
     let (app, _, _) = mpPlayback(servers: [Self.mpLibrary, Self.embyServer(name: "甲", host: Self.lan)], version: "v3.3.9")
-    app.serverPoolForTesting.moviePilotConnector = MoviePilotConnector()
+    // 在取流边界区分代读不可用与服务器明确拒播。其余用例走 MP 的 501 和实际整理记录请求。
+    let injected = reason == .unavailable || reason == .playbackDenied
+    app.serverPoolForTesting.moviePilotConnector = injected
+      ? MoviePilotConnector { _, _, _ in throw reason } : MoviePilotConnector()
     defer { app.endCurrentSession() }
     PlaybackURLProtocol.stub.configure {
       $0.users = #"[{"Id":"u-a","Name":"A"}]"#
@@ -34449,7 +34472,8 @@ extension PlaybackCoordinatorTests {
       $0.playbackInfo = Self.playbackInfo()
       $0.browse["mp|detail|42"] = Self.mpMovie.replacingOccurrences(of: "mkv", with: "bluray")
       $0.browseStatus["mp|stream-info|42|v42"] = 501
-      $0.transferHistory = "[]"
+      $0.transferHistoryPages = ["电影*|1": #"{"list":[],"total":0}"#]
+      if case .http(let code) = reason { $0.transferHistoryStatus = code }
     }
     let target = PlaybackTarget.libraryItem(itemID: "42", expected: expectation(tmdb: "222"), owner: "mp")
     let release = holdMovieSearch(Self.lan)
@@ -34460,12 +34484,24 @@ extension PlaybackCoordinatorTests {
     await run(app, .movieFile(movie, fallback: nil))
     XCTAssertNil(app.session)
     let failure = try XCTUnwrap(app.failure)
-    XCTAssertEqual(failure.message, DiscError.missing.errorDescription)
+    XCTAssertEqual(failure.message, reason.errorDescription)
     app.dismissFailure(failure.id)
-    await run(app, try XCTUnwrap(selected?.target))
-    XCTAssertEqual(app.session?.item.id, "a1", app.failure?.message ?? "")
-    XCTAssertEqual(mpManifests.count, 2)
-    XCTAssertFalse(transferHistoryQueries().isEmpty)
+    for automatic in [try XCTUnwrap(selected?.target), target] {
+      await run(app, automatic)
+      if expectsFallback {
+        XCTAssertEqual(app.session?.item.id, "a1", app.failure?.message ?? "")
+        app.endCurrentSession()
+      } else {
+        XCTAssertNil(app.session)
+        let denied = try XCTUnwrap(app.failure)
+        XCTAssertEqual(denied.message, reason.errorDescription)
+        app.dismissFailure(denied.id)
+      }
+    }
+    if !injected {
+      XCTAssertEqual(mpManifests.count, 3)
+      XCTAssertFalse(transferHistoryQueries().isEmpty)
+    }
   }
 
   func testBluRayManualEpisodeSearchAllowsNoStreamAndDifferentResolutionButRespectsDenial() async throws {

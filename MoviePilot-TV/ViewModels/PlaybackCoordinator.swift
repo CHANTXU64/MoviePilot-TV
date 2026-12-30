@@ -2011,7 +2011,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       } catch {
         try PlaybackServerPool.rethrowIfInterrupted(error)
         if let disc = error as? DiscError {
-          guard !findDisc, disc.canTryMovieCopy, target.allowsMovieCopyFallback else { throw error }
+          guard !findDisc, target.allowsMovieCopyFallback, DiscError.allowsServerFallback(disc) else { throw error }
         }
         if firstError == nil { firstError = error }
         continue
@@ -2086,7 +2086,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         try PlaybackServerPool.rethrowIfInterrupted(error)
         try scope.check()
         if target.movieFile != nil || (error as? MediaServerError)?.reason.isServerWide == true { throw error }
-        if let disc = error as? DiscError, !disc.canTryMovieCopy { throw disc }
+        if let disc = error as? DiscError, !DiscError.allowsServerFallback(disc) { throw disc }
         if firstError == nil { firstError = error }
       }
     }

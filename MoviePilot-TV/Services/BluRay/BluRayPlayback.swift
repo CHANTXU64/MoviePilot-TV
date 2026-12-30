@@ -67,15 +67,7 @@ extension PreparedStream {
 }
 
 extension DiscError {
-  /// 只对尚未起播的自动选片开放。取消、授权失效、身份变化和不明确的拒绝都由原入口处理。
-  nonisolated var canTryMovieCopy: Bool {
-    switch self {
-    case .missing, .incompleteSearch, .mapping, .malformed, .invalidTitle, .cuts, .probeLimit, .probeTimeout,
-         .range, .budget, .http(404), .http(501): true
-    default: false
-    }
-  }
-
+  /// 自动换版本和换电影副本沿用同一判断。读盘失败可以尝试原有片源，授权和目标失效则停止。
   nonisolated static func allowsServerFallback(_ error: Error) -> Bool {
     if let reason = error as? DiscError {
       switch reason {
