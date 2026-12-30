@@ -78,11 +78,10 @@ nonisolated struct DiscEpisodeSelector: Sendable {
     let title: TitleInfo
     var remember: String?
 
-    @MainActor func save(on target: VerifiedPlaybackTarget) throws {
+    @MainActor func save(using access: DiscAccess) async throws {
       guard let key = remember, let name = title.playlist else { return }
-      try target.scope.check()
-      try target.connection.validateForReading()
-      guard let account = target.scope.apiService?.accountData else { throw DiscError.scope }
+      try await access.checkAuthorization()
+      guard let account = access.target.scope.apiService?.accountData else { throw DiscError.scope }
       var saved = account.decoded([String: String].self, for: .bluRayPlaylists) ?? [:]
       if saved.count >= 128, let old = saved.keys.first { saved[old] = nil }
       saved[key] = name

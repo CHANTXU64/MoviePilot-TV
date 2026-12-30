@@ -971,8 +971,7 @@ struct MoviePilotDiscLocator {
     guard access.lifetime.valid else { throw DiscError.scope }
     if remember, let key = target.memoryKey {
       let fingerprint = await DiscMemory.fingerprint(snapshot)
-      try target.scope.check()
-      guard access.lifetime.valid else { throw DiscError.scope }
+      try await access.checkAuthorization()
       var current = owner.accountData.decoded([DiscMemory].self, for: .bluRayMemory) ?? []
       current.removeAll { $0.key == key }
       current.append(try sealedMemory(for: selected, key: key, fingerprint: fingerprint))

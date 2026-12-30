@@ -34,8 +34,11 @@ extension DiscSnapshot {
 /// 探测和播放必须使用同一份目录及字节快照。标题号只在这一次扫描内有意义。
 nonisolated final class BluRayDisc: Sendable, Equatable {
   private let snapshot: DiscSnapshot
-  private let target: VerifiedPlaybackTarget
-  @MainActor func beginPlayback() { target.beginPlayback() }
+  private let access: DiscAccess
+  @MainActor func beginPlayback() { access.target.beginPlayback() }
+  #if TESTING
+    var accessForTesting: DiscAccess { access }
+  #endif
   let titles: [TitleInfo]
   let main: TitleInfo
   let independent: Bool
@@ -60,10 +63,10 @@ nonisolated final class BluRayDisc: Sendable, Equatable {
   deinit { revoke() }
 
   private init(snapshot: DiscSnapshot, titles: [TitleInfo], main: TitleInfo, fingerprint: Data,
-    episodeRange: DiscEpisodeRange?, independent: Bool, target: VerifiedPlaybackTarget,
+    episodeRange: DiscEpisodeRange?, independent: Bool, access: DiscAccess,
     recheck: @escaping @MainActor @Sendable () async throws -> Void) {
     self.snapshot = snapshot
-    self.target = target
+    self.access = access
     self.titles = titles
     self.main = main
     let root = snapshot.discRoot
@@ -127,10 +130,10 @@ nonisolated final class BluRayDisc: Sendable, Equatable {
       try Task.checkCancellation()
       try await snapshot.prepareTitle(main)
       try Task.checkCancellation()
-      try await choice?.save(on: access.target)
+      try await choice?.save(using: access)
       return BluRayDisc(snapshot: snapshot, titles: probe.discTitles, main: main,
         fingerprint: fingerprint, episodeRange: episodeRange, independent: independent || snapshot.incompletePlaylists,
-        target: access.target, recheck: recheck)
+        access: access, recheck: recheck)
     } onCancel: {
       cancellation.cancel()
       reader.close()

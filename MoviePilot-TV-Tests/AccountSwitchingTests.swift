@@ -3283,6 +3283,34 @@ extension AccountSwitchingTests {
     XCTAssertTrue(disc.revoked)
   }
 
+  func testMemberDiscPlaylistMemoryWaitsForAuthorizationBeforeReplacingChoice() async throws {
+    let manager = launch()
+    defer { manager.current.invalidate() }
+    let disc = try await DiscAccess.$recoveryWindowForTesting.withValue(.milliseconds(150)) {
+      try await playableMemberDisc(manager)
+    }
+    let api = manager.current
+    let proxy = try XCTUnwrap(api.adminSessionProxy)
+    let choice = DiscEpisodeSelector.Choice(title: disc.main, remember: "episode")
+    try await choice.save(using: disc.accessForTesting)
+    XCTAssertEqual(api.accountData.decoded([String: String].self, for: .bluRayPlaylists)?["episode"]?.lowercased(), "00001.mpls")
+    let previous = ["episode": "previous.mpls"]
+    XCTAssertTrue(api.accountData.save(previous, for: .bluRayPlaylists))
+    await stub.respond("/user/current", status: 401, headers: ["WWW-Authenticate": "Bearer"])
+    await stub.setHoldLoginResponses(true)
+    proxy.resume()
+    await stub.waitForLoginRequest()
+    XCTAssertEqual(proxy.discAuthorization, .waiting)
+    do {
+      try await choice.save(using: disc.accessForTesting)
+      XCTFail("管理员续登未完成时不能覆盖已确认的播放列表")
+    } catch { XCTAssertEqual(error as? DiscError, .scope) }
+    await stub.releaseLoginResponses()
+    await proxy.prepare()
+    XCTAssertTrue(disc.revoked)
+    XCTAssertEqual(api.accountData.decoded([String: String].self, for: .bluRayPlaylists), previous)
+  }
+
   func testMemberDiscWaitsPastFirstFailedRenewalAndReadsWithNewCredential() async throws {
     let manager = launch()
     defer { manager.current.invalidate() }
