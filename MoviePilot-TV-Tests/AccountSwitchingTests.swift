@@ -303,7 +303,6 @@ final class AccountSwitchingTests: XCTestCase {
     let member = try login(manager, id: 2)
     let pool = try await familyPool(manager)
     _ = try await pool.catalog()
-    let proxy = try XCTUnwrap(manager.current.adminSessionProxy)
     XCTAssertFalse(manager.current.accessPolicy.canViewHistory)
     await stub.respond("/history/transfer", json:
       #"{"list":[{"id":1,"media_source":"themoviedb","media_id":"100","type":"电视剧","seasons":"S01","episodes":"E01","dest":"/show/one.mkv","status":true}],"total":1}"#)
@@ -311,12 +310,12 @@ final class AccountSwitchingTests: XCTestCase {
       .init(server: "Living", itemID: "one", path: "/show/one.mkv"),
       .init(server: "Living", itemID: "two", path: "/show/two.mkv", needsRecord: false, coverageKey: "second"),
     ]
-    let first = try await proxy.transferRecords(
+    let first = try await pool.scope.transferRecords(
       queries: ["剧名*", "Original*"], tmdbID: 100, previous: [:],
       pageSize: 500, budget: .init(10), targets: targets, checkedCoverage: [])
     XCTAssertEqual(first.order, ["剧名*", "Original*"])
     XCTAssertTrue(first.complete)
-    let again = try await proxy.transferRecords(
+    let again = try await pool.scope.transferRecords(
       queries: ["剧名*", "Original*"], tmdbID: 100, previous: first.queries,
       pageSize: 500, budget: .init(10), targets: targets, checkedCoverage: ["second"])
     XCTAssertEqual(again.order, ["剧名*"])
@@ -795,6 +794,47 @@ final class AccountSwitchingTests: XCTestCase {
     _ = try await pool.catalog()
     let reads = await stub.calls(under: "/system/setting/MediaServers")
     XCTAssertEqual(reads.count, 3)
+  }
+
+  func testMoviePilotOnlyGroupRecoveryPreparesAdministratorWithoutTrialPermission() async throws {
+    let previous = PlaybackPreferences.moviePilotOnly
+    PlaybackPreferences.setMoviePilotOnly(true)
+    defer { PlaybackPreferences.setMoviePilotOnly(previous) }
+    let manager = launch()
+    try login(manager, id: 1)
+    let member = try login(manager, id: 2)
+    let api = manager.current
+    defer { api.invalidate() }
+    let session = await familySession()
+    let coordinator = PlaybackCoordinator(apiService: api, mediaServerSession: session, isEnabledInSettings: { true })
+    let proxy = try XCTUnwrap(api.adminSessionProxy)
+    XCTAssertEqual(proxy.availability, .checking)
+    XCTAssertFalse(api.accessPolicy.canViewHistory)
+    XCTAssertFalse(api.accessPolicy.canSubscribe(to: "电视剧"))
+    let context = try XCTUnwrap(EpisodePlaybackContext(
+      media: MediaInfo(tmdb_id: 100, source: "themoviedb", media_id: "100", title: "测试剧集", type: "电视剧"),
+      episodeGroup: "split", seasons: [4], libraryItem: MediaServerItemRef(itemID: "s1", server: "Living")))
+    let episode = MoviePilotEpisode(TmdbEpisode(id: 401, episodeNumber: 1), season: 4, index: 0)
+    await stub.respond("/mediaserver/detail", json: #"{"item_id":"s1","item_type":"Series","title":"测试剧集","tmdb_id":"100"}"#)
+    await stub.respond("/mediaserver/seasons",
+      json: #"[{"item_id":"s04","item_type":"Season","title":"第四季","season_number":4,"series_id":"s1"}]"#)
+    await stub.respond("/mediaserver/season-episodes",
+      json: #"[{"item_id":"e1","item_type":"Episode","title":"第一集","season_number":4,"episode_number":1,"series_id":"s1"}]"#)
+    await stub.respond("/tmdb/100/4", json: "[]")
+    await stub.respond("/mediaserver/episodes/s1/4", json: #"{"1":"e1"}"#)
+    await stub.respond("/media/seasons", json: #"[{"season_number":1}]"#)
+    await stub.respond("/media/groups/100", json: #"[{"id":"split","name":"分季","group_count":1,"episode_count":1}]"#)
+    await stub.respond("/media/group/seasons/split", json: #"[{"season_number":4,"episode_count":1}]"#)
+    await stub.respond("/history/transfer", json: #"{"list":[],"total":0}"#)
+    _ = await coordinator.episodePlaybackLookup(for: [episode], context: context)
+    let groups = await stub.calls(under: "/media/groups/100")
+    XCTAssertFalse(groups.isEmpty)
+    await stub.waitForRequest(path: "/api/v1/history/transfer")
+    let authorization = await stub.header(named: "Authorization", forPath: "/api/v1/history/transfer")
+    XCTAssertEqual(authorization, "Bearer token-1")
+    XCTAssertEqual(manager.recordID, member.id)
+    let settings = await stub.calls(under: "/system/setting/MediaServers")
+    XCTAssertTrue(settings.isEmpty)
   }
 
   func testFamilyMoviePilotOnlyDoesNotRequestAdminConfiguration() async throws {

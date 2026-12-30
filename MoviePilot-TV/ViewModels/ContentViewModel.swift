@@ -276,7 +276,8 @@ class ContentViewModel: ObservableObject {
     guard !service.canRequestSuperUserEndpoints, service.playbackAvailability.isSupported,
       PlaybackPreferences.isInAppPlaybackEnabled else { return }
     bindingReminderTask = Task { [weak self] in
-      guard let entries = try? await service.fetchMediaServerBindings(), !Task.isCancelled,
+      let bindings = try? await SessionOperation.$isBackground.withValue(true) { try await service.fetchMediaServerBindings() }
+      guard let entries = bindings, !Task.isCancelled,
         let self, service.isValid, self.apiService === service else { return }
       self.remindsServerBinding = entries.contains { $0.binding.status == .unbound }
         && !entries.contains { $0.binding.isPersonal }

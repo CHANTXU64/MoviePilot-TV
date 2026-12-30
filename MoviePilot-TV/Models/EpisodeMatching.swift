@@ -559,7 +559,7 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
   /// 按外部编号反查或按标题核实的文件（服务器条目 ID → 依据），起播前按依据复核。
   let confirmedBy: [String: EpisodeConfirmationBasis]
   /// 仅存放能逐一确认的单集 ID，按文件归属，不因另有独立副本而丢掉后半集。
-  let coverageByFile: [String: Set<Int>]
+  private(set) var coverageByFile: [String: Set<Int>]
   /// 集表的起始集编号，不能从无序的覆盖集合反推。
   private let firstEpisodeByFile: [String: Int]
   private let mergedNumbering: [String: EpisodeCoverage.Numbering]
@@ -572,8 +572,8 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
   var unplacedFiles: [ServerMediaItem] { recoveryInputs.map(\.item) }
   var nativeEvidence: [Int: EpisodeGroupRecovery.Native] = [:]
   var recoveryFailures = Set<Int>()
-  /// 仅防止曾找回的跨季对应在目录核对失败时被误判为缺集，不能用于选集或播放。
-  var previousRecoveryIDs: [String: Set<Int>] = [:]
+  /// 目录核对失败时保留已知的首集冲突和缺集保护，不能凭旧编号选集或播放。
+  var previousRecoveryIDs: [String: EpisodeGroupRecovery.Previous.IDs] = [:]
   /// 仅找回的文件依赖剧集组。原生文件不受剧集组刷新影响。
   var recoveryEvidence: [String: EpisodeGroupRecovery.Evidence] = [:]
   var checkingGroups = false
@@ -588,7 +588,7 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
     guard checkingGroups || !recoveryFailures.isEmpty,
       recoveryInputs.contains(where: { input in
         (checkingGroups || recoveryFailures.contains(input.position.season))
-          && previousRecoveryIDs[input.item.id, default: []].isEmpty
+          && previousRecoveryIDs[input.item.id] == nil
       }) else { return nil }
     return groupCheckStatus
   }
@@ -674,7 +674,11 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
     incompleteReason = "整剧编号已变化，请重新核对媒体库"
   }
 
-  mutating func preferVerified(_ item: ServerMediaItem, for episodeID: Int, order: Int) {
+  mutating func preferVerified(_ item: ServerMediaItem, for episodeID: Int, order: Int, recovered: Self? = nil) {
+    if let recovered, let ids = recovered.coverageByFile[item.id], ids.contains(episodeID) {
+      coverageByFile[item.id] = ids
+      numberMatches[item.id] = recovered.numberMatches[item.id]
+    }
     confirmed[episodeID] = [item] + (confirmed[episodeID] ?? []).filter { $0.id != item.id }
     rememberedOrder[episodeID] = order
     if let files = uncertain.removeValue(forKey: episodeID) { additionalCandidates[episodeID] = files }
@@ -724,11 +728,11 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
     var summary = Summary()
     var pending: [ServerMediaItem] = []
     func canRecover(_ file: ServerMediaItem, _ key: EpisodeListKey, _ range: ClosedRange<Int>) -> Bool {
-      // 直连与中转只补默认编号没有位置的单集。路径、外部编号和整理记录已经由原生索引优先核对。
-      key.episodeGroup == nil && key.season > 0 && range.count == 1
+      // 中转摘要的范围只描述服务器编号。先用起始集找回原文件，后续集由剧集组逐一核对。
+      let single = range.count == 1 && (file.episodeNumberEnd == nil || file.episodeNumberEnd == file.episodeNumber)
+      return key.episodeGroup == nil && key.season > 0 && (single || file.isEpisodeSummary)
         && file.seasonNumber == key.season && file.episodeNumber == range.lowerBound && range.lowerBound > 0
         && (file.seriesID?.nilIfBlank ?? listedSeriesIDs[file.id]) != nil && !evidence.conflicts(file)
-        && (file.episodeNumberEnd == nil || file.episodeNumberEnd == file.episodeNumber)
     }
     var firstEpisodes: [String: Int] = [:]
     func confirm(_ file: ServerMediaItem, as id: Int) {
@@ -740,6 +744,11 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
       guard let id = file.tmdbEpisodeID else { continue }
       confirm(file, as: id)
       summary.byEpisodeID += 1
+      // 中转详情可以补出首集编号。默认表没有这段编号时，保留首集，只向其他编排核对后续集。
+      if file.isEpisodeSummary, case .numbered(let key, let range) = plan.step(for: file),
+        range.count > 1, canRecover(file, key, range), seasonEvidence[key]?.listedNumbers.isDisjoint(with: range) != false {
+        pending.append(file)
+      }
     }
     // 包含多集的文件：在默认顺序列表里按文件自己的 TMDB 单集 ID 找到那一集，季号、集号都和文件一致时，
     // 后几集也记到这个文件上。对不上时不推算，不知道文件按哪套编号。
@@ -1058,6 +1067,11 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
       let itemID = file.item.id
       if file.match.requiresManualConfirmation {
         guard selectable else { continue }
+      } else if file.item.isEpisodeSummary, file.item.episodeNumberEnd != nil {
+        numberMatches[itemID, default: [:]][id] = file.match
+        if let matches = numberMatches[itemID], matches.count > 1 {
+          coverageByFile[itemID] = Set(matches.keys)
+        }
       } else {
         numberMatches[itemID] = [id: file.match]
       }
@@ -1575,8 +1589,9 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
 
   /// 只给已在本服唯一落位的原文件补队列，不以另一份副本替换进度来源。
   func recoveredJudgement(for file: ServerMediaItem) -> EpisodeFileJudgement? {
-    guard let matches = numberMatches[file.id], matches.count == 1,
-      let (id, match) = matches.first, match.recovery != nil, !match.requiresManualConfirmation,
+    guard let matches = numberMatches[file.id],
+      let (id, match) = matches.first(where: { $0.value.episode == file.episodeNumber }),
+      match.recovery != nil, !match.requiresManualConfirmation,
       recoveryEvidence[file.id] != nil else { return nil }
     return judgement(of: file, as: id)
   }

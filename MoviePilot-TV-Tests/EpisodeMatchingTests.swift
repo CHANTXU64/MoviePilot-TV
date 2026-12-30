@@ -300,7 +300,7 @@ final class EpisodeMatchingTests: XCTestCase {
     XCTAssertTrue(partial.recoveryFailures.contains(4), "允许起播不代表能判定其他集缺失")
     assertManual(missing.applying(to: native, hints: .init(), unverified: [4]))
     var knownConflict = native
-    knownConflict.previousRecoveryIDs["f"] = [104, 201]
+    knownConflict.previousRecoveryIDs["f"] = .init(first: [104, 201])
     assertManual(missing.applying(to: knownConflict, hints: .init()))
     var inconsistent = groups
     inconsistent.include(group: "extra", season: 4, list: [TmdbEpisode(id: 104, episodeNumber: 1, airDate: "2021-01-01")], count: 1)

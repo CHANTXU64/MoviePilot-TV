@@ -648,8 +648,8 @@ enum PlaybackSwitch {
   private func versionItem(
     for original: PreparedPlayback, on connection: any MediaServerConnection
   ) async throws -> ServerMediaItem {
-    guard var item = try await connection.item(id: original.item.id, timeout: nil) else { throw PlaybackError.notFound }
-    if connection is MoviePilotServerConnection { item = item.keepingEpisodes(of: original.item) }
+    guard let detail = try await connection.item(id: original.item.id, timeout: nil) else { throw PlaybackError.notFound }
+    var item = connection.playbackDetail(detail, matching: original.item)
     guard original.item.admitsDetail(item) else { throw PlaybackError.notFound }
     item = item.usingListing(original.item)
     // 同一会话的同一文件已经核对过季归属。换版仍检查最新详情，不重扫原生季。

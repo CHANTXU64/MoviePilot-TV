@@ -112,6 +112,7 @@ final class PlaybackItemCache {
   }
 
   func invalidate(server: UUID) {
+    combinedEpisodes = combinedEpisodes.filter { $0.key.server != server }
     moviePilotDetails.invalidate { $0.server == server }
     episodeMaps.invalidate { $0.series.server == server }
     parts.invalidate { $0.connection == server }

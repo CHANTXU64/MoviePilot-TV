@@ -160,9 +160,8 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
 
   /// 起始集变了说明条目已经不是原来的文件，不沿用范围。
   func covering(_ episodes: ClosedRange<Int>?) -> Self {
-    guard let episodes, episodes.lowerBound == episode_number else { return self }
     var copy = self
-    copy.lastEpisode = episodes.upperBound
+    copy.lastEpisode = episodes?.lowerBound == episode_number ? episodes?.upperBound : nil
     return copy
   }
 

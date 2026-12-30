@@ -2007,7 +2007,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
               media: media, read: read, prewarm: request, deferredDisc: &deferredDisc)
             return result.map { (.movie($0.playback), $0.prewarm) }
           }
-          let found = items.first
+          let found = items.first.map { connection.playbackDetail($0, matching: judged?.judgement.file) }
           if let judged {
             guard let item = found, item.id == itemID, item.kind == .episode,
               ServerEpisodeIndex.admit(item, as: judged.judgement) == .same

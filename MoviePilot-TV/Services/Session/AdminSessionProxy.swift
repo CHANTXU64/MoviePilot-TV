@@ -325,20 +325,6 @@ final class AdminSessionProxy {
     return try await access.duringDiscPreparation(locate)
   }
 
-  func transferRecords(
-    queries: [String], tmdbID: Int, previous: [String: TransferRecordQuery],
-    pageSize: Int, budget: TransferRecordQuery.Budget, targets: Set<TransferRecordQuery.Target>, checkedCoverage: Set<String>
-  ) async throws -> TransferRecordQuery.Batch {
-    guard member?.accessPolicy.canViewHistory == false, tmdbID > 0 else { throw CancellationError() }
-    return try await use { api in
-      try await TransferRecordQuery.readBatch(
-        queries: queries, tmdbID: tmdbID, previous: previous, pageSize: pageSize, budget: budget, targets: targets, checkedCoverage: checkedCoverage
-      ) { title, page in
-        try await api.fetchEpisodeMatchTransferRecords(title: title, page: page, count: pageSize)
-      }
-    }
-  }
-
   func supplement(
     _ request: ExternalEvidenceRequest, directory: any TmdbEpisodeDirectory, deadline: ContinuousClock.Instant
   ) async throws -> (locale: String?, complete: Bool) {
@@ -480,6 +466,12 @@ extension APIService {
     }
     guard canReadLocalDisc else { throw adminSessionProxy?.discFailure ?? .unavailable }
     return try await body(self)
+  }
+
+  /// 需要按读取账号分区缓存时，先加入本机管理员的登录核实。本人有权限时不启动后台登录。
+  func prepareTransferHistory() async -> Bool {
+    if !accessPolicy.canViewHistory { await adminSessionProxy?.prepare() }
+    return canReadTransferHistory
   }
 
   /// MP 给每个有权限的账号返回同样的整理记录。本人能看就用本人，不能看时由本机的同服管理员登录代查。

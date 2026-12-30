@@ -38781,6 +38781,80 @@ extension PlaybackCoordinatorTests {
     XCTAssertTrue(seasonMapReads.isEmpty)
   }
 
+  func testMPCombinedRangeExpiresWithServerOnly() async throws {
+    let (coordinator, _, _) = mpPlayback(admin: false)
+    let target = try mpCombined()
+    let row = await coordinator.episodePlaybackLookup(for: target.seasonEpisodes, context: target.context)
+    XCTAssertEqual(row?.candidates[11]?.first?.item.episodeNumberEnd, 2)
+    let connection = try await mpConnection(coordinator)
+    let items = coordinator.serverPoolForTesting.scope.items
+    items.invalidateDetails()
+    let refreshed = try await connection.item(id: "e1", timeout: nil)
+    XCTAssertEqual(refreshed?.episodeNumberEnd, 2)
+    items.invalidate(server: connection.cacheIdentity)
+    let replaced = try await connection.item(id: "e1", timeout: nil)
+    XCTAssertNil(try XCTUnwrap(replaced).episodeNumberEnd)
+  }
+
+  func testMPPanelStartsAndRemembersAfterAnotherReadFindsCombinedRange() async throws {
+    let (coordinator, api, streams) = mpPlayback(admin: false)
+    defer {
+      coordinator.endCurrentSession()
+      api.accountData.save([EpisodeFileMemory.Record](), for: .episodeFileMemory)
+    }
+    let target = try mpCombined()
+    let first = target.seasonEpisodes[0]
+    PlaybackURLProtocol.stub.configure { $0.browseStatus = ["mp|map|s1|1": 502] }
+    let panel = await coordinator.episodePlaybackLookup(
+      for: target.seasonEpisodes, context: target.context, panel: coordinator.beginPanelRead())
+    let selected = try XCTUnwrap(panel?.candidates[11]?.first)
+    XCTAssertNil(selected.item.episodeNumberEnd)
+    PlaybackURLProtocol.stub.configure { $0.browseStatus = [:] }
+    let row = await coordinator.episodePlaybackLookup(for: target.seasonEpisodes, context: target.context)
+    XCTAssertEqual(row?.candidates[11]?.first?.item.episodeNumberEnd, 2)
+    var queued = QueuedEpisode(context: target.context, episode: first, seasonEpisodes: target.seasonEpisodes)
+    queued.intent = .file(selected)
+    await run(coordinator, .episode(queued, accepting: .numberMatches))
+    XCTAssertEqual(streams.selected, ["mp|e1|source1"], String(describing: coordinator.failure))
+    coordinator.endCurrentSession()
+    try await coordinator.setRemembered(selected, context: target.context, episode: first, remember: true)
+    XCTAssertEqual(EpisodeFileMemory(data: api.accountData).records(for: 100).first?.item, "e1")
+  }
+
+  func testMPSeriesFileResumesAfterLookupFindsCombinedRange() async throws {
+    let (coordinator, _, streams) = mpPlayback(admin: false)
+    defer { coordinator.endCurrentSession() }
+    let target = try mpCombined()
+    let snapshot = await coordinator.seriesProgress(
+      for: .serverItem(serverName: "mp", itemID: "s1"), context: target.context)
+    let progress = try XCTUnwrap(snapshot)
+    let file = try XCTUnwrap(progress.upNext?.episode)
+    XCTAssertNil(file.episodeNumberEnd)
+    let row = await coordinator.episodePlaybackLookup(for: target.seasonEpisodes, context: target.context)
+    XCTAssertEqual(row?.candidates[11]?.first?.item.episodeNumberEnd, 2)
+    await run(coordinator, .seriesFile(serverName: "mp",
+      judgement: .init(file: file, tmdbEpisodeID: nil), tmdbID: 100, destination: progress.destination, episode: nil))
+    XCTAssertEqual(streams.selected, ["mp|e1|source1"], String(describing: coordinator.failure))
+    XCTAssertEqual(coordinator.session?.startSeconds, 60)
+  }
+
+  func testMPPanelStillRejectsWithdrawalOfAnAlreadySelectedRange() async throws {
+    let (coordinator, _, streams) = mpPlayback(admin: false)
+    defer { coordinator.endCurrentSession() }
+    let target = try mpCombined()
+    let row = await coordinator.episodePlaybackLookup(for: target.seasonEpisodes, context: target.context)
+    let candidate = try XCTUnwrap(row?.candidates[11]?.first)
+    XCTAssertEqual(candidate.item.episodeNumberEnd, 2)
+    PlaybackURLProtocol.stub.configure { $0.browse["mp|map|s1|1"] = #"{"1":"e1","3":"e3"}"# }
+    let split = await coordinator.episodePlaybackLookup(for: target.seasonEpisodes, context: target.context, forceRefresh: true)
+    XCTAssertNil(try XCTUnwrap(split?.candidates[11]?.first).item.episodeNumberEnd)
+    var queued = QueuedEpisode(context: target.context, episode: target.seasonEpisodes[0], seasonEpisodes: target.seasonEpisodes)
+    queued.intent = .file(candidate)
+    await run(coordinator, .episode(queued, accepting: .numberMatches))
+    XCTAssertNotNil(coordinator.failure)
+    XCTAssertTrue(streams.selected.isEmpty)
+  }
+
   func testMPCombinedRangeIsWithdrawnWhenTheServerNoLongerReportsIt() async throws {
     let (coordinator, _, streams) = mpPlayback(admin: false)
     defer { coordinator.endCurrentSession() }
@@ -38888,6 +38962,47 @@ extension PlaybackCoordinatorTests {
     await coordinator.switchTaskForTesting?.value
     XCTAssertEqual(session.mediaSource.id, other)
     XCTAssertEqual(streams.selected.last, "mp|e1|\(other)")
+  }
+
+  func testMPHeaderKeepsCombinedHistoryOverUnwatchedServer() async throws {
+    try await checkMPCombinedHistoryAgainstUnwatchedServer(conflictingDate: false)
+  }
+
+  func testMPHeaderRejectsCombinedHistoryWithConflictingDate() async throws {
+    try await checkMPCombinedHistoryAgainstUnwatchedServer(conflictingDate: true)
+  }
+
+  private func checkMPCombinedHistoryAgainstUnwatchedServer(conflictingDate: Bool) async throws {
+    let direct = Self.embyServer(name: "emby", host: Self.lan)
+    let (coordinator, api, streams) = mpPlayback(servers: [Self.mpLibrary, direct])
+    defer { coordinator.endCurrentSession() }
+    let done = Self.mpEpisode.replacingOccurrences(of: #""resume_position_ms":60000"#,
+      with: #""played":true,"part_count":1,"premiere_date":"2020-01-01""#)
+    let episodes = conflictingDate ? Self.threeEpisodes().replacingOccurrences(
+      of: #""id":11"#, with: #""id":11,"air_date":"2024-06-01""#) : Self.threeEpisodes()
+    _ = try mpCombined(first: done, tmdb: episodes)
+    PlaybackURLProtocol.stub.configure {
+      $0.bindings = "[\(Self.mpBound())," + #"{"server":"emby","server_type":"emby","status":"unbound"}]"#
+      $0.users = #"[{"Id":"u-admin","Name":"admin"}]"#
+      $0.providerSearch["\(Self.lan)|tmdb.100"] = Self.series()
+      $0.items["\(Self.lan)|s1"] = Self.series()
+      $0.episodes["\(Self.lan)|s1"] = Self.embyEpisodes(Self.watchedEpisode("unseen", episode: 1, tmdb: 11))
+    }
+    let model = try mpContinueDetail(api, episodes: episodes)
+    defer { model.cancelForPop() }
+    await model.waitForMediaServerCheckForTesting()
+    let queued = try XCTUnwrap(headerEpisode(model))
+    let catalog = try await coordinator.playbackServerCatalog()
+    if conflictingDate {
+      XCTAssertEqual(queued.continuationDestination, catalog.playableServer(named: "emby")?.destination)
+      XCTAssertEqual(queued.episode.tmdbEpisodeID, 11)
+      return
+    }
+    XCTAssertEqual(queued.continuationDestination, catalog.playableServer(named: "mp")?.destination)
+    XCTAssertEqual(queued.episode.tmdbEpisodeID, 13)
+    model.playFromHeader(try XCTUnwrap(model.inAppPlaybackTarget))
+    await coordinator.resolveTaskForTesting?.value
+    XCTAssertEqual(streams.selected, ["mp|e3|source3"])
   }
 
   func testMPHeaderContinuesAfterTheWholeCombinedFile() async throws {
@@ -41736,6 +41851,89 @@ extension PlaybackCoordinatorTests {
         XCTAssertEqual(panel.playTitle, "仍要播放")
       }
     }
+  }
+
+  func testMPCombinedFileKeepsRecoveredFirstEpisodeOutsideDefaultSeasons() async throws {
+    let (coordinator, _, streams) = mpPlayback(admin: false)
+    defer { coordinator.endCurrentSession() }
+    let episodes = try missingFourthSeason(count: 2)
+    let context = context(group: "split", libraryServer: "mp")
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|season-episodes|s1|season4"] =
+        #"[{"item_id":"f1","item_type":"Episode","title":"第一集","season_number":4,"episode_number":1,"series_id":"s1","premiere_date":"2026-04-06","played":true,"part_count":1}]"#
+      $0.browse["mp|map|s1|4"] = #"{"1":"f1","2":"f1"}"#
+    }
+    let progress = await coordinator.seriesProgress(
+      for: .serverItem(serverName: "mp", itemID: "s1"), context: context)
+    XCTAssertEqual(progress?.lastWatched?.episodeNumberEnd, 2)
+    let row = await coordinator.episodePlaybackLookup(for: episodes, context: context)
+    XCTAssertEqual(row?.candidates[401]?.first?.id.itemID, "f1")
+    let queued = QueuedEpisode(context: context, episode: episodes[0], seasonEpisodes: episodes)
+    await run(coordinator, .episode(queued, accepting: .confirmedOnly))
+    XCTAssertEqual(streams.selected, ["mp|f1|source1"], String(describing: coordinator.failure))
+  }
+
+  func testMPPartialGroupRefreshKeepsCombinedStartAndProtectsTailFromTrial() async throws {
+    let (coordinator, _, streams) = mpPlayback(admin: false)
+    defer { coordinator.endCurrentSession() }
+    let episodes = try missingFourthSeason(count: 2)
+    let context = context(group: "split", libraryServer: "mp")
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|season-episodes|s1|season4"] =
+        #"[{"item_id":"f1","item_type":"Episode","title":"第一集","season_number":4,"episode_number":1,"series_id":"s1","premiere_date":"2026-04-06"}]"#
+      $0.browse["mp|map|s1|4"] = #"{"1":"f1","2":"f1"}"#
+    }
+    let initial = await coordinator.episodePlaybackLookup(for: episodes, context: context)
+    XCTAssertEqual(initial?.candidates[402]?.first?.coverage, [401, 402])
+
+    PlaybackURLProtocol.stub.configure { Self.addCompetingFourthSeason(to: &$0, episodes: "[]") }
+    let refreshed = await coordinator.episodePlaybackLookup(for: episodes, context: context, forceRefresh: true)
+    let row = try XCTUnwrap(refreshed)
+    XCTAssertEqual(row.candidates[401]?.first?.match?.recovery, .dated)
+    XCTAssertEqual(EpisodeEntry(availability: row.availability[0]).primaryAction, .play)
+    XCTAssertNil(row.candidates[402])
+    XCTAssertFalse(row.availability[1].allowsTrial, "之前核实过的后续集不能在补查失败时当成缺集")
+    let queued = QueuedEpisode(context: context, episode: episodes[0], seasonEpisodes: episodes)
+    await run(coordinator, .episode(queued, accepting: .confirmedOnly))
+    XCTAssertEqual(streams.selected, ["mp|f1|source1"])
+  }
+
+  func testMPGroupNeedsAgreementOnEachEpisodeOfCombinedFile() async throws {
+    let (coordinator, _, streams) = mpPlayback(admin: false)
+    defer { coordinator.endCurrentSession() }
+    let episodes = try missingFourthSeason(count: 2)
+    let context = context(group: "split", libraryServer: "mp")
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|season-episodes|s1|season4"] =
+        #"[{"item_id":"f1","item_type":"Episode","title":"第一集","season_number":4,"episode_number":1,"series_id":"s1","premiere_date":"2026-04-06"}]"#
+      $0.browse["mp|map|s1|4"] = #"{"1":"f1","2":"f1"}"#
+      Self.addCompetingFourthSeason(to: &$0, episodes: """
+        [{"id":401,"episode_number":1,"air_date":"2026-04-05"},{"id":502,"episode_number":2,"air_date":"2026-04-05"}]
+        """)
+    }
+    let ambiguous = await coordinator.episodePlaybackLookup(for: episodes, context: context)
+    XCTAssertEqual(ambiguous?.candidates[401]?.first?.id.itemID, "f1")
+    XCTAssertEqual(ambiguous?.candidates[401]?.first?.coverage, [])
+    XCTAssertNil(ambiguous?.candidates[402])
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|f1"] =
+        #"{"item_id":"f1","item_type":"Episode","title":"第一集","season_number":4,"episode_number":1,"series_id":"s1","premiere_date":"2026-04-06","tmdb_id":"401","media_sources":[{"id":"source1"}]}"#
+      Self.addCompetingFourthSeason(to: &$0, episodes: """
+        [{"id":401,"episode_number":1,"air_date":"2026-04-05"},{"id":402,"episode_number":2,"air_date":"2026-04-05"}]
+        """)
+    }
+    let agreed = await coordinator.episodePlaybackLookup(for: episodes, context: context, forceRefresh: true)
+    let tail = try XCTUnwrap(agreed?.candidates[402]?.first)
+    XCTAssertEqual(tail.id.itemID, "f1")
+    XCTAssertEqual(tail.coverage, [401, 402])
+    let queued = QueuedEpisode(context: context, episode: episodes[1], seasonEpisodes: episodes)
+    await run(coordinator, .episode(queued, accepting: .confirmedOnly))
+    XCTAssertEqual(streams.selected, ["mp|f1|source1"], String(describing: coordinator.failure))
+    XCTAssertEqual(coordinator.session?.episode?.coverage.ids, [401, 402])
+    let warm = await coordinator.episodePlaybackLookup(for: episodes, context: context, forceRefresh: true)
+    XCTAssertEqual(warm?.candidates[401]?.first?.item.tmdbEpisodeID, 401)
+    XCTAssertEqual(warm?.candidates[401]?.first?.confirmed, true)
+    XCTAssertEqual(warm?.candidates[402]?.first?.coverage, [401, 402])
   }
 
   func testMPRecoversUnplacedSeasonWithoutHistoryAcrossDisplayGroups() async throws {
