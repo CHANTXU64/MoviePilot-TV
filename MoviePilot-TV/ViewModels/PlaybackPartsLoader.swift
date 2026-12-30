@@ -295,6 +295,27 @@ extension PlaybackPlan {
     var prepared: PreparedPlayback
     do {
       prepared = try await openSelectedFile(using: read, for: transition)
+    } catch is MoviePilotServerConnection.FolderStreamUnavailable {
+      try read.scope.check()
+      let version = selection.version
+      guard case .item = transition.operation, !findDisc, !version.item.hasMultipleParts,
+        !fromDiscQueue, !read.scope.prefersDisc(version, on: connection) else { throw DiscError.missing }
+      do {
+        guard let disc = try await prepareDiscIfNeeded(using: read, for: transition, recovering: true)
+        else { throw DiscError.missing }
+        read.scope.rememberDiscRecovery(version, on: connection)
+        prepared = disc
+      } catch {
+        try read.scope.check()
+        try connection.validateForReading()
+        guard DiscError.allowsServerFallback(error), let next = try await version.wholeFileFallback(on: connection, excluding: []) else { throw error }
+        var alternate = self
+        alternate.selection = next
+        alternate.pick = nil
+        let retry = PlaybackTransition(operation: .retry(attempted: [version.source.id, next.version.source.id]),
+          start: .resume(.item))
+        prepared = try await alternate.openSelectedFile(using: read, for: retry)
+      }
     } catch let changed as PlaybackSelection.Changed {
       try read.scope.check()
       let refreshed = PlaybackPlan(

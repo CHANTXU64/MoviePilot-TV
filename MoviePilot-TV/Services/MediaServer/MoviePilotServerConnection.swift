@@ -155,10 +155,16 @@ struct MoviePilotServerConnection: MediaServerConnection {
     }
   }
 
+  /// 中转可能在交付播放地址之前就拒绝蓝光原流。只有该接口的 404/501 可以触发目录恢复。
+  struct FolderStreamUnavailable: Error {}
+
   private func loadStream(_ version: PlaybackVersion) async throws -> PreparedStream {
     let info: MoviePilotStreamInfo
     do {
       info = try await client.streamInfo(for: version)
+    } catch APIError.httpStatus(let status, _, _) where (status == 404 || status == 501)
+      && version.source.isBluRayFolder && client.scope.apiService?.canOfferDiscSearch == true {
+      throw FolderStreamUnavailable()
     } catch APIError.httpStatus(404, _, _) {
       throw StaleSource()
     } catch APIError.httpStatus(501, _, _) {

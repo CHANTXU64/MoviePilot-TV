@@ -834,12 +834,12 @@ final class PlaybackSession: Identifiable {
       var recovery = isItemLoaded ? mainProgress.fail() : nil
       // 菜单切到花絮失败仍可回切原版本。没有可回切目标时，不把正片当作花絮的替代品。
       if isItemLoaded, beforeFirstFrame, !isPlayingExtra, !mainProgress.isRestarting, player?.firstFrameAt == nil,
-        resolved.kind == "sourceRefused", resolved.underlyingCode == 404, prepared.stream.discAttempt == nil,
+        resolved.kind == "sourceRefused", resolved.underlyingCode == 404, prepared.stream.discAttempt?.triedDirectory != true,
         prepared.partIndex == 0, prepared.versionSource.isBluRayFolder, scope.apiService?.canOfferDiscSearch == true {
-        recovery = .disc
+        recovery = .disc(then: recovery ?? .stop)
       } else if case .next = recovery {
         if !isPlayingExtra && prepared.stream.discAttempt == nil { forgetRememberedVersionIfNeeded(resolved) }
-        if isPlayingExtra || policy != .switchVersion || prepared.stream.discAttempt != nil { recovery = nil }
+        if isPlayingExtra || (policy != .switchVersion && resolved.kind != "bdmv") { recovery = nil }
       }
       if canRestart {
         // 文件已经失效，立即结束它的服务器会话。等待用户选择期间不再上报或重复写回。
@@ -1158,7 +1158,12 @@ extension PlaybackSession {
       intent = resolved.intent
       if case .partSeek = intent { requiresConfirmation = true } else { requiresConfirmation = false }
       start = initialPosition ?? resolved.seconds
-      phase = .starting(.automatic(for: playback))
+      // MP 可在交付第一条播放地址前就已换版，初次创建播放器同样要继承已试片源。
+      if case .retry(let attempted) = transition.operation {
+        phase = .starting(.automatic(for: playback, attempted: attempted))
+      } else {
+        phase = .starting(.automatic(for: playback))
+      }
       switch transition.operation {
       case .restore(let target):
         retainedMainPosition = target.mainPosition
@@ -1184,13 +1189,17 @@ extension PlaybackSession {
       if !next.isIndependentDisc, !previous.isIndependentDisc {
         result.inheritProgress(from: self, ended: ended, playback: next)
       }
+      // 同一版本从失败的原流切到目录，不能丢掉手动换版的回切目标或已经尝试的文件。
+      if case .failedBeforeFrame(let fallback) = phase, next.stream.discAttempt?.readsDirectory == true,
+        previous.version.identity == next.version.identity {
+        result.phase = .starting(fallback)
+        return result
+      }
       switch next.transition.operation {
-      case .part, .item:
+      case .part, .item, .retry:
         break
       case .version:
         result.phase = .starting(manualRecovery(leaving: previous, for: next, measured: measured))
-      case .retry(let attempted):
-        result.phase = .starting(.automatic(for: next, attempted: attempted))
       case .restore:
         result.phase = .starting(.stop)
       case .restart(let mode):

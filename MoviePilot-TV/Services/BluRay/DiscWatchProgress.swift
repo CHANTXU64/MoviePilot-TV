@@ -130,7 +130,7 @@ nonisolated struct DiscWatchProgress: Sendable {
     let source = stream.version.source.isBluRayFolder ? stream.version.uniqueSourceID : nil
     var context = LocalWatchPositions.Context(itemID: stream.item.id, identity: identity,
       sourceID: source, label: label ?? stream.source.discEdition.label, title: stream.item.name,
-      partition: store.server, independent: attempt.independent)
+      partition: store.server, independent: attempt.independent, readsDirectory: attempt.readsDirectory)
     if let local = connection as? DiscLibraryConnection, let disc = stream.primary.payload.disc,
       let work = local.inventory?.work, let entry = local.selected, let playlist = disc.main.playlist?.nilIfBlank {
       let bookmark = DiscHomeBookmark(work: work, entry: entry, playlist: playlist, timeline: disc.timeline,

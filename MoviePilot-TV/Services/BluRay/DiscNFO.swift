@@ -227,7 +227,7 @@ final class DiscNFOFinder {
           partial = true
           if query.delegated { return .rejected }
           continue
-        case .malformed, .http(404), .http(500...599), .interrupted:
+        case .malformed, .http(404), .http(429), .downloadRejected, .range, .http(500...599), .interrupted:
           if error is CancellationError { throw CancellationError() }
           partial = true
           if query.delegated && !auxiliary { return .rejected }

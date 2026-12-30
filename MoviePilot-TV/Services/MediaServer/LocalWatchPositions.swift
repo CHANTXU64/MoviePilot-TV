@@ -12,6 +12,7 @@ struct LocalWatchPositions {
     let title: String?
     var partition: String?
     var independent: Bool?
+    var readsDirectory: Bool?
     /// 纯 MP 原盘的续播书签。旧位置和其他来源无需此字段。
     var discBookmark: Data?
   }

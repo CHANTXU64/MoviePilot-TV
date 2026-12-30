@@ -249,6 +249,10 @@ struct PreparedPlayback {
     self.connection = connection
     // 首次播放、原通道重开、故障回切在这里汇合，始终按本次实际播放的版本重建本地时钟。
     var stream = stream
+    if stream.discAttempt == nil, stream.version.source.isBluRayFolder, stream.version.isSeparateDisc,
+      !stream.item.hasMultipleParts, !stream.isExtra, partIndex == 0 {
+      stream.discAttempt = DiscAttempt(independent: true, triedDirectory: false)
+    }
     if stream.discAttempt != nil, let read {
       let local = DiscWatchProgress.make(for: stream, on: connection, scope: read.scope, episode: original?.episode ?? episode)
       stream.discAttempt?.local = local
@@ -2155,6 +2159,9 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         case .success(let prepared):
           session.replaceItem(with: prepared, startup: PlaybackStartup(requested: requested))
           result = .switched
+        case .failure(is CancellationError) where request.isDiscRecovery:
+          self.finishSession(session, next: .idle)
+          result = .discarded
         case .failure(is CancellationError) where request.isRestart:
           result = .discarded
         case .failure(let error) where session.interruption != nil:

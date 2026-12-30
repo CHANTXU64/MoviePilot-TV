@@ -3,10 +3,11 @@ import Foundation
 /// 已确定条目、版本和剧集上下文，尚未为任何一段构造播放载荷。
 struct PlaybackPlan: Sendable {
   let connection: any MediaServerConnection
-  let selection: PlaybackSelection
+  var selection: PlaybackSelection
   var findDisc = false
   var fromDiscQueue = false
   var resumeDiscWithOriginal = false
+  var resumeDirectory = false
   var discExpectation: LibraryItemExpectation?
   var episode: QueuedEpisode?
   var moviePilot: PlaybackMetadata?
@@ -115,6 +116,7 @@ enum PlaybackPreparation {
       && scope.apiService?.canOfferDiscSearch == true
     let prepared = PlaybackPlan(
       connection: connection, selection: selection, resumeDiscWithOriginal: resumeLookup,
+      resumeDirectory: localDisc?.readsDirectory == true && localDisc?.sourceID == selection.version.uniqueSourceID && pick == nil,
       discExpectation: item.kind == .movie ? target.discExpectation(media: media) : nil,
       episode: episode, moviePilot: details.resolution?.metadata,
       workTMDBID: workTMDBID, pick: pick)
@@ -177,8 +179,8 @@ enum PlaybackPreparation {
     switch action {
     case .stop:
       throw PlaybackError.server(reason)
-    case .disc:
-      guard original.versionSource.isBluRayFolder, original.stream.discAttempt == nil else { throw DiscError.changed }
+    case .disc(let fallback):
+      guard original.versionSource.isBluRayFolder, original.stream.discAttempt?.triedDirectory != true else { throw DiscError.changed }
       // 保留失败版本，定位时重新核实条目和片源。此恢复路径不能再次打开相同的静态流。
       let discSelection = PlaybackSelection(version: original.version, discReporting: original.stream.reporting) {
         throw DiscError.missing
@@ -190,18 +192,40 @@ enum PlaybackPreparation {
         else { throw DiscError.missing }
         read.scope.rememberDiscRecovery(original.version, on: connection)
         return opened
-      } catch is CancellationError { throw CancellationError() }
-      catch { throw PlaybackError.server(reason + "。蓝光原盘读取失败，" + PlaybackError.message(for: error)) }
-    case .next(var tried):
-      let remaining = PlaybackVersionPolicy.playable(original.versionSources).contains {
-        $0.role != .extra && $0.source.versionHint != .extra && !tried.contains($0.source.id)
+      } catch is CancellationError {
+        try read.scope.check()
+        guard case .previous = fallback else { throw CancellationError() }
+        return try await prepare(origin, recovering: fallback, reason: reason, read: read)
+      } catch {
+        try read.scope.check()
+        try connection.validateForReading()
+        let message = reason + "。蓝光原盘读取失败，" + PlaybackError.message(for: error)
+        guard DiscError.allowsServerFallback(error) else { throw PlaybackError.server(message) }
+        if case .next(let tried) = fallback, original.version.wholeFileAlternatives.isSubset(of: tried) {
+          throw PlaybackError.server(message)
+        }
+        return try await prepare(origin, recovering: fallback, reason: message, read: read)
       }
-      guard remaining, let next = try await connection.selectFallbackVersion(for: original.item, excluding: tried),
-        tried.insert(next.version.source.id).inserted
-      else { throw PlaybackSwitch.Exhausted(reason: reason, count: tried.count) }
+    case .next(var tried):
+      // 同一轮恢复中，即便已经切到普通文件，也不能再改播下一张碟。
+      let fromDisc = original.versionSource.isBluRayFolder || original.versionSources.contains {
+        tried.contains($0.id) && $0.isBluRayFolder
+      }
+      let next: PlaybackSelection?
+      if fromDisc {
+        next = try await original.version.wholeFileFallback(on: connection, excluding: tried)
+      } else {
+        let remaining = PlaybackVersionPolicy.playable(original.versionSources).contains {
+          $0.role != .extra && $0.source.versionHint != .extra && !tried.contains($0.source.id)
+        }
+        next = remaining ? try await connection.selectFallbackVersion(for: original.item, excluding: tried) : nil
+      }
+      guard let next, tried.insert(next.version.source.id).inserted else {
+        throw PlaybackSwitch.Exhausted(reason: reason, count: tried.count)
+      }
       selection = next
       // 保留起播请求。即便共用观看记录，另一版本的首段也可能已看完，需要重新选段。
-      transition = .init(operation: .retry(attempted: tried), start: original.transition.start)
+      transition = .init(operation: .retry(attempted: tried), start: original.isIndependentDisc ? .resume(.item) : original.transition.start)
     case .previous(let target):
       if target.disc != nil, target.identity.sourceID.isEmpty {
         return try await PlaybackPlan.discOnly(target.item, on: connection).prepareStream(using: read, for: .restore(target))
@@ -465,12 +489,14 @@ enum PlaybackSwitch {
   enum Recovery {
     case next(attempted: Set<String>)
     case previous(ReturnTarget)
-    case disc
+    indirect case disc(then: Recovery)
     case stop
 
     /// 后续段禁止自动试其他版本。手动换版失败后恢复原文件由 previous 独立决定。
     static func automatic(for playback: PreparedPlayback, attempted: Set<String> = []) -> Self {
-      guard !playback.isAdditionalPart, playback.stream.discAttempt == nil else { return .stop }
+      guard !playback.isAdditionalPart,
+        playback.stream.discAttempt == nil || (playback.versionSource.isBluRayFolder && !playback.version.wholeFileAlternatives.isSubset(of: attempted))
+      else { return .stop }
       // 首段章节也只属于选定的剪辑，不能把章节起点带到备用版本。
       if case .part(.chapter) = playback.transition.operation { return .stop }
       return .next(attempted: attempted.union([playback.versionSource.id]))
@@ -507,6 +533,11 @@ enum PlaybackSwitch {
     case .part(_, .seek), .part(_, .chapter): true
     default: false
     }
+  }
+
+  var isDiscRecovery: Bool {
+    if case .recovery(.disc, _) = self { return true }
+    return false
   }
 
   var isRestart: Bool {

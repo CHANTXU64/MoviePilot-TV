@@ -5,9 +5,11 @@ nonisolated struct DiscAttempt: Sendable {
   let independent: Bool
   var fallbackReason: DiscError?
   var local: DiscWatchProgress?
+  // 原流可以使用独立进度，此时仍有一次从原流恢复到目录的机会。
+  var triedDirectory = true
 
   /// 回退时仍是媒体服务器文件，保留其版本、章节和格式。
-  var readsDirectory: Bool { fallbackReason == nil }
+  var readsDirectory: Bool { triedDirectory && fallbackReason == nil }
 }
 
 extension PreparedPlayback {
@@ -32,9 +34,9 @@ extension PlaybackVersion {
   static func separateDisc(item: ServerMediaItem, sources: [ServerMediaSource]) -> Bool {
     guard item.kind == .movie else { return false }
     if sources.isEmpty || item.hasMultipleParts { return true }
+    if sources.count == 1 { return false }
     let labels = sources.map(\.discEdition)
     if labels.contains(where: { $0.number != nil || $0.conflict }) { return true }
-    if sources.count == 1 { return false }
     if Set(labels.map(\.cut)).count > 1 { return true }
     let seconds = sources.compactMap(\.runtimeSeconds).filter { $0.isFinite && $0 > 0 }
     if let min = seconds.min(), let max = seconds.max(), max > min * 1.05 { return true }
@@ -58,8 +60,58 @@ extension PlaybackVersion {
 
 extension PreparedStream {
   @MainActor mutating func applyDiscFallback(_ attempt: DiscAttempt, on connection: any MediaServerConnection) {
-    let independent = attempt.independent || !connection.usesUserData || !version.canReportDisc(using: reporting)
-    discAttempt = DiscAttempt(independent: independent, fallbackReason: attempt.fallbackReason)
+    let separate = version.source.isBluRayFolder && version.isSeparateDisc && !version.item.hasMultipleParts
+    discAttempt = DiscAttempt(independent: attempt.independent || separate || !connection.usesUserData, fallbackReason: attempt.fallbackReason,
+      triedDirectory: attempt.triedDirectory)
+  }
+}
+
+extension DiscError {
+  nonisolated static func allowsServerFallback(_ error: Error) -> Bool {
+    if let reason = error as? DiscError {
+      switch reason {
+      case .scope, .changed, .playbackDenied, .fileMismatch, .http(401): return false
+      default: return true
+      }
+    }
+    if case APIError.httpStatus(let code, _, _) = error { return code != 401 && code != 403 }
+    return transientNetwork(error)
+  }
+}
+
+extension PlaybackVersionPolicy.Preference {
+  var isAutomaticDiscRequest: Bool {
+    if case .manual = self { return false }
+    return true
+  }
+}
+
+extension PlaybackVersion {
+  func wholeFileFallback(on connection: any MediaServerConnection, excluding attempted: Set<String>) async throws -> PlaybackSelection? {
+    let allowed = wholeFileIDs.subtracting(attempted)
+    guard !allowed.isEmpty else { return nil }
+    let excluded = attempted.union(sources.map(\.id).filter { !allowed.contains($0) })
+    guard let next = try await connection.selectFallbackVersion(for: item, excluding: excluded),
+      allowed.contains(next.version.source.id), next.version.wholeFileIDs.contains(next.version.source.id)
+    else { return nil }
+    return next
+  }
+
+  var wholeFileAlternatives: Set<String> {
+    source.isBluRayFolder ? wholeFileIDs : []
+  }
+
+  /// 旧列表和重取的列表采用相同的筛选。部分服务器没有标注分卷，仍要检查原始名称。
+  private var wholeFileIDs: Set<String> {
+    guard !item.hasMultipleParts else { return [] }
+    let unique = PlaybackVersionPolicy.UniqueIDs(sources)
+    return Set(PlaybackVersionPolicy.playable(sources).compactMap { _, other, role in
+      guard role == .regular, unique[other.id] != nil, other.versionHint == .ordinary,
+        PlaybackVersionPolicy.Hint(name: other.name, container: other.container) == .ordinary,
+        !other.isBluRayFolder, !other.isOpticalDisc else { return nil }
+      let edition = other.discEdition
+      return edition.number == nil && !edition.conflict ? other.id : nil
+    })
   }
 }
 
@@ -128,17 +180,47 @@ extension PlaybackPlan {
       return queued.episode.seasonNumber == version.item.seasonNumber && version.item.episodeNumberEnd != nil
         && queued.episode.episodeNumber != version.item.episodeNumber
     } ?? false
-    // 单盘和一集一盘沿用原流。多碟仍保留按盘隔离的本机进度。
+    // 原流优先与进度是否按盘隔离无关。之前已确认的整盘续播仍须打开原时间轴。
     if !recovering, !findDisc, !resumeDiscWithOriginal, !laterEpisode, episode?.discProgram == nil,
-      version.source.isBluRayFolder, version.source.isDirectlyPlayable, !version.isSeparateDisc,
+      version.source.isBluRayFolder, version.source.isDirectlyPlayable, !resumeDirectory,
       version.source.supportsDirectPlay != false, version.item.hasFile {
+      if version.isSeparateDisc, !version.item.hasMultipleParts {
+        await DiscWatchProgress.checkBinding(on: connection, scope: read.scope)
+        try read.scope.check()
+      }
       guard read.scope.prefersDisc(version, on: connection) else { return nil }
     }
-    if !version.source.isBluRayFolder, !findDisc, !resumeDiscWithOriginal {
-      return try await resolveDisc(version, using: read, for: transition, host: host, recovering: recovering)
-    }
-    return try await read.scope.discPicker.whileReading {
-      try await resolveDisc(version, using: read, for: transition, host: host, recovering: recovering)
+    let automatic = !findDisc && !resumeDiscWithOriginal && !resumeDirectory && !laterEpisode && episode?.discProgram == nil
+    let bounded = automatic && version.preference.isAutomaticDiscRequest && !version.wholeFileAlternatives.isEmpty
+    let mode: DiscInteraction = bounded || fromDiscQueue ? .silent : recovering ? .afterFailure : .normal
+    do {
+      let load = { @MainActor in
+        try await DiscInteraction.$current.withValue(mode) {
+          try await self.resolveDisc(version, using: read, for: transition, host: host, recovering: recovering)
+        }
+      }
+      guard version.source.isBluRayFolder || findDisc || resumeDiscWithOriginal else { return try await load() }
+      return try await read.scope.discPicker.whileReading {
+        guard bounded else { return try await load() }
+        let result: Result<PreparedPlayback?, Error>? = await PlaybackMetadataLookup.withinTimeout(.seconds(5)) {
+          do { return .success(try await load()) }
+          catch { return .failure(error) }
+        }
+        try read.scope.check()
+        guard let result else { throw DiscError.probeTimeout }
+        return try result.get()
+      }
+    } catch is CancellationError { throw CancellationError() }
+    catch {
+      try read.scope.check()
+      try connection.validateForReading()
+      guard !recovering, !findDisc, !fromDiscQueue, episode?.discProgram == nil,
+        !version.item.hasMultipleParts, version.source.isDirectlyPlayable,
+        DiscError.allowsServerFallback(error) else { throw error }
+      guard version.source.isBluRayFolder else { return nil }
+      var stream = try await selection.openFile(reopening: version.identity)
+      stream.applyDiscFallback(DiscAttempt(independent: false, fallbackReason: DiscError.sanitized(error)), on: connection)
+      return discPlayback(stream, read: read, transition: transition)
     }
   }
 
@@ -192,18 +274,8 @@ extension PlaybackPlan {
       try read.scope.check()
       try connection.validateForReading()
       guard !recovering, !findDisc, version.uniqueSourceID != nil || version.sources.count == 1 else { throw miss.reason }
-      // 多分卷要先按服务器进度选文件，不能在这里直接打开首卷。
       if version.item.hasMultipleParts { return nil }
-      do {
-        let original = try await selection.openFile(reopening: version.identity)
-        guard original.version.identity == version.identity else { throw DiscError.changed }
-        var stream = original
-        stream.applyDiscFallback(DiscAttempt(independent: false, fallbackReason: miss.reason), on: connection)
-        return discPlayback(stream, read: read, transition: transition)
-      } catch is CancellationError { throw CancellationError() }
-      catch {
-        throw PlaybackError.server(miss.reason.localizedDescription + "。原版本也无法播放，请检查媒体服务器。")
-      }
+      throw miss.reason
     }
     if resumeDiscWithOriginal, version.source.isBluRayFolder {
       // 在电影级重新选过盘，不能挂到原先猜测的版本或其共享进度上。

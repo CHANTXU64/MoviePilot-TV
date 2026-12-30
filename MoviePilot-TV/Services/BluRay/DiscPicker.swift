@@ -1,6 +1,12 @@
 import Combine
 import SwiftUI
 
+/// 自动恢复沿用整个查找任务的交互策略，子目录和节目选择也遵守同一个约束。
+nonisolated enum DiscInteraction: Sendable {
+  case normal, silent, afterFailure
+  @TaskLocal static var current: DiscInteraction = .normal
+}
+
 @MainActor
 final class DiscPicker: ObservableObject {
   nonisolated deinit {}
@@ -45,6 +51,7 @@ final class DiscPicker: ObservableObject {
     input: Input? = nil, canUseOriginal: Bool = false, feedback: String? = nil, episodeNumber: Int? = nil,
     playlist: Bool = false) async throws -> Decision {
     try Task.checkCancellation()
+    guard DiscInteraction.current != .silent else { throw DiscError.incompleteSearch }
     guard request == nil, !options.isEmpty || input != nil else { throw DiscError.missing }
     let id = UUID()
     return try await withTaskCancellationHandler {
@@ -53,7 +60,7 @@ final class DiscPicker: ObservableObject {
         decision = nil
         request = Request(id: id, options: options, partial: partial, host: host,
           input: input,
-          canUseOriginal: canUseOriginal, feedback: feedback, episodeNumber: episodeNumber, playlist: playlist)
+          canUseOriginal: canUseOriginal && DiscInteraction.current != .afterFailure, feedback: feedback, episodeNumber: episodeNumber, playlist: playlist)
       }
     } onCancel: {
       Task { @MainActor [weak self] in self?.finish(id, cancelled: true) }

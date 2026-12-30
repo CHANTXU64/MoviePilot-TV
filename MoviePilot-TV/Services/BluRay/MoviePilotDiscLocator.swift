@@ -923,7 +923,8 @@ struct MoviePilotDiscLocator {
       snapshot = try await fresh.load()
     } else { snapshot = try await selected.loader.load() }
     // 记住的是选盘意图，不能因此把单流的进度升级成整盘进度。
-    let independent = target.version.isSeparateDisc || selected.edition.number != nil
+    let numberedCopy = selected.edition.number != nil && !selected.exact && !target.edition.identifies(selected.edition)
+    let independent = target.version.isSeparateDisc || numberedCopy
       || selected.remapped || (selected.nfo != nil && selected.nfo != .history) || (!selected.exact && (!confirmed || selected.remembered || selected.edition.cut != target.edition.cut))
     let disc = try await BluRayDisc.prepare(snapshot, independent: independent, target: target) {
       [target, access, root = selected.loader.root, nfo = selected.nfo] in
