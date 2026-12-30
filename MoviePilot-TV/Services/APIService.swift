@@ -999,7 +999,7 @@ class APIService: ObservableObject {
     authorize: @MainActor (_ renewed: Bool) async throws -> Void = { _ in }) async throws -> Data {
     guard file.isReadable, let size = file.size, video != nil || size <= DiscFileItem.metadataLimit,
       video == nil || file.name.lowercased().hasSuffix(".m2ts") else { throw DiscError.malformed }
-    let body = try JSONEncoder().encode(file)
+    let body = try file.storageRequestBody()
     let credential = session.credentialID
     return try await performMPRequest(authentication: .bearer, semantics: .queryPost, preserveRecoveryFailure: true) {
       try Task.checkCancellation()

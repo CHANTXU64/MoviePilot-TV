@@ -11,7 +11,14 @@ final class OpenAPIContractOfflineTests: XCTestCase {
       XCTAssertEqual(Set(storage.map(\.pathTemplate)), ["/storage/list", "/storage/agent/list", "/storage/download"])
       for item in storage {
         XCTAssertEqual(Set(item.bodyFields.filter(\.alwaysSent).map(\.name)), ["storage", "path", "type", "name"])
-        XCTAssertEqual(item.responseKind, item.pathTemplate == "/storage/download" ? .binary : .raw)
+        let download = item.pathTemplate == "/storage/download"
+        XCTAssertEqual(item.responseKind, download ? .binary : .moviePilotEnvelope)
+        for name in ["modify_time_ns", "change_time_ns"] {
+          XCTAssertEqual(item.bodyFields.first { $0.name == name }?.jsonType, .integer)
+          if !download {
+            XCTAssertEqual(item.dependedResponseFields.first { $0.name == name }?.jsonType, .string)
+          }
+        }
       }
     }
   }
@@ -1570,14 +1577,16 @@ final class OpenAPIContractOfflineTests: XCTestCase {
     }
   }
 
-  func testLiteUsesItsOwnBaselineAndOnlyDropsAIRedoAndPlayServer() throws {
+  func testLiteUsesItsOwnBaselineAndExcludesStandardOnlyOperationsAndPlayServer() throws {
     let baseline = try OpenAPIContractSupport.loadDocument("openapi-lite-baseline.json")
     XCTAssertEqual(baseline.version, BackendCompatibilityRegistry.lite.latestVersion.description)
     let lite = TVAPIContractCatalog.operations(backendVersion: baseline.version, edition: .lite)
     let standard = TVAPIContractCatalog.operations(backendVersion: baseline.version)
     let removed = Set(standard.map(\.operationID)).subtracting(lite.map(\.operationID))
-    XCTAssertEqual(removed, ["POST /history/transfer/{history_id}/ai-redo", "POST /history/transfer/ai-redo"])
-    XCTAssertEqual(lite.count, standard.count - 2)
+    XCTAssertEqual(removed, [
+      "POST /history/transfer/{history_id}/ai-redo", "POST /history/transfer/ai-redo", "POST /storage/agent/list",
+    ])
+    XCTAssertEqual(lite.count, standard.count - removed.count)
     let play = try XCTUnwrap(lite.first { $0.pathTemplate == "/mediaserver/play/{itemid}" })
     XCTAssertEqual(play.parameters.map(\.name), ["itemid"])
     let report = OpenAPIContractChecker.check(

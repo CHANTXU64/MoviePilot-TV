@@ -28174,7 +28174,7 @@ private final class PlaybackStub: @unchecked Sendable {
     recorded.append(request)
     var response = scenario
     if !scenario.unavailableOnce.isEmpty, request.url.path.hasSuffix("/storage/list"),
-      let file = try? JSONDecoder().decode(DiscFileItem.self, from: request.body),
+      let file = try? JSONDecoder().decode(DiscFileItem.Input.self, from: request.body),
       scenario.unavailableOnce.remove(file.path) != nil {
       response.discListings[file.path] = (503, "{}")
     }
@@ -28266,7 +28266,7 @@ private final class PlaybackURLProtocol: URLProtocol {
       } else if url.path == "/api/v1/storage/directories" {
         respond(scenario.localRootsStatus, #"{"success":true,"data":\#(scenario.localRoots)}"#)
       } else if url.path == "/api/v1/storage/download" {
-        let file = try? JSONDecoder().decode(DiscFileItem.self, from: recorded.body)
+        let file = try? JSONDecoder().decode(DiscFileItem.Input.self, from: recorded.body)
         if let file, let bytes = scenario.discBytes[file.path] {
           if let range = request.value(forHTTPHeaderField: "Range"), range.hasPrefix("bytes="),
             let start = Int(range.dropFirst(6).dropLast()), bytes.indices.contains(start) {
@@ -28281,7 +28281,7 @@ private final class PlaybackURLProtocol: URLProtocol {
           respond(200, Data(xml.utf8), contentType: "application/xml")
         } else { respond(404, "{}") }
       } else if url.path == "/api/v1/storage/list" || url.path == "/api/v1/storage/agent/list" {
-        let file = try? JSONDecoder().decode(DiscFileItem.self, from: recorded.body)
+        let file = try? JSONDecoder().decode(DiscFileItem.Input.self, from: recorded.body)
         let result = scenario.discListings[file?.path ?? ""] ?? (404, "[]")
         respond(result.0, result.1)
       } else if url.path == "/api/v1/history/transfer", !scenario.transferHistoryPages.isEmpty {
@@ -34227,6 +34227,56 @@ extension PlaybackCoordinatorTests {
     return parent
   }
 
+  func testBluRayStorageRoundTripsNanosecondsThroughListingVerificationAndDownload() async throws {
+    backendVersion = "v3.4.1"
+    let api = makeService()
+    let directory = DiscFileItem.directory(try XCTUnwrap(DiscPath("/library")))
+    let path = "/library/movie.nfo"
+    let bytes = Data("test".utf8)
+    let listing = """
+      {"success":true,"data":[{"storage":"local","path":"\(path)","type":"file","name":"movie.nfo",
+       "fileid":"key","size":4,"modify_time_ns":"1731234567890123456","change_time_ns":"1731234567890123457"}]}
+      """
+    PlaybackURLProtocol.stub.configure {
+      $0.discListings[directory.path] = (200, listing)
+      $0.discListings[path] = (200, listing)
+      $0.discBytes[path] = bytes
+    }
+    let files = try await api.localStorageItems(directory, verified: false)
+    let file = try XCTUnwrap(files.first)
+    XCTAssertEqual(file.modify_time_ns, "1731234567890123456")
+    XCTAssertEqual(file.change_time_ns, "1731234567890123457")
+    let checked = try await api.localStorageItems(file, verified: true)
+    XCTAssertEqual(checked, files)
+    let data = try await api.readDiscFile(file)
+    XCTAssertEqual(data, bytes)
+    let reads = PlaybackURLProtocol.stub.requests().filter { $0.url.path.contains("/storage/") }
+    XCTAssertEqual(reads.map(\.url.path), ["/api/v1/storage/list", "/api/v1/storage/agent/list", "/api/v1/storage/download"])
+    for read in reads.dropFirst() {
+      let input = try JSONDecoder().decode(DiscFileItem.Input.self, from: read.body)
+      XCTAssertEqual(input.fileid, "key")
+      XCTAssertEqual(input.modify_time_ns, 1_731_234_567_890_123_456)
+      XCTAssertEqual(input.change_time_ns, 1_731_234_567_890_123_457)
+    }
+  }
+
+  func testBluRayLiteAllowsOwnDirectoryButNeverFallsBackForVerifiedReads() async throws {
+    let api = makeService()
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0", APP_EDITION: "lite")
+    let directory = DiscFileItem.directory(try XCTUnwrap(DiscPath("/library")))
+    PlaybackURLProtocol.stub.configure {
+      $0.discListings[directory.path] = (200, #"{"success":true,"data":[]}"#)
+    }
+    let items = try await api.localStorageItems(directory, verified: false)
+    XCTAssertTrue(items.isEmpty)
+    do {
+      _ = try await api.localStorageItems(directory, verified: true)
+      XCTFail("Lite 不得把需要路径核验的请求降级为普通浏览")
+    } catch DiscError.unavailable {}
+    let reads = PlaybackURLProtocol.stub.requests().filter { $0.url.path.contains("/storage/") }
+    XCTAssertEqual(reads.map(\.url.path), ["/api/v1/storage/list"])
+  }
+
   func testBluRayManualSearchUsesConfiguredTypeAndCategoryFolders() async throws {
     let (app, _, _) = mpPlayback(servers: [], version: "v3.3.9")
     let movie = MediaInfo(tmdb_id: 42, title: "Example", type: "电影")
@@ -34367,7 +34417,7 @@ extension PlaybackCoordinatorTests {
       XCTAssertEqual(playback.versionSource.id, "video")
       XCTAssertEqual(mpManifests.compactMap { mpQuery($0)["media_source_id"] }, ["source1", "disc", "video"])
       let paths = PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/storage/list") }
-        .compactMap { try? JSONDecoder().decode(DiscFileItem.self, from: $0.body).path }
+        .compactMap { try? JSONDecoder().decode(DiscFileItem.Input.self, from: $0.body).path }
       XCTAssertTrue(paths.contains(root.value + "/BDMV/"), "应先按本集的整理记录核盘，再回退到普通文件")
       XCTAssertNil(app.discPicker.request)
     }
@@ -34448,7 +34498,7 @@ extension PlaybackCoordinatorTests {
       }
       await app.resolvingTask?.value
       let paths = PlaybackURLProtocol.stub.requests().dropFirst(start).filter { $0.url.path.hasSuffix("/storage/list") }
-        .compactMap { try? JSONDecoder().decode(DiscFileItem.self, from: $0.body).path }
+        .compactMap { try? JSONDecoder().decode(DiscFileItem.Input.self, from: $0.body).path }
       let directory = root.value + "/BDMV/"
       XCTAssertTrue(paths.contains { $0.hasPrefix(directory) && $0 != directory }, "\(paths) \(app.failure?.message ?? "")")
       XCTAssertFalse(paths.contains { $0.contains("Season 01") })
@@ -34508,7 +34558,7 @@ extension PlaybackCoordinatorTests {
         scope: app.serverPoolForTesting.scope, queued: playback.episode, host: .player, fromQueue: false)
     }
     let paths = PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/storage/list") }
-      .compactMap { try? JSONDecoder().decode(DiscFileItem.self, from: $0.body).path }
+      .compactMap { try? JSONDecoder().decode(DiscFileItem.Input.self, from: $0.body).path }
     XCTAssertTrue(paths.contains(root.value + "/BDMV/"), "\(paths)")
     XCTAssertFalse(paths.contains { $0.hasPrefix(other.value) })
     XCTAssertFalse(paths.contains("/library/"), "有整理记录时不枚举媒体库")
@@ -34679,7 +34729,7 @@ extension PlaybackCoordinatorTests {
       try await waitUntil { app.session != nil || app.failure != nil || app.discPicker.request != nil }
       XCTAssertNil(app.discPicker.request, "唯一且已核实的本集原盘直接播放")
       let paths = PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/storage/list") }
-        .compactMap { try? JSONDecoder().decode(DiscFileItem.self, from: $0.body).path }
+        .compactMap { try? JSONDecoder().decode(DiscFileItem.Input.self, from: $0.body).path }
       if code == "NotAllowed" {
         XCTAssertNil(app.session)
         XCTAssertEqual(app.failure?.message, DiscError.playbackDenied.localizedDescription)
@@ -34834,7 +34884,7 @@ extension PlaybackCoordinatorTests {
       let start = PlaybackURLProtocol.stub.requests().count
       try await open(full, at: index, options: 0)
       let roots = PlaybackURLProtocol.stub.requests().dropFirst(start).filter { $0.url.path.hasSuffix("/storage/list") }
-        .compactMap { try? JSONDecoder().decode(DiscFileItem.self, from: $0.body).path }
+        .compactMap { try? JSONDecoder().decode(DiscFileItem.Input.self, from: $0.body).path }
       XCTAssertEqual(roots, [records[index - 2].root.value + "/"])
       XCTAssertEqual(app.failure?.message, DiscError.changed.localizedDescription)
       app.dismissFailure(try XCTUnwrap(app.failure).id)
@@ -35439,7 +35489,7 @@ extension PlaybackCoordinatorTests {
         await coordinator.switchTaskForTesting?.value
         let requests = PlaybackURLProtocol.stub.requests()
         let folders = requests.filter { $0.url.path.hasSuffix("/storage/list") }
-          .compactMap { try? JSONDecoder().decode(DiscFileItem.self, from: $0.body).path }
+          .compactMap { try? JSONDecoder().decode(DiscFileItem.Input.self, from: $0.body).path }
         if !direct { XCTAssertTrue(requests.contains { $0.url.path.hasSuffix("/history/transfer") }) }
         XCTAssertTrue(requests.contains { $0.url.path.hasSuffix("/storage/download") })
         XCTAssertEqual(folders.contains { $0.contains("/BDMV/PLAYLIST/") }, id == 42, "direct=\(direct), id=\(id), imdb=\(imdb)")
@@ -35523,7 +35573,7 @@ extension PlaybackCoordinatorTests {
       await app.switchTaskForTesting?.value
       let requests = PlaybackURLProtocol.stub.requests()
       let folders = requests.filter { $0.url.path.hasSuffix("/storage/list") }
-        .compactMap { try? JSONDecoder().decode(DiscFileItem.self, from: $0.body).path }
+        .compactMap { try? JSONDecoder().decode(DiscFileItem.Input.self, from: $0.body).path }
       XCTAssertTrue(requests.contains { $0.url.path.hasSuffix("/storage/download") }, "未读整剧 NFO，id=\(id)")
       XCTAssertEqual(folders.contains { $0.contains("/BDMV/PLAYLIST/") }, id == 100, "id=\(id), \(folders)")
     }
@@ -35594,7 +35644,7 @@ extension PlaybackCoordinatorTests {
       await app.switchTaskForTesting?.value
       let requests = PlaybackURLProtocol.stub.requests()
       let folders = requests.filter { $0.url.path.hasSuffix("/storage/list") }
-        .compactMap { try? JSONDecoder().decode(DiscFileItem.self, from: $0.body).path }
+        .compactMap { try? JSONDecoder().decode(DiscFileItem.Input.self, from: $0.body).path }
       XCTAssertEqual(requests.contains { $0.url.path.hasSuffix("/storage/download") }, !onlyDetailID,
         "只有详情页编号命中时不应为了找盘扫描整剧目录，id=\(id)")
       if history && (source != root.value || id == 999) {
@@ -35796,7 +35846,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(result?.availability, initial?.availability)
     let requests = PlaybackURLProtocol.stub.requests().dropFirst(start)
     let directories = requests.filter { $0.url.path.hasSuffix("/storage/agent/list") }
-      .compactMap { try? JSONDecoder().decode(DiscFileItem.self, from: $0.body) }.filter { $0.type == "dir" }
+      .compactMap { try? JSONDecoder().decode(DiscFileItem.Input.self, from: $0.body) }.filter { $0.type == "dir" }
     XCTAssertEqual(directories.count, 4)
   }
 
@@ -36314,7 +36364,7 @@ extension PlaybackCoordinatorTests {
     try await failDiscStream(app, target: .serverItem(serverName: "emby", itemID: "m1"))
     await app.switchTaskForTesting?.value
     let paths = PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/storage/list") }
-      .compactMap { try? JSONDecoder().decode(DiscFileItem.self, from: $0.body).path }
+      .compactMap { try? JSONDecoder().decode(DiscFileItem.Input.self, from: $0.body).path }
     XCTAssertEqual(paths.filter { $0 == "/library/Film/" }.count, 2)
     XCTAssertEqual(paths.filter { $0 == "/library/Film/BDMV/" }.count, 2)
     XCTAssertEqual(paths.filter { $0 == "/library/Film/BDMV/PLAYLIST/" }.count, 1)
@@ -37544,7 +37594,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(initial.startSeconds, 60)
     let reads = episodeStorageReads
     XCTAssertTrue(PlaybackURLProtocol.stub.requests().contains {
-      (try? JSONDecoder().decode(DiscFileItem.self, from: $0.body))?.path == folder
+      (try? JSONDecoder().decode(DiscFileItem.Input.self, from: $0.body))?.path == folder
     })
     initial.itemDidLoadForTesting()
     initial.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 404, message: "")))

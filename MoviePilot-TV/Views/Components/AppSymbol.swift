@@ -17,6 +17,7 @@ nonisolated enum AppSymbol {
   // MARK: 媒体类型与分类
 
   static let movie = "film"
+  static let bluRayDisc = "opticaldisc"
   /// 电视剧；季（含「第 1 季第 3 集」这类季集合写）也用它。
   static let tv = "tv"
   static let collection = "rectangle.stack"
@@ -45,6 +46,7 @@ nonisolated enum AppSymbol {
   static let addFilterGroup = "plus.circle"
   static let unsubscribe = "minus.circle"
   static let removeFromContinueWatching = "minus.circle"
+  static let removeDiscMapping = "minus.circle"
   /// 已订阅就是「已加进来」：和操作成功同一个对勾。
   static let subscribed = success
   static let forkSubscription = "document.on.document"

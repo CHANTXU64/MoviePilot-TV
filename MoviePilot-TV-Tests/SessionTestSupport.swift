@@ -695,7 +695,7 @@ actor SessionRefreshURLProtocolStub {
     }
 
     if url.path == "/api/v1/storage/download", !discFiles.isEmpty, let body = request.readBodyForTesting() {
-      let path = try JSONDecoder().decode(DiscFileItem.self, from: body).path
+      let path = try JSONDecoder().decode(DiscFileItem.Input.self, from: body).path
       if let bytes = discFiles[path] {
         let start = request.value(forHTTPHeaderField: "Range").flatMap { Int($0.dropFirst(6).dropLast()) }
         let offset = start ?? 0
@@ -709,7 +709,7 @@ actor SessionRefreshURLProtocolStub {
     }
     if url.path == "/api/v1/storage/agent/list" || url.path == "/api/v1/storage/list",
       !discListings.isEmpty, let body = request.readBodyForTesting() {
-      let path = try JSONDecoder().decode(DiscFileItem.self, from: body).path
+      let path = try JSONDecoder().decode(DiscFileItem.Input.self, from: body).path
       discRequests.append(path)
       if let data = discListings[path], let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil) {
         return (response, data)

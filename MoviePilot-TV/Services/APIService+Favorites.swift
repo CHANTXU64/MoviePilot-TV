@@ -39,7 +39,7 @@ nonisolated struct FavoriteTarget: Hashable, Codable, Sendable {
   /// MP 最近添加和续播用路径，浏览和详情用数字。收藏列表补齐详情后不再保留原始键。
   var plexFavoritePath: String? {
     guard serverType == .plex, let key = MediaServerType.plexRatingKey(itemID) else { return nil }
-    return "/library/metadata/" + key
+    return MediaServerType.plexMetadataKey(key)
   }
 
   /// 卡片只回填当前编号的状态，false 不能排除另一种编号已收藏。
