@@ -157,11 +157,14 @@ final class DiscSearchStore {
         zip(saved.entries, entries).allSatisfy { $0.verified && $0.root == $1.root && $0.range == $1.range }
     } ?? false
     let partial = manual?.partial == true || (!confirmed && !hints.isEmpty && incomplete)
-    let unique = !partial && manual == nil && entries.count == 1 && !work.ids.isEmpty && entries.allSatisfy { entry in
+    // 电影按整部判断，剧集由打开时按本集过滤。任何一张盘范围未知时，不能证明本集只有一个候选。
+    let complete = !partial && manual == nil && !work.ids.isEmpty && entries.allSatisfy { entry in
       let edition = DiscEdition(entry.root.editionLabel)
-      return !edition.conflict && edition.number == nil && (work.season == nil || entry.range != nil)
+      guard !edition.conflict else { return false }
+      if let season = work.season { return entry.range?.season == season }
+      return entries.count == 1 && edition.number == nil
     }
-    let skipPicker = confirmed || unique
+    let skipPicker = confirmed || complete
     var result = DiscInventory(work: work, entries: entries, partial: partial, singleCandidate: skipPicker)
     if let latestDisc, work == latestDisc.work, !result.partial,
       let index = entries.firstIndex(where: { $0.root == latestDisc.entry.root && $0.range == latestDisc.entry.range }) {

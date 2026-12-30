@@ -106,7 +106,7 @@ nonisolated struct DiscInventory: Codable, Equatable, Sendable {
   let work: DiscWork
   let entries: [Entry]
   let partial: Bool
-  /// 面板已选定唯一候选。只省掉重复选盘，不能代替读盘核验或开放连播。
+  /// 按本片或本集筛选后仅剩一个候选时可免选。不能代替读盘核验或开放连播。
   var singleCandidate = false
   /// 只用于从本机继续观看卡打开该盘，不写入搜索缓存，也不传给下一集。
   var resume: DiscHomeBookmark.Selection?

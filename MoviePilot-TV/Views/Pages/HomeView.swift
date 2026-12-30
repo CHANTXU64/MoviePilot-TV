@@ -933,7 +933,7 @@ private struct MediaSectionView: View {
           notificationManager.show(message: "原盘记录已变化或无法保存，请刷新后重试", type: .error)
         }
       } label: {
-        Label("从继续观看移除", systemImage: "minus.circle")
+        Label("从继续观看移除", systemImage: AppSymbol.removeFromContinueWatching)
       }
     }
   }
