@@ -1,11 +1,15 @@
 import SwiftUI
 
 struct LoginView: View {
+  private enum Field: Hashable {
+    case serverURL, submit
+  }
+
   @StateObject private var viewModel: LoginViewModel
   @State private var showsScanLoginNotice = false
-  /// 说明关掉后把焦点送回服务器地址，不用再从最底下往上按。
-  @State private var returnsToServerURL = false
-  @FocusState private var isServerURLFocused: Bool
+  /// 键盘或说明收起后要去的地方。系统会把焦点还给打开它们的控件，要等完全收完再移。
+  @State private var pendingFocus: Field?
+  @FocusState private var focusedField: Field?
 
   init(manager: SessionManager) {
     _viewModel = StateObject(wrappedValue: LoginViewModel(manager: manager))
@@ -27,7 +31,7 @@ struct LoginView: View {
         VStack(spacing: 20) {
           TextField("服务器地址 (例如 http://192.168.1.5:3000)", text: $viewModel.serverURL)
             .keyboardType(.URL)
-            .focused($isServerURLFocused)
+            .focused($focusedField, equals: .serverURL)
 
           TextField("用户名", text: $viewModel.username)
             .textContentType(.username)
@@ -60,7 +64,8 @@ struct LoginView: View {
             }
             .frame(maxWidth: .infinity)
           }
-          .disabled(viewModel.serverURL.isEmpty || viewModel.username.isEmpty || viewModel.password.isEmpty)
+          .disabled(!canSubmit)
+          .focused($focusedField, equals: .submit)
 
           Button {
             guard !viewModel.isLoading else { return }
@@ -73,13 +78,15 @@ struct LoginView: View {
         .frame(width: 600)
       }
     }
+    // 键盘用「下一项」连着填，收起后焦点会回到最先点开的输入框。填齐了就直接去登录。
+    .onSubmit { if canSubmit { pendingFocus = .submit } }
+    // 说明关掉后回到服务器地址，不用再从最底下往上按。
     .onChange(of: showsScanLoginNotice) { _, isShowing in
-      returnsToServerURL = !isShowing
+      pendingFocus = isShowing ? nil : .serverURL
     }
-    // 弹窗收起时系统会把焦点还给原按钮，要等它完全收完再移。
-    .background(PresentationReadyAction(isEnabled: returnsToServerURL) {
-      returnsToServerURL = false
-      isServerURLFocused = true
+    .background(PresentationReadyAction(isEnabled: pendingFocus != nil) {
+      focusedField = pendingFocus
+      pendingFocus = nil
     })
     // MoviePilot 的登录令牌默认 8 天过期，服务重启也会作废，且没有续期接口，扫码换来的登录留不住，所以只给说明。
     .alert("扫码登录还没做 🥲", isPresented: $showsScanLoginNotice) {
@@ -98,5 +105,9 @@ struct LoginView: View {
         viewModel.errorMessage = nil
       }
     }
+  }
+
+  private var canSubmit: Bool {
+    !viewModel.serverURL.isEmpty && !viewModel.username.isEmpty && !viewModel.password.isEmpty
   }
 }

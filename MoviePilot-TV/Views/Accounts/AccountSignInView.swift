@@ -38,6 +38,8 @@ struct AccountSignInView: View {
   @State private var isLoading = false
   @State private var errorMessage: String?
   @State private var loginTask: Task<Void, Never>?
+  /// 键盘收起后要去的地方，同登录页。
+  @State private var pendingFocus: Field?
   @FocusState private var focusedField: Field?
 
   var body: some View {
@@ -93,6 +95,12 @@ struct AccountSignInView: View {
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .defaultFocus($focusedField, initialField)
+    // 键盘用「下一项」连着填，收起后焦点会回到最先点开的输入框。填齐了就直接去登录。
+    .onSubmit { if canSubmit { pendingFocus = .submit } }
+    .background(PresentationReadyAction(isEnabled: pendingFocus != nil) {
+      focusedField = pendingFocus
+      pendingFocus = nil
+    })
     .onAppear {
       if coversContent { CostlyModalPresentation.register(costlyToken) }
       prefill()
