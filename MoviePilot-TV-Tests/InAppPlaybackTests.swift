@@ -45604,6 +45604,7 @@ extension PlaybackCoordinatorTests {
     await session.switchTask?.value
     XCTAssertEqual(mpManifests.count, 3)
     XCTAssertTrue(mpManifests.allSatisfy { $0.method == "GET" && $0.cachePolicy == .reloadIgnoringLocalCacheData })
+    XCTAssertTrue(mpManifests.allSatisfy { $0.timeout == 20 })
     XCTAssertEqual(session.mediaSource.id, "third")
     session.itemDidLoadForTesting()
     session.handleCurrent(.positionConfirmed(100, isPlaying: true))

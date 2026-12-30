@@ -196,7 +196,7 @@ final class APIRequestRedirectTests: XCTestCase {
     let embyDowngraded = try XCTUnwrap(URL(string: "http://emby.example.com/emby/Items/1/PlaybackInfo/?UserId=u"))
     let semantics: [RequestSemantics] = [
       .read, .queryPost, .authentication(fromLoginPage: true), .authentication(fromLoginPage: false),
-      .mutation(method: "POST"), .mutation(method: "GET"),
+      .mutation(method: "POST"), .mutation(method: "GET"), .openPlaybackSession,
     ]
     for item in semantics {
       for status in [301, 302, 307, 308] {
@@ -226,6 +226,56 @@ final class APIRequestRedirectTests: XCTestCase {
     XCTAssertEqual(
       RedirectFailure(reason: .mediaServerDowngrade, writeUnconfirmed: false).message,
       "媒体服务器要求改用不加密的 HTTP 连接，已拒绝。请检查媒体服务器的反向代理配置。")
+  }
+
+  func testLocalStreamRedirectPreservesCredentialsAndRejectsAChangedVersion() async throws {
+    let service = makeAuthorizedService()
+    defer { clearSession(service) }
+    let query = "server=MoviePilot%20Local&itemid=42&media_source_id=A"
+    let endpoint = "/mediaserver/stream-info"
+    let normalized = "https://redirect-tests.local/api/v1\(endpoint)/?"
+    APIRequestRedirectURLProtocol.setRedirects {
+      $0.streamInfo = URL(string: normalized + query)
+      $0.status = 307
+    }
+    _ = try await service.bearerRequest(endpoint: endpoint + "?" + query, semantics: .openPlaybackSession)
+    let sent = APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local")
+    XCTAssertEqual(sent.map(\.httpMethod), ["GET", "GET"])
+    XCTAssertEqual(sent.last?.url?.absoluteString, normalized + query)
+    XCTAssertEqual(sent.last?.value(forHTTPHeaderField: "Authorization"), "Bearer session-token")
+    XCTAssertEqual(sent.last?.cachePolicy, .reloadIgnoringLocalCacheData)
+
+    APIRequestRedirectURLProtocol.setRedirects {
+      $0.streamInfo = URL(string: normalized + query.replacingOccurrences(of: "=A", with: "=B"))
+    }
+    do {
+      _ = try await service.bearerRequest(endpoint: endpoint + "?" + query, semantics: .openPlaybackSession)
+      XCTFail("不能携带凭据跳到其他片源")
+    } catch APIError.untrustedRedirect(let failure) {
+      XCTAssertEqual(failure.reason, .endpointChanged)
+      XCTAssertTrue(failure.writeUnconfirmed)
+    }
+    XCTAssertEqual(APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local").count, 3)
+  }
+
+  func testPlaybackSessionCanOnlyFollowOneMethodPreservingNormalization() throws {
+    let policy = RequestRedirectPolicy(boundary: .moviePilot(baseURL: "https://mp.example.com/mp"))
+    let base = "https://mp.example.com/mp/api/v1/mediaserver/stream-info"
+    let source = try XCTUnwrap(URL(string: base + "?itemid=42"))
+    let normalized = try XCTUnwrap(URL(string: base + "/?itemid=42"))
+    let changed = try XCTUnwrap(URL(string: base + "/?itemid=43"))
+    for status in [301, 302, 303] {
+      XCTAssertEqual(policy.refusal(from: source, to: normalized, semantics: .openPlaybackSession,
+        status: status, isFirstRedirect: true), .unsafeReplay)
+    }
+    for status in [307, 308] {
+      XCTAssertNil(policy.refusal(from: source, to: normalized, semantics: .openPlaybackSession,
+        status: status, isFirstRedirect: true))
+      XCTAssertEqual(policy.refusal(from: source, to: changed, semantics: .openPlaybackSession,
+        status: status, isFirstRedirect: true), .endpointChanged)
+      XCTAssertEqual(policy.refusal(from: normalized, to: source, semantics: .openPlaybackSession,
+        status: status, isFirstRedirect: false), .redirectLoop)
+    }
   }
 
   /// 同主机跳转把 `/api/v1/` 的斜杠编码成 `%2F`：按 RFC 3986 它不是一个路径段分隔符，不能带凭据跟随。
@@ -2459,6 +2509,7 @@ private final class APIRequestRedirectURLProtocol: URLProtocol {
   struct Redirects {
     var login: URL?
     var statistic: URL?
+    var streamInfo: URL?
     var searchStream: URL?
     var subtitle: URL?
     var manualTransfer: URL?
@@ -2613,6 +2664,12 @@ private final class APIRequestRedirectURLProtocol: URLProtocol {
           redirect(to: target)
         } else {
           respond(statusCode: 200, contentType: "application/json", data: Data(body.utf8))
+        }
+      case "/api/v1/mediaserver/stream-info":
+        if let target = redirects.streamInfo, target != url {
+          redirect(to: target)
+        } else {
+          respond(statusCode: 200, contentType: "application/json", data: Data(#"{"play_session_id":"42"}"#.utf8))
         }
       case "/api/v1/mediaserver/stream-subtitle":
         if let target = redirects.subtitle, target != url {

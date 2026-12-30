@@ -327,7 +327,7 @@ struct MoviePilotMediaClient: Sendable {
     try check()
     return try await scope.localStreams.open(itemID: itemID) { beforeSend in
       try await read("/mediaserver/stream-info", itemID: itemID, params: params,
-        semantics: .mutation(method: "GET"), beforeSend: beforeSend)
+        timeout: 20, semantics: .openPlaybackSession, beforeSend: beforeSend)
     }
   }
 

@@ -82,7 +82,7 @@ extension APIService {
       guard authentication != .anonymous, token != nil,
         authenticationOwner?.candidate == nil || authRecovery.isRenewing else { throw CancellationError() }
       // v3 起 403 是业务拒绝，保留原因，不探测、不重登、不重发。
-      if rejection.status == 403 && accessPolicy.distinguishesForbidden {
+      if rejection.status == 403 && (accessPolicy.distinguishesForbidden || semantics == .openPlaybackSession) {
         if rejection.vault === requestCookieVault { refreshPermissionsAfterDenial(messages: rejection.messages) }
         throw rejection.forbidden
       }

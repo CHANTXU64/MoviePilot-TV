@@ -1042,7 +1042,7 @@ class APIService: ObservableObject {
     var request = URLRequest(url: url)
     request.httpMethod = semantics.httpMethod
     switch semantics {
-    case .freshRead, .mutation(method: "GET"): request.cachePolicy = .reloadIgnoringLocalCacheData
+    case .freshRead, .openPlaybackSession, .mutation(method: "GET"): request.cachePolicy = .reloadIgnoringLocalCacheData
     default: break
     }
     if let token = lease.token {

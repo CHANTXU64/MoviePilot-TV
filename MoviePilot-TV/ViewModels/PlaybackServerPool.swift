@@ -606,6 +606,7 @@ final class PlaybackServerPool {
 
   /// 立即撤下内置库，保留外部服务器的连接、目录身份和个人绑定。
   func retireLocalMediaServer() -> PlaybackServer.Destination? {
+    scope.localStreams.cancelAll()
     guard let catalog = scope.catalog, let local = catalog.servers.first(where: \.isMoviePilotLocal) else { return nil }
     if let target = targets[local.name], target.server == local {
       targets[local.name] = nil

@@ -4181,6 +4181,158 @@ extension SessionAccountOwnershipTests {
       #"{"access_token":"rotated","token_type":"bearer","user_id":1,"user_name":"test-user","permissions":{"discovery":true,"search":true,"subscribe":true,"manage":true}}"#)
   }
 
+  private static let localManifestPath = "/mediaserver/stream-info"
+  private static let localManifest = """
+    {"success":true,"data":{"item_id":"42","server":"MoviePilot Local","media_source_id":"v42",
+     "content_url":"http://internal/api/v1/mediaserver/stream?server=MoviePilot+Local&itemid=42&media_source_id=v42",
+     "play_session_id":"local-42","progress_sync_mode":"userdata"}}
+    """
+
+  private func localSelection(pendingOwner: Bool = false) async throws -> (SessionManager, PlaybackSelection) {
+    await configure()
+    await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"v3.4.1"}"#)
+    if pendingOwner { await stub.respond("/widget/context", status: -1) }
+    let manager = launch()
+    _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
+    manager.current.authenticationRetryDelaysForTesting = []
+    let pool = manager.current.sessionScope.playbackCoordinator.serverPoolForTesting
+    let local = MediaServerConf(name: PlaybackServer.localName, type: "local", enabled: FlexibleBool(true))
+    let target = try XCTUnwrap(pool.catalog(in: [local]).playableServer(named: local.name))
+    await stub.respond("/mediaserver/detail", json: """
+      {"success":true,"data":{"item_id":"42","item_type":"Movie","title":"测试","duration_ms":1000000,
+       "media_sources":[{"id":"v42","container":"mkv"}]}}
+      """)
+    await stub.respond(Self.localManifestPath, json: Self.localManifest)
+    let versions = try await pool.withConnection(to: target) {
+      try await $0.playbackVersions(for: ServerMediaItem(id: "42", kind: .movie), isPlayback: true)
+    }
+    return (manager, try versions.select(.automatic))
+  }
+
+  func testLocalManifestPlaysWithoutProgressWhileOwnerIsPending() async throws {
+    let (manager, selection) = try await localSelection(pendingOwner: true)
+    XCTAssertNil(manager.session.account)
+    let stream = try await selection.prepareStream()
+    XCTAssertEqual(stream.playSessionID, "local-42")
+    XCTAssertEqual(stream.progressNotice, "本次不保存观看进度")
+    guard case .independent = stream.reporting else { return XCTFail("未核实成员不能上报进度") }
+    XCTAssertFalse(manager.session.canMaintainAccount)
+    let checks = await count("/widget/context")
+    XCTAssertEqual(checks, 1)
+  }
+
+  func testLocalManifestDoesNotProbeAfterIdle() async throws {
+    let (manager, selection) = try await localSelection()
+    let api = manager.current
+    api.authRecovery.nowForTesting = { Date().addingTimeInterval(601) }
+    XCTAssertTrue(api.authRecovery.isIdle)
+    let probes = await count("/user/current")
+    let stream = try await selection.prepareStream()
+    XCTAssertEqual(stream.playSessionID, "local-42")
+    XCTAssertNil(stream.progressNotice)
+    let after = await count("/user/current")
+    XCTAssertEqual(after, probes)
+    XCTAssertFalse(api.authRecovery.isIdle)
+  }
+
+  func testLocalManifestRenewsAndReopensSameSelectionOnlyOnce() async throws {
+    let (manager, selection) = try await localSelection()
+    let api = manager.current
+    await expireBearer()
+    await stub.respond(Self.localManifestPath, status: 401)
+    await stub.holdNext(Self.localManifestPath)
+    let opening = Task { try await selection.prepareStream() }
+    await stub.waitForRequest(path: "/api/v1" + Self.localManifestPath)
+    await stub.respond(Self.localManifestPath, json: Self.localManifest)
+    await stub.resumeHeld()
+    let stream = try await opening.value
+    XCTAssertTrue(manager.current === api)
+    XCTAssertEqual(stream.playSessionID, "local-42")
+    XCTAssertNil(stream.progressNotice)
+    let queries = await stub.queries(Self.localManifestPath)
+    XCTAssertEqual(queries, Array(repeating: ["server": PlaybackServer.localName, "itemid": "42", "media_source_id": "v42"], count: 2))
+    let bearer = await stub.header(named: "Authorization", forPath: "/api/v1" + Self.localManifestPath)
+    XCTAssertEqual(bearer, "Bearer rotated")
+  }
+
+  func testLocalManifestCannotReopenAfterRenewalChangesOwner() async throws {
+    let (manager, selection) = try await localSelection()
+    let original = manager.current
+    await expireBearer()
+    await owner(b)
+    await stub.respond(Self.localManifestPath, status: 401)
+    do {
+      _ = try await selection.prepareStream()
+      XCTFail("旧账号选版不能带到新的成员分区")
+    } catch is CancellationError {}
+    XCTAssertFalse(manager.current === original)
+    XCTAssertEqual(manager.session.account?.owner, .verified(b))
+    let attempts = await count(Self.localManifestPath)
+    XCTAssertEqual(attempts, 1)
+  }
+
+  func testLocalManifestCancelledDuringRenewalDoesNotReopenAbandonedVersion() async throws {
+    let (manager, selection) = try await localSelection()
+    await expireBearer()
+    await stub.respond(Self.localManifestPath, status: 401)
+    await stub.holdNext("/user/current")
+    let abandoned = Task { try await selection.prepareStream() }
+    await stub.waitForRequest(path: "/api/v1/user/current")
+    abandoned.cancel()
+    do {
+      _ = try await abandoned.value
+      XCTFail("已取消的选版不能继续起播")
+    } catch is CancellationError {}
+    await stub.respond(Self.localManifestPath, json: Self.localManifest)
+    await stub.resumeHeld()
+    let stream = try await selection.prepareStream()
+    XCTAssertEqual(manager.current.token, "rotated")
+    XCTAssertEqual(stream.playSessionID, "local-42")
+    let attempts = await count(Self.localManifestPath)
+    XCTAssertEqual(attempts, 2, "只允许被拒的请求和最后一次选择")
+  }
+
+  func testLocalManifestRetiresBeforeBlockedRequestReturnsOnLite() async throws {
+    let (manager, selection) = try await localSelection()
+    await stub.holdNext(Self.localManifestPath)
+    let cancelled = expectation(description: "撤下本地库立即结束取流等待")
+    let opening = Task {
+      do {
+        _ = try await selection.prepareStream()
+        XCTFail("不能交付已撤下的本地库")
+      } catch is CancellationError {
+        cancelled.fulfill()
+      }
+    }
+    await stub.waitForRequest(path: "/api/v1" + Self.localManifestPath)
+    manager.current.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.1", APP_EDITION: "lite")
+    await fulfillment(of: [cancelled], timeout: 2)
+    await stub.resumeHeld()
+    try await opening.value
+    let attempts = await count(Self.localManifestPath)
+    XCTAssertEqual(attempts, 1)
+  }
+
+  func testLocalManifestDoesNotRetryUncertainFailuresOrPermissionDenial() async throws {
+    let (manager, selection) = try await localSelection()
+    let probes = await count("/user/current")
+    for status in [-1, 502, 403] {
+      await stub.respond(Self.localManifestPath, status: status)
+      do {
+        _ = try await selection.prepareStream()
+        XCTFail("取流未成功")
+      } catch APIError.networkError(let error) where status == -1 {
+        XCTAssertEqual((error as? URLError)?.code, .timedOut)
+      } catch APIError.httpStatus(502, _, _) where status == 502 {
+      } catch APIError.confirmedForbidden where status == 403 {}
+    }
+    let attempts = await count(Self.localManifestPath)
+    let after = await count("/user/current")
+    XCTAssertEqual(attempts, 3)
+    XCTAssertEqual(after, probes)
+    XCTAssertTrue(manager.session.canMaintainAccount)
+  }
+
   func testQueryPostResumesAfterRenewalWithPendingOwnerButSchedulerGETNeverReplays() async throws {
     let manager = try await login()
     let api = manager.current
