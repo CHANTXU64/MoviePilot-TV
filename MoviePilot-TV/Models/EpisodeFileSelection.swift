@@ -19,8 +19,7 @@ nonisolated struct EpisodeFileCandidate: Equatable, Sendable, Identifiable {
   /// 只用于当前单集面板。文件、轨道和播放许可始终按媒体库的原始候选复核。
   enum Sidecar: Equatable, Sendable { case unavailable, canCheck, matched }
   var sidecar: Sidecar = .unavailable
-  private var confirmedByLibrary: Bool { match == nil || remembered }
-  var confirmed: Bool { confirmedByLibrary || sidecar == .matched }
+  var confirmed: Bool { match == nil || remembered }
   /// 卡片快捷起播只影响面板提示和启动时复核。
   private(set) var usesCardPermission = false
   /// 只允许本人手选该文件。按实际文件续播和上报，不建立首选或连播关系。
@@ -28,7 +27,7 @@ nonisolated struct EpisodeFileCandidate: Equatable, Sendable, Identifiable {
 
   func forPanel(isDefault: Bool) -> Self {
     var file = self
-    file.usesCardPermission = isDefault && !confirmedByLibrary && match?.acceptsCardPlayback == true
+    file.usesCardPermission = isDefault && !confirmed && match?.acceptsCardPlayback == true
     return file
   }
   /// 预览详情可能比季清单多出日期反证。面板要先展示风险，用户才能决定是否仍播这份文件。
@@ -47,6 +46,7 @@ nonisolated struct EpisodeFileCandidate: Equatable, Sendable, Identifiable {
     }
     var copy = self
     copy.match = match
+    if copy.sidecar == .matched { copy.sidecar = .canCheck }
     copy.usesCardPermission = false
     return copy
   }
@@ -135,7 +135,7 @@ nonisolated struct EpisodeFileCandidate: Equatable, Sendable, Identifiable {
       item.externalIDs.allSatisfy({ other.item.externalIDs[$0.key] == $0.value })
     else { return false }
     // 按号候选可被详情、整理记录或后台补查核实。首选本身不能替代核实，也不能反向丢失依据。
-    if match?.possibleCombined == true, other.confirmedByLibrary, other.coverage.contains(episode) { return true }
+    if match?.possibleCombined == true, other.confirmed, other.coverage.contains(episode) { return true }
     if match?.recovery != nil, !other.isManualOnly, coverage == other.coverage {
       if other.item.tmdbEpisodeID == episode { return true }
       if match?.recovery == .ambiguous, other.match?.recovery != nil { return true }
@@ -143,7 +143,7 @@ nonisolated struct EpisodeFileCandidate: Equatable, Sendable, Identifiable {
     guard coverage == other.coverage, isManualOnly == other.isManualOnly,
       (match?.pathConflict == true) == (other.match?.pathConflict == true),
       (match?.possibleCombined == true) == (other.match?.possibleCombined == true),
-      !usesCardPermission || other.confirmedByLibrary || other.match?.acceptsCardPlayback == true else { return false }
+      !usesCardPermission || other.confirmed || other.match?.acceptsCardPlayback == true else { return false }
     return match != nil || other.match == nil
   }
 }

@@ -5825,6 +5825,14 @@ final class PlaybackCoordinatorTests: XCTestCase {
     }
     await run(coordinator, try XCTUnwrap(decision?.target))
     XCTAssertEqual(coordinator.failure?.message, PlaybackError.unsupported(.noSource).errorDescription, "第一份实际取流失败时保留原错误")
+    coordinator.dismissFailure(try XCTUnwrap(coordinator.failure).id)
+    PlaybackURLProtocol.stub.configure {
+      $0.providerSearch["\(Self.lan)|tmdb.222"] = Self.movieCopy("a1") + "," + Self.movieCopy("a2")
+      $0.items["\(Self.lan)|a2"] = Self.movieCopy("a2")
+    }
+    await run(coordinator, try XCTUnwrap(decision?.target))
+    XCTAssertEqual(coordinator.session?.item.id, "a2", "第一份无流时仍应尝试其他可播副本")
+    XCTAssertNil(coordinator.discPicker.request)
   }
 
   func testMovieHeaderRecoversOffPagePreferenceLastPlayAndVisibleResume() async throws {
@@ -34180,6 +34188,42 @@ extension PlaybackCoordinatorTests {
     XCTAssertNil(app.discPicker.request)
   }
 
+  func testBluRayMPNextIndependentEpisodeRecoversRefusedFolderWithoutPrompt() async throws {
+    for code in [404, 501] {
+      PlaybackURLProtocol.stub.reset()
+      let (app, _, _) = mpPlayback(version: "v3.3.9")
+      defer { app.endCurrentSession() }
+      app.serverPoolForTesting.moviePilotConnector = MoviePilotConnector()
+      let first = try mpSeriesFixture(detail: #""tmdb_id":"11""#)
+      let root = try stubAutomaticFolder(["长风渡", "Season 01", "S01E02"])
+      PlaybackURLProtocol.stub.configure {
+        $0.browse["mp|stream-info|e1|source1"] = Self.manifest("e1", source: "source1")
+        $0.browse["mp|detail|e2"] = #"""
+          {"item_id":"e2","item_type":"Episode","title":"第二集","tmdb_id":"12","season_number":1,
+          "episode_number":2,"series_id":"s1","media_sources":[{"id":"disc","container":"bluray","name":"S01E02"},
+          {"id":"video","container":"mkv"}]}
+          """#
+        $0.browseStatus["mp|stream-info|e2|disc"] = code
+        $0.browse["mp|stream-info|e2|video"] = Self.manifest("e2", source: "video")
+        $0.transferHistory = #"[{"id":1,"status":true,"type":"电视剧","media_source":"themoviedb","media_id":"100","seasons":"S01","episodes":"E02","dest_storage":"local","dest_fileitem":{"type":"dir","path":"\#(root.value)"}}]"#
+      }
+      await run(app, .episode(first, accepting: .confirmedOnly))
+      let session = try XCTUnwrap(app.session, app.failure?.message ?? "")
+      let next = QueuedEpisode(context: first.context, episode: first.seasonEpisodes[1], seasonEpisodes: first.seasonEpisodes)
+      let change = PlaybackSwitch.item("e2", sourceID: nil, position: 0, episode: next)
+      let playback = try await change.prepare(from: session.switchOrigin, read: app.reporterForTesting.progressRead,
+        resolver: app.episodeResolverForTesting)
+      XCTAssertEqual(playback.episode?.episode.tmdbEpisodeID, 12)
+      XCTAssertEqual(playback.item.id, "e2")
+      XCTAssertEqual(playback.versionSource.id, "video")
+      XCTAssertEqual(mpManifests.compactMap { mpQuery($0)["media_source_id"] }, ["source1", "disc", "video"])
+      let paths = PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/storage/list") }
+        .compactMap { try? JSONDecoder().decode(DiscFileItem.self, from: $0.body).path }
+      XCTAssertTrue(paths.contains(root.value + "/BDMV/"), "应先按本集的整理记录核盘，再回退到普通文件")
+      XCTAssertNil(app.discPicker.request)
+    }
+  }
+
   func testBluRaySameDiscNextEpisodeDoesNotRestartServerStreamWhenDiscIsMissing() async throws {
     configureMultiEpisodeFile()
     PlaybackURLProtocol.stub.configure {
@@ -34261,6 +34305,14 @@ extension PlaybackCoordinatorTests {
   }
 
   func testBluRayMPHistoryUsesRecoveredGroupInsteadOfDisplayOrder() async throws {
+    try await checkBluRayMPHistory(equivalentGroup: false)
+  }
+
+  func testBluRayMPHistoryMatchesAnotherGroupOnlyForTheSameNativeEpisode() async throws {
+    try await checkBluRayMPHistory(equivalentGroup: true)
+  }
+
+  private func checkBluRayMPHistory(equivalentGroup: Bool) async throws {
     let (app, _, streams) = mpPlayback(version: "v3.3.9")
     defer { app.cancelResolving(); app.endCurrentSession() }
     _ = try missingFourthSeason()
@@ -34270,6 +34322,12 @@ extension PlaybackCoordinatorTests {
     PlaybackURLProtocol.stub.configure {
       $0.browse["mp|detail|f16"] = $0.browse["mp|detail|f16"]?.replacingOccurrences(
         of: #""id":"source1""#, with: #""id":"source1","name":"S04E16-E19","container":"bluray""#)
+      if equivalentGroup {
+        $0.tmdbEpisodes["/api/v1/media/group/seasons/all"] = $0.tmdbEpisodes["/api/v1/media/group/seasons/split"]
+        $0.tmdbEpisodes["/api/v1/tmdb/100/4?episode_group=all"] = $0.tmdbEpisodes["/api/v1/tmdb/100/4?episode_group=split"]
+        Self.addCompetingFourthSeason(to: &$0, episodes:
+          #"[{"id":999,"episode_number":16,"air_date":"2022-01-01"}]"#)
+      }
     }
     let list = MoviePilotEpisode.list((1...19).map {
       TmdbEpisode(id: 400 + $0, episodeNumber: 66 + $0, seasonNumber: 1)
@@ -34283,7 +34341,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(streams.selected, ["mp|f16|source1"])
     XCTAssertEqual(episodeStorageReads, 0)
     let playback = session.playback
-    XCTAssertEqual(playback.episode?.coverage.numbering?.list.episodeGroup, "split")
+    XCTAssertEqual(playback.episode?.coverage.numbering?.list.episodeGroup, equivalentGroup ? "all" : "split")
     PlaybackURLProtocol.stub.configure {
       $0.transferHistory = #"""
       [
@@ -35446,6 +35504,35 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(directories.count, 4)
   }
 
+  func testEpisodeNFOMatchDoesNotHideMissingDetailDateOrBlockManualResume() async throws {
+    let detail = Self.nfoEpisode("third", resume: true)
+    let listing = String(detail.dropLast()) + #","PremiereDate":"2025-10-02"}"#
+    configureLibraryWithoutEpisodeIDs(listing)
+    try configureEpisodeSidecar()
+    PlaybackURLProtocol.stub.configure {
+      $0.tmdbEpisodes["/api/v1/tmdb/100/2"] = Self.datedDefaultSeason2
+      $0.items["\(Self.lan)|third"] = detail
+    }
+    let app = makeCoordinator(makeService())
+    defer { app.endCurrentSession() }
+    let target = try datedDefaultEpisode()
+    let row = await app.episodePlaybackLookup(for: target.seasonEpisodes, context: target.context,
+      forceRefresh: true, checking: target.episode)
+    let entry = EpisodeEntry(availability: row?.availability.first)
+    let candidate = try XCTUnwrap(row?.candidates[555]?.first)
+    XCTAssertEqual(entry.primaryAction, .play)
+    XCTAssertEqual(candidate.sidecar, .matched)
+    XCTAssertFalse(candidate.confirmed)
+    let panel = try await panelForPlayback(app, episode: target.episode, context: target.context,
+      entry: entry, candidate: candidate)
+    XCTAssertEqual(panel.playTitle, "仍要播放")
+    XCTAssertTrue(panel.choice.isFileChosen)
+    await pressPanelPlay(panel, app, episode: target.episode, season: target, entry: entry)
+    XCTAssertEqual(app.session?.item.id, "third", app.failure?.message ?? "")
+    XCTAssertEqual(app.session?.startSeconds, 600)
+    XCTAssertNotNil(app.session?.episodeQueue)
+  }
+
   func testEpisodeNFODoesNotReplaceResumeFileOrReorderCandidates() async throws {
     configureLibraryWithoutEpisodeIDs(Self.nfoEpisode("watching", resume: true), Self.nfoEpisode("third"))
     try configureEpisodeSidecar()
@@ -35457,7 +35544,8 @@ extension PlaybackCoordinatorTests {
     let checked = await app.episodePlaybackLookup(for: season, context: show, forceRefresh: true, checking: season[1])
     let files = try XCTUnwrap(checked?.candidates[555])
     XCTAssertEqual(files.map(\.id.itemID), ["watching", "third"])
-    XCTAssertEqual(files.map(\.confirmed), [false, true])
+    XCTAssertEqual(files.map(\.confirmed), [false, false])
+    XCTAssertEqual(files.map(\.sidecar), [.canCheck, .matched])
     XCTAssertEqual(checked?.watchProgress, before?.watchProgress)
     let reads = episodeStorageReads
     XCTAssertGreaterThan(reads, 0)
@@ -35479,7 +35567,8 @@ extension PlaybackCoordinatorTests {
     let show = context(group: nil)
     let checked = await app.episodePlaybackLookup(for: season, context: show, forceRefresh: true, checking: season[1])
     let choice = try XCTUnwrap(checked?.candidates[555]?.first)
-    XCTAssertTrue(choice.confirmed)
+    XCTAssertEqual(choice.sidecar, .matched)
+    XCTAssertFalse(choice.confirmed)
     let details = await app.episodeFileDetails(for: season[1], context: show, candidate: choice)
     var selection = EpisodeFileSelection(try XCTUnwrap(details))
     selection.selectVersion("dvd")
@@ -35488,6 +35577,7 @@ extension PlaybackCoordinatorTests {
     PlaybackURLProtocol.stub.configure { $0.discListings["/series/Season 2/"] = (403, "{}") }
     let refreshed = await app.episodePlaybackLookup(for: season, context: show, forceRefresh: true, checking: season[1])
     let same = try XCTUnwrap(refreshed?.candidates[555]?.first)
+    XCTAssertEqual(same.sidecar, .canCheck)
     XCTAssertFalse(same.confirmed)
     XCTAssertTrue(choice.stillMatches(same))
     XCTAssertTrue(choice.sharesTrackDraft(with: same))
@@ -35539,7 +35629,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.contains("/storage/") })
     let result = await app.episodePlaybackLookup(for: season, context: show, forceRefresh: true, checking: season[1])
     let matched = try XCTUnwrap(result?.candidates[555]?.first)
-    XCTAssertTrue(matched.confirmed)
+    XCTAssertFalse(matched.confirmed)
     XCTAssertEqual(matched.sidecar, .matched)
     XCTAssertEqual(result?.availability, initial?.availability)
     let entry = EpisodeEntry(availability: result?.availability[1])
@@ -35554,6 +35644,7 @@ extension PlaybackCoordinatorTests {
       }
       let changed = await app.episodePlaybackLookup(for: season, context: show, forceRefresh: true, checking: season[1])
       let file = try XCTUnwrap(changed?.candidates[555]?.first)
+      XCTAssertEqual(file.sidecar, .canCheck)
       XCTAssertFalse(file.confirmed)
       XCTAssertEqual(changed?.availability, initial?.availability)
       XCTAssertFalse(file.isManualOnly)
@@ -35580,7 +35671,8 @@ extension PlaybackCoordinatorTests {
       let file = try XCTUnwrap(checked?.candidates[555]?.first)
       XCTAssertNil(file.item.seriesID)
       XCTAssertEqual(file.ownerID, "s1")
-      XCTAssertEqual(file.confirmed, owner == "s1")
+      XCTAssertEqual(file.sidecar, owner == "s1" ? .matched : .canCheck)
+      XCTAssertFalse(file.confirmed)
     }
   }
 

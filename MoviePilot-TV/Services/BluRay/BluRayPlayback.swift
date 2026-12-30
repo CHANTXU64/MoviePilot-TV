@@ -238,7 +238,7 @@ extension PlaybackPlan {
     catch {
       try read.scope.check()
       try connection.validateForReading()
-      guard !recovering, !findDisc, !fromDiscQueue, episode?.discProgram == nil,
+      guard !recovering, !findDisc, episode?.discProgram == nil,
         version.canRecoverFirstFile, version.source.isDirectlyPlayable,
         DiscError.allowsServerFallback(error) else { throw error }
       guard version.source.isBluRayFolder else { return .server(nil) }

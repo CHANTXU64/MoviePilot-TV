@@ -547,7 +547,8 @@ struct MoviePilotDiscLocator {
           guard let root = row.root, row.matches(ids: work.ids, title: work.titles.first,
             year: work.year, allowTitle: true, additionalIDs: target.additionalIDs, mediaType: work.type),
             libraries.contains(where: { root.inside($0) }) else { return nil }
-          guard let record = DiscSearchStore.Record(row), record.season == work.season, record.group == work.group else { return nil }
+          guard let record = DiscSearchStore.Record(row), record.season == work.season,
+            record.group == work.group || target.episodeSelector?.matchesOtherGroup(record) == true else { return nil }
           let range = record.range
           return .init(root: root, range: range, verified: !work.ids.isEmpty)
         }

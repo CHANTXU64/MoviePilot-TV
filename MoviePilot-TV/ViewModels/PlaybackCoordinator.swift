@@ -1992,12 +1992,14 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         fallback, catalog: catalog, media: media, prewarm: request, read: read,
         certificateFailures: &certificateFailures, excluding: movie, initialError: firstError)
     }
-    if firstError == nil { try checkLibraryTarget(target) }
-    if firstError == nil, let (plan, destination) = deferredDisc {
-      try serverPool.checkDestination(destination)
-      var playback = try await plan.prepareStream(using: read)
-      playback.playbackDestination = destination
-      return (playback, nil)
+    if firstError == nil || firstError as? PlaybackError == .unsupported(.noSource) {
+      try checkLibraryTarget(target)
+      if let (plan, destination) = deferredDisc {
+        try serverPool.checkDestination(destination)
+        var playback = try await plan.prepareStream(using: read)
+        playback.playbackDestination = destination
+        return (playback, nil)
+      }
     }
     throw firstError ?? PlaybackError.notFound
   }
@@ -2022,12 +2024,13 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         // 自动选副本时先试完普通流。无兼容流的副本不能抢先弹出选盘，或挡住另一个可续播的文件。
         if result.playback.findDisc, target.movieFile?.localDisc == nil {
           switch target {
-          case .libraryItem:
-            if deferredDisc == nil, !item.discMetadata.movieRoots.isEmpty {
+          case .libraryItem, .movieFile(_, .some):
+            if case .libraryItem = target, deferredDisc == nil, !item.discMetadata.movieRoots.isEmpty {
               deferredDisc = (result.playback, server.destination)
             }
+            // 已找到条目但没有可播放的流。后续副本仍可成功，查找失败不能覆盖本次取流的原因。
+            if firstError == nil { firstError = PlaybackError.unsupported(.noSource) }
             continue
-          case .movieFile(_, .some): continue
           default: break
           }
         }

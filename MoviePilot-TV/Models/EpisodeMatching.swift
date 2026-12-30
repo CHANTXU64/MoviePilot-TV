@@ -491,6 +491,7 @@ nonisolated struct EpisodeCoverage: Equatable, Sendable {
     let fileID: String
     let list: EpisodeListKey
     let numbers: [Int: Int]  // TMDB 单集 ID → 文件所在编排的集号
+    var matchingGroups = Set<String>()
   }
   var numbering: Numbering?
 }
@@ -1590,8 +1591,9 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
     }
     if let matches, let first = matches.values.first, first.season == file.seasonNumber,
       matches.values.allSatisfy({ !$0.requiresManualConfirmation && $0.season == first.season && $0.episodeGroup == first.episodeGroup }) {
-      result.numbering = .init(fileID: file.id, list: .init(episodeGroup: first.episodeGroup, season: first.season),
-        numbers: matches.mapValues(\.episode))
+      let groups = recoveryEvidence[file.id]?.matchingGroups ?? []
+      result.numbering = .init(fileID: file.id, list: .init(episodeGroup: groups.min() ?? first.episodeGroup, season: first.season),
+        numbers: matches.mapValues(\.episode), matchingGroups: groups)
     } else if let merged = mergedNumbering[file.id] {
       result.numbering = merged
     } else if let group = numberingGroups[file.id], let season = file.seasonNumber, let number = file.episodeNumber,

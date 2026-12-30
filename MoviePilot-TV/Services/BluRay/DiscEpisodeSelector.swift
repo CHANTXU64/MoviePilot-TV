@@ -27,6 +27,12 @@ nonisolated struct DiscEpisodeSelector: Sendable {
   var displayNumber: Int?
   var sameOrder = true
   var unresolvedOrder = false
+  var matchingGroups = Set<String>()
+
+  func matchesOtherGroup(_ record: DiscSearchStore.Record) -> Bool {
+    guard let group = record.group, matchingGroups.contains(group) else { return false }
+    return record.range?.numbers.contains(number) == true
+  }
 
   private var requiresChoice: Bool { unresolvedOrder && range?.numbers.count != 1 }
   var queueRange: DiscEpisodeRange? { sameOrder ? range : nil }
@@ -58,7 +64,8 @@ nonisolated struct DiscEpisodeSelector: Sendable {
     let unresolved = matched == nil && !knownFirst && display != nil && (!aligned || displayed == nil)
     let sameOrder = aligned && (display == nil || displayed == number) && !unresolved
     return (list, Self(number: number, range: range, runtime: display?.runtimeMinutes.map { Double($0) * 60 },
-      fromQueue: fromQueue, displayNumber: displayed, sameOrder: sameOrder, unresolvedOrder: unresolved))
+      fromQueue: fromQueue, displayNumber: displayed, sameOrder: sameOrder, unresolvedOrder: unresolved,
+      matchingGroups: matched == nil ? [] : numbering?.matchingGroups ?? []))
   }
 
   private struct Clip: Hashable {

@@ -8,6 +8,7 @@ struct PlaybackPlan: Sendable {
   var findDisc = false
   /// 只有详情页手动查找才允许枚举媒体库，自动读盘只核对已有线索。
   var searchLibrary = false
+  /// 队列切集时不弹选盘。只有已绑定 discProgram 的分集必须沿用同一张盘。
   var fromDiscQueue = false
   var resumeDiscWithOriginal = false
   var resumeDirectory = false
@@ -25,7 +26,7 @@ struct PlaybackPlan: Sendable {
     fallback: PlaybackSwitch.Recovery, start: PlaybackStart) async throws -> PreparedPlayback {
     try read.scope.check()
     let version = selection.version
-    guard !findDisc, version.canRecoverFirstFile, !fromDiscQueue, version.source.isBluRayFolder else {
+    guard !findDisc, version.canRecoverFirstFile, episode?.discProgram == nil, version.source.isBluRayFolder else {
       throw DiscError.missing
     }
     do {
@@ -43,7 +44,7 @@ struct PlaybackPlan: Sendable {
       tried.insert(version.source.id)
       guard let next = try await version.selectDiscFallback(on: connection, excluding: tried),
         tried.insert(next.version.source.id).inserted else { throw error }
-      let plan = PlaybackPlan(connection: connection, selection: next, discExpectation: discExpectation,
+      let plan = PlaybackPlan(connection: connection, selection: next, fromDiscQueue: fromDiscQueue, discExpectation: discExpectation,
         episode: episode, moviePilot: moviePilot, workTMDBID: workTMDBID, groupEvidence: groupEvidence)
       return try await plan.prepareStream(using: read, for: transition.retry(after: version, attempted: tried, start: start))
     }
