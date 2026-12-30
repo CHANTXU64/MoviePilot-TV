@@ -3,6 +3,19 @@ import XCTest
 @testable import MoviePilot_TV
 
 final class OpenAPIContractOfflineTests: XCTestCase {
+  func testBluRayStorageContractTracksLocalListAndBinaryDownload() throws {
+    for version in ["v3.2.5", "v3.2.6", "v3.3.5"] {
+      let operations = TVAPIContractCatalog.operations(backendVersion: version)
+      let storage = operations.filter { $0.pathTemplate.hasPrefix("/storage/") && $0.method == "POST" }
+      if version == "v3.2.5" { XCTAssertTrue(storage.isEmpty); continue }
+      XCTAssertEqual(Set(storage.map(\.pathTemplate)), ["/storage/list", "/storage/agent/list", "/storage/download"])
+      for item in storage {
+        XCTAssertEqual(Set(item.bodyFields.filter(\.alwaysSent).map(\.name)), ["storage", "path", "type", "name"])
+        XCTAssertEqual(item.responseKind, item.pathTemplate == "/storage/download" ? .binary : .raw)
+      }
+    }
+  }
+
   func testMediaStatusContractChecksBothObjectArraysAndTheirFields() throws {
     let operation = try XCTUnwrap(TVAPIContractCatalog.operations.first { $0.operationID == "POST /media/status" })
     func report(

@@ -52,6 +52,13 @@ final class DiscSearchStore {
   private(set) var otherLibrary = false
   let changes = PassthroughSubject<Void, Never>()
   private var archive: Archive?
+  private var latestDisc: (work: DiscWork, entry: DiscInventory.Entry, id: String)?
+
+  func confirm(work: DiscWork, entry: DiscInventory.Entry, discID: String) {
+    guard entry.range != nil, entry.range?.season == work.season else { return }
+    latestDisc = (work, entry, discID)
+    changes.send()
+  }
 
   func updateServers(_ servers: [PlaybackServer]) {
     let other = servers.contains { $0.isEnabled && !$0.type.isEmpty && $0.type.lowercased() != "emby" }
@@ -93,13 +100,25 @@ final class DiscSearchStore {
         } else { entries.append(entry) }
       }
     }
-    return entries.isEmpty ? nil : DiscInventory(work: work, entries: entries,
-      partial: manual?.partial == true,
-      singleCandidate: !work.ids.isEmpty && manual?.entries.allSatisfy(\.verified) != false)
+    guard !entries.isEmpty else { return nil }
+    // 按标题查询只提供线索。只有完整查找核实过同一批目录和集号时，才能免去重复确认。
+    let confirmed = manual.map { saved in
+      !saved.partial && !work.ids.isEmpty && saved.entries.count == entries.count &&
+        zip(saved.entries, entries).allSatisfy { $0.verified && $0.root == $1.root && $0.range == $1.range }
+    } ?? false
+    var result = DiscInventory(work: work, entries: entries, partial: manual?.partial == true, singleCandidate: confirmed)
+    if let latestDisc, work == latestDisc.work, !result.partial,
+      let index = entries.firstIndex(where: { $0.root == latestDisc.entry.root && $0.range == latestDisc.entry.range }) {
+      entries[index] = .init(root: entries[index].root, range: entries[index].range, verified: true)
+      result = DiscInventory(work: work, entries: entries, partial: false, singleCandidate: confirmed,
+        confirmedDiscID: latestDisc.id)
+    }
+    return result
   }
 
   func remember(_ inventory: DiscInventory, api: APIService) {
     guard !inventory.partial || !inventory.entries.isEmpty, var data = load(api) else { return }
+    if latestDisc?.work == inventory.work { latestDisc = nil }
     var entries = inventory.entries
     if inventory.partial, let previous = data.searches.last(where: { $0.work == inventory.work }) {
       let checked = Set(entries.map(\.root))

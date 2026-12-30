@@ -11,6 +11,7 @@ struct InAppPlaybackScreen: View {
   @ObservedObject var coordinator: PlaybackCoordinator
   let request: PlaybackCoordinator.Presentation
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @State private var readingDisc = false
   @State private var hasAppeared = false
   @State private var mediaSession: MediaSession?
   @FocusState private var isLoadingFocused: Bool
@@ -27,7 +28,7 @@ struct InAppPlaybackScreen: View {
       {
         PlaybackLoadingScreen(
           showsIndicator: coordinator.failure == nil,
-          message: mediaSession?.enginePlayer.startupMessage ?? AetherPlayer.preparingMessage,
+          message: readingDisc ? "正在读取蓝光原盘" : mediaSession?.enginePlayer.startupMessage ?? AetherPlayer.preparingMessage,
           failureMessage: coordinator.resolvingFailureMessage)
           .focusable()
           .focusEffectDisabled()
@@ -41,6 +42,13 @@ struct InAppPlaybackScreen: View {
               coordinator.dismissPresentation(request)
             }
           }
+      }
+    }
+    .onReceive(coordinator.discPicker.$reading.removeDuplicates()) { readingDisc = $0 }
+    .overlay(alignment: .bottom) {
+      if readingDisc, mediaSession?.isWaitingForFirstFrame == false, coordinator.discPicker.request == nil {
+        Text("正在读取蓝光原盘").padding().background(.black.opacity(0.7), in: Capsule()).padding(.bottom, 90)
+          .allowsHitTesting(false)
       }
     }
     // 只在首次进全屏时淡入，解析和挂载播放器不等动画结束。

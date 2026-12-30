@@ -7,6 +7,23 @@ import Foundation
 final class PlaybackScope {
   let discPicker = DiscPicker()
   let discSearch = DiscSearchStore()
+  private var recoveredSource: (connection: UUID, item: String, source: String, edition: String, date: Date)?
+
+  func rememberDiscRecovery(_ version: PlaybackVersion, on connection: any MediaServerConnection) {
+    guard let source = version.uniqueSourceID, version.source.isBluRayFolder else { return }
+    recoveredSource = (connection.cacheIdentity, version.item.id, source,
+      DiscMemory.editionKey(for: version.source, additionalIDs: [:]), now())
+  }
+
+  func prefersDisc(_ version: PlaybackVersion, on connection: any MediaServerConnection) -> Bool {
+    guard let hit = recoveredSource, hit.connection == connection.cacheIdentity, hit.item == version.item.id,
+      hit.source == version.uniqueSourceID, now().timeIntervalSince(hit.date) < 600,
+      hit.edition == DiscMemory.editionKey(for: version.source, additionalIDs: [:]) else { return false }
+    return true
+  }
+  // 只保留小型播放列表和片段描述。上限 512 × 64 KiB，清单和视频始终重新取。
+  let discMetadata = CoalescingCache<DiscMetadataKey, Data>(ttl: 1800, capacity: 512,
+    renewsTTLOnAccess: false, cancelsAbandonedLoads: true)
   let discHints: CoalescingCache<String, (requestedAt: Date, records: [DiscSearchStore.Record])>
   let discRecords: CoalescingCache<DiscWorkKey, (rows: [DiscHistory], partial: Bool)>
   let discInventories: CoalescingCache<DiscWork, (checkedAt: Date, result: DiscInventory)>
@@ -405,6 +422,7 @@ final class PlaybackServerPool {
     cancelConnectionChecks()
     scope.discRecords.invalidateAll()
     scope.discHints.invalidateAll()
+    scope.discMetadata.invalidateAll()
     scope.discInventories.invalidateAll()
     scope.items.invalidateAll()
     scope.strmReachability.reset()

@@ -188,6 +188,7 @@ enum PlaybackPreparation {
       do {
         guard let opened = try await plan.prepareDiscIfNeeded(using: read, for: original.transition, recovering: true)
         else { throw DiscError.missing }
+        read.scope.rememberDiscRecovery(original.version, on: connection)
         return opened
       } catch is CancellationError { throw CancellationError() }
       catch { throw PlaybackError.server(reason + "。蓝光原盘读取失败，" + PlaybackError.message(for: error)) }

@@ -277,7 +277,7 @@ struct PreparedPlayback {
     } else {
       item = version.resolvedItem
     }
-    if stream.discAttempt != nil {
+    if stream.primary.payload.disc != nil {
       item.partCount = nil
       item.partList = .unresolved
       item.independentFirstPart = nil
@@ -743,14 +743,20 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   /// `media` 是详情页的 MoviePilot 详情（从详情页起播时）：播放界面的信息直接用它，不再按服务器条目查。
   /// `prewarm`：「继续观看」卡片按下时为 true，起播复用聚焦预热的结果；其他入口不预热，也不等预热。
-  func play(_ target: PlaybackTarget, media: MediaInfo? = nil, prewarm: Bool = false, findDisc: Bool = false,
+  func play(_ target: PlaybackTarget, media: MediaInfo? = nil, prewarm: Bool = false,
     localDisc: LocalWatchPositions.Context? = nil) {
     let requested = ContinuousClock.now
     play(
       media: media, prewarmRequest: self.prewarm.request(for: target, requested: requested, enabled: prewarm),
-      requested: requested, findDisc: findDisc, localDisc: localDisc
+      requested: requested, localDisc: localDisc
     ) { target }
   }
+
+  #if TESTING
+    func findDiscForTesting(_ target: PlaybackTarget) {
+      play(media: nil, prewarmRequest: nil, requested: .now, findDisc: true) { target }
+    }
+  #endif
 
   /// 详情页按下正在核对的集时，共用卡片的在途读取。仍只有按号候选时，交回面板让用户决定。
   func playEpisodeFromDetail(

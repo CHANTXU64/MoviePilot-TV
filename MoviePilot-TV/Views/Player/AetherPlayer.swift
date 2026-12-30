@@ -453,6 +453,8 @@ final class AetherPlayer {
       options.sharesSourceBytes = true
       options.sourceByteStoreMemoryBytes = 32 << 20
     }
+    // 目录输入不走引擎 HTTP 取头，转为本地 VOD 后仍可采用快速起播策略。
+    if payload.disc != nil { options.vodStartsPromptly = tuning.fastStart }
     options.audioBridgeMode = losslessAudioPreference ? .lossless : .surroundCompat
     return options
   }

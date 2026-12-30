@@ -76,6 +76,7 @@ nonisolated final class MPStorageRangeReader: IOReader, @unchecked Sendable {
   private var generation: UInt64 = 0
   private var worker: Task<Void, Never>?
   private var suspended: URLSessionDataTask?
+  private var retryStarted: ContinuousClock.Instant?
   private var retries = 0
   private var deliveredSinceRetry = 0
   private var stoppedAtWindow = false
@@ -103,6 +104,7 @@ nonisolated final class MPStorageRangeReader: IOReader, @unchecked Sendable {
     suspended = nil
     window = Data()
     offset = position
+    retryStarted = nil
     retries = 0
     deliveredSinceRetry = 0
     stoppedAtWindow = false
@@ -131,7 +133,7 @@ nonisolated final class MPStorageRangeReader: IOReader, @unchecked Sendable {
     }
     worker = Task { @MainActor [weak self, load] in
       do {
-        if retry > 0 { try await Task.sleep(for: .milliseconds(250 << (retry - 1))) }
+        if retry > 0 { try await Task.sleep(for: .milliseconds(250 << min(4, retry - 1))) }
         try Task.checkCancellation()
         try await load(video)
         self?.complete(id, error: nil)
@@ -155,6 +157,7 @@ nonisolated final class MPStorageRangeReader: IOReader, @unchecked Sendable {
       window.append(bytes.prefix(count))
       deliveredSinceRetry += count
       if deliveredSinceRetry >= 1024 * 1024 {
+        retryStarted = nil
         retries = 0
         deliveredSinceRetry = 0
       }
@@ -187,10 +190,12 @@ nonisolated final class MPStorageRangeReader: IOReader, @unchecked Sendable {
       if let error {
         if let url = error as? URLError, end < size,
           (stoppedAtWindow && url.code == .cancelled) || (paused && url.code == .timedOut) { return }
+        if end == size, DiscError.transientNetwork(error) { return }
         let cause = DiscError.sanitized(error)
-        let retryable = error as? DiscError == .interrupted || [502, 503, 504].contains(where: { cause == .http($0) })
-          || (error as? URLError).map { [.networkConnectionLost, .timedOut, .cannotConnectToHost].contains($0.code) } == true
-        if retryable && retries < 4 && end < size && failure.error == nil {
+        // 复核文件和读取数据共用一段恢复时间。缓冲中的数据仍可播放，撤权和文件变化立即失败。
+        let start = retryStarted ?? .now
+        if DiscError.canRetryRead(error), start.duration(to: .now) < .seconds(35), end < size, failure.error == nil {
+          retryStarted = start
           retries += 1
           deliveredSinceRetry = 0
         } else {

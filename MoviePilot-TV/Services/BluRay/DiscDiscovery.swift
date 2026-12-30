@@ -110,6 +110,16 @@ nonisolated struct DiscInventory: Codable, Equatable, Sendable {
   var singleCandidate = false
   /// 只用于从本机继续观看卡打开该盘，不写入搜索缓存，也不传给下一集。
   var resume: DiscHomeBookmark.Selection?
+  // 只来自本会话已经开过且节目范围明确的盘，不能从整理记录、持久化查找结果恢复。
+  var confirmedDiscID: String?
+
+  func fillsGap(_ episode: MoviePilotEpisode, entry: EpisodeEntry, hasServer: Bool) -> Bool {
+    guard confirmedDiscID != nil, !partial, !entry.offersPlayback, !entry.trial.isInProgress,
+      !hasServer || (entry.availability == .notOnServer && !entry.isCheckingAvailability) else { return false }
+    let options = candidates(for: episode)
+    return options.count == 1 && options[0].verified && options[0].range != nil
+  }
+
   private enum CodingKeys: String, CodingKey { case work, entries, partial, singleCandidate }
 
   func candidates(for episode: MoviePilotEpisode?) -> [Entry] {
@@ -157,7 +167,13 @@ final class DiscLibraryConnection: MediaServerConnection {
   /// 只把当前已按播放列表核实过的这张盘交给队列。下一集重新开盘时核对盘和节目范围。
   func confirm(_ entry: DiscInventory.Entry, discID: String, range: DiscEpisodeRange?, fromQueue: Bool) throws {
     guard let inventory, inventory.entries.contains(where: { $0.root == entry.root }) else { throw DiscError.changed }
-    if !fromQueue { selected = entry }
+    if !fromQueue {
+      if entry.verified, let expected = inventory.confirmedDiscID, expected != discID { throw DiscError.changed }
+      selected = entry
+      if let range, range == entry.range, range.season == inventory.work.season, !inventory.partial {
+        scope.discSearch.confirm(work: inventory.work, entry: entry, discID: discID)
+      }
+    }
     guard let range, range.numbers.count > 1, range == entry.range, range.season == inventory.work.season else {
       if fromQueue { throw DiscError.changed }
       return

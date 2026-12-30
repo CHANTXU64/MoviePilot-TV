@@ -74,21 +74,64 @@ nonisolated struct DiscEpisodeSelector: Sendable {
     return abs(runtime - title.durationSeconds) <= max(90, runtime * 0.2)
   }
 
-  @MainActor func choose(_ titles: [TitleInfo], target: VerifiedPlaybackTarget) async throws -> TitleInfo {
+  struct Choice: Sendable {
+    let title: TitleInfo
+    var remember: String?
+
+    @MainActor func save(on target: VerifiedPlaybackTarget) throws {
+      guard let key = remember, let name = title.playlist else { return }
+      try target.scope.check()
+      try target.connection.validateForReading()
+      guard let account = target.scope.apiService?.accountData else { throw DiscError.scope }
+      var saved = account.decoded([String: String].self, for: .bluRayPlaylists) ?? [:]
+      if saved.count >= 128, let old = saved.keys.first { saved[old] = nil }
+      saved[key] = name
+      guard account.save(saved, for: .bluRayPlaylists) else { throw DiscError.memory }
+    }
+  }
+
+  func ranked(_ titles: [TitleInfo]) -> [TitleInfo] {
+    let choices = titles.filter { $0.durationSeconds.isFinite && $0.durationSeconds > 0 && $0.playlist != nil }
+    guard let runtime, runtime.isFinite, runtime > 0 else { return choices }
+    return choices.sorted { abs($0.durationSeconds - runtime) < abs($1.durationSeconds - runtime) }
+  }
+
+  @MainActor func choose(_ titles: [TitleInfo], target: VerifiedPlaybackTarget, fingerprint: Data,
+    root: DiscPath?) async throws -> Choice {
     try target.scope.check()
     guard !fromQueue else { throw PlaybackError.episodeUnavailable("无法确认蓝光分集，请在详情页选择节目") }
-    let choices = titles.filter { $0.durationSeconds.isFinite && $0.durationSeconds > 0 && $0.playlist != nil }
+    let choices = ranked(titles)
     guard !choices.isEmpty else { throw DiscError.invalidTitle }
+    var key: String?
+    if let root, let identity = DiscWatchProgress.identity(of: target.item),
+      let store = DiscWatchProgress.positions(on: target.connection, scope: target.scope) {
+      let fields = [store.server, identity, target.version.uniqueSourceID ?? "", target.work?.group ?? "",
+        String(target.work?.season ?? target.item.seasonNumber ?? -1), String(number), root.value, fingerprint.base64EncodedString()]
+      let candidate = LibraryRecognitionHistory.digest(fields)
+      key = candidate
+      if let saved = store.account.decoded([String: String].self, for: .bluRayPlaylists)?[candidate] {
+        let matches = choices.filter { $0.playlist == saved }
+        if matches.count == 1, let title = matches.first { return Choice(title: title) }
+      }
+    }
+    return try await Self.prompt(choices, for: number, target: target, key: key)
+  }
+
+  @MainActor static func prompt(_ choices: [TitleInfo], for number: Int?, target: VerifiedPlaybackTarget,
+    key: String? = nil, incomplete: Bool = false) async throws -> Choice {
+    guard !choices.isEmpty else { throw DiscError.invalidTitle }
+    let counts = Dictionary(grouping: choices, by: \.playlist).mapValues(\.count)
     let options = choices.map { entry in
       let seconds = Int(min(999999, entry.durationSeconds))
       return DiscPicker.Option(id: UUID(), label: "\(entry.playlist ?? entry.name) · \(seconds / 60) 分 \(seconds % 60) 秒",
-        canRemember: false)
+        canRemember: key != nil && counts[entry.playlist] == 1)
     }
     let decision = try await target.scope.discPicker.choose(options, partial: false, host: target.pickerHost,
-      canUseOriginal: target.offersOriginal, episodeNumber: number)
+      canUseOriginal: target.offersOriginal, feedback: incomplete ? "部分播放列表读取失败，请选择可用节目或返回重试" : nil,
+      episodeNumber: number, playlist: true)
     if decision.original { throw DiscLookupMiss(reason: .missing) }
     guard let index = options.firstIndex(where: { $0.id == decision.id }) else { throw CancellationError() }
     try await target.revalidate()
-    return choices[index]
+    return Choice(title: choices[index], remember: decision.remember ? key : nil)
   }
 }

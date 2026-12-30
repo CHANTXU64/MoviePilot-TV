@@ -2,7 +2,7 @@ import AetherEngine
 import Combine
 import Foundation
 
-nonisolated struct DiscFileItem: Codable, Equatable, Sendable {
+nonisolated struct DiscFileItem: Codable, Hashable, Sendable {
   static let metadataLimit: Int64 = 2 * 1024 * 1024
   let storage: String
   let path: String
@@ -27,10 +27,28 @@ nonisolated struct DiscFileItem: Codable, Equatable, Sendable {
   }
 }
 
+nonisolated struct DiscMetadataKey: Hashable, Sendable {
+  let reader: APIServiceSessionSnapshot
+  let path: Data
+  let file: DiscFileItem
+
+  init?(_ file: DiscFileItem, reader: APIServiceSessionSnapshot) {
+    guard file.isReadable, let size = file.size, size <= 64 * 1024,
+      file.modify_time_ns?.nilIfBlank != nil || file.change_time_ns?.nilIfBlank != nil || (file.modify_time ?? 0) > 0,
+      ["clpi", "mpls"].contains((file.name as NSString).pathExtension.lowercased()) else { return nil }
+    self.reader = reader
+    path = Data(file.path.utf8)
+    self.file = file
+  }
+}
+
 nonisolated struct DiscLibrary: Decodable, Hashable, Sendable {
   var name: String?
   let library_path: String?
   let library_storage: String?
+  var media_type: String?
+  var library_type_folder: Bool?
+  var library_category_folder: Bool?
 
   var root: DiscPath? { library_storage == "local" ? DiscPath(library_path) : nil }
 }
@@ -55,7 +73,7 @@ extension APIService {
 
   var canReadLocalDisc: Bool {
     (canRequestSuperUserEndpoints && backendVersion.confirmedSupports(InAppPlaybackAvailability.directMinimumVersion))
-      || (backendVersion.confirmedSupports("v3.3.5") && accessPolicy.allows(.fileManager))
+      || (backendVersion.confirmedSupports(InAppPlaybackAvailability.fileManagerDiscMinimumVersion) && accessPolicy.allows(.fileManager))
   }
 
   func discLibraries() async throws -> [DiscLibrary] {
@@ -89,6 +107,8 @@ final class DiscAccess {
   private var verifiedDiscs = Set<DiscPath>()
   private var metadataFolders: [DiscPath: LocalNFO.Kind] = [:]
   private var libraryNames = [DiscPath: String]()
+  private var libraryLayout = [DiscLibrary]()
+  private let metadata: CoalescingCache<DiscMetadataKey, Data>
   let settings: DiscSettings
 
   init(api: APIService, owner: APIService, target: VerifiedPlaybackTarget,
@@ -100,6 +120,7 @@ final class DiscAccess {
     self.settings = settings
     delegated = proxy != nil
     let scope = target.scope
+    metadata = scope.discMetadata
     let connection = target.connection
     let playbackProxy = proxy ?? (connection.delegatedAuthorization != nil ? owner.adminSessionProxy : nil)
     let requiresProxy = playbackProxy != nil
@@ -166,6 +187,21 @@ final class DiscAccess {
       .max { $0.key.value.utf8.count < $1.key.value.utf8.count }?.value
   }
 
+  /// 精确媒体源先只开放标准目录和旁车，核实后才允许读取播放列表和片段。
+  func exactMovieLoader(at root: DiscPath, target: VerifiedPlaybackTarget) async throws -> MoviePilotDiscDirectoryLoader? {
+    guard delegated, !target.ids.isEmpty, libraries.contains(where: { root.inside($0) }),
+      let path = DiscPath.root(target.version.source.discHint.path, directory: true),
+      try settings.mapped(path, server: target.connection.serverName) == root else { return nil }
+    metadataFolders[root] = .movie
+    if let parent = root.movieParent(in: Array(libraries)) { metadataFolders[parent] = .movie }
+    defer { metadataFolders.removeAll() }
+    guard let loader = try await MoviePilotDiscDirectoryLoader.locate(root, access: self),
+      try await nfoFinder(for: target).inspect(root, libraries: Array(libraries), loaded: loader) != .rejected else { return nil }
+    try checkOwner()
+    authorizeVerifiedDisc(root)
+    return loader
+  }
+
   /// 推导出的挂载目录尚未取得视频读取资格。只准核对电影、盘根和 BDMV 目录中的标准 NFO。
   func inspectMount(_ root: DiscPath, target: VerifiedPlaybackTarget, libraries roots: Set<DiscPath>,
     loaded: MoviePilotDiscDirectoryLoader? = nil) async throws -> DiscNFOFinder.Evidence {
@@ -203,7 +239,7 @@ final class DiscAccess {
     return try await MoviePilotDiscDirectoryLoader.locate(root, access: self, top: top)
   }
 
-  private func permitsMetadata(_ path: DiscPath, listing: Bool) -> Bool {
+  fileprivate func permitsMetadata(_ path: DiscPath, listing: Bool) -> Bool {
     guard delegated, !metadataFolders.isEmpty else { return false }
     if listing { return metadataFolders[path] != nil }
     guard let parent = DiscPath((path.value as NSString).deletingLastPathComponent),
@@ -260,6 +296,7 @@ final class DiscAccess {
     try checkOwner()
     guard lifetime.valid, let api else { throw DiscError.scope }
     let configured = try await api.discLibraries()
+    libraryLayout = configured
     let roots = configured.compactMap(\.root)
     for library in configured {
       if let root = library.root, let name = library.name?.nilIfBlank,
@@ -279,7 +316,7 @@ final class DiscAccess {
       titles: Set(work?.titles ?? [item.name, item.discMetadata.originalTitle].compactMap { $0?.nilIfBlank }),
       year: year, delegated: delegated,
       additionalIDs: target.additionalIDs, season: work?.season)
-    return DiscNFOFinder(query: query, children: { try await self.children($0) }) { file in
+    return DiscNFOFinder(query: query, layout: libraryLayout, children: { try await self.children($0) }) { file in
       guard file.isReadable, file.name.lowercased().hasSuffix(".nfo"), let size = file.size,
         size <= LocalNFO.limit, let path = DiscPath(file.path) else { throw DiscError.malformed }
       try await self.confirmLibrary(path)
@@ -314,6 +351,31 @@ final class DiscAccess {
   private func confirmFile(_ file: DiscFileItem) async throws {
     let fresh = try await list(file)
     guard fresh.count == 1, fresh[0].sameFile(as: file) else { throw DiscError.changed }
+  }
+
+  /// 只复用刚从授权目录重新列出的同一版本。代读仍逐文件通过服务端的真实路径检查。
+  func readMetadata(_ file: DiscFileItem) async throws -> Data {
+    func read() async throws -> Data {
+      do { return try await download(file) }
+      catch where DiscError.canRetryRead(error) {
+        try await Task.sleep(for: .milliseconds(250))
+        return try await download(file)
+      }
+    }
+    let service = try checked(file.path)
+    guard let key = DiscMetadataKey(file, reader: service.sessionSnapshot()) else { return try await read() }
+    if delegated {
+      // 代读命中缓存也要重新验证文件。未命中时下载路径已经执行相同检查。
+      if let cached = metadata.cachedValue(for: key) {
+        try await confirmFile(file)
+        try Task.checkCancellation()
+        return cached
+      }
+    }
+    return try await metadata.value(for: key, validate: {
+      try Task.checkCancellation()
+      _ = try self.checked(file.path)
+    }) { try await read() }
   }
 
   func download(_ file: DiscFileItem, video: MPStorageTransfer.Video? = nil) async throws -> Data {
@@ -358,6 +420,7 @@ nonisolated struct DiscSnapshot: Sendable {
   let lifetime: DiscLifetime
   let open: @MainActor @Sendable (DiscFileItem, MPStorageTransfer.Video) async throws -> Void
 
+  var incompletePlaylists = false
   let measurements = DiscClipMeasurements()
 }
 
@@ -374,7 +437,7 @@ struct MoviePilotDiscDirectoryLoader {
   }
 
   static func locate(_ root: DiscPath, access: DiscAccess, top supplied: [String: DiscFileItem]? = nil) async throws -> Self? {
-    guard access.allows(root) else { return nil }
+    guard access.allows(root) || access.permitsMetadata(root, listing: true) else { return nil }
     let top = if let supplied { supplied } else { try await access.children(root) }
     guard let folder = top["bdmv"], folder.type == "dir", let directory = DiscPath(folder.path) else { return nil }
     let layout = try await access.children(directory)
@@ -431,22 +494,31 @@ struct MoviePilotDiscDirectoryLoader {
           entries[key]?.bytes = bytes
           pending -= 1
         }
-        group.addTask { (key, try await access.download(entry.file)) }
+        group.addTask {
+          do { return (key, try await access.readMetadata(entry.file)) }
+          catch where (key.hasSuffix(".clpi") || key.hasSuffix(".mpls")) && DiscError.canRetryRead(error) {
+            // 缺少片段描述时仍须通过选中节目的实际片段校验，不推断裁剪边界。
+            return (key, Data())
+          }
+        }
         pending += 1
       }
       for try await (key, bytes) in group { entries[key]?.bytes = bytes }
     }
+    let incomplete = lists.keys.contains { entries[$0]?.bytes?.isEmpty != false }
+    entries = entries.filter { $0.value.bytes?.isEmpty == false }
+    guard lists.keys.contains(where: { entries[$0] != nil }) else { throw DiscError.interrupted }
     guard entries["bdmv/index.bdmv"]?.bytes?.starts(with: "INDX".utf8) == true,
       entries["bdmv/movieobject.bdmv"]?.bytes?.starts(with: "MOBJ".utf8) == true,
       videos.values.contains(where: { $0.file.isReadable }) else { throw DiscError.malformed }
     try Task.checkCancellation()
     let prepared = await Self.index(entries, streams: videos)
     try Task.checkCancellation()
-    return DiscSnapshot(files: prepared, lifetime: access.lifetime) { file, video in
+    return DiscSnapshot(files: prepared, lifetime: access.lifetime, open: { file, video in
       guard let listed = videos["bdmv/stream/" + file.name.lowercased()], listed.file.sameFile(as: file)
       else { throw DiscError.scope }
       _ = try await access.download(file, video: video)
-    }
+    }, incompletePlaylists: incomplete)
   }
 }
 

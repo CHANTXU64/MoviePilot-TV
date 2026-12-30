@@ -986,16 +986,17 @@ private struct EpisodeBrowser: View {
     onFocus: ((Bool) -> Void)? = nil
   ) -> some View {
     let entry = entry(for: episode)
+    let canPlayDisc = gapDisc(episode, entry: entry) != nil
     return EpisodeCard(
       episode: displayed(episode),
       stillURL: apiService.getSeasonPosterURL(posterPath: episode.stillPath, mediaPosterPath: nil),
       stillSize: stillSize,
       loadsImage: loadsImage,
-      status: entry?.cardStatus,
+      status: canPlayDisc ? .playable : entry?.cardStatus,
       watchProgress: entry == nil ? nil : currentAvailability(season: episode.seasonNumber)?.watchProgress[episode.id],
-      accessibilityStatus: entry?.accessibilityStatus,
+      accessibilityStatus: canPlayDisc ? "可播放本地蓝光原盘" : entry?.accessibilityStatus,
       // 没有应用内播放时长按只有「详情」，和有播放时一样都有长按菜单。
-      menuActions: entry?.menuActions ?? [.details],
+      menuActions: canPlayDisc ? [.play, .details] : entry?.menuActions ?? [.details],
       onSelect: { select(episode) },
       onPlayPause: { playPause(episode) },
       onMenuAction: { perform($0, on: episode) },
@@ -1091,8 +1092,18 @@ private struct EpisodeBrowser: View {
       allowsSeasonDateOffset: groupID == nil && catalog.hasOnlyDefaultOrder)
   }
 
+  private func gapDisc(_ episode: MoviePilotEpisode, entry: EpisodeEntry?) -> DiscInventory? {
+    guard let entry, let disc = discOption(episode),
+      disc.fillsGap(episode, entry: entry, hasServer: currentAvailability(season: episode.seasonNumber)?.isOffered != false)
+    else { return nil }
+    return disc
+  }
+
   private func select(_ episode: MoviePilotEpisode) {
-    if entry(for: episode)?.primaryAction == .play {
+    let entry = entry(for: episode)
+    if let disc = gapDisc(episode, entry: entry) {
+      play(episode, accepting: .confirmedOnly, disc: disc)
+    } else if entry?.primaryAction == .play {
       play(episode, accepting: .confirmedOnly)
     } else {
       presentEpisode(episode)
@@ -1101,7 +1112,12 @@ private struct EpisodeBrowser: View {
 
   /// 遥控器播放键（见 `EpisodeEntry.playPauseAction`）。没有应用内播放时不响应。
   private func playPause(_ episode: MoviePilotEpisode) {
-    switch entry(for: episode)?.playPauseAction {
+    let entry = entry(for: episode)
+    if let disc = gapDisc(episode, entry: entry) {
+      play(episode, accepting: .confirmedOnly, disc: disc)
+      return
+    }
+    switch entry?.playPauseAction {
     case .play: play(episode, accepting: .confirmedOnly)
     case .openPanel: presentEpisode(episode)
     case .explain(let message): notificationManager.show(message: message, type: .info)
@@ -1111,7 +1127,7 @@ private struct EpisodeBrowser: View {
 
   private func perform(_ action: EpisodeEntry.MenuAction, on episode: MoviePilotEpisode) {
     switch action {
-    case .play: play(episode, accepting: .confirmedOnly)
+    case .play: select(episode)
     case .startTrial: startTrial(episode)
     case .cancelTrial(let id): cancelTrial(id)
     case .details: presentEpisode(episode)

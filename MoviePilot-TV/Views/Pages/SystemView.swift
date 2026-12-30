@@ -1839,8 +1839,10 @@ struct SystemView: View {
     VStack(spacing: 38) {
       playbackSections(viewModel.playbackSettingSections)
       if viewModel.backendSupportsInAppPlayback, viewModel.inAppPlaybackEnabled, apiService.canOfferDiscSearch {
-        Button { showsDiscSettings = true } label: { row("蓝光原盘", value: nil) }
-          .focused($focusedItem, equals: .bluRay)
+        section(nil) {
+          Button { showsDiscSettings = true } label: { row("蓝光原盘", showsDisclosure: true) }
+            .focused($focusedItem, equals: .bluRay)
+        }
       }
     }
   }

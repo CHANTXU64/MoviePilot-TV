@@ -3136,9 +3136,13 @@ class MediaDetailViewModel: ObservableObject {
   /// 先显示「正在准备播放」等它定下。不能趁没定下按旧结论或整剧播放：整剧播放会按服务器的观看记录直接播，不核对单集。
   func playFromHeader(_ target: PlaybackTarget) {
     let coordinator = apiService.sessionScope.playbackCoordinator
-    if case .localDisc = target {
-      guard displayedPlaybackTarget == target else { return }
-      coordinator.play(target, media: detail)
+    if case .localDisc(let requested, _) = target {
+      guard case .localDisc(let current, _)? = displayedPlaybackTarget, current.work == requested.work,
+        Set(current.entries.map(\.root)) == Set(requested.entries.map(\.root)), let refreshed = current.target() else {
+        coordinator.inform("原盘已变化，请重新选择")
+        return
+      }
+      coordinator.play(refreshed, media: detail)
       return
     }
     let isSeries = detail.type == "电视剧"

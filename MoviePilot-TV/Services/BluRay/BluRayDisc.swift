@@ -98,16 +98,26 @@ nonisolated final class BluRayDisc: Sendable, Equatable {
       try Task.checkCancellation()
       let main: TitleInfo
       var episodeRange: DiscEpisodeRange?
-      let automatic = selector?.automatic(probe.discTitles, complete: probe.discPlaylistInventory?.isComplete == true)
+      var choice: DiscEpisodeSelector.Choice?
+      let automatic = selector?.automatic(probe.discTitles,
+        complete: !snapshot.incompletePlaylists && probe.discPlaylistInventory?.isComplete == true)
       if let resume {
         main = try snapshot.resumedTitle(resume, in: probe.discTitles, fingerprint: fingerprint)
         if automatic?.id == main.id { episodeRange = selector?.range }
+      } else if snapshot.incompletePlaylists {
+        guard selector?.fromQueue != true else { throw DiscError.interrupted }
+        let titles = probe.discTitles.filter { $0.durationSeconds.isFinite && $0.durationSeconds > 0 && $0.playlist != nil }
+        let selected = try await DiscEpisodeSelector.prompt(selector?.ranked(titles) ?? titles, for: selector?.number,
+          target: target, incomplete: true)
+        main = selected.title
       } else if let selector {
         if let title = automatic {
           main = title
           episodeRange = selector.range
         } else {
-          main = try await selector.choose(probe.discTitles, target: target)
+          let selected = try await selector.choose(probe.discTitles, target: target, fingerprint: fingerprint, root: snapshot.discRoot)
+          choice = selected
+          main = selected.title
         }
       } else {
         guard let id = probe.selectedDiscTitleID, let title = probe.discTitles.first(where: { $0.id == id }),
@@ -116,8 +126,10 @@ nonisolated final class BluRayDisc: Sendable, Equatable {
       }
       try Task.checkCancellation()
       try await snapshot.prepareTitle(main)
+      try Task.checkCancellation()
+      try await choice?.save(on: target)
       return BluRayDisc(snapshot: snapshot, titles: probe.discTitles, main: main,
-        fingerprint: fingerprint, episodeRange: episodeRange, independent: independent,
+        fingerprint: fingerprint, episodeRange: episodeRange, independent: independent || snapshot.incompletePlaylists,
         target: target, recheck: recheck)
     } onCancel: {
       cancellation.cancel()

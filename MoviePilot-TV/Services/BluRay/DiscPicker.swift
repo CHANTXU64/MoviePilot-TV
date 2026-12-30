@@ -22,6 +22,7 @@ final class DiscPicker: ObservableObject {
     let canUseOriginal: Bool
     let feedback: String?
     let episodeNumber: Int?
+    let playlist: Bool
   }
   struct Decision {
     let id: UUID?
@@ -30,11 +31,19 @@ final class DiscPicker: ObservableObject {
     var original = false
   }
   @Published private(set) var request: Request?
+  @Published private(set) var reading = false
+
+  func whileReading<T>(_ load: () async throws -> T) async rethrows -> T {
+    reading = true
+    defer { reading = false }
+    return try await load()
+  }
   private var reply: CheckedContinuation<Decision, Error>?
   private var decision: Decision?
 
   func choose(_ options: [Option], partial: Bool, host: DiscPicker.Host,
-    input: Input? = nil, canUseOriginal: Bool = false, feedback: String? = nil, episodeNumber: Int? = nil) async throws -> Decision {
+    input: Input? = nil, canUseOriginal: Bool = false, feedback: String? = nil, episodeNumber: Int? = nil,
+    playlist: Bool = false) async throws -> Decision {
     try Task.checkCancellation()
     guard request == nil, !options.isEmpty || input != nil else { throw DiscError.missing }
     let id = UUID()
@@ -44,7 +53,7 @@ final class DiscPicker: ObservableObject {
         decision = nil
         request = Request(id: id, options: options, partial: partial, host: host,
           input: input,
-          canUseOriginal: canUseOriginal, feedback: feedback, episodeNumber: episodeNumber)
+          canUseOriginal: canUseOriginal, feedback: feedback, episodeNumber: episodeNumber, playlist: playlist)
       }
     } onCancel: {
       Task { @MainActor [weak self] in self?.finish(id, cancelled: true) }
@@ -121,6 +130,8 @@ struct DiscPickerHost: ViewModifier {
       if let number = request.episodeNumber {
         Text("选择第 \(number) 集的播放列表").font(.title2.bold())
         Text("无法确定对应的节目。选择合集会整段播放。").foregroundStyle(.secondary)
+      } else if request.playlist {
+        Text("选择蓝光播放列表").font(.title2.bold())
       } else {
         Text("选择蓝光原盘").font(.title2.bold())
         Text(request.options.isEmpty ? "未自动找到原盘，可以补充线索后重试。" : "请选择本次要看的原盘。每张盘分别记录续播位置。")
@@ -136,7 +147,7 @@ struct DiscPickerHost: ViewModifier {
               close()
             }
             if option.canRemember {
-              Button("播放并记住「\(option.label)」对应当前版本") {
+              Button(request.episodeNumber == nil ? "播放并记住「\(option.label)」对应当前版本" : "播放并记住「\(option.label)」对应本集") {
                 picker.pick(option, remember: true, for: request.id)
                 close()
               }
@@ -149,7 +160,8 @@ struct DiscPickerHost: ViewModifier {
             }
           }
           if let input = request.input {
-            TextField(input == .movieName ? "仍找不到？输入整理时的电影名称" : "仍找不到？输入 MoviePilot 媒体库中的原盘目录", text: $inputText)
+            SheetTextField(title: input == .movieName ? "片名" : "目录",
+              placeholder: input == .movieName ? "整理时的电影名称" : "MoviePilot 媒体库中的原盘目录", text: $inputText)
               .textInputAutocapitalization(.never).autocorrectionDisabled()
             Button(input == .movieName ? "用这个片名重新查找" : "核对这个目录") {
               picker.submit(inputText, for: request.id)
@@ -162,7 +174,9 @@ struct DiscPickerHost: ViewModifier {
         .padding(44)
       }
     }
+    .frame(width: 800)
     .padding(60)
+    .applySheetStyles()
     .onChange(of: request.id, initial: true) { inputText = "" }
     .onExitCommand { close() }
   }

@@ -27,8 +27,9 @@ struct BluRaySettingsView: View {
   private var admin: Bool { api.canRequestSuperUserEndpoints && api.canReadLocalDisc }
 
   var body: some View {
-    NavigationStack {
-      List {
+    ScrollView {
+      VStack(alignment: .leading, spacing: 24) {
+        Text("蓝光原盘").font(.title2.bold())
         Section {
           if api.canReadLocalDisc {
             Picker(selection: $mode) {
@@ -43,7 +44,8 @@ struct BluRaySettingsView: View {
               .fixedSize(horizontal: false, vertical: true)
           }
           Button("清除我的选盘记忆") {
-            if api.accountData.save([DiscMemory](), for: .bluRayMemory) {
+            if api.accountData.save([DiscMemory](), for: .bluRayMemory),
+              api.accountData.save([String: String](), for: .bluRayPlaylists) {
               hasMemory = false
               message = "已清除选盘记忆"
             } else {
@@ -61,15 +63,18 @@ struct BluRaySettingsView: View {
             if admin && !loaded { Button("重试") { retry += 1 } }
           }
         }
-        Button("完成") { dismiss() }
+        SheetActionButton(title: "完成", loadingTitle: "完成", isLoading: false) { dismiss() }
       }
-      .navigationTitle("蓝光原盘")
+      .frame(width: 800, alignment: .leading)
+      .padding(56)
+      .applySheetStyles()
       .task(id: retry) { await load() }
     }
   }
 
   private var mappings: some View {
-    Section("蓝光路径前缀映射") {
+    VStack(alignment: .leading, spacing: 24) {
+      Text("蓝光路径前缀映射").font(.headline)
       Text("播放时自动匹配挂载目录。仅在自动匹配有误时添加映射，优先使用最长的匹配路径。")
         .fixedSize(horizontal: false, vertical: true)
       ForEach(settings.mappings, id: \.self) { rule in
@@ -84,9 +89,9 @@ struct BluRaySettingsView: View {
         Picker("媒体服务器", selection: $server) {
           ForEach(servers, id: \.self) { name in Text(name).tag(name) }
         }
-        TextField("Emby 目录，如 /media/movies", text: $from)
+        SheetTextField(title: "媒体服务器目录", placeholder: "如 /media/movies", text: $from)
           .textInputAutocapitalization(.never).autocorrectionDisabled()
-        TextField("MoviePilot 目录，如 /data/movies", text: $to)
+        SheetTextField(title: "MoviePilot 目录", placeholder: "如 /data/movies", text: $to)
           .textInputAutocapitalization(.never).autocorrectionDisabled()
         Button("添加映射") {
           guard let source = DiscPath(from), let target = DiscPath(to), servers.contains(server),
@@ -117,6 +122,7 @@ struct BluRaySettingsView: View {
 
   private func load() async {
     hasMemory = api.accountData.decoded([DiscMemory].self, for: .bluRayMemory)?.isEmpty == false
+      || api.accountData.decoded([String: String].self, for: .bluRayPlaylists)?.isEmpty == false
     guard admin else { return }
     settings = api.verifiedDiscSettings
     let snapshot = api.sessionSnapshot()
@@ -124,7 +130,7 @@ struct BluRaySettingsView: View {
     do {
       let clients = try await api.fetchMediaServerClients()
       guard api.isSessionUnchanged(from: snapshot), !Task.isCancelled, admin else { return }
-      let names = clients.filter { $0.type.lowercased() == "emby" }.map(\.name)
+      let names = clients.filter { ["emby", "jellyfin"].contains($0.type.lowercased()) }.map(\.name)
       servers = names.filter { name in clients.filter { $0.name == name }.count == 1 }.sorted()
       server = servers.first ?? ""
       loaded = true
@@ -165,9 +171,15 @@ struct DiscSearchButton: View {
 
   var body: some View {
     let available = compact ? nil : search.available
-    Button(running ? "取消查找" : available == nil ? searchTitle : "播放蓝光原盘", systemImage: "opticaldisc") {
+    Button {
       if !running, let available { search.play(available) }
       else { running.toggle() }
+    } label: {
+      Label {
+        Text(running ? "取消查找" : available == nil ? searchTitle : "播放蓝光原盘")
+      } icon: {
+        if running { ProgressView().controlSize(.small) } else { Image(systemName: "opticaldisc") }
+      }
     }
     .task(id: running) {
       guard running else { return }

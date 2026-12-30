@@ -98,7 +98,9 @@ extension PlaybackPlan {
     let version = selection.version
     if let local = connection as? DiscLibraryConnection, case .item = transition.operation {
       guard let inventory = fromDiscQueue ? local.queue?.inventory : local.inventory else { throw DiscError.changed }
-      let disc = try await MoviePilotDiscLocator.open(inventory, episode: episode, connection: local, scope: read.scope, fromQueue: fromDiscQueue)
+      let disc = try await read.scope.discPicker.whileReading {
+        try await MoviePilotDiscLocator.open(inventory, episode: episode, connection: local, scope: read.scope, fromQueue: fromDiscQueue)
+      }
       return try await open(disc, read: read, transition: transition, forceIndependent: true)
     }
     guard version.item.kind == .movie || version.item.kind == .episode else { return nil }
@@ -130,8 +132,18 @@ extension PlaybackPlan {
     if !recovering, !findDisc, !resumeDiscWithOriginal, !laterEpisode, episode?.discProgram == nil,
       version.source.isBluRayFolder, version.source.isDirectlyPlayable, !version.isSeparateDisc,
       version.source.supportsDirectPlay != false, version.item.hasFile {
-      return nil
+      guard read.scope.prefersDisc(version, on: connection) else { return nil }
     }
+    if !version.source.isBluRayFolder, !findDisc, !resumeDiscWithOriginal {
+      return try await resolveDisc(version, using: read, for: transition, host: host, recovering: recovering)
+    }
+    return try await read.scope.discPicker.whileReading {
+      try await resolveDisc(version, using: read, for: transition, host: host, recovering: recovering)
+    }
+  }
+
+  private func resolveDisc(_ version: PlaybackVersion, using read: PlaybackProgressRead,
+    for transition: PlaybackTransition, host: DiscPicker.Host, recovering: Bool) async throws -> PreparedPlayback? {
     if version.item.kind == .episode {
       let program = fromDiscQueue ? episode?.discProgram : nil
       if let program, program.itemID != version.item.id || program.sourceID != version.uniqueSourceID
@@ -142,15 +154,20 @@ extension PlaybackPlan {
         selected = try await VerifiedPlaybackTarget.episodeDisc(version, connection: connection, scope: read.scope,
           queued: episode, host: host, fromQueue: fromDiscQueue)
       } catch is CancellationError { throw CancellationError() }
+      catch is DiscLookupMiss { return nil }
       catch {
         try read.scope.check()
         try connection.validateForReading()
-        if recovering || program != nil || (error as? DiscError).map({ [.scope, .changed, .playbackDenied].contains($0) }) == true { throw error }
+        if recovering || program != nil || findDisc || (error as? DiscError).map({ [.scope, .changed, .playbackDenied].contains($0) }) == true { throw error }
         if case .episodeUnavailable? = error as? PlaybackError { throw error }
+        if case .manual = version.preference { throw DiscError.sanitized(error) }
         return nil
       }
       if let program, selected?.program(for: version) != program { throw DiscError.changed }
-      guard let selected else { return nil }
+      guard let selected else {
+        if findDisc { throw DiscError.missing }
+        return nil
+      }
       return try await open(selected, read: read, transition: transition, forceIndependent: true)
     }
     let disc: BluRayDisc
@@ -175,6 +192,8 @@ extension PlaybackPlan {
       try read.scope.check()
       try connection.validateForReading()
       guard !recovering, !findDisc, version.uniqueSourceID != nil || version.sources.count == 1 else { throw miss.reason }
+      // 多分卷要先按服务器进度选文件，不能在这里直接打开首卷。
+      if version.item.hasMultipleParts { return nil }
       do {
         let original = try await selection.openFile(reopening: version.identity)
         guard original.version.identity == version.identity else { throw DiscError.changed }

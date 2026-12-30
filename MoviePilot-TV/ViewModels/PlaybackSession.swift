@@ -618,10 +618,14 @@ final class PlaybackSession: Identifiable {
   }
 
   /// 采用播放器已经确认的正片时钟，跳转落点和花絮时钟都不能抢占它。
-  private func saveLocalPosition() {
+  private var lastDiscCheckpoint: ContinuousClock.Instant?
+  private func saveLocalPosition(periodic: Bool = false) {
     guard let local = prepared.stream.discAttempt?.local, let position = mainProgress.confirmed,
       !mainProgress.isStarting, mainProgress.canWriteProgress(for: prepared.stream.reporting),
       prepared.stream.primary.payload.disc?.revoked != true else { return }
+    // 暂停、退出和切后台仍即时落盘，避免跟随服务器心跳反复编码本地历史。
+    if periodic, let lastDiscCheckpoint, lastDiscCheckpoint.duration(to: .now) < .seconds(30) { return }
+    lastDiscCheckpoint = .now
     let duration = prepared.stream.primary.payload.disc?.durationSeconds
       ?? prepared.durationSeconds(playerSeconds: player?.settledDuration)
     if let mp = prepared.connection as? MoviePilotServerConnection, mp.client.requiresPersonalBinding {
@@ -792,7 +796,7 @@ final class PlaybackSession: Identifiable {
 
   func reportPeriodicProgress() {
     guard isItemLoaded, !mainProgress.isAwayFromMainTitle else { return }
-    saveLocalPosition()
+    saveLocalPosition(periodic: true)
     report(.progress(.timeUpdate), isPaused: false)
   }
 

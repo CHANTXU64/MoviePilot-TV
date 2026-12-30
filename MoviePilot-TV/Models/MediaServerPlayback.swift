@@ -196,6 +196,8 @@ nonisolated enum PlaybackLog {
 nonisolated struct InAppPlaybackAvailability {
   /// 直连需要季集列表的 TMDB 单集 ID 和入库条目所属的服务器。普通账号的入口与经 MoviePilot 播放使用同一版本门槛。
   static let directMinimumVersion = "v3.2.6"
+  /// 从这个版本起可按普通账号的文件管理权限启用本地读盘。
+  static let fileManagerDiscMinimumVersion = "v3.3.5"
   static let moviePilotMinimumVersion = "v3.3.2"
   /// `/mediaserver/browse`、`/mediaserver/filters` 的起始版本。
   static let libraryBrowseMinimumVersion = "v3.2.10"

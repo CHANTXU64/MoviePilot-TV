@@ -1206,6 +1206,22 @@ enum TVAPIContractCatalog {
 
   private static func transferOperations(backendVersion: String?, edition: MoviePilotEdition) -> [TVAPIOperation] {
     var items: [TVAPIOperation] = []
+    let readsDiscs = BackendVersion(backendVersion).confirmedSupports(InAppPlaybackAvailability.directMinimumVersion)
+    if readsDiscs {
+      let identity = ["storage", "path", "type", "name"].map { TVAPIFields.field($0, .string, required: true) }
+      let attributes = [
+        TVAPIFields.field("size", .integer), TVAPIFields.field("fileid", .string),
+        TVAPIFields.field("modify_time", .number), TVAPIFields.field("modify_time_ns", .flexibleString),
+        TVAPIFields.field("change_time_ns", .flexibleString),
+      ]
+      for path in ["/storage/list", "/storage/agent/list"] {
+        items.append(TVAPIOperationBuilder.mutation("POST", path, body: identity + attributes,
+          response: .raw, requiredResponse: identity, dependedResponse: attributes, coverage: mutationUnit,
+          notes: "只读查询，代读使用服务端限制目录的 agent/list"))
+      }
+      items.append(TVAPIOperationBuilder.mutation("POST", "/storage/download", body: identity + attributes,
+        response: .binary, coverage: [.urlProtocol], notes: "只读文件，视频使用 Range 并校验 Content-Range"))
+    }
     // 手动整理的媒体库目录自 v3.0.0 起由 `/storage/directories` 提供，只读 library 用途；
     // 更早版本和版本读不出时走 `public/Directories`，不为它们登记这个 v3 接口。
     if BackendVersionGate.isAvailableForReading(
@@ -1214,8 +1230,8 @@ enum TVAPIContractCatalog {
       items.append(
         TVAPIOperationBuilder.get(
           "/storage/directories",
-          query: [TVAPIParam.query("directory_type", alwaysSent: true)],
-          dependedResponse: [
+          query: [TVAPIParam.query("directory_type", alwaysSent: true)] + (readsDiscs ? [TVAPIParam.query("storage_type")] : []),
+          dependedResponse: (readsDiscs ? [TVAPIFields.field("media_type", .string)] : []) + [
             TVAPIFields.field("storage", .string),
             TVAPIFields.field("library_path", .string),
             TVAPIFields.field("library_storage", .string),

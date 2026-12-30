@@ -51,6 +51,27 @@ extension BluRayPlaybackTests {
     XCTAssertEqual(second.selectedDiscTitleID, picked.id)
     XCTAssertEqual(picked.durationSeconds, 12, accuracy: 0.01)
     XCTAssertEqual(picked.clips.map(\.clipID), ["00002"])
+
+    // 给同一份合成盘增加一条依次播放两个节目的 Play All，验证引擎输出可以闭合分集顺序。
+    let a = try XCTUnwrap(files["bdmv/playlist/00001.mpls"]?.bytes)
+    let b = try XCTUnwrap(files["bdmv/playlist/00002.mpls"]?.bytes)
+    var all = Data(a.prefix(84))
+    all.append(b[50..<84])
+    all.append(a.dropFirst(84))
+    all[15] = 118 // 章节区起点
+    all[43] = 74  // 列表长度
+    all[47] = 2   // PlayItem 数量
+    let file = DiscFileItem(storage: "local", path: "/sample/bdmv/playlist/00800.mpls", type: "file",
+      name: "00800.mpls", size: Int64(all.count))
+    files["bdmv/playlist/00800.mpls"] = DiscEntry(file: file, bytes: all)
+    let joined = MoviePilotDiscDirectoryReader(DiscSnapshot(files: files, lifetime: DiscLifetime()) { _, _ in
+      throw DiscError.interrupted
+    })
+    defer { joined.close() }
+    let scan = try AetherEngine.probe(source: .custom(joined))
+    let automatic = try XCTUnwrap(selector.automatic(scan.discTitles, complete: scan.discPlaylistInventory?.isComplete == true))
+    XCTAssertEqual(automatic.playlist, picked.playlist)
+    XCTAssertEqual(automatic.clips, picked.clips)
   }
 
   func testDiscHintsIgnoreOrdinaryFilesAndKeepOnlyUnverifiedSeasonCandidates() throws {
@@ -100,6 +121,7 @@ extension BluRayPlaybackTests {
     let range = try XCTUnwrap(DiscEpisodeRange.parse("Show.S01E05-E06", season: 1))
     let selection = DiscEpisodeSelector(number: 6, range: range, runtime: 2700)
     let titles = [all, second, first, bonus]
+    XCTAssertEqual(selection.ranked(titles).map(\.id), [second.id, first.id, bonus.id, all.id])
     XCTAssertEqual(selection.automatic(titles, complete: true), second)
     XCTAssertEqual(DiscEpisodeSelector(number: 5, range: range, runtime: nil).automatic(titles, complete: true), first)
     XCTAssertNil(selection.automatic(titles, complete: false))
@@ -734,6 +756,116 @@ extension BluRayPlaybackTests {
     XCTAssertEqual(other.seek(offset: 0, whence: SEEK_SET), -1)
     XCTAssertEqual(preview.seek(offset: 0, whence: SEEK_SET), 0)
     lifetime.revoke()
+  }
+
+  func testDiscDirectoryPreviewFailureDoesNotInterruptMainStream() async throws {
+    let file = DiscFileItem(storage: "local", path: "/film/BDMV/STREAM/00001.m2ts", type: "file", name: "00001.m2ts", size: 1)
+    let path = "bdmv/stream/00001.m2ts"
+    var reads = 0
+    let snapshot = DiscSnapshot(files: [path: DiscEntry(file: file)], lifetime: DiscLifetime()) { _, video in
+      reads += 1
+      if reads == 1 { throw DiscError.http(403) }
+      let task = URLSession.shared.dataTask(with: URL(string: "https://mp.invalid")!)
+      defer { task.cancel() }
+      XCTAssertTrue(video.receive(Data([7]), task))
+    }
+    let main = MoviePilotDiscDirectoryReader(snapshot)
+    let preview = try XCTUnwrap(main.makeIndependentReader() as? MoviePilotDiscDirectoryReader)
+    defer { preview.close(); main.close() }
+    let result = await Task.detached {
+      var byte: UInt8 = 0
+      let failed = preview.openDiscFile(path)?.read(&byte, size: 1)
+      let count = main.openDiscFile(path)?.read(&byte, size: 1)
+      return (failed, count, byte)
+    }.value
+    XCTAssertEqual(result.0, -1)
+    XCTAssertEqual(result.1, 1)
+    XCTAssertEqual(result.2, 7)
+    XCTAssertEqual(preview.failure.error, .http(403))
+    XCTAssertNil(main.failure.error)
+  }
+
+  func testDiscReadRetriesWrappedNetworkErrorsAndResumesAtLastByte() async throws {
+    let failure = DiscReadFailure()
+    var starts = [Int64]()
+    let reader = MPStorageRangeReader(size: 4, revision: DiscRevision(), lifetime: DiscLifetime(), failure: failure) { video in
+      starts.append(video.start)
+      let task = URLSession.shared.dataTask(with: URL(string: "https://mp.invalid")!)
+      defer { task.cancel() }
+      switch starts.count {
+      case 1:
+        XCTAssertTrue(video.receive(Data([1, 2]), task))
+        throw URLError(.networkConnectionLost)
+      case 2: throw APIError.networkError(URLError(.notConnectedToInternet))
+      case 3: throw APIError.networkError(URLError(.cannotFindHost))
+      default: XCTAssertTrue(video.receive(Data([3, 4]), task))
+      }
+    }
+    defer { reader.close() }
+    let bytes = await Task.detached {
+      var result = [UInt8]()
+      var byte: UInt8 = 0
+      while reader.read(&byte, size: 1) == 1 { result.append(byte) }
+      return result
+    }.value
+    XCTAssertEqual(bytes, [1, 2, 3, 4])
+    XCTAssertEqual(starts, [0, 2, 2, 2])
+    XCTAssertNil(failure.error)
+    for error: Error in [DiscError.changed, DiscError.http(403), URLError(.cancelled), CancellationError(), APIError.unauthorized] {
+      XCTAssertFalse(DiscError.canRetryRead(error))
+    }
+  }
+
+  func testDiscMetadataKeyRequiresTimestampAndSeparatesAccountsAndReplacements() throws {
+    var file = DiscFileItem(storage: "local", path: "/library/BDMV/PLAYLIST/00001.mpls",
+      type: "file", name: "00001.mpls", size: 512)
+    let account = APIServiceSessionSnapshot(instanceID: UUID())
+    XCTAssertNil(DiscMetadataKey(file, reader: account))
+    file.modify_time = 123
+    let first = try XCTUnwrap(DiscMetadataKey(file, reader: account))
+    XCTAssertNotEqual(first, DiscMetadataKey(file, reader: .init(instanceID: UUID())))
+    file.modify_time = 124
+    XCTAssertNotEqual(first, DiscMetadataKey(file, reader: account))
+  }
+
+  func testDiscTransferAcceptsOnlyCompleteRangeOnLostConnection() throws {
+    let url = try XCTUnwrap(URL(string: "https://mp.invalid/storage/download"))
+    let session = URLSession.shared
+    for count in [3, 2, 4] {
+      var request = URLRequest(url: url)
+      request.httpMethod = "POST"
+      let redirect = RequestRedirectDelegate(template: request, semantics: .queryPost,
+        boundary: .moviePilot(baseURL: "https://mp.invalid"), credentials: { _ in [:] })
+      let video = MPStorageTransfer.Video(start: 0, revision: DiscRevision()) { bytes, _ in
+        XCTAssertEqual(bytes.count, count)
+        return true
+      }
+      let task = session.dataTask(with: request)
+      defer { task.cancel() }
+      let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 206, httpVersion: nil,
+        headerFields: ["Content-Range": "bytes 0-2/3", "Content-Length": "3"]))
+      let transfer = MPStorageTransfer(size: 3, video: video, redirect: redirect)
+      transfer.urlSession(session, dataTask: task, didReceive: response) { XCTAssertEqual($0, .allow) }
+      transfer.urlSession(session, dataTask: task, didReceive: Data(repeating: 7, count: count))
+      let result = transfer.completionError(URLError(.networkConnectionLost))
+      XCTAssertEqual(result == nil, count == 3)
+      XCTAssertNotNil(transfer.completionError(URLError(.cancelled)))
+      if count == 4 { XCTAssertEqual(result as? DiscError, .range) }
+    }
+  }
+
+  func testDiscTransferCompletesPreCancelledRequestWithoutSending() async throws {
+    let url = try XCTUnwrap(URL(string: "https://mp.invalid/storage/download"))
+    let request = URLRequest(url: url)
+    let redirect = RequestRedirectDelegate(template: request, semantics: .queryPost,
+      boundary: .moviePilot(baseURL: "https://mp.invalid"), credentials: { _ in [:] })
+    let transfer = MPStorageTransfer(size: 3, video: nil, redirect: redirect)
+    let task = Task {
+      withUnsafeCurrentTask { $0?.cancel() }
+      return try await transfer.run(request, on: .shared)
+    }
+    do { _ = try await task.value; XCTFail("预先取消必须立即结束") }
+    catch { XCTAssertTrue(error is CancellationError) }
   }
 
   func testRangeRetainsInFlightPrefixAndRecoversAfterRepeatedProgress() async throws {

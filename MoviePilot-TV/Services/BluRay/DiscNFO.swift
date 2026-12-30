@@ -130,6 +130,7 @@ final class DiscNFOFinder {
     let anchor: DiscNFOAnchor
   }
   private let query: DiscNFOQuery
+  private let layout: [DiscLibrary]
   private let children: (DiscPath) async throws -> [String: DiscFileItem]
   private let read: (DiscFileItem) async throws -> Data
   private var remaining = 48
@@ -140,9 +141,10 @@ final class DiscNFOFinder {
   private(set) var partial = false
   private var denied = false
 
-  init(query: DiscNFOQuery, children: @escaping (DiscPath) async throws -> [String: DiscFileItem],
+  init(query: DiscNFOQuery, layout: [DiscLibrary] = [], children: @escaping (DiscPath) async throws -> [String: DiscFileItem],
     read: @escaping (DiscFileItem) async throws -> Data) {
     self.query = query
+    self.layout = layout
     self.children = children
     self.read = read
   }
@@ -405,17 +407,42 @@ final class DiscNFOFinder {
     guard !query.titles.isEmpty || !query.ids.isEmpty else { return [] }
     var movies = [DiscPath](), categories = [DiscPath]()
     let preferred = Set(hints.map(\.name))
-    let roots = Set(libraries).sorted {
+    let type = query.season == nil ? "电影" : "电视剧"
+    let rules = Dictionary(grouping: layout, by: \.root)
+    func applicable(_ root: DiscPath) -> [DiscLibrary] {
+      (rules[root] ?? []).filter { rule in
+        guard let declared = rule.media_type?.nilIfBlank, ["电影", "电视剧"].contains(declared) else { return true }
+        return declared == type
+      }
+    }
+    let roots = Set(libraries).filter { rules[$0] == nil || !applicable($0).isEmpty }.sorted {
       (!preferred.contains($0.name) ? 1 : 0, $0.value) < (!preferred.contains($1.name) ? 1 : 0, $1.value)
     }
     if roots.count > 8 { partial = true }
     for root in roots.prefix(8) {
-      let ranked = try await query.ranked(folders(root))
+      let children = try await folders(root)
+      let ranked = try await query.ranked(children)
       movies += ranked.movies
-      if deep { categories += ranked.categories }
+      guard deep else { continue }
+      let relevant = applicable(root)
+      if relevant.contains(where: { $0.library_type_folder == true }),
+        let typed = children.first(where: { $0.name == type }) {
+        let subjects = try await folders(typed)
+        movies += try await query.ranked(subjects).movies
+        if relevant.contains(where: { $0.library_type_folder == true && $0.library_category_folder == true }) {
+          categories += subjects
+        }
+        if relevant.allSatisfy({ $0.library_type_folder == true }) { continue }
+      }
+      if relevant.contains(where: { $0.library_category_folder == true && $0.library_type_folder != true }) {
+        categories += children
+      } else {
+        categories += ranked.categories.filter { !["电影", "电视剧"].contains($0.name) || $0.name == type }
+      }
     }
-    if categories.count > 8 { partial = true }
-    for category in categories.prefix(8) {
+    // 保留全程目录预算，按库配置进入类型层，不把数字分类（如 4K）当作电影目录排除。
+    for category in Set(categories).sorted(by: { $0.value < $1.value }) {
+      guard remaining > 2 else { partial = true; break }
       movies += try await query.ranked(folders(category)).movies
     }
     return movies

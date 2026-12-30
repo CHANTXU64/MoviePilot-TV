@@ -1,5 +1,20 @@
 import Foundation
 
+extension DiscError {
+  nonisolated static func transientNetwork(_ error: Error) -> Bool {
+    if case APIError.networkError(let underlying) = error { return transientNetwork(underlying) }
+    guard let url = error as? URLError else { return false }
+    return [.networkConnectionLost, .timedOut, .cannotConnectToHost, .notConnectedToInternet,
+      .cannotFindHost, .dnsLookupFailed].contains(url.code)
+  }
+
+  nonisolated static func canRetryRead(_ error: Error) -> Bool {
+    if transientNetwork(error) || error as? DiscError == .interrupted { return true }
+    if case .http(let code) = sanitized(error) { return [502, 503, 504].contains(code) }
+    return false
+  }
+}
+
 /// 每个文件在探测、解封装、字幕和预览之间共享响应身份，不共享游标。
 nonisolated final class DiscRevision: @unchecked Sendable {
   private let lock = NSLock()
@@ -53,12 +68,16 @@ nonisolated final class MPStorageTransfer: NSObject, URLSessionDataDelegate, @un
   func run(_ request: URLRequest, on session: URLSession) async throws -> Data {
     try await withTaskCancellationHandler {
       try await withCheckedThrowingContinuation { continuation in
-        let task = session.dataTask(with: request)
-        task.delegate = self
         lock.withLock {
+          guard !cancelled else {
+            continuation.resume(throwing: CancellationError())
+            return
+          }
+          let task = session.dataTask(with: request)
+          task.delegate = self
           self.task = task
           self.continuation = continuation
-          if cancelled { task.cancel() } else { task.resume() }
+          task.resume()
         }
       }
     } onCancel: {
@@ -139,9 +158,14 @@ nonisolated final class MPStorageTransfer: NSObject, URLSessionDataDelegate, @un
       return (continuation, cancelled)
     }
     if completion.1 { completion.0?.resume(throwing: CancellationError()) }
-    else if let refusal { completion.0?.resume(throwing: refusal) }
-    else if let error { completion.0?.resume(throwing: error) }
-    else if expected != received { completion.0?.resume(throwing: DiscError.interrupted) }
+    else if let failure = completionError(error) { completion.0?.resume(throwing: failure) }
     else { completion.0?.resume(returning: body) }
+  }
+
+  // 只容忍已完整接收且通过头部校验的响应在连接收尾时掉线。取消、身份与长度错误始终优先。
+  func completionError(_ error: Error?) -> Error? {
+    if let refusal { return refusal }
+    if let error, expected != received || !DiscError.transientNetwork(error) { return error }
+    return expected == received ? nil : DiscError.interrupted
   }
 }

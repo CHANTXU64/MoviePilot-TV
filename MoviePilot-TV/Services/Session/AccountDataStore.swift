@@ -45,6 +45,7 @@ nonisolated enum AccountPreferenceID: String, Hashable, CaseIterable {
   case lastPlayedSeriesServers
   case bluRaySettings
   case bluRayMemory
+  case bluRayPlaylists
   case discSearchResults = "discIndex"
   case bluRayBookmarkKey
   case localWatchPositions
