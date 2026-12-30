@@ -816,6 +816,31 @@ extension BluRayPlaybackTests {
     }
   }
 
+  func testDiscOpeningRetriesNetworkFailureWithoutLosingMetadataOrTreatingItAsChanged() async throws {
+    var count = 0
+    let bytes = try await DiscError.readingDisc {
+      count += 1
+      if count == 1 { throw URLError(.networkConnectionLost) }
+      if count == 2 { throw DiscError.http(502) }
+      return Data("HDMV".utf8)
+    }
+    XCTAssertEqual(count, 3)
+    XCTAssertEqual(bytes, Data("HDMV".utf8))
+    for reason in [DiscError.http(403), .scope, .changed, .http(404), .http(503)] {
+      var reads = 0
+      do {
+        let _: Data = try await DiscError.readingDisc(window: .zero) {
+          reads += 1
+          throw reason
+        }
+        XCTFail("读取失败不能以空文件继续生成盘指纹")
+      } catch let error as DiscError {
+        XCTAssertEqual(error, reason == .http(503) ? .interrupted : reason)
+      }
+      XCTAssertEqual(reads, 1)
+    }
+  }
+
   func testDiscMetadataKeyRequiresTimestampAndSeparatesAccountsAndReplacements() throws {
     var file = DiscFileItem(storage: "local", path: "/library/BDMV/PLAYLIST/00001.mpls",
       type: "file", name: "00001.mpls", size: 512)

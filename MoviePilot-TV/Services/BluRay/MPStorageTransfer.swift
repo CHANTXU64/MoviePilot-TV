@@ -8,6 +8,35 @@ extension DiscError {
       .cannotFindHost, .dnsLookupFailed].contains(url.code)
   }
 
+  nonisolated static let reconnectWindow: Duration = .seconds(35)
+
+  nonisolated static func retryDelay(_ attempt: Int) -> Duration {
+    .milliseconds(250 << min(4, max(0, attempt - 1)))
+  }
+
+  /// 一次连续断网只使用一个恢复窗口。不能把下载失败的元数据当成盘上没有该文件。
+  @MainActor static func readingDisc<T: Sendable>(
+    window: Duration = reconnectWindow, _ read: () async throws -> T
+  ) async throws -> T {
+    var firstFailure: ContinuousClock.Instant?
+    var attempt = 0
+    while true {
+      try Task.checkCancellation()
+      do { return try await read() }
+      catch {
+        try Task.checkCancellation()
+        guard canRetryRead(error) else { throw error }
+        let now = ContinuousClock.now
+        let start = firstFailure ?? now
+        firstFailure = start
+        attempt += 1
+        let delay = retryDelay(attempt)
+        guard start.duration(to: now) + delay < window else { throw DiscError.interrupted }
+        try await Task.sleep(for: delay)
+      }
+    }
+  }
+
   nonisolated static func canRetryRead(_ error: Error) -> Bool {
     if transientNetwork(error) || error as? DiscError == .interrupted { return true }
     if case .http(let code) = sanitized(error) { return [502, 503, 504].contains(code) }

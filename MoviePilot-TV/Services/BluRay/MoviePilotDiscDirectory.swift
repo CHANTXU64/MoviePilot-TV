@@ -356,11 +356,7 @@ final class DiscAccess {
   /// 只复用刚从授权目录重新列出的同一版本。代读仍逐文件通过服务端的真实路径检查。
   func readMetadata(_ file: DiscFileItem) async throws -> Data {
     func read() async throws -> Data {
-      do { return try await download(file) }
-      catch where DiscError.canRetryRead(error) {
-        try await Task.sleep(for: .milliseconds(250))
-        return try await download(file)
-      }
+      try await DiscError.readingDisc { try await download(file) }
     }
     let service = try checked(file.path)
     guard let key = DiscMetadataKey(file, reader: service.sessionSnapshot()) else { return try await read() }
@@ -448,7 +444,8 @@ struct MoviePilotDiscDirectoryLoader {
   private func contents(_ folder: String, suffix: String) async throws -> [String: DiscEntry] {
     guard let name = layout[folder]?.name, let path = directory.child(name) else { throw DiscError.malformed }
     var entries = [String: DiscEntry]()
-    for (key, file) in try await access.children(path) where file.type == "file" && key.hasSuffix(suffix) {
+    let children = try await DiscError.readingDisc { try await access.children(path) }
+    for (key, file) in children where file.type == "file" && key.hasSuffix(suffix) {
       entries["bdmv/\(folder)/\(key)"] = DiscEntry(file: file)
     }
     guard folder == "clipinf" || !entries.isEmpty else { throw DiscError.malformed }
@@ -467,7 +464,7 @@ struct MoviePilotDiscDirectoryLoader {
   }
 
   func load() async throws -> DiscSnapshot {
-    try await access.confirmLibrary(root)
+    try await DiscError.readingDisc { try await access.confirmLibrary(root) }
     async let playlists = contents("playlist", suffix: ".mpls")
     async let clips = contents("clipinf", suffix: ".clpi")
     async let streams = contents("stream", suffix: ".m2ts")
@@ -495,11 +492,7 @@ struct MoviePilotDiscDirectoryLoader {
           pending -= 1
         }
         group.addTask {
-          do { return (key, try await access.readMetadata(entry.file)) }
-          catch where (key.hasSuffix(".clpi") || key.hasSuffix(".mpls")) && DiscError.canRetryRead(error) {
-            // 缺少片段描述时仍须通过选中节目的实际片段校验，不推断裁剪边界。
-            return (key, Data())
-          }
+          (key, try await access.readMetadata(entry.file))
         }
         pending += 1
       }

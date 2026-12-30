@@ -133,7 +133,7 @@ nonisolated final class MPStorageRangeReader: IOReader, @unchecked Sendable {
     }
     worker = Task { @MainActor [weak self, load] in
       do {
-        if retry > 0 { try await Task.sleep(for: .milliseconds(250 << min(4, retry - 1))) }
+        if retry > 0 { try await Task.sleep(for: DiscError.retryDelay(retry)) }
         try Task.checkCancellation()
         try await load(video)
         self?.complete(id, error: nil)
@@ -194,7 +194,7 @@ nonisolated final class MPStorageRangeReader: IOReader, @unchecked Sendable {
         let cause = DiscError.sanitized(error)
         // 复核文件和读取数据共用一段恢复时间。缓冲中的数据仍可播放，撤权和文件变化立即失败。
         let start = retryStarted ?? .now
-        if DiscError.canRetryRead(error), start.duration(to: .now) < .seconds(35), end < size, failure.error == nil {
+        if DiscError.canRetryRead(error), start.duration(to: .now) < DiscError.reconnectWindow, end < size, failure.error == nil {
           retryStarted = start
           retries += 1
           deliveredSinceRetry = 0
