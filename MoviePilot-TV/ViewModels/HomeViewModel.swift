@@ -919,7 +919,15 @@ class HomeViewModel: ObservableObject {
       let info = result.isConfirmedByItem
         ? MediaInfo(tmdb_id: id, source: "themoviedb", title: item.title, type: type)
         : ContinueWatchingDisplay.mediaInfo(title: item.title, type: item.type, subtitle: item.subtitle)
-      return await handler.getTMDBJumpTarget(for: info, targetTmdbId: id, source: source, attempt: attempt)
+      guard var target = await handler.getTMDBJumpTarget(
+        for: info, targetTmdbId: id, source: source, attempt: attempt) else { return nil }
+      target.libraryCardServer = server
+      target.libraryCardDestination = origin ?? mediaServerDestination(named: server)
+      if item.playbackKind == .movie {
+        target.libraryJumpSnapshot = libraryJumpSnapshot(
+          for: item, server: server, confirmedByNavigation: result.isConfirmedByItem)
+      }
+      return target
     } catch is CancellationError {
       return nil
     } catch {
@@ -967,8 +975,10 @@ class HomeViewModel: ObservableObject {
       let typed = MediaInfo(title: input.title, type: mediaType, year: input.year)
       guard var target = await handler.getTMDBJumpTarget(
         for: typed, targetTmdbId: tmdbID, source: source, attempt: attempt) else { return nil }
-      // 单集文件可直接播放，但其编号不能用来定位整剧。
-      if item.playbackKind != .episode {
+      target.libraryCardServer = server
+      target.libraryCardDestination = destination
+      // 单季和单集的编号都不能用来收藏整剧。
+      if item.playbackKind != .episode && item.playbackKind != .season {
         if let file = playback?.serverFile, let destination {
           target.libraryItemHint = MediaServerItemRef(itemID: file.itemID, server: file.server, origin: .server(destination))
         }
@@ -984,7 +994,7 @@ class HomeViewModel: ObservableObject {
     }
   }
 
-  private func libraryPlaybackTarget(
+  func libraryPlaybackTarget(
     for item: MediaServerPlayItem, server: String, destination: PlaybackServer.Destination?
   ) -> PlaybackTarget? {
     guard let destination, let id = inAppPlaybackItemID(item, server: server) else { return nil }

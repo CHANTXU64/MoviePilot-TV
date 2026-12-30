@@ -19,6 +19,8 @@ struct MediaDetailEpisodesView: View {
   /// 「继续播放」用的默认顺序季目录（`MediaDetailViewModel.episodeSeasons`）：有时本行按它显示季，两边看到的季一样。
   var defaultSeasons: [TmdbSeason]? = nil
   var onDefaultSeasonsLoaded: (([TmdbSeason]) -> Void)? = nil
+  /// 这部剧在媒体库里的条目，能收藏单集时才有。
+  var favoriteSeries: FavoriteTarget? = nil
   let allowsRequests: Bool
   let isContentVisible: Bool
   /// 第一页底部只露出卡片：本行是第二页首行时，行头在翻到第二页后才出现，与其他行一致。
@@ -57,6 +59,7 @@ struct MediaDetailEpisodesView: View {
       panelRequest: panelRequest,
       defaultSeasons: defaultSeasons,
       onDefaultSeasonsLoaded: onDefaultSeasonsLoaded,
+      favoriteSeries: favoriteSeries,
       showDefaultSeasons: showDefaultSeasons,
       onSeasonChange: onSeasonChange,
       onCannotReportSeasonChange: onCannotReportSeasonChange
@@ -83,7 +86,8 @@ struct MediaEpisodeGridView: View {
         layout: .grid(imageLifecycle),
         initialSeason: groupID == request.initialEpisodeGroup ? request.initialSeason : nil,
         initialEpisodeOffset: groupID == request.initialEpisodeGroup ? request.initialEpisodeOffset : nil,
-        defaultSeasons: request.defaultSeasons
+        defaultSeasons: request.defaultSeasons,
+        favoriteSeries: request.favoriteSeries
       )
     }
   }
@@ -237,6 +241,7 @@ private struct EpisodeBrowser: View {
   /// 默认顺序的季目录（和「继续播放」用的同一份）；有时优先用它，不再自己补读季列表。
   var defaultSeasons: [TmdbSeason]? = nil
   var onDefaultSeasonsLoaded: (([TmdbSeason]) -> Void)? = nil
+  var favoriteSeries: FavoriteTarget? = nil
   /// 切回默认分季（不选剧集组）：`panelRequest` 指的是默认顺序里的集，选着剧集组时先切回来。
   var showDefaultSeasons: (() -> Void)? = nil
   /// 当前季变化时通知外面（详情页用它重新解析豆瓣条目）。
@@ -759,7 +764,7 @@ private struct EpisodeBrowser: View {
             onExpand(MediaEpisodeGridRequest(
               mediaInfo: media, tmdbID: tmdbID, initialSeason: seasonNumber,
               initialEpisodeGroup: groupID, initialEpisodeOffset: visibleEpisodeOffset, playback: playback,
-              defaultSeasons: defaultSeasons
+              defaultSeasons: defaultSeasons, favoriteSeries: favoriteSeries
             ))
           }
           .accessibilityLabel("展开剧集")
@@ -1270,6 +1275,16 @@ private struct EpisodeBrowser: View {
     group.availabilityRetries[season, default: 0] += 1
   }
 
+  /// 剧集组里的季号、集号和媒体库的对不上，只在默认分季时收藏。
+  private func episodeFavorite(for episode: MoviePilotEpisode) -> FavoriteChild? {
+    guard allowsRequests, groupID == nil, let favoriteSeries, let id = episode.tmdbEpisodeID,
+      case .loaded(let list) = group.episodeStates[episode.seasonNumber] else { return nil }
+    let browse = !apiService.playbackAvailability.offers(mediaType: media.type)
+      || currentAvailability(season: episode.seasonNumber)?.isOffered == false
+    return FavoriteChild(series: favoriteSeries, season: episode.seasonNumber,
+      episode: .init(seriesID: tmdbID, id: id, listing: browse ? list : nil))
+  }
+
   @ViewBuilder
   private func panel(for episode: MoviePilotEpisode) -> some View {
     let entry = entry(for: episode) ?? EpisodeEntry(availability: nil)
@@ -1319,7 +1334,8 @@ private struct EpisodeBrowser: View {
         panelRead = EpisodePanelRead(coordinator.beginPanelRead())
         try await coordinator.setRemembered(file, context: context, episode: episode, remember: !file.remembered)
       },
-      onAction: { performPanelAction($0, on: episode, entry: entry, choice: $1) }
+      onAction: { performPanelAction($0, on: episode, entry: entry, choice: $1) },
+      favorites: apiService.sessionScope.favorites, favoriteChild: episodeFavorite(for: episode)
     )
     .id(apiService.sessionSnapshot())
     .task(id: pollsTrial ? request?.key : nil) {

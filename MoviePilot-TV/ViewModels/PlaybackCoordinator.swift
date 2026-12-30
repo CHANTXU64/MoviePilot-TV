@@ -741,6 +741,12 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     serverPool.isCurrent(destination)
   }
 
+  var favoriteCatalog: PlaybackServerCatalog? { scope.catalog }
+
+  var favoriteServers: [MediaLibraryServer] {
+    scope.catalog?.browsableServers ?? []
+  }
+
   var libraryDestinationsRemoved: AnyPublisher<Void, Never> {
     scope.removedDestinations.map { _ in () }.eraseToAnyPublisher()
   }

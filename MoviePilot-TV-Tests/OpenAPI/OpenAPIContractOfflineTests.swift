@@ -1558,6 +1558,18 @@ final class OpenAPIContractOfflineTests: XCTestCase {
     )
   }
 
+  func testMediaFavoritesStartAtV340OnBothEditions() {
+    let favorites: Set<String> = [
+      "GET /mediaserver/favorites", "GET /mediaserver/favorites/status", "POST /mediaserver/favorite",
+    ]
+    for edition in [MoviePilotEdition.standard, .lite] {
+      let before = TVAPIContractCatalog.operations(backendVersion: "v3.3.10", edition: edition)
+      let after = TVAPIContractCatalog.operations(backendVersion: "v3.4.0", edition: edition)
+      XCTAssertTrue(favorites.isDisjoint(with: before.map(\.operationID)))
+      XCTAssertTrue(favorites.isSubset(of: after.map(\.operationID)))
+    }
+  }
+
   func testLiteUsesItsOwnBaselineAndOnlyDropsAIRedoAndPlayServer() throws {
     let baseline = try OpenAPIContractSupport.loadDocument("openapi-lite-baseline.json")
     XCTAssertEqual(baseline.version, BackendCompatibilityRegistry.lite.latestVersion.description)

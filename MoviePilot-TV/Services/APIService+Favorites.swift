@@ -1,0 +1,285 @@
+import Foundation
+
+/// MP 按当前账号、服务器配置名和服务器条目编号保存收藏。只有显示和焦点使用 gridID。
+nonisolated struct FavoriteTarget: Hashable, Codable, Sendable {
+  let server: String
+  let itemID: String
+  let serverType: MediaServerType?
+  /// MP 的收藏键只有配置名和条目编号。目录里的实例仅用于本次会话的归属核对。
+  private(set) var destination: PlaybackServer.Destination?
+  private enum CodingKeys: String, CodingKey { case server, itemID, serverType }
+
+  static func == (lhs: Self, rhs: Self) -> Bool { lhs.server == rhs.server && lhs.itemID == rhs.itemID }
+  func hash(into hasher: inout Hasher) {
+    hasher.combine(server)
+    hasher.combine(itemID)
+  }
+
+  var gridID: String { "\(server.utf8.count):\(server)\(itemID)" }
+  var isLocal: Bool { server == PlaybackServer.localName }
+
+  init?(
+    server: String?, itemID: String?, serverType: MediaServerType? = nil,
+    destination: PlaybackServer.Destination? = nil
+  ) {
+    guard let server = server?.nilIfBlank, let id = itemID?.nilIfBlank else { return nil }
+    if let serverType, (server == PlaybackServer.localName) != (serverType == .local) { return nil }
+    self.server = server
+    self.serverType = serverType
+    self.destination = destination
+    self.itemID = serverType?.playbackItemID(id) ?? id
+  }
+
+  init?(_ item: MediaServerItemRef?, in catalog: PlaybackServerCatalog?) {
+    guard let item, let server = item.server else { return nil }
+    let owner = catalog?.server(named: server)
+    let destination: PlaybackServer.Destination?
+    if case .server(let original) = item.origin { destination = original }
+    else { destination = owner?.destination }
+    self.init(server: server, itemID: item.itemID, serverType: owner.map { MediaServerType(rawValue: $0.type.lowercased()) },
+      destination: destination)
+  }
+
+  func child(_ id: String?) -> FavoriteTarget? {
+    FavoriteTarget(server: server, itemID: id, serverType: serverType, destination: destination)
+  }
+
+  func bound(to owner: PlaybackServer) -> Self? {
+    guard owner.name == server, destination == nil || destination == owner.destination else { return nil }
+    let type = MediaServerType(rawValue: owner.type.lowercased())
+    guard serverType == nil || type == serverType else { return nil }
+    return Self(server: server, itemID: itemID, serverType: type, destination: owner.destination)
+  }
+}
+
+extension MediaServerPlayItem {
+  func favoriteTarget(on server: String) -> FavoriteTarget? {
+    guard !isCollection, self.server == nil || self.server == server else { return nil }
+    return FavoriteTarget(server: server, itemID: item_id?.value.nilIfBlank ?? raw_id?.value, serverType: serverType)
+  }
+}
+
+nonisolated struct MediaFavorite: Decodable, Identifiable, Equatable, Sendable {
+  enum Kind { case movie, series, season, episode, other }
+
+  var target: FavoriteTarget
+  var serverType: MediaServerType? { target.serverType }
+  let useCookies: Bool?
+  let link: String?
+  private let rawItemType: String?
+  var itemType: String? { MediaServerPlayItem.libraryItemType(rawItemType, server: serverType) }
+  let mediaType: String?
+  let title: String
+  /// 本地单集通常给「剧名 · S01E02」，外部库可能只有季集号。
+  let subtitle: String?
+  let year: String?
+  let image: String?
+  let played: Bool
+  let unplayedCount: Int?
+
+  var id: String { target.gridID }
+
+  var kind: Kind {
+    switch itemType?.lowercased() {
+    case "movie": .movie
+    case "series", "show": .series
+    case "season": .season
+    case "episode": .episode
+    default: .other
+    }
+  }
+
+  private enum CodingKeys: String, CodingKey {
+    case server, server_type, id, use_cookies, link, item_id, item_type, type, title, subtitle, year, image, played, unplayed_count
+  }
+
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    let server = try container.decodeIfPresent(String.self, forKey: .server)
+    let serverType = try container.decodeIfPresent(String.self, forKey: .server_type)?.nilIfBlank
+      .map { MediaServerType(rawValue: $0.lowercased()) }
+    let itemID = try container.decodeIfPresent(FlexibleString.self, forKey: .item_id)?.value.nilIfBlank
+      ?? container.decodeIfPresent(FlexibleString.self, forKey: .id)?.value
+    guard let target = FavoriteTarget(server: server, itemID: itemID, serverType: serverType) else {
+      throw DecodingError.dataCorruptedError(forKey: .item_id, in: container, debugDescription: "收藏缺少有效的服务器或条目编号")
+    }
+    self.target = target
+    useCookies = (try? container.decodeIfPresent(FlexibleBool.self, forKey: .use_cookies))?.value
+    link = try? container.decodeIfPresent(String.self, forKey: .link)
+    rawItemType = try container.decodeIfPresent(String.self, forKey: .item_type)
+    mediaType = try container.decodeIfPresent(String.self, forKey: .type)
+    title = try container.decodeIfPresent(String.self, forKey: .title) ?? ""
+    subtitle = (try? container.decodeIfPresent(String.self, forKey: .subtitle))?.nilIfBlank
+    year = (try? container.decodeIfPresent(FlexibleString.self, forKey: .year))?.value.nilIfBlank
+    image = (try? container.decodeIfPresent(String.self, forKey: .image))?.nilIfBlank
+    // 观看状态只用来画角标，给不出时不画。
+    played = (try? container.decodeIfPresent(FlexibleBool.self, forKey: .played))?.value ?? false
+    unplayedCount = try? container.decodeIfPresent(Int.self, forKey: .unplayed_count)
+  }
+
+  var cardTitle: String {
+    guard kind == .episode, let subtitle, subtitle != title else { return title }
+    return [subtitle, title.nilIfBlank].compactMap { $0 }.joined(separator: " · ")
+  }
+
+  var watchText: String? { MediaServerBrowseItem.watchText(played: played, unplayedCount: unplayedCount) }
+}
+
+/// 收藏列表的一页。接口不给总数，读满一页就可能还有下一页。
+nonisolated struct MediaFavoritePage: Sendable {
+  let items: [MediaFavorite]
+  let isFull: Bool
+}
+
+/// 面板里的单集跟随播放选中的文件。只有没有播放入口时，才用当前季目录单独匹配。
+nonisolated struct FavoriteChild: Equatable, Sendable {
+  struct Episode: Equatable, Sendable {
+    let seriesID: Int
+    let id: Int
+    let listing: [MoviePilotEpisode]?
+    var file: EpisodeFileCandidate?
+  }
+
+  let series: FavoriteTarget
+  let season: Int
+  var episode: Episode?
+
+  func selecting(_ file: EpisodeFileCandidate?) -> Self {
+    var child = self
+    child.episode?.file = file
+    return child
+  }
+}
+
+extension APIService {
+  /// v3.4.0 起卡片返回收藏状态。Lite 可以收藏外部条目，内置库仍受标准版门禁控制。
+  nonisolated static let favoritesMinimumVersion = "v3.4.0"
+
+  var canUseFavorites: Bool {
+    isValid && backendVersion.supportsReading(Self.favoritesMinimumVersion) && playbackAvailability.canBrowseLibraries
+  }
+
+  func canFavorite(_ target: FavoriteTarget) -> Bool {
+    guard canUseFavorites, !target.isLocal || supportsLocalMediaServer else { return false }
+    guard let destination = target.destination else { return true }
+    return sessionScope.playbackCoordinator.favoriteCatalog?.server(named: target.server)?.destination == destination
+  }
+
+  /// 外部库暂不可用时 MP 仍可返回用户的收藏快照。本地库撤权后不再展示旧内容。
+  func canListFavorite(_ target: FavoriteTarget) -> Bool {
+    guard canFavorite(target) else { return false }
+    return !target.isLocal || sessionScope.playbackCoordinator.favoriteServers.contains { $0.name == target.server }
+  }
+
+  private func favoriteData(
+    _ path: String, target: FavoriteTarget? = nil, params: [String: String?]
+  ) async throws -> Data {
+    func allowed() -> Bool { target.map(canFavorite) ?? canUseFavorites }
+    let data = try await bearerRequest {
+      guard allowed() else { throw CancellationError() }
+      var query = params
+      if let target { query["server"] = target.server }
+      return try self.buildEndpoint(path: path, params: query)
+    }
+    guard allowed() else { throw CancellationError() }
+    return data
+  }
+
+  /// 不指定服务器，保留 MP 返回的跨库收藏时间顺序。
+  func fetchFavorites(page: Int, count: Int) async throws -> MediaFavoritePage {
+    let catalog = sessionScope.playbackCoordinator.favoriteCatalog
+    let data = try await favoriteData(
+      "/mediaserver/favorites", params: ["page": String(page), "count": String(count)])
+    let entries = try await decodeOrUnwrap([LossyDecodable<MediaFavorite>].self, from: data)
+    var seen = Set<FavoriteTarget>()
+    let items = try LossyDecodable.validValues(entries).compactMap { entry -> MediaFavorite? in
+      var item = entry
+      if let server = catalog?.server(named: entry.target.server) {
+        guard let bound = entry.target.bound(to: server) else { return nil }
+        item.target = bound
+      }
+      return canListFavorite(item.target) && seen.insert(item.target).inserted ? item : nil
+    }
+    return MediaFavoritePage(items: items, isFull: entries.count >= count)
+  }
+
+  func fetchFavoriteStatus(_ target: FavoriteTarget) async throws -> Bool {
+    let data = try await favoriteData(
+      "/mediaserver/favorites/status", target: target, params: ["item_id": target.itemID])
+    return try await decodeOrUnwrap(Bool.self, from: data)
+  }
+
+  func setFavorite(_ favorite: Bool, for target: FavoriteTarget, card: MediaServerPlayItem? = nil) async throws {
+    struct Request: Encodable {
+      let server: String
+      let item_id: String
+      let favorite: Bool
+      let title, server_type, item_type, media_type, year: String?
+      let use_cookies: Bool?
+    }
+    // 卡片已知的标题和类型供外部服务器离线时展示。详情页只传目标，由 MP 补全。
+    let snapshot = favorite && !target.isLocal ? card : nil
+    func field(_ value: String?, limit: Int) -> String? {
+      guard let text = value?.nilIfBlank, text.unicodeScalars.count <= limit else { return nil }
+      return text
+    }
+    let body = try JSONEncoder().encode(Request(
+      server: target.server, item_id: target.itemID, favorite: favorite,
+      title: field(snapshot?.title, limit: 500), server_type: field(snapshot?.serverType?.rawValue, limit: 40),
+      item_type: field(snapshot?.item_type, limit: 40), media_type: field(snapshot?.type, limit: 40),
+      year: field(snapshot?.year, limit: 16), use_cookies: snapshot?.use_cookies?.value))
+    try await withVerifiedMutation(requiring: .mediaFavorite) {
+      guard canFavorite(target) else { throw BackendChanged.server }
+      let data = try await bearerRequest(
+        endpoint: "/mediaserver/favorite", semantics: .mutation(method: "POST"), body: body,
+        requiring: .mediaFavorite)
+      let response = try JSONDecoder().decode(ApiResponse<Bool>.self, from: data)
+      if response.success == false {
+        throw APIError.serverMessage(response.localizedMessage ?? (favorite ? "收藏失败" : "取消收藏失败"))
+      }
+      guard response.success == true, response.data == favorite else {
+        throw APIError.invalidResponse("收藏操作的回执无法确认")
+      }
+    }
+  }
+
+  func fetchFavoriteSeasons(_ target: FavoriteTarget) async throws -> [Int: String] {
+    struct Season: Decodable {
+      let item_id: String
+      let season_number: Int
+    }
+    let seasonData = try await favoriteData("/mediaserver/seasons", target: target, params: ["itemid": target.itemID])
+    let rows = try await decodeOrUnwrap([LossyDecodable<Season>].self, from: seasonData)
+    let seasons = try LossyDecodable.validValues(rows).filter { $0.season_number >= 0 && $0.item_id.nilIfBlank != nil }
+    return Dictionary(grouping: seasons, by: \.season_number).compactMapValues { rows in
+      let ids = Set(rows.map(\.item_id))
+      return ids.count == 1 ? ids.first : nil
+    }
+  }
+
+  func fetchFavoriteEpisodes(
+    _ series: FavoriteTarget, season: Int, on server: PlaybackServer
+  ) async throws -> [ServerMediaItem] {
+    let data = try await favoriteData("/mediaserver/season-episodes", target: series,
+      params: ["itemid": series.itemID, "season": String(season)])
+    let rows = try await decodeOrUnwrap([MoviePilotMediaItem].self, from: data)
+    return try rows.map { row in
+      let entry = row.normalized(for: server)
+      guard entry.belongs(to: server), var item = entry.item(seriesID: series.itemID, season: season),
+        item.kind == .episode, item.seriesID == series.itemID, item.seasonNumber == season
+      else { throw APIError.invalidResponse("单集与媒体库剧集不符") }
+      item.episodeListingReadAt = Date()
+      return item
+    }
+  }
+
+  /// 收藏的单季、单集在媒体库里的详情，用来找到它属于哪部剧。
+  func fetchFavoriteDetail(_ target: FavoriteTarget) async throws -> MoviePilotMediaItem {
+    let item = try await decodeOrUnwrap(
+      MoviePilotMediaItem.self, from: favoriteData("/mediaserver/detail", target: target, params: ["itemid": target.itemID]))
+    let type = item.server_type?.nilIfBlank.map { MediaServerType(rawValue: $0.lowercased()) }
+    guard FavoriteTarget(server: item.server ?? target.server, itemID: item.item_id, serverType: type) == target
+    else { throw APIError.invalidResponse("媒体库条目与收藏不符") }
+    return item
+  }
+}

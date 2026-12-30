@@ -633,6 +633,9 @@ nonisolated struct MediaInfo: Codable, Identifiable, Hashable {
   var sourceCardStatusQuery: MediaStatusQuery? = nil
   /// 上面这张卡片带来的「跳转媒体库」快照（只在本机导航时带着，不编码、不参与身份比较）。
   var libraryJumpSnapshot: LibraryJumpSnapshot? = nil
+  /// 单集打开整剧时不能沿用单集的编号，但仍要记住卡片来自哪台服务器。只在本机导航时携带。
+  var libraryCardServer: String? = nil
+  var libraryCardDestination: PlaybackServer.Destination? = nil
   /// 共享映射指定的 TMDB 季号，交给目标详情的剧集行选季。只在本机导航时携带。
   var tmdbSeasonHint: Int? = nil
   /// 这次导航来自哪个豆瓣 / Bangumi / AniList 条目（只在本机导航时携带，不编码）。
@@ -1655,6 +1658,10 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
     let image: URL?
   }
 
+  let server: String?
+  let favorite: Bool?
+  let year: String?
+
   /// 最近添加可区分整剧、季和单集。继续观看没有 item_type 时，电视剧按单集处理。
   let item_type: String?
 
@@ -1727,7 +1734,7 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
 
   enum CodingKeys: String, CodingKey {
     case raw_id = "id"
-    case item_id, item_type, server_id, title, subtitle, type, image, link, use_cookies, server_type, percent
+    case item_id, item_type, server_id, title, subtitle, type, image, link, use_cookies, server_type, percent, server, favorite, year
   }
 
   private static func stableID(
@@ -1759,6 +1766,9 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
 
   init(from decoder: Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
+    server = try container.decodeIfPresent(String.self, forKey: .server)?.nilIfBlank
+    favorite = try? container.decodeIfPresent(Bool.self, forKey: .favorite)
+    year = (try? container.decodeIfPresent(FlexibleString.self, forKey: .year))?.value.nilIfBlank
     raw_id = try container.decodeIfPresent(FlexibleString.self, forKey: .raw_id)
     item_id = try container.decodeIfPresent(FlexibleString.self, forKey: .item_id)
     item_type = try? container.decodeIfPresent(String.self, forKey: .item_type)
@@ -1823,6 +1833,9 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
     title = disc.title
     subtitle = disc.label
     type = disc.media.type
+    year = disc.media.year
+    server = nil
+    favorite = nil
     self.percent = percent
     discHomeCard = disc
     raw_id = nil
@@ -1840,8 +1853,12 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
     id: String, title: String, subtitle: String? = nil, type: String? = nil, image: String? = nil,
     link: String? = nil, use_cookies: FlexibleBool? = nil, server_type: MediaServerType? = nil,
     percent: Double? = nil, item_id: FlexibleString? = nil, item_type: String? = nil,
-    server_id: FlexibleString? = nil, watchText: String? = nil
+    server_id: FlexibleString? = nil, watchText: String? = nil,
+    favorite: Bool? = nil, year: String? = nil, server: String? = nil
   ) {
+    self.favorite = favorite
+    self.year = year
+    self.server = server
     self.raw_id = FlexibleString(id)
     self.item_id = item_id
     self.item_type = item_type
@@ -2879,9 +2896,18 @@ struct GlobalSettings: Codable {
 
 /// 分季订阅请求参数
 struct SubscribeSeasonRequest: Hashable, Codable {
+  /// 收藏单季要用的媒体库剧集条目。
+  enum FavoriteSeries: Hashable, Codable {
+    /// 页面自己查入库情况。
+    case lookup
+    /// 详情页已经有结论，nil 表示不能收藏。
+    case known(FavoriteTarget?)
+  }
+
   let mediaInfo: MediaInfo
   let initialSeason: Int?
   let initialEpisodeGroup: String?
+  var seriesSource = FavoriteSeries.lookup
 }
 
 struct MediaEpisodeGridRequest: Hashable, Codable {
@@ -2894,6 +2920,8 @@ struct MediaEpisodeGridRequest: Hashable, Codable {
   var playback: EpisodePlaybackSource? = nil
   /// 详情页的默认顺序季目录（见 `MediaDetailEpisodesView.defaultSeasons`），展开页和详情页的集列表行看到的季一样。
   var defaultSeasons: [TmdbSeason]? = nil
+  /// 这部剧在媒体库里的条目，能收藏单集时才有。
+  var favoriteSeries: FavoriteTarget? = nil
 }
 
 // MARK: - Transfer History Models

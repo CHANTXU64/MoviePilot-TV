@@ -52,6 +52,7 @@ nonisolated enum MutationRequirement: Sendable, Equatable {
   case episodeTrial
   case transfer(reflink: Bool, storage: Bool)
   case fork
+  case mediaFavorite
 
   @MainActor
   func requiresVersion(for user: Token?) -> Bool {
@@ -117,6 +118,8 @@ nonisolated enum MutationRequirement: Sendable, Equatable {
       if storage && original.supportsReading(minimum) != current.confirmedSupports(minimum) {
         throw BackendChanged.transferStorage
       }
+    case .mediaFavorite:
+      guard current.confirmedSupports(APIService.favoritesMinimumVersion) else { throw BackendChanged.server }
     case .fixed, .fork, .createSubscription: break
     }
   }

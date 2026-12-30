@@ -712,6 +712,7 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     let load = Task { await model.paginator.loadMore() }
     try await waitUntil { self.stub.queries("/browse").count == 2 }
 
+    let favorites = try XCTUnwrap(list.libraries.first(where: \.isFavorites))
     let initial = list.editingSessionID
     stub.respond("/clients", #"[{"name":"家里","type":"emby"}]"#)
     try await refreshEdition(.lite, on: api)
@@ -722,9 +723,9 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     XCTAssertTrue(model.filters.genres.isEmpty)
     XCTAssertFalse(api.canBrowseLibrary(on: local.server))
     XCTAssertTrue(api.canBrowseLibrary(on: external.server))
-    XCTAssertEqual(list.libraries, [external])
+    XCTAssertEqual(list.libraries, [external, favorites])
     await list.loadForSettings()
-    XCTAssertEqual(list.libraries, [external])
+    XCTAssertEqual(list.libraries, [external, favorites])
     XCTAssertEqual(stub.queries("/clients").count, 2)
 
     stub.respond("/clients", servers)

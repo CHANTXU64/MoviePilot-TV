@@ -1477,7 +1477,7 @@ struct SystemView: View {
       orderingToggle(focus: .mediaLibrariesOrdering)
       OrderableContentList(
         items: mediaLibraries.orderedLibraries,
-        title: { mediaLibraries.hasMultipleServers ? "\($0.name) · \($0.server.name)" : $0.name },
+        title: { mediaLibraries.hasMultipleServers && !$0.isFavorites ? "\($0.name) · \($0.server.name)" : $0.name },
         isEnabled: { mediaLibraries.isEnabled($0.id) },
         isOrdering: isOrderingContent,
         movingID: $movingContentID,

@@ -21164,6 +21164,8 @@ extension PlaybackCoordinatorTests {
       for: episode, server: "a", origin: origin, using: handler, source: nil))
     XCTAssertEqual(target.tmdb_id, 100)
     XCTAssertNil(target.libraryItemHint)
+    XCTAssertNil(target.libraryJumpSnapshot)
+    XCTAssertEqual(target.libraryCardServer, "a")
     XCTAssertNil(target.nameRecognitionCheck)
     XCTAssertFalse(home.playsDirectly(episode, server: "a"))
   }
@@ -21250,6 +21252,7 @@ extension PlaybackCoordinatorTests {
     let detail = await home.continueWatchingDetailTarget(
       for: card, server: "emby", origin: origin, using: MediaActionHandler(apiService: api), source: nil)
     XCTAssertEqual(detail?.tmdb_id, 100)
+    XCTAssertEqual(detail?.libraryCardServer, "emby")
     XCTAssertNil(detail?.nameRecognitionCheck)
     XCTAssertEqual(mediaDetailReads(), 0, "已有编号只需打开详情，正常剧照不需要预读背景图")
     home.loadContinueWatchingPosterFallback(for: card, server: "emby")

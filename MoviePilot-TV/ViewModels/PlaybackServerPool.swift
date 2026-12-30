@@ -1390,7 +1390,8 @@ nonisolated struct PlaybackServerCatalog: Equatable, Sendable {
   fileprivate init(servers: [PlaybackServer]) {
     self.servers = servers
     enabledServerNames = servers.filter(\.isEnabled).map(\.name)
-    requiresStrictMatch = enabledServerNames.count > 1
+    // 内置本地库的条目编号是随机的，不会和其他服务器的撞号。
+    requiresStrictMatch = servers.filter { $0.isEnabled && !$0.isMoviePilotLocal }.count > 1
     playableNames = Set(servers.filter(\.isPlayable).map(\.name))
   }
 

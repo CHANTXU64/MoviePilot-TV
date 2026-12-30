@@ -23,6 +23,8 @@ struct MediaServerPosterCard: View {
   let onPlay: (PlaybackTarget) -> Void
   /// 打开这个合集；不会出现合集的地方不传。
   var onOpenCollection: (() -> Void)? = nil
+  /// 收藏页的卡片才有「取消收藏」。
+  var onRemoveFavorite: (() -> Void)? = nil
   var onFocus: ((Bool) -> Void)? = nil
   var isPageActive = true
 
@@ -41,7 +43,7 @@ struct MediaServerPosterCard: View {
       typeText: item.type,
       ratingText: nil,
       bottomLeftText: item.watchText,
-      bottomLeftSecondaryText: nil,
+      bottomLeftSecondaryText: onRemoveFavorite != nil && viewModel.mediaLibraryServers.count > 1 ? server : nil,
       source: nil,
       // 左下角标出按下不是打开详情页的卡片：跳到媒体服务器 App 的是跳转图标；没有 TMDB 编号、
       // MoviePilot 没有详情页的，按下直接播放，是播放图标（和单集卡片一样）。其余的按下打开详情页。
@@ -66,6 +68,7 @@ struct MediaServerPosterCard: View {
         viewModel.loadPosterFallback(for: item, server: server)
       }
     )
+    .task(id: focus) { await focus?.prepareFavorite(using: apiService) }
     .task(id: focus) {
       guard let focus else { return }
       await viewModel.focusCard(focus.item, server: focus.server, origin: focus.origin)
@@ -76,6 +79,11 @@ struct MediaServerPosterCard: View {
         ? "打开合集" : opensApp ? "在媒体服务器 App 中打开" : playsDirectly ? "播放" : "打开详情")
     .compositingGroup()
     .contextMenu {
+      if let onRemoveFavorite {
+        RemoveFavoriteButton(action: onRemoveFavorite)
+      } else if !item.isCollection {
+        MediaFavoriteMenuButton(card: LibraryCardFocus(item: item, server: server, origin: origin))
+      }
       // 按下打开的那一种不再重复列出；有详情页的不在这里直接播放，播放从详情页开始。
       // 跳转媒体服务器 App 只在不能应用内播放时发生，这时没有「直接播放」可选，只给详情。
       if opensApp && navigationCoordinator.canViewDetails {

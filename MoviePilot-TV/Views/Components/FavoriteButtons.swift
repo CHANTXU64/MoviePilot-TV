@@ -1,0 +1,156 @@
+import SwiftUI
+
+extension MediaFavorites {
+  /// 收藏按钮这一刻的样子，详情页首屏和两个面板共用。
+  struct Presentation: Equatable {
+    let title: String
+    let systemImage: String
+    var isLoading = false
+    /// 按下后写入的状态；nil 表示这次按下只重新读取。
+    var target: Bool?
+  }
+
+  /// 条目已经不在媒体库时为 nil，不显示按钮。`target` 是「这一季」这类补充，首屏按钮不带。
+  func presentation(of itemID: FavoriteTarget, target: String = "", listed: Bool? = nil) -> Presentation? {
+    let isLoading = isSaving(itemID)
+    let status = status(of: itemID)
+    switch status == .unknown ? listed.map(Status.known) ?? status : status {
+    case .missing:
+      return nil
+    case .unknown:
+      return Presentation(title: "收藏\(target)", systemImage: AppSymbol.favorite, isLoading: true)
+    case .failed:
+      return Presentation(title: "重新读取收藏状态", systemImage: AppSymbol.retry, isLoading: isLoading)
+    case .known(let isFavorite):
+      return Presentation(
+        title: isFavorite ? "取消收藏" : "收藏\(target)",
+        systemImage: isFavorite ? AppSymbol.favorited : AppSymbol.favorite,
+        isLoading: isLoading, target: !isFavorite)
+    }
+  }
+
+  /// 执行按钮当时显示的操作，返回要提示的失败原因。
+  func perform(_ presentation: Presentation, on itemID: FavoriteTarget, card: MediaServerPlayItem? = nil) async -> String? {
+    guard !presentation.isLoading else { return nil }
+    guard let target = presentation.target else {
+      await refresh(itemID)
+      return nil
+    }
+    do {
+      try await set(target, for: itemID, card: card)
+      return nil
+    } catch is CancellationError {
+      return nil
+    } catch {
+      return Self.failureText(error, isFavorite: target)
+    }
+  }
+
+  static func failureText(_ error: Error, isFavorite: Bool) -> String {
+    APIError.failureText(error, fallback: isFavorite ? "收藏失败，请稍后重试" : "取消收藏失败，请稍后重试")
+  }
+}
+
+struct ChildFavoriteButton: View {
+  let favorites: MediaFavorites
+  let child: FavoriteChild
+  @State private var resolved: (child: FavoriteChild, target: FavoriteTarget)?
+
+  var body: some View {
+    VStack(spacing: 0) {
+      if let resolved, resolved.child == child, favorites.status(of: child.series) != .missing {
+        SheetFavoriteButton(favorites: favorites, itemID: resolved.target, target: child.episode == nil ? "这一季" : "这一集")
+      }
+    }
+    .task(id: child) {
+      let target = await favorites.resolve(child)
+      guard !Task.isCancelled else { return }
+      resolved = target.map { (child, $0) }
+    }
+  }
+}
+
+/// 季面板和单集面板里的收藏按钮。失败原因写在按钮下面，面板会挡住页面上的通知。
+struct SheetFavoriteButton: View {
+  let favorites: MediaFavorites
+  let itemID: FavoriteTarget
+  /// 「这一季」或「这一集」。
+  let target: String
+  /// 需要默认聚焦时传入。
+  var focus: FocusState<Bool>.Binding? = nil
+
+  @State private var problem: String?
+
+  var body: some View {
+    // 条目不在媒体库时容器仍保留，下次打开面板还会重新读取。
+    VStack(alignment: .leading, spacing: 12) {
+      if let presentation = favorites.presentation(of: itemID, target: target) {
+        SheetActionButton(
+          title: presentation.title, systemImage: presentation.systemImage,
+          loadingTitle: favorites.isSaving(itemID) ? "正在保存" : "正在读取收藏状态", isLoading: presentation.isLoading,
+          focus: focus
+        ) {
+          problem = nil
+          Task { problem = await favorites.perform(presentation, on: itemID) }
+        }
+      }
+      if let problem {
+        Text(problem)
+          .font(.caption)
+          .foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
+    }
+    .task(id: itemID) {
+      problem = nil
+      await favorites.refresh(itemID)
+    }
+  }
+}
+
+/// 卡片已有收藏标记时直接使用，缺失时只为聚焦项核对。Plex 最近添加有时用路径代替数字编号。
+extension LibraryCardFocus {
+  var favoriteFlag: Bool? {
+    if item.serverType == .plex, let id = item.item_id?.value ?? item.raw_id?.value,
+      MediaServerType.plexRatingKey(id) != id { return nil }
+    return item.favorite
+  }
+
+  func favoriteTarget(using service: APIService) -> FavoriteTarget? {
+    guard let origin, service.canUseFavorites,
+      let owner = service.sessionScope.playbackCoordinator.favoriteCatalog?.server(named: server),
+      owner.destination == origin, let target = item.favoriteTarget(on: server)?.bound(to: owner),
+      service.canFavorite(target) else { return nil }
+    return target
+  }
+
+  func prepareFavorite(using service: APIService) async {
+    guard favoriteFlag == nil, let target = favoriteTarget(using: service) else { return }
+    await service.sessionScope.favorites.refresh(target)
+  }
+}
+
+struct MediaFavoriteMenuButton: View {
+  @EnvironmentObject private var apiService: APIService
+  @EnvironmentObject private var notifications: NotificationManager
+  let card: LibraryCardFocus
+
+  var body: some View {
+    if let target = card.favoriteTarget(using: apiService) {
+      let favorites = apiService.sessionScope.favorites
+      if let action = favorites.presentation(of: target, listed: card.favoriteFlag) {
+        Button {
+          Task {
+            guard card.favoriteTarget(using: apiService) == target else { return }
+            if let problem = await favorites.perform(action, on: target, card: card.item) {
+              notifications.show(message: problem, type: .error)
+            }
+          }
+        } label: {
+          Label(action.isLoading ? "读取收藏状态中" : action.title, systemImage: action.systemImage)
+        }
+        .disabled(action.isLoading)
+      }
+    }
+  }
+}

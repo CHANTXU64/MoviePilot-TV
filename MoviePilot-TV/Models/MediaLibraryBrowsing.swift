@@ -37,6 +37,27 @@ nonisolated struct MediaServerLibrary: Decodable, Hashable, Sendable {
     }
   }
 
+  /// 首页「我的收藏」卡片：和普通库一起排序、开关，但服务器上没有这个库。
+  let isFavorites: Bool
+
+  static let favorites = MediaServerLibrary()
+
+  private init() {
+    id = "favorites"
+    name = "我的收藏"
+    storageHints = []
+    type = nil
+    itemCount = nil
+    serverType = nil
+    serverID = nil
+    link = nil
+    image = nil
+    posters = []
+    useCookies = false
+    canBrowse = false
+    isFavorites = true
+  }
+
   private enum CodingKeys: String, CodingKey {
     case id, name, path, type, item_count, server_type, server_id, item_id, link, image, image_list, use_cookies
   }
@@ -62,6 +83,7 @@ nonisolated struct MediaServerLibrary: Decodable, Hashable, Sendable {
     useCookies = (try? container.decodeIfPresent(FlexibleBool.self, forKey: .use_cookies))?.value ?? false
     let itemID = (try? container.decodeIfPresent(FlexibleString.self, forKey: .item_id))?.value.nilIfBlank
     canBrowse = serverType != .ugreen || itemID != nil
+    isFavorites = false
   }
 }
 
@@ -78,8 +100,10 @@ nonisolated struct MediaLibrary: Identifiable, Hashable, Sendable {
   let info: MediaServerLibrary
 
   /// 设置里的开关、顺序和浏览条件都按它保存。
-  var id: String { "\(server.name)|\(info.id)" }
+  // 沿用原本地收藏卡片的偏好键，切换或重排服务器不改变用户保存的开关和位置。
+  var id: String { "\(isFavorites ? PlaybackServer.localName : server.name)|\(info.id)" }
   var name: String { info.name.nilIfBlank ?? "未命名的媒体库" }
+  var isFavorites: Bool { info.isFavorites }
   /// 首页那一行的标题。库名以英文或数字开头时隔一个空格。
   var latestTitle: String { name.first?.isASCII == true ? "最新 \(name)" : "最新\(name)" }
 
@@ -117,15 +141,19 @@ nonisolated struct MediaServerBrowseItem: Decodable, Equatable, Sendable {
   let poster: String?
   let played: Bool
   let unplayedCount: Int?
+  let favorite: Bool?
+  let server: String?
   let useCookies: Bool
 
   private enum CodingKeys: String, CodingKey {
-    case item_id, item_type, media_type, server_type, title, series_name, year, poster, played, unplayed_count,
+    case server, favorite, item_id, item_type, media_type, server_type, title, series_name, year, poster, played, unplayed_count,
       use_cookies
   }
 
   init(from decoder: Decoder) throws {
     let container = try decoder.container(keyedBy: CodingKeys.self)
+    server = try container.decodeIfPresent(String.self, forKey: .server)?.nilIfBlank
+    favorite = try? container.decodeIfPresent(Bool.self, forKey: .favorite)
     itemID = try container.decode(FlexibleString.self, forKey: .item_id).value
     guard !itemID.isEmpty else {
       throw DecodingError.dataCorruptedError(forKey: .item_id, in: container, debugDescription: "条目编号为空")
@@ -146,8 +174,10 @@ nonisolated struct MediaServerBrowseItem: Decodable, Equatable, Sendable {
 
   static let playedText = "已看"
 
-  var watchText: String? {
-    if played { return Self.playedText }
+  var watchText: String? { Self.watchText(played: played, unplayedCount: unplayedCount) }
+
+  static func watchText(played: Bool, unplayedCount: Int?) -> String? {
+    if played { return playedText }
     guard let unplayedCount, unplayedCount > 0 else { return nil }
     return "\(unplayedCount) 集未看"
   }
@@ -274,25 +304,26 @@ nonisolated struct MediaLibraryBrowseRequest: Hashable, Sendable {
 }
 
 extension MediaServerPlayItem {
+  /// 只有飞牛把未归类的单个影片标为 Video，其他服务器的 Video 可能是分卷后续段。
+  nonisolated static func libraryItemType(_ raw: String?, server: MediaServerType?) -> String? {
+    raw?.lowercased() == "video" && server == .trimemedia ? "Movie" : raw
+  }
+
   /// 库里的条目按首页卡片的同一种条目处理，按下、跳转和补图共用一套规则。浏览接口不给服务器编号和链接，
   /// 用所在库的；条目编号同时当 `raw_id`，Plex 的条目深链要靠它。认不出的类型（文件夹、音乐）返回 nil。
   init?(_ item: MediaServerBrowseItem, in library: MediaServerLibrary) {
     var title = item.title
     var year = item.year
-    var itemType = item.itemType
     let serverType = item.serverType ?? library.serverType
+    let itemType = Self.libraryItemType(item.itemType, server: serverType)
     let mediaType: String
-    switch item.itemType?.lowercased() {
+    switch itemType?.lowercased() {
     case "movie":
       mediaType = "电影"
     case "series", "show":
       mediaType = "电视剧"
     case "boxset":
       mediaType = "合集"
-    // 飞牛没归类的单个视频按影片处理；其他服务器（如 Emby 分卷后续段）的 Video 不能当成独立正片。
-    case "video" where serverType == .trimemedia:
-      itemType = "Movie"
-      mediaType = "电影"
     case "season", "episode":
       title = item.seriesName?.nilIfBlank ?? item.title
       // 给的是这一季、这一集的年份，不能当成剧的首播年份去识别。
@@ -305,7 +336,8 @@ extension MediaServerPlayItem {
       type: mediaType, image: item.poster, link: library.link,
       use_cookies: FlexibleBool(item.useCookies), server_type: serverType,
       item_id: FlexibleString(item.itemID), item_type: itemType,
-      server_id: library.serverID.map { FlexibleString($0) }, watchText: item.watchText)
+      server_id: library.serverID.map { FlexibleString($0) }, watchText: item.watchText,
+      favorite: item.favorite, year: year, server: item.server)
   }
 
   var isCollection: Bool { item_type?.lowercased() == "boxset" }

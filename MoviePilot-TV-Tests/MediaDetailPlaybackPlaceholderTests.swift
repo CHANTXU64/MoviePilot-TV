@@ -618,13 +618,16 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     await model.waitForMediaServerCheckForTesting()
     XCTAssertNil(model.inAppPlaybackTarget)
     XCTAssertEqual(stub.batches().count, 1)
+    // 关着应用内播放时只为收藏查一次入库。
+    let lookups = { stub.requests().filter { $0.path.hasSuffix("/mediaserver/exists") }.count }
+    XCTAssertEqual(lookups(), 1)
     stub.configure { $0.cardResponse = #"[{"item_id":"new","server":"Emby"}]"# }
     PlaybackPreferences.setInAppPlaybackEnabled(true)
     let refreshed = await waitUntil { model.inAppPlaybackTarget != nil }
     XCTAssertTrue(refreshed)
     XCTAssertEqual(model.episodePlayback?.libraryItem?.itemID, "new")
     XCTAssertEqual(stub.batches().compactMap { $0.first?["season"] as? Int }, [2, 2])
-    XCTAssertFalse(stub.requests().contains { $0.path.hasSuffix("/mediaserver/exists") })
+    XCTAssertEqual(lookups(), 1, "打开播放后按来源映射走批查，不再单独查入库")
     XCTAssertEqual(stub.requests().filter { $0.path.hasSuffix("/media/mapping") }.count, 1)
   }
 
@@ -1741,6 +1744,93 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     let ended = await waitUntil { viewModel.libraryJumpState == .unavailable }
     XCTAssertTrue(ended, "取链接失败后必须结束加载态")
     XCTAssertNil(viewModel.libraryAppURL)
+  }
+
+  // MARK: - 收藏
+
+  /// 从媒体库卡片进来只认那张卡。其他入口以入库查询为准，说在本地库才能收藏。
+  func testFavoriteFollowsTheCardOrTheLibraryLookup() async throws {
+    let local = LibraryJumpSnapshot(
+      server: "MoviePilot Local", serverType: .local, itemID: "local1", appLink: nil, isConfirmedByNavigation: true)
+    let cases: [(card: LibraryJumpSnapshot?, exists: String?, expected: String?)] = [
+      (local, "Emby", "local1"),
+      (embySnapshot(confirmedByNavigation: true), "MoviePilot Local", "e1"),
+      (nil, "MoviePilot Local", "found"),
+      (nil, "Emby", "found"),
+      (nil, nil, nil),
+    ]
+    let stub = DetailPlaceholderURLProtocol.stub
+    for (index, item) in cases.enumerated() {
+      stub.reset()
+      stub.configure {
+        $0.mediaServers = Self.embyServerJSON
+        $0.cardResponse = #"[{"item_id":null,"subscribed":false}]"#
+        $0.existsResponse = Self.existsJSON(itemID: item.exists == nil ? nil : "found", server: item.exists)
+      }
+      let detail = movie(title: "收藏 \(index)")
+      let model = makeViewModel(detail: detail, apiService: makeService(version: "v3.4.0"), libraryJumpSnapshot: item.card)
+      XCTAssertEqual(model.favoriteTarget?.itemID, item.card?.itemID, "查到之前：第 \(index) 组")
+      XCTAssertEqual(model.showsFavoriteWhileLoading, item.card != nil)
+      model.applyFullDetail(detail)
+      await model.waitForMediaServerCheckForTesting()
+      XCTAssertEqual(model.favoriteTarget?.server, item.card?.server ?? item.exists)
+      XCTAssertEqual(model.favoriteTarget?.itemID, item.expected, "第 \(index) 组")
+    }
+  }
+
+  func testOpeningAnExternalEpisodeDoesNotOfferTheLocalShowAsAFavorite() async {
+    DetailPlaceholderURLProtocol.stub.configure {
+      $0.mediaServers = Self.embyServerJSON
+      $0.cardResponse = #"[{"item_id":null,"subscribed":false}]"#
+      $0.existsResponse = Self.existsJSON(itemID: "localSeries", server: "MoviePilot Local")
+    }
+    var route = MediaInfo(tmdb_id: 1, source: "themoviedb", title: "同名剧集", type: "电视剧")
+    route.libraryCardServer = "Emby"
+    let model = makeViewModel(detail: route, apiService: makeService(version: "v3.4.0"))
+    model.applyFullDetail(route)
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertNil(model.favoriteTarget?.itemID)
+  }
+
+  func testRejectedTitleRecognitionCannotFavoriteTheOriginalFile() throws {
+    var route = movie(title: "同名电影")
+    route.nameRecognitionCheck = try XCTUnwrap(NameRecognitionCheck(
+      origin: MediaRecognitionOrigin(identity: nil, title: "同名电影", year: "2010", type: "电影"),
+      originYear: "2010", tmdbID: 1, tmdbType: "电影"))
+    let local = LibraryJumpSnapshot(
+      server: PlaybackServer.localName, serverType: .local, itemID: "local1", appLink: nil, isConfirmedByNavigation: false)
+    let model = makeViewModel(detail: route, apiService: makeService(version: "v3.4.0"), libraryJumpSnapshot: local)
+    XCTAssertEqual(model.favoriteTarget?.itemID, "local1")
+    model.applyFullDetail(MediaInfo(tmdb_id: 1, source: "themoviedb", title: "同名电影", type: "电影", year: "2024"))
+    XCTAssertNil(model.favoriteTarget?.itemID)
+  }
+
+  func testFavoriteStaysHiddenOnOlderAndLiteBackends() async throws {
+    let local = LibraryJumpSnapshot(
+      server: "MoviePilot Local", serverType: .local, itemID: "local1", appLink: nil, isConfirmedByNavigation: true)
+    let service = makeService(version: "v3.3.10")
+    let model = makeViewModel(detail: movie(title: "旧版"), apiService: service, libraryJumpSnapshot: local)
+    XCTAssertNil(model.favoriteTarget?.itemID)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0", APP_EDITION: "lite")
+    XCTAssertNil(model.favoriteTarget?.itemID)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0")
+    XCTAssertEqual(model.favoriteTarget?.itemID, "local1")
+  }
+
+  /// 收藏不属于播放功能，关掉应用内播放也要查出影片在不在本地库。
+  func testFavoriteIsStillFoundWithInAppPlaybackTurnedOff() async throws {
+    UserDefaults.standard.set(false, forKey: PlaybackPreferences.inAppPlaybackKey)
+    DetailPlaceholderURLProtocol.stub.configure {
+      $0.cardResponse = #"[{"item_id":null,"subscribed":false}]"#
+      $0.existsResponse = Self.existsJSON(itemID: "found", server: "MoviePilot Local")
+    }
+    let detail = movie(title: "关闭播放")
+    let model = MediaDetailViewModel(
+      detail: detail, apiService: makeService(version: "v3.4.0"), allowsLibraryJump: false)
+    viewModels.append(model)
+    model.applyFullDetail(detail)
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertEqual(model.favoriteTarget?.itemID, "found")
   }
 
   // MARK: - 辅助

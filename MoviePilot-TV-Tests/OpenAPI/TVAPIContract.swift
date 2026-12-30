@@ -553,7 +553,9 @@ enum TVAPIContractCatalog {
   }
 
   private static func mediaOperations(backendVersion: String?, edition: MoviePilotEdition) -> [TVAPIOperation] {
-    [
+    let favoriteFields = BackendVersion(backendVersion).supportsReading(APIService.favoritesMinimumVersion)
+      ? [TVAPIFields.field("favorite", .boolean), TVAPIFields.field("server", .string), TVAPIFields.field("year", .flexibleString)] : []
+    return [
       TVAPIOperationBuilder.get(
         "/media/search",
         query: [
@@ -624,6 +626,7 @@ enum TVAPIContractCatalog {
       TVAPIOperationBuilder.get(
         "/mediaserver/latest",
         query: [TVAPIParam.query("server", alwaysSent: true)],
+        dependedResponse: favoriteFields,
         coverage: read
       ),
       TVAPIOperationBuilder.get(
@@ -632,7 +635,7 @@ enum TVAPIContractCatalog {
           TVAPIParam.query("server", alwaysSent: true),
           TVAPIParam.query("count", alwaysSent: true, type: .integer),
         ],
-        dependedResponse: [TVAPIFields.field("percent", .number)],
+        dependedResponse: [TVAPIFields.field("percent", .number)] + favoriteFields,
         coverage: read
       ),
       TVAPIOperationBuilder.get(
@@ -792,6 +795,38 @@ enum TVAPIContractCatalog {
         ], coverage: [.urlProtocol, .unitDecoding]))
       operations.append(TVAPIOperationBuilder.mutation(
         "POST", "/mediaserver/played", body: file + [TVAPIFields.field("played", .boolean, required: true)],
+        coverage: [.urlProtocol, .unitDecoding]))
+    }
+    if version.supportsReading(APIService.favoritesMinimumVersion) {
+      let server = TVAPIParam.query("server", alwaysSent: true)
+      operations.append(TVAPIOperationBuilder.get(
+        "/mediaserver/favorites",
+        query: [
+          TVAPIParam.query("count", alwaysSent: true, type: .integer),
+          TVAPIParam.query("page", alwaysSent: true, type: .integer),
+        ],
+        dependedResponse: [
+          TVAPIFields.field("server", .string), TVAPIFields.field("server_type", .string),
+          TVAPIFields.field("item_id", .flexibleString), TVAPIFields.field("item_type", .string),
+          TVAPIFields.field("type", .string), TVAPIFields.field("title", .string),
+          TVAPIFields.field("subtitle", .string), TVAPIFields.field("year", .flexibleString),
+          TVAPIFields.field("image", .string), TVAPIFields.field("played", .boolean),
+          TVAPIFields.field("unplayed_count", .integer), TVAPIFields.field("id", .flexibleString),
+          TVAPIFields.field("link", .string), TVAPIFields.field("use_cookies", .boolean),
+        ],
+        coverage: [.urlProtocol, .unitDecoding]))
+      operations.append(TVAPIOperationBuilder.get(
+        "/mediaserver/favorites/status", query: [server, TVAPIParam.query("item_id", alwaysSent: true)],
+        coverage: [.urlProtocol, .unitDecoding]))
+      operations.append(TVAPIOperationBuilder.mutation(
+        "POST", "/mediaserver/favorite",
+        body: [
+          TVAPIFields.field("server", .string, required: true), TVAPIFields.field("item_id", .string, required: true),
+          TVAPIFields.field("favorite", .boolean, required: true),
+          TVAPIFields.field("title", .string), TVAPIFields.field("server_type", .string),
+          TVAPIFields.field("item_type", .string), TVAPIFields.field("media_type", .string),
+          TVAPIFields.field("year", .string), TVAPIFields.field("use_cookies", .boolean),
+        ],
         coverage: [.urlProtocol, .unitDecoding]))
     }
     return operations

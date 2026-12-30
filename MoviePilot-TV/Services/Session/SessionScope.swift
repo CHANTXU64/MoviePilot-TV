@@ -40,6 +40,7 @@ final class SessionScope {
   let imageWarmer: MPImageWarmer
   let playbackCoordinator: PlaybackCoordinator
   let libraryRecognition = LibraryRecognitionHistory()
+  let favorites: MediaFavorites
   private(set) var episodeTrial: EpisodeTrialService
 
   // MARK: - 短暂内存缓存 (提升二级页面和分季组件流畅度)
@@ -213,6 +214,7 @@ final class SessionScope {
   init(apiService: APIService) {
     mediaStatusBatcher = MediaStatusBatcher(service: apiService)
     imageWarmer = MPImageWarmer(apiService: apiService)
+    favorites = MediaFavorites(apiService: apiService)
     mediaPreloader = MediaPreloader(apiService: apiService)
     #if TESTING
       let playback = apiService.makePlaybackCoordinatorForTesting?(apiService) ?? PlaybackCoordinator(apiService: apiService)
@@ -222,8 +224,13 @@ final class SessionScope {
     playbackCoordinator = playback
     episodeTrial = Self.makeTrial(apiService, playback: playback)
     destinationChanges = playback.libraryDestinationsRemoved.sink { [weak self] in
-      self?.invalidateCardStatuses()
-      self?.cardStatusInvalidations.send(nil)
+      guard let self else { return }
+      let servers = self.playbackCoordinator.favoriteServers
+      self.favorites.discard { target in
+        !servers.contains { $0.name == target.server && $0.destination == target.destination }
+      }
+      self.invalidateCardStatuses()
+      self.cardStatusInvalidations.send(nil)
     }
   }
 
@@ -274,6 +281,7 @@ final class SessionScope {
   }
 
   func retireLocalMediaServer() {
+    favorites.discard { $0.isLocal }
     guard let destination = playbackCoordinator.retireLocalMediaServer() else { return }
     mediaServerLibrariesCache.invalidate { $0.destination == destination }
   }
@@ -281,6 +289,7 @@ final class SessionScope {
   /// 站点来源、协议形状和各项能力分别决定缓存范围。只清受影响的结果，保留仍可复用的读取。
   func backendChanged(from old: BackendVersion, to new: BackendVersion, siteSourceChanged: Bool) {
     if old.readable != new.readable {
+      if !new.supportsReading(APIService.favoritesMinimumVersion) { favorites.removeAll() }
       invalidateCardStatuses()
     }
     if siteSourceChanged { searchableSites.invalidateAll() }
@@ -327,6 +336,7 @@ final class SessionScope {
     installedPluginsCache.invalidateAll()
     mediaMappingCache.invalidateAll()
     mediaDetailCache.invalidateAll()
+    favorites.removeAll()
   }
 
   /// 会话结束时同步拆除：取消在途任务、清空缓存与订阅，旧作用域不再响应任何事件。
