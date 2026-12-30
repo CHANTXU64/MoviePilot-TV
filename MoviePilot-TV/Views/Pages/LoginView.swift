@@ -2,6 +2,10 @@ import SwiftUI
 
 struct LoginView: View {
   @StateObject private var viewModel: LoginViewModel
+  @State private var showsScanLoginNotice = false
+  /// 说明关掉后把焦点送回服务器地址，不用再从最底下往上按。
+  @State private var returnsToServerURL = false
+  @FocusState private var isServerURLFocused: Bool
 
   init(manager: SessionManager) {
     _viewModel = StateObject(wrappedValue: LoginViewModel(manager: manager))
@@ -23,6 +27,7 @@ struct LoginView: View {
         VStack(spacing: 20) {
           TextField("服务器地址 (例如 http://192.168.1.5:3000)", text: $viewModel.serverURL)
             .keyboardType(.URL)
+            .focused($isServerURLFocused)
 
           TextField("用户名", text: $viewModel.username)
             .textContentType(.username)
@@ -56,9 +61,36 @@ struct LoginView: View {
             .frame(maxWidth: .infinity)
           }
           .disabled(viewModel.serverURL.isEmpty || viewModel.username.isEmpty || viewModel.password.isEmpty)
+
+          Button {
+            guard !viewModel.isLoading else { return }
+            showsScanLoginNotice = true
+          } label: {
+            Label("扫码登录", systemImage: AppSymbol.scanLogin)
+              .frame(maxWidth: .infinity)
+          }
         }
         .frame(width: 600)
       }
+    }
+    .onChange(of: showsScanLoginNotice) { _, isShowing in
+      returnsToServerURL = !isShowing
+    }
+    // 弹窗收起时系统会把焦点还给原按钮，要等它完全收完再移。
+    .background(PresentationReadyAction(isEnabled: returnsToServerURL) {
+      returnsToServerURL = false
+      isServerURLFocused = true
+    })
+    // MoviePilot 的登录令牌默认 8 天过期，服务重启也会作废，且没有续期接口，扫码换来的登录留不住，所以只给说明。
+    .alert("扫码登录还没做 🥲", isPresented: $showsScanLoginNotice) {
+      // 取消角色让返回键也能关掉说明。
+      Button("好，用密码", role: .cancel) {}
+    } message: {
+      Text(
+        """
+        MoviePilot 规定登录 8 天过期，它一重启也得重扫。
+        用密码只需登录一次，TV 端会安全保存账号密码，自动重新登录。
+        """)
     }
     .onChange(of: viewModel.errorMessage) { _, newValue in
       if let message = newValue {
