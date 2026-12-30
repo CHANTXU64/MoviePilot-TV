@@ -104,18 +104,18 @@ final class PlaybackScope {
 
   let items: PlaybackItemCache
   let strmReachability = STRMReachability()
-  let removedDestinations = PassthroughSubject<Set<PlaybackServer.Destination>, Never>()
+  let removedDestinations = PassthroughSubject<[MediaLibraryServer], Never>()
   fileprivate(set) var catalog: PlaybackServerCatalog? {
     didSet {
       if let catalog { discSearch.updateServers(catalog.servers) }
       let current = Set(catalog?.servers.map(\.destination) ?? [])
       bindings = bindings.filter { current.contains($0.key) }
-      let removed = Set(oldValue?.servers.map(\.destination) ?? []).subtracting(current)
+      let removed = (oldValue?.servers ?? []).filter { !current.contains($0.destination) }
       if !removed.isEmpty {
-        let retired = Set(oldValue?.servers.filter { removed.contains($0.destination) }.map(\.identity) ?? [])
+        let retired = Set(removed.map(\.identity))
         discFallbacks = discFallbacks.filter { !retired.contains($0.key.server) }
         if let hit = recoveredSource, retired.contains(hit.item.server) { recoveredSource = nil }
-        removedDestinations.send(removed)
+        removedDestinations.send(removed.map { MediaLibraryServer(name: $0.name, destination: $0.destination) })
       }
     }
   }

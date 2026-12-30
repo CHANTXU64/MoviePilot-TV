@@ -747,14 +747,14 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     scope.catalog?.browsableServers ?? []
   }
 
-  var libraryDestinationsRemoved: AnyPublisher<Void, Never> {
-    scope.removedDestinations.map { _ in () }.eraseToAnyPublisher()
+  var libraryDestinationsRemoved: AnyPublisher<[MediaLibraryServer], Never> {
+    scope.removedDestinations.eraseToAnyPublisher()
   }
 
   var hasKnownUnavailableCatalog: Bool { scope.catalog?.hasPlayableServer == false }
 
   func destinationRemoved(_ destination: PlaybackServer.Destination) -> AnyPublisher<Void, Never> {
-    scope.removedDestinations.first { $0.contains(destination) }.map { _ in () }.eraseToAnyPublisher()
+    scope.removedDestinations.first { $0.contains { $0.destination == destination } }.map { _ in () }.eraseToAnyPublisher()
   }
 
   func checkLibraryTarget(_ target: PlaybackTarget) throws {
@@ -1123,7 +1123,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     let libraryItem = PlaybackTarget.libraryItem(
       itemID: ref.itemID, expected: expected, owner: ref.server, origin: ref.origin)
     // 单台服务器只保留入口，不在这里读取旧编号。读进度和起播时仍按原目标核对。
-    if let only = playable.first, ref.server == nil || ref.server == only.name,
+    if playable.count == 1, let only = playable.first, ref.server == nil || ref.server == only.name,
       catalog.itemIDPolicy(on: only.name, owner: ref.server) == .single
     {
       return libraryItem

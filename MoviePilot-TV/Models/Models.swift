@@ -2899,15 +2899,20 @@ struct SubscribeSeasonRequest: Hashable, Codable {
   /// 收藏单季要用的媒体库剧集条目。
   enum FavoriteSeries: Hashable, Codable {
     /// 页面自己查入库情况。
-    case lookup
+    case lookup(sourceSeason: Int? = nil)
     /// 详情页已经有结论，nil 表示不能收藏。
     case known(FavoriteTarget?)
+
+    var target: FavoriteTarget? {
+      if case .known(let target) = self { return target }
+      return nil
+    }
   }
 
   let mediaInfo: MediaInfo
   let initialSeason: Int?
   let initialEpisodeGroup: String?
-  var seriesSource = FavoriteSeries.lookup
+  var seriesSource = FavoriteSeries.lookup()
 }
 
 struct MediaEpisodeGridRequest: Hashable, Codable {
@@ -2920,8 +2925,7 @@ struct MediaEpisodeGridRequest: Hashable, Codable {
   var playback: EpisodePlaybackSource? = nil
   /// 详情页的默认顺序季目录（见 `MediaDetailEpisodesView.defaultSeasons`），展开页和详情页的集列表行看到的季一样。
   var defaultSeasons: [TmdbSeason]? = nil
-  /// 这部剧在媒体库里的条目，能收藏单集时才有。
-  var favoriteSeries: FavoriteTarget? = nil
+  var seriesSource = SubscribeSeasonRequest.FavoriteSeries.known(nil)
 }
 
 // MARK: - Transfer History Models

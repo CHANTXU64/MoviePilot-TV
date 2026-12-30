@@ -586,7 +586,7 @@ class MediaDetailViewModel: ObservableObject {
   private func resetLibraryPlayback() {
     // 收藏入口也跟着本地库的可用状态变，从卡片进来的没有别的已发布属性会变。
     objectWillChange.send()
-    libraryFavorite = nil
+    libraryFavorite = .lookup()
     if case .server(let destination) = libraryItemHint?.origin,
       !apiService.sessionScope.playbackCoordinator.isCurrentDestination(destination) {
       libraryItemHint = nil
@@ -3291,13 +3291,15 @@ class MediaDetailViewModel: ObservableObject {
   /// 首页「最近添加」卡片带来的跳转快照（只在本机导航时带着）：详情页首帧先按它显示加载态，
   /// 等完整详情后的入库核对确认服务器和条目后才可点。
   private let libraryJumpSnapshot: LibraryJumpSnapshot?
-  @Published private var libraryFavorite: FavoriteTarget?
+  @Published private var libraryFavorite = SubscribeSeasonRequest.FavoriteSeries.lookup()
 
   private let cardFavoriteDestination: PlaybackServer.Destination?
 
   private func updateLibraryFavorite(_ item: MediaServerItemRef?, catalog: PlaybackServerCatalog?) {
     let found = FavoriteTarget(item, in: catalog)
-    if libraryFavorite != found || libraryFavorite?.destination != found?.destination { libraryFavorite = found }
+    if libraryFavorite != .known(found) || libraryFavorite.target?.destination != found?.destination {
+      libraryFavorite = .known(found)
+    }
   }
 
   /// 卡片快照优先。由单集打开整剧时不能拿单集编号收藏整剧，也不能跳到另一台服务器的副本。
@@ -3311,12 +3313,22 @@ class MediaDetailViewModel: ObservableObject {
       candidate = FavoriteTarget(server: card.server, itemID: card.itemID, serverType: type,
         destination: cardFavoriteDestination)
     } else {
-      candidate = libraryFavorite
+      candidate = libraryFavorite.target
     }
     guard let candidate, apiService.canFavorite(candidate),
       cardFavoriteDestination == nil || cardFavoriteDestination == candidate.destination,
       routeMedia.libraryCardServer == nil || routeMedia.libraryCardServer == candidate.server else { return nil }
     return candidate
+  }
+
+  /// 展开页可以接着查尚未返回的入库结果。来源卡片有自己的副本约束，不能改用其他服务器。
+  var favoriteSeriesSource: SubscribeSeasonRequest.FavoriteSeries {
+    if case .lookup = libraryFavorite, needsFavoriteLookup, detail.type == "电视剧",
+      routeMedia.libraryCardServer == nil, cardFavoriteDestination == nil,
+      routeMedia.nameRecognitionCheck?.isContradicted(by: detail) != true {
+      return .lookup(sourceSeason: sourceLookupSeason)
+    }
+    return .known(favoriteTarget)
   }
 
   var showsFavoriteWhileLoading: Bool { libraryJumpSnapshot != nil }

@@ -34,6 +34,7 @@ final class MediaFavoritesViewModel: ObservableObject {
     /// 重新加载后，之前发出的读取不能再改位置。
     var generation = 0
     var seenIDs = Set<FavoriteTarget>()
+    var requestedAt = ContinuousClock.now
 
     func restart() {
       consumed = 0
@@ -57,20 +58,27 @@ final class MediaFavoritesViewModel: ObservableObject {
       threshold: 24,
       cursorFetcher: { @MainActor [weak apiService] cursor in
         guard let apiService else { throw CancellationError() }
-        var page = position.consumed / Self.pageSize + 1
-        let removals = position.removals
         let generation = position.generation
-        var batch = try await apiService.fetchFavorites(page: page, count: Self.pageSize)
-        // 切换发行版后可能整页都是已撤下的库，不能让过滤后的空页终止分页。
-        while batch.isFull && batch.items.isEmpty {
+        var page = position.consumed / Self.pageSize + 1
+        while true {
+          let removals = position.removals
+          let batch = try await apiService.fetchFavorites(page: page, count: Self.pageSize)
           guard !Task.isCancelled, position.generation == generation else { throw CancellationError() }
-          page += 1
-          batch = try await apiService.fetchFavorites(page: page, count: Self.pageSize)
+          // 尚未上屏的条目也可能被取消。重读前移后的这一页，不能只过滤卡片而跳过下一条。
+          let favorites = apiService.sessionScope.favorites
+          if batch.items.contains(where: { favorites.conflictsWithList($0.target, listed: true, requestedAt: batch.requestedAt) }) {
+            page = position.consumed / Self.pageSize + 1
+            continue
+          }
+          // 切换发行版后可能整页都是已撤下的库，不能让过滤后的空页终止分页。
+          if batch.isFull && batch.items.isEmpty {
+            page += 1
+            continue
+          }
+          position.requestedAt = batch.requestedAt
+          position.consumed = max(0, page * Self.pageSize - (position.removals - removals))
+          return PaginatedBatch(items: batch.items, total: batch.isFull ? nil : cursor.offset + batch.items.count)
         }
-        guard !Task.isCancelled, position.generation == generation else { throw CancellationError() }
-        // 读取期间取消的收藏不确定有没有算在这一页里，按已经前移处理，多读到的重复条目会被去掉。
-        position.consumed = max(0, page * Self.pageSize - (position.removals - removals))
-        return PaginatedBatch(items: batch.items, total: batch.isFull ? nil : cursor.offset + batch.items.count)
       },
       processor: { @MainActor items, newItems in
         let unique = newItems.filter { position.seenIDs.insert($0.target).inserted }
@@ -84,7 +92,8 @@ final class MediaFavoritesViewModel: ObservableObject {
       },
       onReset: { @MainActor in position.restart() },
       onPageLoaded: { @MainActor [weak apiService] items in
-        apiService?.sessionScope.favorites.markListed(items.map(\.target))
+        guard let favorites = apiService?.sessionScope.favorites else { return }
+        for item in items { favorites.markListed(item.target, requestedAt: position.requestedAt) }
       }
     )
     paginator.scheduledAutoRetryEnabled = true
@@ -96,10 +105,6 @@ final class MediaFavoritesViewModel: ObservableObject {
         guard let self else { return }
         if change.isFavorite {
           self.refresh()
-        } else if self.paginator.isFirstLoading {
-          // 首屏回包可能早于取消操作，不能让它把已取消的爱心重新点亮。
-          self.position.seenIDs.insert(change.target)
-          self.refresh()
         } else {
           self.remove(change.target)
         }
@@ -109,7 +114,7 @@ final class MediaFavoritesViewModel: ObservableObject {
     coordinator.watchStateUpdates
       .sink { [weak self] _ in self?.refresh() }
       .store(in: &cancellables)
-    coordinator.libraryDestinationsRemoved
+    coordinator.libraryDestinationsRemoved.map { _ in () }
       .merge(with: apiService.backendVersionChanges.map { _ in () },
         apiService.localMediaServerAvailabilityChanges,
         apiService.sessionInvalidationPublisher(for: apiService.sessionSnapshot()))
@@ -166,13 +171,15 @@ final class MediaFavoritesViewModel: ObservableObject {
   private func reloadShownPages() async {
     guard !paginator.isRetired, !paginator.isFirstLoading, !paginator.hasError || !paginator.items.isEmpty else { return }
     let list = paginator.listIdentity
+    // 存在以各页发出时间为准，缺失要从整轮开始算。
+    let started = ContinuousClock.now
     let removals = position.removals
     let consumed = position.consumed
     // 某一页在别处取消收藏后，后续每页都会前移。只读第一页和聚焦页无法确定下一页的起点。
     let pages = max(1, (consumed + Self.pageSize - 1) / Self.pageSize)
     do {
       var fresh: [MediaFavorite] = []
-      var seen = Set<FavoriteTarget>()
+      var seen: [FavoriteTarget: ContinuousClock.Instant] = [:]
       var hasMore = false
       var end = 0
       var page = 0
@@ -184,14 +191,22 @@ final class MediaFavoritesViewModel: ObservableObject {
           needsRefresh = true
           return
         }
-        fresh.append(contentsOf: batch.items.filter { seen.insert($0.target).inserted })
+        for item in batch.items {
+          if seen.updateValue(batch.requestedAt, forKey: item.target) == nil { fresh.append(item) }
+        }
         end = page * Self.pageSize
         hasMore = batch.isFull
       } while hasMore && (page < pages || fresh.isEmpty)
       guard !needsRefresh else { return }
-      if !hasMore { favorites.reconcileRemoved(Set(paginator.items.map(\.target)).subtracting(seen)) }
-      favorites.markListed(fresh.map(\.target))
-      position.seenIDs = seen
+      let removed: Set<FavoriteTarget> = hasMore ? [] : Set(paginator.items.map(\.target)).subtracting(seen.keys)
+      if seen.contains(where: { favorites.conflictsWithList($0.key, listed: true, requestedAt: $0.value) })
+        || removed.contains(where: { favorites.conflictsWithList($0, listed: false, requestedAt: started) }) {
+        needsRefresh = true
+        return
+      }
+      favorites.reconcileRemoved(removed, requestedAt: started)
+      for (target, requestedAt) in seen { favorites.markListed(target, requestedAt: requestedAt) }
+      position.seenIDs = Set(seen.keys)
       position.consumed = end
       if fresh != paginator.items || hasMore != paginator.hasMore || paginator.hasError {
         replaceItems(with: fresh, hasMore: hasMore)

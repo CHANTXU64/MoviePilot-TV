@@ -14,7 +14,7 @@ struct SubscribeSeasonView: View {
     mediaInfo: MediaInfo,
     initialSeason: Int? = nil,
     initialEpisodeGroup: String? = nil,
-    seriesSource: SubscribeSeasonRequest.FavoriteSeries = .lookup,
+    seriesSource: SubscribeSeasonRequest.FavoriteSeries = .lookup(),
     imageLifecycle: PageImageLifecycle
   ) {
     self.imageLifecycle = imageLifecycle
@@ -33,10 +33,9 @@ struct SubscribeSeasonView: View {
       .task { await viewModel.loadSeasonManagementData() }
       .task {
         let favorites = apiService.sessionScope.favorites
-        switch seriesSource {
-        case .known(let itemID): favoriteSeries = itemID
-        case .lookup: favoriteSeries = await favorites.favoriteSeries(for: viewModel.mediaInfo)
-        }
+        let target = await favorites.favoriteSeries(for: viewModel.mediaInfo, source: seriesSource)
+        guard !Task.isCancelled else { return }
+        favoriteSeries = target
       }
   }
 }

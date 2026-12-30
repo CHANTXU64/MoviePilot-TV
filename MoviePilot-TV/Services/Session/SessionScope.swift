@@ -223,11 +223,14 @@ final class SessionScope {
     #endif
     playbackCoordinator = playback
     episodeTrial = Self.makeTrial(apiService, playback: playback)
-    destinationChanges = playback.libraryDestinationsRemoved.sink { [weak self] in
+    destinationChanges = playback.libraryDestinationsRemoved.sink { [weak self] removed in
       guard let self else { return }
-      let servers = self.playbackCoordinator.favoriteServers
+      // 离线快照只有配置名，其他服务器的变更不能撤销这条记录的保存。
       self.favorites.discard { target in
-        !servers.contains { $0.name == target.server && $0.destination == target.destination }
+        removed.contains { server in
+          if let owner = target.destination { return owner == server.destination }
+          return target.server == server.name
+        }
       }
       self.invalidateCardStatuses()
       self.cardStatusInvalidations.send(nil)

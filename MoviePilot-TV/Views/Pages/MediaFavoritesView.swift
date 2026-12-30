@@ -297,6 +297,7 @@ struct RemoveFavoriteButton: View {
 
 /// 收藏的单集：左栏是剧名、季集号、时长和播出日期，下面是播放和收藏；右栏是简介。
 struct FavoriteEpisodeSheet: View {
+  @Environment(\.dismiss) private var dismiss
   let viewModel: MediaFavoritesViewModel
   let favorites: MediaFavorites
   let favorite: MediaFavorite
@@ -308,18 +309,20 @@ struct FavoriteEpisodeSheet: View {
   @FocusState private var focusesPlay: Bool
   @FocusState private var focusesFavorite: Bool
 
+  private var canPlay: Bool { onPlay != nil && favorites.status(of: favorite.target) != .missing }
+
   var body: some View {
-    let sheet = ReadingSheet(
+    ReadingSheet(
       title: favorite.title.nilIfBlank ?? favorite.subtitle, blocks: blocks, focusesBodyByDefault: false, size: .compact
     ) {
       sidebar
     }
-    Group {
-      if onPlay != nil {
-        sheet.defaultFocus($focusesPlay, true)
-      } else {
-        sheet.defaultFocus($focusesFavorite, true)
-      }
+    .defaultFocus(canPlay ? $focusesPlay : $focusesFavorite, true)
+    .onChange(of: canPlay) { _, playable in
+      if !playable { focusesFavorite = true }
+    }
+    .onChange(of: favorites.status(of: favorite.target)) { previous, current in
+      if previous == .missing, current == .known(false) { dismiss() }
     }
     .task {
       do {
@@ -354,12 +357,14 @@ struct FavoriteEpisodeSheet: View {
       .accessibilityElement(children: .combine)
       Spacer(minLength: 24)
       VStack(spacing: 20) {
-        if let onPlay {
+        if let onPlay, canPlay {
           SheetActionButton(
             title: "播放", systemImage: AppSymbol.play, loadingTitle: "", isLoading: false, focus: $focusesPlay,
             action: onPlay)
         }
-        SheetFavoriteButton(favorites: favorites, itemID: favorite.target, target: "这一集", focus: $focusesFavorite)
+        SheetFavoriteButton(
+          favorites: favorites, itemID: favorite.target, target: "这一集", allowsRemovingMissing: true,
+          focus: $focusesFavorite)
       }
     }
   }

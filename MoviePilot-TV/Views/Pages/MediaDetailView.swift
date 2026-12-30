@@ -970,7 +970,7 @@ struct MediaDetailView: View {
                             panelRequest: viewModel.episodePanelRequest,
                             defaultSeasons: viewModel.episodeSeasons,
                             onDefaultSeasonsLoaded: { viewModel.receivedEpisodeSeasons($0, tmdbID: episodeTMDBID) },
-                            favoriteSeries: viewModel.favoriteTarget,
+                            seriesSource: viewModel.favoriteSeriesSource,
                             allowsRequests: allowsRequests,
                             isContentVisible: showContentPage,
                             showsHeader: showContentPage || firstVisibleRow != "episodes",
@@ -2476,7 +2476,7 @@ struct MediaDetailView: View {
               mediaInfo: viewModel.detail,
               initialSeason: season.season_number,
               initialEpisodeGroup: seasonVM.selectedGroupId,
-              seriesSource: .known(viewModel.favoriteTarget)
+              seriesSource: viewModel.favoriteSeriesSource
             )
             navigateFromSecondPage(to: request)
           },
@@ -2485,7 +2485,7 @@ struct MediaDetailView: View {
               mediaInfo: viewModel.detail,
               initialSeason: nil,
               initialEpisodeGroup: seasonVM.selectedGroupId,
-              seriesSource: .known(viewModel.favoriteTarget)
+              seriesSource: viewModel.favoriteSeriesSource
             )
             navigateFromSecondPage(to: request)
           }

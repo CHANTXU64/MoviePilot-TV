@@ -1778,6 +1778,73 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     }
   }
 
+  func testExpandingSeasonsAndEpisodesBeforeLibraryCheckCanStillResolveFavorites() async {
+    UserDefaults.standard.set(false, forKey: PlaybackPreferences.inAppPlaybackKey)
+    let service = makeService(version: "v3.4.0")
+    let show = MediaInfo(tmdb_id: 1, source: "themoviedb", title: "分季剧", type: "电视剧")
+    DetailPlaceholderURLProtocol.stub.configure {
+      $0.mediaServers = Self.embyServerJSON
+      $0.existsResponse = Self.existsJSON(itemID: "series-1", server: "Emby")
+    }
+    let model = makeViewModel(detail: show, apiService: service)
+    model.applyFullDetail(show)
+    XCTAssertNil(model.favoriteTarget)
+    let season = SubscribeSeasonRequest(mediaInfo: show, initialSeason: nil, initialEpisodeGroup: nil,
+      seriesSource: model.favoriteSeriesSource)
+    let episodes = MediaEpisodeGridRequest(mediaInfo: show, tmdbID: 1, initialSeason: 1,
+      initialEpisodeGroup: nil, initialEpisodeOffset: nil, seriesSource: model.favoriteSeriesSource)
+    let favorites = service.sessionScope.favorites
+    let first = await favorites.favoriteSeries(for: season.mediaInfo, source: season.seriesSource)
+    let second = await favorites.favoriteSeries(for: episodes.mediaInfo, source: episodes.seriesSource)
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertEqual(first?.itemID, "series-1")
+    XCTAssertEqual(second?.server, "Emby")
+    XCTAssertEqual(first, second)
+    XCTAssertEqual(model.favoriteSeriesSource, .known(first))
+  }
+
+  func testExpandingDuringEditionChangeCanLookUpTheNewLibrary() async {
+    UserDefaults.standard.set(false, forKey: PlaybackPreferences.inAppPlaybackKey)
+    let service = makeService(version: "v3.4.0")
+    let show = MediaInfo(tmdb_id: 1, source: "themoviedb", title: "分季剧", type: "电视剧")
+    DetailPlaceholderURLProtocol.stub.configure {
+      $0.mediaServers = Self.embyServerJSON
+      $0.existsResponse = Self.existsJSON(itemID: "old", server: PlaybackServer.localName)
+    }
+    let model = makeViewModel(detail: show, apiService: service)
+    model.applyFullDetail(show)
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertEqual(model.favoriteTarget?.itemID, "old")
+    DetailPlaceholderURLProtocol.stub.configure {
+      $0.existsResponse = Self.existsJSON(itemID: "new", server: "Emby")
+    }
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0", APP_EDITION: "lite")
+    XCTAssertNil(model.favoriteTarget)
+    let source = model.favoriteSeriesSource
+    XCTAssertEqual(source, .lookup())
+    let result = await service.sessionScope.favorites.favoriteSeries(for: show, source: source)
+    XCTAssertEqual(result?.server, "Emby")
+    XCTAssertEqual(result?.itemID, "new")
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.10")
+    XCTAssertEqual(model.favoriteSeriesSource, .known(nil))
+  }
+
+  func testExpandingAfterANegativeLibraryCheckDoesNotRequestAnotherCopy() async {
+    UserDefaults.standard.set(false, forKey: PlaybackPreferences.inAppPlaybackKey)
+    let service = makeService(version: "v3.4.0")
+    let show = MediaInfo(tmdb_id: 1, source: "themoviedb", title: "分季剧", type: "电视剧")
+    let model = makeViewModel(detail: show, apiService: service)
+    model.applyFullDetail(show)
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertEqual(model.favoriteSeriesSource, .known(nil))
+    DetailPlaceholderURLProtocol.stub.configure {
+      $0.existsResponse = Self.existsJSON(itemID: "other", server: "Emby")
+    }
+    let result = await service.sessionScope.favorites.favoriteSeries(for: show, source: model.favoriteSeriesSource)
+    XCTAssertNil(result)
+    XCTAssertEqual(DetailPlaceholderURLProtocol.stub.requests().filter { $0.path == "/api/v1/mediaserver/exists" }.count, 1)
+  }
+
   func testOpeningAnExternalEpisodeDoesNotOfferTheLocalShowAsAFavorite() async {
     DetailPlaceholderURLProtocol.stub.configure {
       $0.mediaServers = Self.embyServerJSON
@@ -1788,8 +1855,10 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     route.libraryCardServer = "Emby"
     let model = makeViewModel(detail: route, apiService: makeService(version: "v3.4.0"))
     model.applyFullDetail(route)
+    XCTAssertEqual(model.favoriteSeriesSource, .known(nil))
     await model.waitForMediaServerCheckForTesting()
     XCTAssertNil(model.favoriteTarget?.itemID)
+    XCTAssertEqual(model.favoriteSeriesSource, .known(nil))
   }
 
   func testRejectedTitleRecognitionCannotFavoriteTheOriginalFile() throws {

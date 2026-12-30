@@ -129,6 +129,7 @@ nonisolated struct MediaFavorite: Decodable, Identifiable, Equatable, Sendable {
 nonisolated struct MediaFavoritePage: Sendable {
   let items: [MediaFavorite]
   let isFull: Bool
+  let requestedAt: ContinuousClock.Instant
 }
 
 /// 面板里的单集跟随播放选中的文件。只有没有播放入口时，才用当前季目录单独匹配。
@@ -201,6 +202,7 @@ extension APIService {
   /// 不指定服务器，保留 MP 返回的跨库收藏时间顺序。
   func fetchFavorites(page: Int, count: Int) async throws -> MediaFavoritePage {
     let catalog = sessionScope.playbackCoordinator.favoriteCatalog
+    let requestedAt = ContinuousClock.now
     let data = try await favoriteData(
       "/mediaserver/favorites", params: ["page": String(page), "count": String(count)])
     let entries = try await decodeOrUnwrap([LossyDecodable<MediaFavorite>].self, from: data)
@@ -213,7 +215,7 @@ extension APIService {
       }
       return canListFavorite(item.target) && seen.insert(item.target).inserted ? item : nil
     }
-    return MediaFavoritePage(items: items, isFull: entries.count >= count)
+    return MediaFavoritePage(items: items, isFull: entries.count >= count, requestedAt: requestedAt)
   }
 
   func fetchFavoriteStatus(_ target: FavoriteTarget) async throws -> Bool {
@@ -288,10 +290,12 @@ extension APIService {
 
   /// 收藏的单季、单集在媒体库里的详情，用来找到它属于哪部剧。
   func fetchFavoriteDetail(_ target: FavoriteTarget) async throws -> MoviePilotMediaItem {
+    guard let server = sessionScope.playbackCoordinator.favoriteCatalog?.server(named: target.server),
+      let bound = target.bound(to: server), canListFavorite(bound) else { throw CancellationError() }
     let item = try await decodeOrUnwrap(
-      MoviePilotMediaItem.self, from: favoriteData("/mediaserver/detail", target: target, params: ["itemid": target.itemID]))
-    let type = item.server_type?.nilIfBlank.map { MediaServerType(rawValue: $0.lowercased()) }
-    guard FavoriteTarget(server: item.server ?? target.server, itemID: item.item_id, serverType: type) == target
+      MoviePilotMediaItem.self, from: favoriteData("/mediaserver/detail", target: bound, params: ["itemid": bound.itemID])
+    ).normalized(for: server)
+    guard item.belongs(to: server), item.item_id == bound.itemID
     else { throw APIError.invalidResponse("媒体库条目与收藏不符") }
     return item
   }

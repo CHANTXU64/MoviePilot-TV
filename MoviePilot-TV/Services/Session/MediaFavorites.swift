@@ -34,7 +34,8 @@ final class MediaFavorites {
 
   @ObservationIgnored private weak var apiService: APIService?
   /// 只合并在途的读取，不保留结果：每次进入页面都重新读。
-  @ObservationIgnored private let statusReads = CoalescingCache<FavoriteTarget, Bool>(
+  private typealias StatusRead = (started: ContinuousClock.Instant, result: Result<Bool, Error>)
+  @ObservationIgnored private let statusReads = CoalescingCache<FavoriteTarget, StatusRead>(
     ttl: 0, capacity: 1, cancelsAbandonedLoads: true, ttlForValue: { _ in nil })
   private nonisolated struct SeasonKey: Hashable, Sendable {
     let series: FavoriteTarget
@@ -53,20 +54,22 @@ final class MediaFavorites {
 
   func refresh(_ target: FavoriteTarget) async {
     guard let apiService, apiService.canFavorite(target), !isSaving(target) else { return }
-    let requestedAt = ContinuousClock.now
-    do {
-      let isFavorite = try await apiService.sessionCachedValue(statusReads, key: target) { [weak apiService] in
-        guard let apiService else { throw CancellationError() }
-        return try await apiService.fetchFavoriteStatus(target)
-      }
-      publish(.known(isFavorite), for: target, requestedAt: requestedAt)
-    } catch is CancellationError {
-      return
-    } catch {
-      guard !Task.isCancelled, apiService.canFavorite(target), !isSaving(target),
-        statuses[target].map({ $0.time < requestedAt }) ?? true else { return }
+    // 合并到同一请求的面板共用发出时间，包括 404 和失败回包。
+    let read = try? await apiService.sessionCachedValue(statusReads, key: target) { [weak apiService] in
+      guard let apiService, apiService.canFavorite(target) else { throw CancellationError() }
+      let started = ContinuousClock.now
+      do { return (started, .success(try await apiService.fetchFavoriteStatus(target))) }
+      catch is CancellationError { throw CancellationError() }
+      catch { return (started, .failure(error)) }
+    }
+    guard let read, !Task.isCancelled, apiService.canFavorite(target), !isSaving(target),
+      statuses[target].map({ $0.time < read.started }) ?? true else { return }
+    switch read.result {
+    case .success(let isFavorite):
+      publish(.known(isFavorite), for: target, requestedAt: read.started)
+    case .failure(let error):
       if (error as? APIError)?.isNotFound == true {
-        publish(.missing, for: target)
+        publish(.missing, for: target, requestedAt: read.started)
         seasons.invalidate(target)
         episodes.invalidate { $0.series == target }
         return
@@ -74,12 +77,12 @@ final class MediaFavorites {
       Logger.warning("读取收藏状态失败: \(APIError.diagnosticCategory(error))")
       // 之前读到过的状态仍可操作：写入提交的是目标状态，不依赖当前值。
       if case .known = status(of: target), (error as? APIError)?.isEndpointRejection != true { return }
-      publish(.failed, for: target)
+      publish(.failed, for: target, requestedAt: read.started)
     }
   }
 
   /// 写入期间开始的读取可能带回旧状态，等写入结束再读。
-  private func publish(_ status: Status, for target: FavoriteTarget, requestedAt: ContinuousClock.Instant = .now) {
+  private func publish(_ status: Status, for target: FavoriteTarget, requestedAt: ContinuousClock.Instant) {
     guard apiService?.canFavorite(target) == true, !isSaving(target) else { return }
     let previous = statuses[target]
     if let previous, previous.time >= requestedAt { return }
@@ -91,7 +94,7 @@ final class MediaFavorites {
 
   /// 列表回包只更新已经读取过的条目。请求发出后确认的详情或写入优先，旧卡片不能倒灌。
   func reconcileCard(_ favorite: Bool?, for target: FavoriteTarget?, requestedAt: ContinuousClock.Instant) {
-    guard let favorite, let target, statuses[target] != nil else { return }
+    guard let favorite, let target, statuses[target] != nil || statusReads.hasWaiters(for: target) else { return }
     publish(.known(favorite), for: target, requestedAt: requestedAt)
   }
 
@@ -123,16 +126,23 @@ final class MediaFavorites {
     changes.send(Change(target: target, isFavorite: isFavorite))
   }
 
-  /// 收藏列表里的条目一定已收藏，不用再逐条读。
-  func markListed(_ targets: [FavoriteTarget]) {
-    for id in targets { publish(.known(true), for: id) }
+  /// 旧页和较新的明确状态冲突时，重读该页才能同时校正卡片和分页位置。
+  func conflictsWithList(_ target: FavoriteTarget, listed: Bool, requestedAt: ContinuousClock.Instant) -> Bool {
+    guard let reading = statuses[target], reading.time > requestedAt,
+      case .known(let current) = reading.status else { return false }
+    return current != listed
+  }
+
+  func markListed(_ target: FavoriteTarget, requestedAt: ContinuousClock.Instant) {
+    publish(.known(true), for: target, requestedAt: requestedAt)
   }
 
   /// 只有完整读到末页，才能区分已取消收藏和被新收藏挤到下一页。
-  func reconcileRemoved(_ targets: Set<FavoriteTarget>) {
-    for id in targets where status(of: id) == .known(true) && !isSaving(id) {
-      statusReads.invalidate(id)
-      statuses[id] = Reading(status: .known(false), time: .now)
+  func reconcileRemoved(_ targets: Set<FavoriteTarget>, requestedAt: ContinuousClock.Instant) {
+    for id in targets where !isSaving(id) {
+      guard let reading = statuses[id], reading.status == .known(true), reading.time < requestedAt,
+        apiService?.canFavorite(id) == true else { continue }
+      statuses[id] = Reading(status: .known(false), time: requestedAt)
     }
   }
 
@@ -316,8 +326,8 @@ final class MediaFavorites {
     // 仅按编号命中的浏览摘要没有单集外部编号，详情补回的编号不能指向另一集。
     guard let match = file.match, match.hasNoContraryEvidence, !match.numberingConflict,
       match.acceptsCardPlayback || fromGroupPanel else { return nil }
-    let detail = try await api.fetchFavoriteDetail(target).normalized(for: server)
-    guard detail.belongs(to: server), let fresh = detail.item(), fresh.kind == .episode,
+    let detail = try await api.fetchFavoriteDetail(target)
+    guard let fresh = detail.item(), fresh.kind == .episode,
       fresh.seriesID == nil || fresh.seriesID == series.itemID,
       ServerEpisodeIndex.recheck(fresh.usingListing(file.item), recorded: file.item, tmdbEpisodeID: file.episode) == .same
     else { return nil }
@@ -325,13 +335,15 @@ final class MediaFavorites {
       confirmed: fresh.tmdbEpisodeID == file.episode)
   }
 
-  /// 不是从详情页打开的分季页面，自己查这部剧是不是在媒体库里。
-  func favoriteSeries(for media: MediaInfo) async -> FavoriteTarget? {
+  func favoriteSeries(
+    for media: MediaInfo, source: SubscribeSeasonRequest.FavoriteSeries = .lookup()
+  ) async -> FavoriteTarget? {
+    guard case .lookup(let season) = source else { return source.target }
     guard let apiService, apiService.canUseFavorites, media.identity != nil else { return nil }
     let session = apiService.sessionSnapshot()
     let coordinator = apiService.sessionScope.playbackCoordinator
     var catalog = coordinator.favoriteCatalog
-    let item = try? await apiService.fetchMediaServerItemRef(media: media)
+    let item = try? await apiService.fetchMediaServerItemRef(media: media, sourceSeason: season)
     if catalog == nil, item != nil {
       catalog = try? await coordinator.playbackServerCatalog(waitForConnections: false)
     }

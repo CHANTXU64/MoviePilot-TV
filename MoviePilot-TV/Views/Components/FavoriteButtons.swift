@@ -8,11 +8,16 @@ extension MediaFavorites {
     var isLoading = false
     /// 按下后写入的状态；nil 表示这次按下只重新读取。
     var target: Bool?
+
+    func menuTitle(saving: Bool) -> String {
+      isLoading ? (saving ? "正在保存" : "读取收藏状态中") : title
+    }
   }
 
   /// 条目已经不在媒体库时为 nil，不显示按钮。`target` 是「这一季」这类补充，首屏按钮不带。
   func presentation(
-    of itemID: FavoriteTarget, target: String = "", listed: Bool? = nil, librarySeason: Int? = nil
+    of itemID: FavoriteTarget, target: String = "", listed: Bool? = nil, librarySeason: Int? = nil,
+    allowsRemovingMissing: Bool = false
   ) -> Presentation? {
     let season = librarySeason.map { $0 == 0 ? "媒体库特别篇" : "媒体库第 \($0) 季" }
     let title = "收藏" + (season ?? target)
@@ -20,7 +25,8 @@ extension MediaFavorites {
     let status = status(of: itemID)
     switch status == .unknown ? listed.map(Status.known) ?? status : status {
     case .missing:
-      return nil
+      guard allowsRemovingMissing else { return nil }
+      return Presentation(title: "取消收藏", systemImage: AppSymbol.favorited, isLoading: isLoading, target: false)
     case .unknown:
       return Presentation(title: title, systemImage: AppSymbol.favorite, isLoading: true)
     case .failed:
@@ -66,6 +72,7 @@ struct ChildFavoriteButton: View {
         SheetFavoriteButton(
           favorites: favorites, itemID: resolved.result.target, target: child.episode == nil ? "这一季" : "这一集",
           librarySeason: resolved.result.librarySeason)
+          .id(resolved.result.target)
       }
     }
     .task(id: child) {
@@ -83,6 +90,7 @@ struct SheetFavoriteButton: View {
   /// 「这一季」或「这一集」。
   let target: String
   var librarySeason: Int?
+  var allowsRemovingMissing = false
   /// 需要默认聚焦时传入。
   var focus: FocusState<Bool>.Binding? = nil
 
@@ -91,7 +99,8 @@ struct SheetFavoriteButton: View {
   var body: some View {
     // 条目不在媒体库时容器仍保留，下次打开面板还会重新读取。
     VStack(alignment: .leading, spacing: 12) {
-      if let presentation = favorites.presentation(of: itemID, target: target, librarySeason: librarySeason) {
+      if let presentation = favorites.presentation(
+        of: itemID, target: target, librarySeason: librarySeason, allowsRemovingMissing: allowsRemovingMissing) {
         SheetActionButton(
           title: presentation.title, systemImage: presentation.systemImage,
           loadingTitle: favorites.isSaving(itemID) ? "正在保存" : "正在读取收藏状态", isLoading: presentation.isLoading,
@@ -154,7 +163,7 @@ struct MediaFavoriteMenuButton: View {
             }
           }
         } label: {
-          Label(action.isLoading ? "读取收藏状态中" : action.title, systemImage: action.systemImage)
+          Label(action.menuTitle(saving: favorites.isSaving(target)), systemImage: action.systemImage)
         }
         .disabled(action.isLoading)
       }
