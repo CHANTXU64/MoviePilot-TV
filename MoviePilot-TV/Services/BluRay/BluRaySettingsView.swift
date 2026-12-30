@@ -45,7 +45,8 @@ struct BluRaySettingsView: View {
           }
           Button("清除我的选盘记忆") {
             if api.accountData.save([DiscMemory](), for: .bluRayMemory),
-              api.accountData.save([String: String](), for: .bluRayPlaylists) {
+              api.accountData.save([String: String](), for: .bluRayPlaylists),
+              api.sessionScope.playbackCoordinator.discSearch.clearChoices(api) {
               hasMemory = false
               message = "已清除选盘记忆"
             } else {
@@ -121,7 +122,8 @@ struct BluRaySettingsView: View {
   }
 
   private func load() async {
-    hasMemory = api.accountData.decoded([DiscMemory].self, for: .bluRayMemory)?.isEmpty == false
+    hasMemory = api.sessionScope.playbackCoordinator.discSearch.hasChoices(api)
+      || api.accountData.decoded([DiscMemory].self, for: .bluRayMemory)?.isEmpty == false
       || api.accountData.decoded([String: String].self, for: .bluRayPlaylists)?.isEmpty == false
     guard admin else { return }
     settings = api.verifiedDiscSettings

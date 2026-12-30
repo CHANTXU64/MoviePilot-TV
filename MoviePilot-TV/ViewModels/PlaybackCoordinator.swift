@@ -497,7 +497,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         let requestedAt = self.scope.now()
         let page = try await api.transferHistoryPage(DiscHistory.Page.self, page: 1, count: 100, title: title, status: true)
         if page.list.isEmpty, let total = page.total, total != 0 { throw DiscError.incompleteSearch }
-        return (requestedAt, page.list.compactMap(DiscSearchStore.Record.init))
+        let partial = page.total.map { $0 != page.list.count } ?? (page.list.count >= 100)
+        return (requestedAt, page.list.compactMap(DiscSearchStore.Record.init), partial)
       }
     }
   }
@@ -508,8 +509,9 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     // 只用比最近一次完整查找更新的线索。早发晚到的记录不能恢复已排除的盘，也不影响其他季。
     let checkedAt = scope.discInventories.cachedValue(for: work, allowExpired: true)?.checkedAt
     let hints = work.titles.compactMap { scope.discHints.cachedValue(for: $0, allowExpired: true) }
-      .filter { $0.requestedAt > (checkedAt ?? .distantPast) }.flatMap(\.records)
-    return discSearch.candidates(work, api: api, hints: hints)
+      .filter { $0.requestedAt > (checkedAt ?? .distantPast) }
+    let incomplete = hints.contains(where: \.partial) || hints.count < work.titles.count
+    return discSearch.candidates(work, api: api, hints: hints.flatMap(\.records), incomplete: incomplete)
   }
 
   private var apiService: APIService? { scope.apiService }

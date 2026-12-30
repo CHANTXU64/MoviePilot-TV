@@ -24,7 +24,7 @@ final class PlaybackScope {
   // 只保留小型播放列表和片段描述。上限 512 × 64 KiB，清单和视频始终重新取。
   let discMetadata = CoalescingCache<DiscMetadataKey, Data>(ttl: 1800, capacity: 512,
     renewsTTLOnAccess: false, cancelsAbandonedLoads: true)
-  let discHints: CoalescingCache<String, (requestedAt: Date, records: [DiscSearchStore.Record])>
+  let discHints: CoalescingCache<String, (requestedAt: Date, records: [DiscSearchStore.Record], partial: Bool)>
   let discRecords: CoalescingCache<DiscWorkKey, (rows: [DiscHistory], partial: Bool)>
   let discInventories: CoalescingCache<DiscWork, (checkedAt: Date, result: DiscInventory)>
 

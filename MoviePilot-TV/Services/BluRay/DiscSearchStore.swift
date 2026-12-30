@@ -44,9 +44,18 @@ final class DiscSearchStore {
     }
   }
 
+  /// 只在当前候选中还原选择。不能凭记忆增加路径、授予读取权或开启连播。
+  private struct Choice: Codable {
+    let work: DiscWork
+    let episode: Int?
+    let entry: DiscInventory.Entry
+    let discID: String
+  }
+
   private struct Archive: Codable {
     let account: String
     var searches: [DiscInventory] = []
+    var choices: [Choice]?
   }
 
   private(set) var otherLibrary = false
@@ -86,7 +95,48 @@ final class DiscSearchStore {
     return archive
   }
 
-  func candidates(_ work: DiscWork, api: APIService, hints: [Record]) -> DiscInventory? {
+  func hasChoices(_ api: APIService) -> Bool {
+    latestDisc != nil || load(api)?.choices?.isEmpty == false
+  }
+
+  func clearChoices(_ api: APIService) -> Bool {
+    if var data = load(api), data.choices?.isEmpty == false {
+      data.choices = nil
+      guard api.accountData.save(data, for: .discSearchResults) else { return false }
+      archive = data
+    }
+    latestDisc = nil
+    changes.send()
+    return true
+  }
+
+  func preferred(in inventory: DiscInventory, episode: MoviePilotEpisode?, api: APIService)
+    -> (entry: DiscInventory.Entry, discID: String)? {
+    guard let choice = load(api)?.choices?.last(where: {
+      $0.work == inventory.work && $0.episode == episode?.tmdbEpisodeID
+    }), let entry = inventory.candidates(for: episode).first(where: {
+      $0.root == choice.entry.root && $0.range == choice.entry.range
+    }) else { return nil }
+    return (entry, choice.discID)
+  }
+
+  @discardableResult
+  func saveChoice(in inventory: DiscInventory, episode: MoviePilotEpisode?, entry: DiscInventory.Entry,
+    discID: String?, api: APIService) -> Bool {
+    guard !inventory.work.ids.isEmpty, var data = load(api),
+      inventory.candidates(for: episode).contains(entry) else { return false }
+    var choices = data.choices ?? []
+    choices.removeAll { $0.work == inventory.work && $0.episode == episode?.tmdbEpisodeID }
+    if let discID {
+      choices.append(Choice(work: inventory.work, episode: episode?.tmdbEpisodeID, entry: entry, discID: discID))
+    }
+    data.choices = Array(choices.suffix(128))
+    guard api.accountData.save(data, for: .discSearchResults) else { return false }
+    archive = data
+    return true
+  }
+
+  func candidates(_ work: DiscWork, api: APIService, hints: [Record], incomplete: Bool = false) -> DiscInventory? {
     guard let data = load(api) else { return nil }
     let manual = data.searches.last { $0.work == work }
     var entries = manual?.entries.map { DiscInventory.Entry(root: $0.root, range: $0.range, verified: false) } ?? []
@@ -101,16 +151,22 @@ final class DiscSearchStore {
       }
     }
     guard !entries.isEmpty else { return nil }
-    // 按标题查询只提供线索。只有完整查找核实过同一批目录和集号时，才能免去重复确认。
+    // 不完整的整理记录不能证明唯一。完整手查过同一批目录时仍沿用手查结果。
     let confirmed = manual.map { saved in
       !saved.partial && !work.ids.isEmpty && saved.entries.count == entries.count &&
         zip(saved.entries, entries).allSatisfy { $0.verified && $0.root == $1.root && $0.range == $1.range }
     } ?? false
-    var result = DiscInventory(work: work, entries: entries, partial: manual?.partial == true, singleCandidate: confirmed)
+    let partial = manual?.partial == true || (!confirmed && !hints.isEmpty && incomplete)
+    let unique = !partial && manual == nil && entries.count == 1 && !work.ids.isEmpty && entries.allSatisfy { entry in
+      let edition = DiscEdition(entry.root.editionLabel)
+      return !edition.conflict && edition.number == nil && (work.season == nil || entry.range != nil)
+    }
+    let skipPicker = confirmed || unique
+    var result = DiscInventory(work: work, entries: entries, partial: partial, singleCandidate: skipPicker)
     if let latestDisc, work == latestDisc.work, !result.partial,
       let index = entries.firstIndex(where: { $0.root == latestDisc.entry.root && $0.range == latestDisc.entry.range }) {
       entries[index] = .init(root: entries[index].root, range: entries[index].range, verified: true)
-      result = DiscInventory(work: work, entries: entries, partial: false, singleCandidate: confirmed,
+      result = DiscInventory(work: work, entries: entries, partial: false, singleCandidate: skipPicker,
         confirmedDiscID: latestDisc.id)
     }
     return result
@@ -119,6 +175,8 @@ final class DiscSearchStore {
   func remember(_ inventory: DiscInventory, api: APIService) {
     guard !inventory.partial || !inventory.entries.isEmpty, var data = load(api) else { return }
     if latestDisc?.work == inventory.work { latestDisc = nil }
+    // 用户重新完整查找时允许改选，失败或只查到部分目录不能抹掉原来的选择。
+    if !inventory.partial { data.choices?.removeAll { $0.work == inventory.work } }
     var entries = inventory.entries
     if inventory.partial, let previous = data.searches.last(where: { $0.work == inventory.work }) {
       let checked = Set(entries.map(\.root))

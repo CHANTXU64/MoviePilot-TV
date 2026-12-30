@@ -34284,6 +34284,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(model.displayedPlaybackTarget, first.target())
     XCTAssertEqual(first, app.cachedDiscs(for: media))
     XCTAssertEqual(first.entries.map(\.root.name), ["DISC1"])
+    XCTAssertTrue(first.partial, "第一页未覆盖全部记录时不能断言唯一")
     XCTAssertFalse(first.entries[0].verified)
     XCTAssertNil(DiscSearchStore().candidates(first.work, api: api, hints: []), "自动线索不应固化到账号")
     await app.loadDiscHints(for: media)
@@ -34294,6 +34295,57 @@ extension PlaybackCoordinatorTests {
     XCTAssertNil(app.cachedDiscs(for: series, season: 2, group: "other"))
     XCTAssertEqual(PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/history/transfer") }.count, 3)
     XCTAssertEqual(episodeStorageReads, 0)
+  }
+
+  func testBluRayHistoryOnlyAutoSelectsCompleteUnnumberedSingleDisc() async throws {
+    let (app, api, _) = mpPlayback(version: "v3.3.9")
+    _ = try await app.playbackServerCatalog()
+    let media = MediaInfo(tmdb_id: 42, title: "电影", type: "电影")
+    let work = try XCTUnwrap(DiscWork(media))
+    func hint(_ folder: String) throws -> DiscSearchStore.Record {
+      let json = #"{"type":"电影","status":true,"media_source":"themoviedb","media_id":42,"dest_storage":"local","dest":"/library/\#(folder)/"}"#
+      return try XCTUnwrap(DiscSearchStore.Record(JSONDecoder().decode(DiscHistory.self, from: Data(json.utf8))))
+    }
+    let film = try hint("Film")
+    let numbered = try hint("Film/DISC2")
+    let store = app.discSearch
+    let only = try XCTUnwrap(store.candidates(work, api: api, hints: [film]))
+    XCTAssertTrue(only.singleCandidate)
+    XCTAssertFalse(only.entries[0].verified)
+    XCTAssertFalse(try XCTUnwrap(store.candidates(work, api: api, hints: [numbered])).singleCandidate)
+    let partial = try XCTUnwrap(store.candidates(work, api: api, hints: [film], incomplete: true))
+    XCTAssertTrue(partial.partial)
+    XCTAssertFalse(partial.singleCandidate)
+    let both = try XCTUnwrap(store.candidates(work, api: api, hints: [film, numbered]))
+    XCTAssertFalse(both.singleCandidate)
+    let selected = both.entries[1]
+    XCTAssertTrue(store.saveChoice(in: both, episode: nil, entry: selected, discID: "disc2", api: api))
+    let reopened = DiscSearchStore()
+    XCTAssertEqual(reopened.preferred(in: both, episode: nil, api: api)?.entry, selected)
+    XCTAssertNil(reopened.preferred(in: only, episode: nil, api: api))
+    XCTAssertNil(DiscSearchStore().preferred(in: both, episode: nil, api: makeService(userID: 2)))
+    XCTAssertTrue(reopened.clearChoices(api))
+    XCTAssertNil(DiscSearchStore().preferred(in: both, episode: nil, api: api))
+    XCTAssertEqual(episodeStorageReads, 0)
+  }
+
+  func testBluRayEpisodeChoicesSurviveOtherDiscsButDoNotAuthorizeQueue() async throws {
+    let (app, api, _) = mpPlayback(version: "v3.3.9")
+    let work = try XCTUnwrap(DiscWork(MediaInfo(tmdb_id: 42, title: "剧", type: "电视剧"), season: 2))
+    let list = try defaultSeason2Episodes()
+    let entries = try ["DISC1", "DISC2"].map { name in
+      DiscInventory.Entry(root: try XCTUnwrap(DiscPath("/library/Show/" + name)), range: nil, verified: false)
+    }
+    let inventory = DiscInventory(work: work, entries: entries, partial: false)
+    for i in entries.indices {
+      XCTAssertTrue(app.discSearch.saveChoice(in: inventory, episode: list[i], entry: entries[i], discID: "d\(i)", api: api))
+    }
+    let restored = DiscSearchStore()
+    for i in entries.indices {
+      XCTAssertEqual(restored.preferred(in: inventory, episode: list[i], api: api)?.entry, entries[i])
+      guard case .unknown = inventory.queueStatus(list[i]) else { return XCTFail("记忆不应放行连播") }
+    }
+    XCTAssertNil(restored.preferred(in: inventory, episode: list[2], api: api))
   }
 
   func testBluRayOriginalTitleFailureKeepsExactMatchButDoesNotProveUniqueDisc() async throws {

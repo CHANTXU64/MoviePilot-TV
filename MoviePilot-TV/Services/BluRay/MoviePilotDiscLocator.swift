@@ -590,7 +590,12 @@ struct MoviePilotDiscLocator {
     let options = inventory.candidates(for: episode?.episode)
     guard let first = options.first else { throw DiscError.missing }
     let chosen: DiscInventory.Entry
-    if options.count == 1, first.verified || inventory.singleCandidate, !inventory.partial {
+    let saved = fromQueue || inventory.resume != nil ? nil
+      : scope.discSearch.preferred(in: inventory, episode: episode?.episode, api: api)
+    var picked = false
+    if let saved {
+      chosen = saved.entry
+    } else if options.count == 1, first.verified || inventory.singleCandidate, !inventory.partial {
       chosen = first
     } else {
       guard !fromQueue else { throw DiscError.changed }
@@ -602,6 +607,7 @@ struct MoviePilotDiscLocator {
       let decision = try await scope.discPicker.choose(choices, partial: inventory.partial, host: .player)
       guard let index = choices.firstIndex(where: { $0.id == decision.id }) else { throw CancellationError() }
       chosen = options[index]
+      picked = true
     }
     func reload() async throws -> DiscSnapshot {
       try connection.validateForReading()
@@ -626,7 +632,15 @@ struct MoviePilotDiscLocator {
       guard try await DiscMemory.fingerprint(reload()) == DiscMemory.fingerprint(snapshot) else { throw DiscError.changed }
     }
     try connection.validateForReading()
+    if let saved, saved.discID != disc.discID {
+      scope.discSearch.saveChoice(in: inventory, episode: episode?.episode, entry: chosen, discID: nil, api: api)
+      throw DiscError.changed
+    }
     try connection.confirm(chosen, discID: disc.discID, range: disc.episodeRange, fromQueue: fromQueue)
+    if picked, !work.ids.isEmpty,
+      !scope.discSearch.saveChoice(in: inventory, episode: episode?.episode, entry: chosen, discID: disc.discID, api: api) {
+      Logger.warning("[Playback] 未能保存本地原盘选择")
+    }
     return disc
   }
 
