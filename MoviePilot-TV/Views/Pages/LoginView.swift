@@ -74,6 +74,7 @@ struct LoginView: View {
             Label("扫码登录", systemImage: AppSymbol.scanLogin)
               .frame(maxWidth: .infinity)
           }
+          .disabled(viewModel.isLoading)
         }
         .frame(width: 600)
       }
@@ -84,10 +85,9 @@ struct LoginView: View {
     .onChange(of: showsScanLoginNotice) { _, isShowing in
       pendingFocus = isShowing ? nil : .serverURL
     }
-    .background(PresentationReadyAction(isEnabled: pendingFocus != nil) {
-      focusedField = pendingFocus
-      pendingFocus = nil
-    })
+    .deferredFocus($pendingFocus, focused: $focusedField) { target in
+      !viewModel.isLoading && (target != .submit || canSubmit)
+    }
     // MoviePilot 的登录令牌默认 8 天过期，服务重启也会作废，且没有续期接口，扫码换来的登录留不住，所以只给说明。
     .alert("扫码登录还没做 🥲", isPresented: $showsScanLoginNotice) {
       // 取消角色让返回键也能关掉说明。

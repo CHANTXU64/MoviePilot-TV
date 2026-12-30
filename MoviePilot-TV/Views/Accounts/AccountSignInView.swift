@@ -97,10 +97,9 @@ struct AccountSignInView: View {
     .defaultFocus($focusedField, initialField)
     // 键盘用「下一项」连着填，收起后焦点会回到最先点开的输入框。填齐了就直接去登录。
     .onSubmit { if canSubmit { pendingFocus = .submit } }
-    .background(PresentationReadyAction(isEnabled: pendingFocus != nil) {
-      focusedField = pendingFocus
-      pendingFocus = nil
-    })
+    .deferredFocus($pendingFocus, focused: $focusedField) { target in
+      !isLoading && (target != .submit || canSubmit)
+    }
     .onAppear {
       if coversContent { CostlyModalPresentation.register(costlyToken) }
       prefill()
