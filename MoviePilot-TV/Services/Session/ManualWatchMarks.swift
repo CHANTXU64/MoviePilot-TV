@@ -195,13 +195,23 @@ final class ManualWatchMarks {
     session = api.sessionSnapshot()
   }
 
+  /// 服务器目录、版本确认和本地库权限由会话维护，面板可以独立观察它们。
+  private var availableService: APIService? {
+    access(keyPath: \.availableService)
+    return api
+  }
+
+  func availabilityChanged() {
+    withMutation(keyPath: \.availableService) {}
+  }
+
   var coordinator: PlaybackCoordinator? {
     guard let api, api.isSessionUnchanged(from: session) else { return nil }
     return api.sessionScope.playbackCoordinator
   }
 
   func bound(_ target: WatchMarkTarget?) -> WatchMarkTarget? {
-    guard let api, let target, api.canUseWatchMarks,
+    guard let target, let api = availableService, api.canUseWatchMarks,
       let catalog = coordinator?.favoriteCatalog, catalog.enabledServerNames.filter({ $0 == target.item.server }).count == 1,
       let server = catalog.server(named: target.item.server), server.isEnabled,
       let item = target.item.bound(to: server), let type = item.serverType,
@@ -302,7 +312,7 @@ final class ManualWatchMarks {
   }
 
   /// 一次明确的操作只发一次 POST。服务器回执中的 false 表示成功取消已看。
-  func save(_ preview: WatchMarkPreview, played: Bool) async throws {
+  func save(_ preview: WatchMarkPreview, played: Bool, willSend: @MainActor () throws -> Void = {}) async throws {
     let target = preview.target
     let item = target.item
     guard let api, let coordinator, let destination = item.destination,
@@ -325,6 +335,8 @@ final class ManualWatchMarks {
       ) {
         guard self.bound(target) == target else { throw CancellationError() }
         guard write == nil else { throw CancellationError() }
+        try Task.checkCancellation()
+        try willSend()
         write = try coordinator.beginWatchMark(preview.change, on: destination)
         return "/mediaserver/played"
       }

@@ -496,8 +496,11 @@ class MediaDetailViewModel: ObservableObject {
       NotificationCenter.default.publisher(for: PlaybackPreferences.inAppPlaybackDidChangeNotification).map { _ in () },
       apiService.backendVersionChanges
         .prepend(apiService.backendVersion)
-        .map(\.readable)
-        .removeDuplicates()
+        // 同一数字版本从缓存变为已确认后，旧版关闭播放时才需要为手动标记查库。
+        .removeDuplicates { old, new in
+          old.readable == new.readable && old.confirmedSupports(ManualWatchMarks.minimumVersion)
+            == new.confirmedSupports(ManualWatchMarks.minimumVersion)
+        }
         .dropFirst()
         .map { _ in () },
       apiService.localMediaServerAvailabilityChanges.handleEvents(receiveOutput: { [weak self] in

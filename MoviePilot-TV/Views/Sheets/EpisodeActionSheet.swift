@@ -104,6 +104,13 @@ struct EpisodePanelSelection {
   let active: EpisodeFileSelection?
   let choice: EpisodePlaybackChoice
   let offersPlayback: Bool
+  private let readingVersion: Bool
+
+  func watchMarkTarget(rechecking: Bool, saving: Bool) -> WatchMarkTarget? {
+    guard !rechecking, !saving, !readingVersion, let selected = choice.file else { return nil }
+    return .episode(selected, versionItemID: active?.source?.itemID)
+  }
+
   var playTitle: String {
     panel.proceedsDespiteWarning && choice.file?.usesCardPermission != true ? "仍要播放" : "播放"
   }
@@ -123,6 +130,7 @@ struct EpisodePanelSelection {
       request = nil
     }
     active = file?.request == request ? file?.selection : nil
+    readingVersion = request != nil && active == nil && !(file?.request == request && file?.failed == true)
     let preview = active?.details.candidate
     let dateWarning = current?.match?.requiredCardDate != nil && preview?.match?.acceptsCardPlayback == false
     let displayed = preview?.isManualOnly == true || dateWarning ? preview : current
@@ -450,9 +458,9 @@ struct EpisodeActionSheet: View {
           let selected = presentation.choice.file
           if let favorites, let favoriteChild {
             ChildFavoriteButton(favorites: favorites, child: favoriteChild.selecting(selected),
-              watchMarks: selected == nil && chosen == nil ? watchMarks : nil)
+              watchMarks: selected == nil && chosen == nil && !isRechecking && saving == nil ? watchMarks : nil)
           }
-          if let watchMarks, let selected, let target = WatchMarkTarget.episode(selected, versionItemID: activeFile?.source?.itemID) {
+          if let watchMarks, let target = presentation.watchMarkTarget(rechecking: isRechecking, saving: saving != nil) {
             WatchMarkButton(marks: watchMarks, target: target)
           }
         }

@@ -1764,7 +1764,7 @@ struct MediaDetailView: View {
         favoriteButton
         if let target = viewModel.watchMarkTarget {
           WatchMarkButton(marks: apiService.sessionScope.watchMarks, target: target, compact: true,
-            disabled: !allowsRequests || isEntryLoading)
+            disabled: !pageRequestsAllowed || isEntryLoading)
             .focused($focusedAuxiliaryHeader, equals: .watchMark)
             .transition(.opacity)
         }

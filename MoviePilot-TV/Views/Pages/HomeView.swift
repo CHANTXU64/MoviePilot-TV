@@ -985,7 +985,8 @@ private struct MediaSectionView: View {
     }
     .accessibilityHint(action.accessibilityHint)
     .compositingGroup()
-    .watchMarkMenu(LibraryCardFocus(item: item, server: server, origin: origin), api: apiService, continuing: true) {
+    .watchMarkMenu(LibraryCardFocus(item: item, server: server, origin: origin), api: apiService,
+      active: isPageActive && navigationCoordinator.isStackInteractive, continuing: true) {
       MediaFavoriteMenuButton(card: LibraryCardFocus(item: item, server: server, origin: origin), continuing: true)
       // 按下做的那一种不再重复列出。
       if action != .detail && navigationCoordinator.canViewDetails {

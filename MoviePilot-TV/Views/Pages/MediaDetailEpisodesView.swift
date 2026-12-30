@@ -51,7 +51,8 @@ struct MediaDetailEpisodesView: View {
   ) -> some View {
     EpisodeBrowser(
       media: media, tmdbID: tmdbID, groupID: groupID, groupMenu: groupMenu,
-      catalog: catalog, allowsRequests: allowsRequests, playback: playback,
+      catalog: catalog, allowsRequests: allowsRequests, seasonMarkActive: allowsRequests && isContentVisible,
+      playback: playback,
       trial: apiService.sessionScope.episodeTrial,
       layout: .shelf(showsHeader: showsHeader, onExpand: onExpand),
       initialSeason: groupID == nil ? initialSeason : nil,
@@ -83,7 +84,8 @@ struct MediaEpisodeGridView: View {
     ) { groupID, groupMenu, catalog in
       EpisodeBrowser(
         media: request.mediaInfo, tmdbID: request.tmdbID, groupID: groupID, groupMenu: groupMenu,
-        catalog: catalog, allowsRequests: allowsRequests, playback: request.playback,
+        catalog: catalog, allowsRequests: allowsRequests, seasonMarkActive: allowsRequests,
+        playback: request.playback,
         trial: apiService.sessionScope.episodeTrial,
         layout: .grid(imageLifecycle),
         initialSeason: groupID == request.initialEpisodeGroup ? request.initialSeason : nil,
@@ -240,6 +242,8 @@ private struct EpisodeBrowser: View {
   let groupMenu: EpisodeGroupMenu?
   let catalog: EpisodeGroupCatalog
   let allowsRequests: Bool
+  /// 翻回首屏仍保留剧集行和预载结果，但不能让上一页的核对弹出确认框。
+  let seasonMarkActive: Bool
   /// 按集播放和试看；nil 时按下单集只看简介。
   let playback: EpisodePlaybackSource?
   /// 卡片和单集面板跟着试看进度变化。
@@ -791,7 +795,7 @@ private struct EpisodeBrowser: View {
   @ViewBuilder
   private var seasonMarkButton: some View {
     if let target = seasonMarkTarget {
-      SeasonWatchMarkButton(marks: apiService.sessionScope.watchMarks, target: target)
+      SeasonWatchMarkButton(marks: apiService.sessionScope.watchMarks, target: target, active: seasonMarkActive)
         .focused($focusedHeaderControl, equals: .seasonMark)
     }
   }

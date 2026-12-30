@@ -185,6 +185,25 @@ final class MovieFilesTests: XCTestCase {
     XCTAssertEqual(panel.choice?.file.id, second.id)
   }
 
+  func testWatchMarkWaitsForMovieVersionWithoutBlockingPlayback() throws {
+    let movie = MediaInfo(tmdb_id: 12, title: "影片", type: "电影")
+    let primary = file("primary")
+    let reading = MovieFileOption(file: primary, details: nil, isReadingDetails: true)
+    var panel = MoviePlaybackPanel()
+    panel.load(list([reading]), partial: true)
+    XCTAssertNotNil(panel.choice)
+    XCTAssertNil(panel.watchMarkTarget(for: movie))
+    let details = EpisodeFileDetails(
+      file: primary.id, sources: [ServerMediaSource(id: "source", itemID: "other")],
+      defaultChoice: .init(index: 0, role: .regular, reason: .serverOrder), settings: .init(), memory: .init())
+    panel.load(list([.init(file: primary, details: details)]))
+    XCTAssertEqual(panel.watchMarkTarget(for: movie)?.item.itemID, "other")
+    panel.beginRefresh()
+    XCTAssertNil(panel.watchMarkTarget(for: movie))
+    panel.load(list([.init(file: primary, details: nil)]))
+    XCTAssertEqual(panel.watchMarkTarget(for: movie)?.item.itemID, "primary")
+  }
+
   func testMoviePanelFinishesPendingRowsAndConfirmsOnlyTheSameFile() throws {
     var panel = MoviePlaybackPanel()
     let a = file("a")

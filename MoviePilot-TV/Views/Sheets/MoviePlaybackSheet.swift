@@ -59,6 +59,13 @@ struct MoviePlaybackPanel {
     return .init(file: current.file, isFileChosen: chosen != nil, pick: selection?.pick)
   }
 
+  /// 默认或记忆版本可以有独立的条目编号。选择未就绪时不能先写主条目。
+  func watchMarkTarget(for movie: MediaInfo) -> WatchMarkTarget? {
+    guard !isLoading, !needsReselection, current?.isReadingDetails == false,
+      let file = choice?.file, file.localWatchState?.localDisc == nil else { return nil }
+    return .file(file.id, destination: file.destination, versionItemID: selection?.source?.itemID, media: movie)
+  }
+
   var unreadMessage: String? {
     if phase == .initial { return "正在读取播放文件…" }
     if isRefreshing || phase.isReading { return nil }
@@ -269,10 +276,7 @@ struct MoviePlaybackSheet: View {
           guard panel.canPlay else { return }
           onPlay(panel.choice)
         }
-        if let watchMarks, let file = panel.choice?.file, !panel.isLoading, !panel.needsReselection,
-          file.localWatchState?.localDisc == nil,
-          let target = WatchMarkTarget.file(file.id, destination: file.destination, versionItemID: panel.selection?.source?.itemID,
-            media: movie) {
+        if let watchMarks, let target = panel.watchMarkTarget(for: movie) {
           WatchMarkButton(marks: watchMarks, target: target)
         }
         if let search = searchDisc(current?.file) {

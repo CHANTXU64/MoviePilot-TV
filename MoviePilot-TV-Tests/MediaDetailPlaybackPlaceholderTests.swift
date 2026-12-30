@@ -509,6 +509,33 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     XCTAssertFalse(model.showsPlayButtonPlaceholder)
   }
 
+  func testManualWatchStartsLookupWhenSameVersionIsConfirmedWithoutPlayback() async throws {
+    UserDefaults.standard.set(false, forKey: PlaybackPreferences.inAppPlaybackKey)
+    let service = makeService(version: "v3.3.9")
+    var state = service.session
+    state.backendVersion = state.backendVersion.pending
+    service.configureFixture(state, cookies: [])
+    let show = MediaInfo(tmdb_id: 1, source: "themoviedb", title: "入库剧", type: "电视剧")
+    let stub = DetailPlaceholderURLProtocol.stub
+    stub.configure {
+      $0.mediaServers = Self.embyServerJSON
+      $0.existsResponse = Self.existsJSON(itemID: "show", server: "Emby")
+    }
+    let model = MediaDetailViewModel(detail: show, apiService: service, allowsLibraryJump: false)
+    defer { model.cancelForPop() }
+    model.applyFullDetail(show)
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertFalse(service.canUseWatchMarks)
+    XCTAssertNil(model.watchMarkOwnerRequest)
+    XCTAssertTrue(stub.requests().allSatisfy { !$0.path.hasSuffix("/mediaserver/exists") })
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.9")
+    let ready = await waitUntil { model.watchMarkOwnerRequest != nil }
+    XCTAssertTrue(ready)
+    await model.prepareWatchMarkOwner()
+    XCTAssertEqual(model.watchMarkTarget?.item.itemID, "show")
+    XCTAssertNil(model.inAppPlaybackTarget)
+  }
+
   func testManualWatchUsesLookupBeforeFavoritesWhenPlaybackOff() async throws {
     UserDefaults.standard.set(false, forKey: PlaybackPreferences.inAppPlaybackKey)
     let service = makeService(version: "v3.3.9")

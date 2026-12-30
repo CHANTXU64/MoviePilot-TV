@@ -808,6 +808,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     scope.catalog?.browsableServers ?? []
   }
 
+  var libraryCatalogChanges: AnyPublisher<Void, Never> { scope.catalogChanges.eraseToAnyPublisher() }
+
   var libraryDestinationsRemoved: AnyPublisher<[MediaLibraryServer], Never> {
     scope.removedDestinations.eraseToAnyPublisher()
   }
