@@ -489,10 +489,10 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   /// 浏览时只查询本片的整理记录。整剧各季复用同一批记录，目录访问留到用户查找或播放时。
   func loadDiscHints(for media: MediaInfo, season: Int? = nil, group: String? = nil) async {
-    guard offersDiscSearch, discSearch.otherLibrary, let api = scope.apiService, api.accessPolicy.canViewHistory,
+    guard offersDiscSearch, discSearch.hasMoviePilotLibrary, let api = scope.apiService, api.canReadLocalDisc, api.accessPolicy.canViewHistory,
       let work = DiscWork(media, season: season, group: group), !work.ids.isEmpty else { return }
     for title in work.titles.prefix(2) {
-      guard !Task.isCancelled, offersDiscSearch, discSearch.otherLibrary, api.accessPolicy.canViewHistory else { return }
+      guard !Task.isCancelled, offersDiscSearch, discSearch.hasMoviePilotLibrary, api.accessPolicy.canViewHistory else { return }
       _ = try? await scope.discHints.value(for: title, validate: { try self.scope.check() }) {
         let requestedAt = self.scope.now()
         let page = try await api.transferHistoryPage(DiscHistory.Page.self, page: 1, count: 100, title: title, status: true)
@@ -758,11 +758,10 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     ) { target }
   }
 
-  #if TESTING
-    func findDiscForTesting(_ target: PlaybackTarget) {
-      play(media: nil, prewarmRequest: nil, requested: .now, findDisc: true) { target }
-    }
-  #endif
+  /// 成员手动查找沿用本人条目的播放准备，不能仅凭详情页的片名或编号发起代读。
+  func findDisc(for target: PlaybackTarget, media: MediaInfo? = nil) {
+    play(media: media, prewarmRequest: nil, requested: .now, findDisc: true) { target }
+  }
 
   /// 详情页按下正在核对的集时，共用卡片的在途读取。仍只有按号候选时，交回面板让用户决定。
   func playEpisodeFromDetail(
@@ -1888,8 +1887,12 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     case .localDisc(let inventory, let episode):
       return (try await prepareLocal(inventory, episode: episode, media: media, read: read), nil)
     case .episode(let queued, let acceptance):
-      let plan = try await episodeResolver.prepareEpisode(
+      var plan = try await episodeResolver.prepareEpisode(
         queued, accepting: acceptance, catalog: catalog, certificateFailures: &certificateFailures)
+      if findDisc {
+        plan.findDisc = true
+        plan.searchLibrary = true
+      }
       var playback = try await plan.prepareStream(using: read)
       playback.playbackDestination = catalog.playableServer(named: playback.connection.serverName)?.destination
       return (playback, nil)
@@ -1942,7 +1945,11 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
               file.server != connection.serverName || server.playbackItemID(file.itemID) != item.id {
               throw PlaybackError.notFound
             }
+            if let movie = target.movieFile, !movie.expected.accepts(item, strict: movie.requiresExternalMatch) {
+              throw PlaybackError.notFound
+            }
             var plan = PlaybackPlan.discOnly(item, on: connection)
+            plan.searchLibrary = true
             plan.discExpectation = target.discExpectation(media: media)
             if let media, media.type == "电影" {
               let details = await PlaybackMetadataLookup.metadata(for: item, media: media, on: connection, scope: self.scope)
@@ -1980,7 +1987,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     }
     if case .movieFile(let movie, let fallback) = target {
       // 手选文件失效时让用户重选。自动选择只保留实际读取或取流失败的原因，未命中继续查其他副本。
-      guard let fallback else { throw firstError ?? PlaybackError.episodeUnavailable("播放文件已变化，请重新选择") }
+      guard !findDisc, let fallback else { throw firstError ?? PlaybackError.episodeUnavailable("播放文件已变化，请重新选择") }
       return try await prepare(
         fallback, catalog: catalog, media: media, prewarm: request, read: read,
         certificateFailures: &certificateFailures, excluding: movie, initialError: firstError)

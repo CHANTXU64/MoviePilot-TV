@@ -151,8 +151,6 @@ nonisolated struct DiscMapping: Codable, Hashable, Sendable {
 
 nonisolated struct DiscSettings: Codable, Equatable, Sendable {
   var account: String?
-  // 保留旧设置中的管理员限制。自动定位只认本次核实的具体盘目录。
-  var trustedRoots: Set<String> = []
   var mappings: [DiscMapping] = []
 
   func verified(for identity: String?) -> Self {

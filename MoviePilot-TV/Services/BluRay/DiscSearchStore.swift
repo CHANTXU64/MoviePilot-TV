@@ -58,7 +58,7 @@ final class DiscSearchStore {
     var choices: [Choice]?
   }
 
-  private(set) var otherLibrary = false
+  private(set) var hasMoviePilotLibrary = false
   let changes = PassthroughSubject<Void, Never>()
   private var archive: Archive?
   private var latestDisc: (work: DiscWork, entry: DiscInventory.Entry, id: String)?
@@ -70,17 +70,17 @@ final class DiscSearchStore {
   }
 
   func updateServers(_ servers: [PlaybackServer]) {
-    let other = servers.contains { $0.isEnabled && !$0.type.isEmpty && $0.type.lowercased() != "emby" }
-    if otherLibrary != other {
-      otherLibrary = other
+    let usesMoviePilot = servers.contains { $0.isEnabled && $0.access == .moviePilot }
+    if hasMoviePilotLibrary != usesMoviePilot {
+      hasMoviePilotLibrary = usesMoviePilot
       changes.send()
     }
   }
 
   func offersSearch(_ api: APIService) -> Bool {
-    guard api.canReadLocalDisc else { return false }
+    guard api.canOfferDiscSearch else { return false }
     switch PlaybackPreferences.discSearchMode {
-    case .automatic: return otherLibrary
+    case .automatic: return hasMoviePilotLibrary
     case .show: return true
     case .hide: return false
     }
@@ -140,7 +140,7 @@ final class DiscSearchStore {
     guard let data = load(api) else { return nil }
     let manual = data.searches.last { $0.work == work }
     var entries = manual?.entries.map { DiscInventory.Entry(root: $0.root, range: $0.range, verified: false) } ?? []
-    if otherLibrary, api.accessPolicy.canViewHistory {
+    if hasMoviePilotLibrary, api.accessPolicy.canViewHistory {
       for record in hints {
         guard let entry = record.entry(for: work) else { continue }
         if let existing = entries.firstIndex(where: { $0.root == entry.root }) {

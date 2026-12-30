@@ -281,7 +281,7 @@ final class AdminSessionProxy {
     return LibraryRecognitionHistory.digest([account.key])
   }
 
-  /// 代理仅接受由本人媒体连接核实的电影或具有精确片源的剧集原盘。调用方无法指定路径、文件名或管理员凭据。
+  /// 代理仅接受由本人媒体连接核实的电影或单集。调用方无法指定路径、文件名或管理员凭据。
   func prepareBluRayPlayback(for target: VerifiedPlaybackTarget) async throws -> BluRayDisc {
     guard let member = currentMember, member === target.scope.apiService else { throw DiscError.scope }
     await prepare()

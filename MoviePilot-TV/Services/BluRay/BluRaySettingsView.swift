@@ -20,7 +20,7 @@ struct BluRaySettingsView: View {
   private var sharesSettings: Bool { (accountBook?.accounts.count ?? 0) > 1 }
 
   static func searchDescription(shared: Bool) -> String {
-    let text = "选择“自动”时，启用 Emby 以外的媒体库就会显示查找按钮。选择“隐藏”后，只显示媒体服务器已收录的原盘。"
+    let text = "选择“自动”后，只要有媒体库通过 MoviePilot 中转，就会显示查找按钮。选择“隐藏”后，只显示媒体服务器已收录的原盘。"
     return shared ? text + "所有账号共用这项设置。" : text
   }
 
@@ -31,7 +31,7 @@ struct BluRaySettingsView: View {
       VStack(alignment: .leading, spacing: 24) {
         Text("蓝光原盘").font(.title2.bold())
         Section {
-          if api.canReadLocalDisc {
+          if api.canOfferDiscSearch {
             Picker(selection: $mode) {
               ForEach(PlaybackPreferences.DiscSearchMode.allCases, id: \.self) { Text($0.title).tag($0) }
             } label: {
@@ -150,17 +150,24 @@ struct DiscSearch {
   let episode: MoviePilotEpisode?
   let group: String?
   let available: DiscInventory?
-  let play: (DiscInventory) -> Void
+  let viaServer: Bool
+  /// 本人可直接使用查找结果。代读只提交当前服务器条目，目录核对留在播放准备中。
+  let play: (DiscInventory?) -> Void
 
   init?(_ api: APIService, media: MediaInfo, episode: MoviePilotEpisode? = nil, group: String? = nil,
-    available: DiscInventory?, play: @escaping (DiscInventory) -> Void) {
+    available: DiscInventory?, hasServerItem: Bool = false, play: @escaping (DiscInventory?) -> Void) {
     coordinator = api.sessionScope.playbackCoordinator
-    guard available != nil || coordinator.offersDiscSearch,
-      DiscWork(media, season: episode?.seasonNumber, group: group) != nil else { return nil }
+    viaServer = !api.canReadLocalDisc
+    if viaServer {
+      guard hasServerItem, coordinator.offersDiscSearch else { return nil }
+    } else {
+      guard available != nil || coordinator.offersDiscSearch,
+        DiscWork(media, season: episode?.seasonNumber, group: group) != nil else { return nil }
+    }
     self.media = media
     self.episode = episode
     self.group = group
-    self.available = available
+    self.available = viaServer ? nil : available
     self.play = play
   }
 }
@@ -174,7 +181,8 @@ struct DiscSearchButton: View {
   var body: some View {
     let available = compact ? nil : search.available
     Button {
-      if !running, let available { search.play(available) }
+      if search.viaServer { search.play(nil) }
+      else if !running, let available { search.play(available) }
       else { running.toggle() }
     } label: {
       Label {

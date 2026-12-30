@@ -1741,17 +1741,25 @@ struct MediaDetailView: View {
 
   private var movieSearch: DiscSearch? {
     guard allowsRequests, !isEntryLoading, viewModel.detail.type == "电影" else { return nil }
-    return DiscSearch(apiService, media: viewModel.detail, available: viewModel.movieDisc) { inventory in
+    let serverItem = viewModel.moviePlayDecision?.target ?? viewModel.inAppPlaybackTarget
+    return DiscSearch(apiService, media: viewModel.detail, available: viewModel.movieDisc, hasServerItem: serverItem != nil) { inventory in
       let snapshot = apiService.sessionSnapshot()
       let play = {
-        guard apiService.isSessionUnchanged(from: snapshot), let target = inventory.target() else { return }
+        guard apiService.isSessionUnchanged(from: snapshot) else { return }
         let coordinator = apiService.sessionScope.playbackCoordinator
-        guard viewModel.movieDisc == inventory || coordinator.cachedDiscs(for: viewModel.detail) == inventory else {
+        let target: PlaybackTarget
+        if let inventory, let local = inventory.target(),
+          viewModel.movieDisc == inventory || coordinator.cachedDiscs(for: viewModel.detail) == inventory {
+          target = local
+        } else if inventory == nil, let serverItem, serverItem == (viewModel.moviePlayDecision?.target ?? viewModel.inAppPlaybackTarget) {
+          target = serverItem
+        } else {
           coordinator.inform("原盘已变化，请重新进入详情页")
           return
         }
         playbackFocusHandoff.play(returningTo: .detailHeader(routeID: routeID), on: coordinator) {
-          coordinator.play(target, media: viewModel.detail)
+          if inventory == nil { coordinator.findDisc(for: target, media: viewModel.detail) }
+          else { coordinator.play(target, media: viewModel.detail) }
         }
       }
       if showsPlaybackOptions {

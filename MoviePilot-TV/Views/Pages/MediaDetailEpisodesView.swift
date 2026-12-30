@@ -1170,7 +1170,7 @@ private struct EpisodeBrowser: View {
   /// 明确改选文件或轨道时，冻结媒体服务器目标与面板里选中的那一份。
   private func play(
     _ episode: MoviePilotEpisode, accepting acceptance: EpisodeMatchAcceptance, choice: EpisodePlaybackChoice? = nil,
-    disc: DiscInventory? = nil
+    disc: DiscInventory? = nil, findDisc: Bool = false
   ) {
     guard let playback, let context = playbackContext(playback),
       case .loaded(let list) = group.episodeStates[episode.seasonNumber]
@@ -1185,6 +1185,10 @@ private struct EpisodeBrowser: View {
         isFileChosen: false, pick: nil)
       let queued = QueuedEpisode.fromDetail(
         context: context, episode: episode, seasonEpisodes: list, choice: selection)
+      if findDisc {
+        coordinator.findDisc(for: .episode(queued, accepting: acceptance), media: media)
+        return
+      }
       if let disc {
         guard discOption(episode) == disc, let target = disc.target(queued) else {
           coordinator.inform("原盘已变化，请重新进入详情页")
@@ -1290,11 +1294,11 @@ private struct EpisodeBrowser: View {
       candidates: candidates, episodeNumbers: numbers,
       onSelectFile: { panelRead?.selectedTracks = apiService.sessionScope.playbackCoordinator.beginPanelRead() },
       searchDisc: playback == nil ? nil : DiscSearch(apiService, media: media, episode: episode, group: groupID,
-        available: discOption(episode)) { inventory in
+        available: discOption(episode), hasServerItem: entry.canLocateDisc) { inventory in
         let session = apiService.sessionSnapshot()
         afterPanelDismiss = {
           guard apiService.isSessionUnchanged(from: session) else { return }
-          play(episode, accepting: .confirmedOnly, disc: inventory)
+          play(episode, accepting: entry.panelPlaybackAcceptance, disc: inventory, findDisc: inventory == nil)
         }
         panelEpisode = nil
       },

@@ -252,13 +252,16 @@ extension PlaybackPlan {
       let program = fromDiscQueue ? episode?.discProgram : nil
       if let program, program.itemID != version.item.id || program.sourceID != version.uniqueSourceID
         || !version.source.isBluRayFolder { throw DiscError.changed }
-      guard version.source.isBluRayFolder else { return nil }
+      guard version.source.isBluRayFolder || searchLibrary else { return nil }
       let selected: BluRayDisc?
       do {
         selected = try await VerifiedPlaybackTarget.episodeDisc(version, connection: connection, scope: read.scope,
-          queued: episode, host: host, fromQueue: fromDiscQueue)
+          queued: episode, host: host, fromQueue: fromDiscQueue, searchLibrary: searchLibrary)
       } catch is CancellationError { throw CancellationError() }
-      catch is DiscLookupMiss { return nil }
+      catch let miss as DiscLookupMiss {
+        if findDisc { throw miss.reason }
+        return nil
+      }
       catch {
         try read.scope.check()
         try connection.validateForReading()
@@ -285,7 +288,7 @@ extension PlaybackPlan {
       guard let found = try await VerifiedPlaybackTarget.resolve(
         resumeDiscWithOriginal ? PlaybackVersion(discOnly: version.item) : version,
         connection: connection, scope: read.scope, explicit: findDisc || resumeDiscWithOriginal,
-        pickerHost: host, expected: discExpectation, offersOriginal: resumeDiscWithOriginal)
+        pickerHost: host, expected: discExpectation, offersOriginal: resumeDiscWithOriginal, searchLibrary: searchLibrary)
       else {
         if findDisc { throw DiscError.unavailable }
         if resumeDiscWithOriginal, version.source.isBluRayFolder { throw DiscLookupMiss(reason: .missing) }

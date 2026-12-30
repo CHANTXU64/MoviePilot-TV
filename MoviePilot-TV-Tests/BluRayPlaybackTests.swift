@@ -139,7 +139,7 @@ extension BluRayPlaybackTests {
   }
 
   func testDiscDirectorySearchAndVerificationAgreeOnMoviePilotTags() async throws {
-    let query = DiscNFOQuery(ids: ["tmdb": "42"], titles: [], year: nil, delegated: true)
+    let query = DiscNFOQuery(ids: ["tmdb": "42"], titles: [], year: nil)
     for tag in ["[tmdbid=42]", "{tmdbid-42}", "(TMDBID= 42 )", "[tmdb-42]", "{tmdb=42}", "(tmdb-42)", "{[tmdbid=42;s=1]}"] {
       let good = try XCTUnwrap(DiscPath("/movies/DISC1 " + tag))
       let bad = try XCTUnwrap(DiscPath("/movies/DISC1 " + tag.replacingOccurrences(of: "42", with: "99")))
@@ -151,7 +151,7 @@ extension BluRayPlaybackTests {
     XCTAssertNil(query.directoryID("Film {tmdb-42} [tmdbid=99]"))
     XCTAssertEqual(query.directoryID("Film [tmdbid=0]"), false)
     XCTAssertEqual(query.directoryID("Film tmdb42"), false)
-    let series = DiscNFOQuery(ids: ["tmdb": "42"], titles: [], year: "2016", delegated: false, season: 4)
+    let series = DiscNFOQuery(ids: ["tmdb": "42"], titles: [], year: "2016", season: 4)
     XCTAssertNil(series.directoryID("Show (2026) [tmdbid=42]"))
     XCTAssertNil(series.directoryID("Season 04 (2026) [tmdbid=99]"))
     XCTAssertEqual(series.directoryID("S04E05-E06 (2026)"), false)
@@ -169,7 +169,7 @@ extension BluRayPlaybackTests {
   }
 
   func testFolderIDsSeasonsAndOptionalSeriesNFOAreIndependent() async throws {
-    let query = DiscNFOQuery(ids: ["tmdb": "42"], titles: ["Show"], year: "2021", delegated: false)
+    let query = DiscNFOQuery(ids: ["tmdb": "42"], titles: ["Show"], year: "2021")
     XCTAssertEqual(query.directoryID("Show (2021) {tmdb-42}"), true)
     XCTAssertEqual(query.directoryID("Show (2021)"), false)
     XCTAssertNil(query.directoryID("Show (2021) {tmdb-421}"))
@@ -193,7 +193,7 @@ extension BluRayPlaybackTests {
 
   func testDiscSearchSettingExplainsSharingOnlyForMultipleAccounts() {
     let single = BluRaySettingsView.searchDescription(shared: false)
-    XCTAssertTrue(single.contains("Emby"))
+    XCTAssertTrue(single.contains("MoviePilot 中转"))
     XCTAssertTrue(single.contains("隐藏"))
     XCTAssertFalse(single.contains("账号共用"))
     XCTAssertEqual(BluRaySettingsView.searchDescription(shared: true), single + "所有账号共用这项设置。")
@@ -290,15 +290,16 @@ extension BluRayPlaybackTests {
       server: "A", type: .emby).isEmpty)
   }
 
-  func testSharedRootsRequireTheSameVerifiedAccountOwner() {
+  func testDiscMappingsRequireTheSameVerifiedAccountOwner() {
     let profile = "https://mp.invalid|user:1"
     let a = AccountIdentity(profileKey: profile, owner: .verified(String(repeating: "a", count: 32)))
     let b = AccountIdentity(profileKey: profile, owner: .verified(String(repeating: "b", count: 32)))
     let original = LibraryRecognitionHistory.digest([a.key])
-    let config = DiscSettings(account: original, trustedRoots: ["/library"])
-    XCTAssertTrue(config.verified(for: LibraryRecognitionHistory.digest([b.key])).trustedRoots.isEmpty)
-    XCTAssertTrue(config.verified(for: nil).trustedRoots.isEmpty)
-    XCTAssertEqual(config.verified(for: original).trustedRoots, ["/library"])
+    let mapping = DiscMapping(server: "Living", source: "/media", destination: "/library")
+    let config = DiscSettings(account: original, mappings: [mapping])
+    XCTAssertTrue(config.verified(for: LibraryRecognitionHistory.digest([b.key])).mappings.isEmpty)
+    XCTAssertTrue(config.verified(for: nil).mappings.isEmpty)
+    XCTAssertEqual(config.verified(for: original).mappings, [mapping])
     let item = ServerMediaItem(id: "movie", kind: .movie)
     let first = ServerMediaSource(id: "a", name: "电影", container: "bluray")
     XCTAssertFalse(PlaybackVersion.separateDisc(item: item, sources: [first]))
@@ -428,10 +429,9 @@ extension BluRayPlaybackTests {
       XCTAssertNil(alternate.year)
     }
     let titles: Set<String> = ["电影 A"]
-    XCTAssertTrue(DiscNFOQuery(ids: ["tmdb": "42"], titles: [], year: "2021", delegated: true).matches(movie))
-    XCTAssertFalse(DiscNFOQuery(ids: ["tmdb": "42", "imdb": "tt99"], titles: titles, year: nil, delegated: false).matches(movie))
-    XCTAssertFalse(DiscNFOQuery(ids: [:], titles: titles, year: "2021", delegated: true).matches(movie))
-    XCTAssertTrue(DiscNFOQuery(ids: [:], titles: titles, year: "2021", delegated: false).matches(movie))
+    XCTAssertTrue(DiscNFOQuery(ids: ["tmdb": "42"], titles: [], year: "2021").matches(movie))
+    XCTAssertFalse(DiscNFOQuery(ids: ["tmdb": "42", "imdb": "tt99"], titles: titles, year: nil).matches(movie))
+    XCTAssertTrue(DiscNFOQuery(ids: [:], titles: titles, year: "2021").matches(movie))
     for invalid in [
       "<tvshow><tmdbid>42</tmdbid></tvshow>",
       "<movie><tmdbid>42</tmdbid><tmdbid>7</tmdbid></movie>",
@@ -442,7 +442,7 @@ extension BluRayPlaybackTests {
   }
 
   func testNFOShortTitlesDoNotStarveLaterMoviesAndAllDeniedIsExplicit() async throws {
-    let query = DiscNFOQuery(ids: ["tmdb": "42"], titles: ["It"], year: nil, delegated: true)
+    let query = DiscNFOQuery(ids: ["tmdb": "42"], titles: ["It"], year: nil)
     let names = (1...100).map { "/library/City \($0)" } + ["/library/It.2017"]
     let ranked = try await query.ranked(names.compactMap(DiscPath.init))
     XCTAssertEqual(ranked.movies.map(\.name), ["It.2017"])
@@ -467,7 +467,7 @@ extension BluRayPlaybackTests {
     let file = DiscFileItem(storage: "local", path: series.value + "/tvshow.nfo", type: "file",
       name: "tvshow.nfo", size: Int64(different.count))
     for outage in [false, true] {
-      let finder = DiscNFOFinder(query: .init(ids: ["tmdb": "42"], titles: ["Show"], year: nil, delegated: false, season: 1),
+      let finder = DiscNFOFinder(query: .init(ids: ["tmdb": "42"], titles: ["Show"], year: nil, season: 1),
         children: { $0 == series ? ["tvshow.nfo": file] : [:] }, read: { _ in
           if outage { throw DiscError.http(503) }
           return different
@@ -478,12 +478,12 @@ extension BluRayPlaybackTests {
     }
   }
 
-  func testSparseNFODoesNotVetoDirectoryIDOrAuthorizeDelegation() async throws {
+  func testSparseNFODoesNotVetoDirectoryIDButConflictsDo() async throws {
     let library = try XCTUnwrap(DiscPath("/library"))
     let root = try XCTUnwrap(library.child("Example {tmdb-42}"))
     let bdmv = try XCTUnwrap(root.child("BDMV"))
-    for (delegated, conflict) in [(false, false), (false, true), (true, false)] {
-      let query = DiscNFOQuery(ids: ["tmdb": "42"], titles: ["Example"], year: nil, delegated: delegated)
+    for conflict in [false, true] {
+      let query = DiscNFOQuery(ids: ["tmdb": "42"], titles: ["Example"], year: nil)
       let sparse = Data("<movie><title>Example</title></movie>".utf8)
       let other = Data("<movie><tmdbid>43</tmdbid></movie>".utf8)
       let finder = DiscNFOFinder(query: query, children: { path in
@@ -499,7 +499,7 @@ extension BluRayPlaybackTests {
         return files
       }, read: { $0.name == "movie.nfo" ? sparse : other })
       let hits = try await finder.search(libraries: [library], explicit: true)
-      XCTAssertEqual(hits.map(\.anchor), conflict || delegated ? [] : [.tagged])
+      XCTAssertEqual(hits.map(\.anchor), conflict ? [] : [.tagged])
     }
   }
 
@@ -527,7 +527,7 @@ extension BluRayPlaybackTests {
       let other = try XCTUnwrap(library.child("Other\(number)"))
       tree[library]?["other\(number)"] = .directory(other)
     }
-    let query = DiscNFOQuery(ids: ["tmdb": "42"], titles: ["A Movie"], year: nil, delegated: true)
+    let query = DiscNFOQuery(ids: ["tmdb": "42"], titles: ["A Movie"], year: nil)
     var opened = [DiscPath]()
     var reads = [DiscFileItem]()
     let finder = DiscNFOFinder(query: query, children: { path in

@@ -126,6 +126,10 @@ nonisolated struct DiscInventory: Codable, Equatable, Sendable {
     guard let episode else { return work.season == nil ? entries : [] }
     guard episode.seasonNumber == work.season, let number = episode.episodeNumber,
       episode.tmdbEpisodeID != nil else { return [] }
+    return candidates(number: number)
+  }
+
+  func candidates(number: Int) -> [Entry] {
     let known = entries.filter { $0.range?.numbers.contains(number) == true }
     return known.isEmpty ? entries.filter { $0.range == nil } : known
   }

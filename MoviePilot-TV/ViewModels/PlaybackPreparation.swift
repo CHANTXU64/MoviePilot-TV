@@ -6,6 +6,8 @@ struct PlaybackPlan: Sendable {
   var selection: PlaybackSelection
   var recentAlternative: PlaybackSelection?
   var findDisc = false
+  /// 只有详情页手动查找才允许枚举媒体库，自动读盘只核对已有线索。
+  var searchLibrary = false
   var fromDiscQueue = false
   var resumeDiscWithOriginal = false
   var resumeDirectory = false

@@ -4,12 +4,11 @@ nonisolated struct DiscNFOQuery: Sendable {
   let ids: [String: String]
   let titles: Set<String>
   let year: String?
-  let delegated: Bool
   var additionalIDs: [String: String] = [:]
 
   func matches(_ movie: LocalNFO) -> Bool { evidence(movie) == true }
 
-  /// 编号缺失、只有标题等稀疏字段不作反证，也不为代读提供身份证明。
+  /// 编号缺失、只有标题等稀疏字段不作反证。
   func evidence(_ movie: LocalNFO, in folder: DiscPath? = nil) -> Bool? {
     let compareYear = folder.map { usesWorkYear($0.name) } ?? true
     if compareYear, let year, let recorded = movie.year, recorded != year { return false }
@@ -23,7 +22,7 @@ nonisolated struct DiscNFOQuery: Sendable {
       same = true
     }
     if !ids.isEmpty { return same ? true : nil }
-    if !delegated, compareYear, year?.count == 4, year == movie.year, !titles.isDisjoint(with: movie.names) { return true }
+    if compareYear, year?.count == 4, year == movie.year, !titles.isDisjoint(with: movie.names) { return true }
     return nil
   }
 
@@ -195,12 +194,12 @@ final class DiscNFOFinder {
       }
     }
     guard listings[folder] != nil else { return auxiliary && !denied ? .unmarked : .rejected }
-    let result = try await sidecars(in: folder, entries: entries, auxiliary: auxiliary)
+    let result = try await sidecars(in: folder, entries: entries)
     evidence[folder] = result
     return result
   }
 
-  private func sidecars(in folder: DiscPath, entries: [String: DiscFileItem], auxiliary: Bool) async throws -> Evidence {
+  private func sidecars(in folder: DiscPath, entries: [String: DiscFileItem]) async throws -> Evidence {
     let names: Set<String> = query.season == nil
       ? ["movie.nfo", "index.nfo", folder.name.lowercased() + ".nfo"] : ["tvshow.nfo"]
     let files = entries.filter { names.contains($0.key) }.values
@@ -209,7 +208,6 @@ final class DiscNFOFinder {
       try Task.checkCancellation()
       guard file.isReadable, let size = file.size, size <= LocalNFO.limit, size <= bytes, remaining > 0 else {
         partial = true
-        if query.delegated && !auxiliary { return .rejected }
         continue
       }
       bytes -= Int(size)
@@ -225,12 +223,10 @@ final class DiscNFOFinder {
           return .rejected
         case .changed, .fileMismatch(404):
           partial = true
-          if query.delegated { return .rejected }
           continue
         case .malformed, .http(404), .http(429), .downloadRejected, .range, .http(500...599), .interrupted:
           if error is CancellationError { throw CancellationError() }
           partial = true
-          if query.delegated && !auxiliary { return .rejected }
           continue
         default: throw error
         }
@@ -242,7 +238,6 @@ final class DiscNFOFinder {
         return .rejected
       case .malformed:
         partial = true
-        if query.delegated && !auxiliary { return .rejected }
       case .parsed(let nfo):
         guard let matched = query.evidence(nfo, in: folder) else { continue }
         guard matched else { return .rejected }
@@ -252,7 +247,7 @@ final class DiscNFOFinder {
     return confirmed
   }
 
-  /// 目录标记不能覆盖任一层的反证。代读还需要独立的作品与版本依据。
+  /// 目录标记不能覆盖任一层的反证。
   private func movieAnchor(_ root: DiscPath, parent: DiscPath?, auxiliary: Bool = false) async throws -> DiscNFOAnchor? {
     let local = try await verify(in: root, auxiliary: auxiliary)
     guard local != .rejected, let bdmv = listings[root]?["bdmv"], bdmv.type == "dir",
@@ -271,8 +266,7 @@ final class DiscNFOFinder {
   }
 
   private func match(_ root: DiscPath, parent: DiscPath? = nil) async throws -> Match? {
-    guard let anchor = try await movieAnchor(root, parent: parent),
-      !query.delegated || (anchor != .tagged && anchor != .named) else { return nil }
+    guard let anchor = try await movieAnchor(root, parent: parent) else { return nil }
     return Match(root: root, anchor: anchor)
   }
 
@@ -303,13 +297,11 @@ final class DiscNFOFinder {
 
   private func recheck(_ root: DiscPath, anchor: DiscNFOAnchor, libraries: [DiscPath]) async throws -> Bool {
     if anchor == .tagged || anchor == .named {
-      guard !query.delegated else { return false }
       let parent = root.movieParent(in: libraries)
       guard query.directoryID((parent ?? root).name) != nil else { return false }
       return try await match(root, parent: parent)?.anchor == anchor
     }
     if anchor == .entered || anchor == .mount || anchor == .identifiedMount {
-      guard anchor != .entered || !query.delegated else { return false }
       let result = try await inspect(root, libraries: libraries)
       return result == .identified || (anchor != .identifiedMount && result == .unmarked)
     }
@@ -317,7 +309,6 @@ final class DiscNFOFinder {
   }
 
   func permitsEpisode(_ root: DiscPath, season: Int, libraries: [DiscPath]) async throws -> Bool {
-    guard !query.delegated else { return false }
     return try await checkEpisode(root.episodeFolders(in: libraries), season: season)
   }
 
