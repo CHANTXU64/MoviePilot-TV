@@ -148,6 +148,7 @@ final class DiscAccess {
   private var libraryNames = [DiscPath: String]()
   private var libraryLayout = [DiscLibrary]()
   private let metadata: CoalescingCache<DiscMetadataKey, Data>
+  let target: VerifiedPlaybackTarget
   let settings: DiscSettings
 
   init(api: APIService, owner: APIService, target: VerifiedPlaybackTarget,
@@ -155,6 +156,7 @@ final class DiscAccess {
     verify: @escaping @MainActor () throws -> Void) {
     self.api = api
     self.owner = owner
+    self.target = target
     self.libraries = libraries
     self.settings = settings
     delegated = proxy != nil
@@ -263,7 +265,7 @@ final class DiscAccess {
       guard try await nfoFinder(for: target).checkEpisode(folders, season: season, top: top, auxiliary: exact)
       else { return nil }
     }
-    try checkOwner()
+    try await checkAuthorization()
     return try await MoviePilotDiscDirectoryLoader.locate(root, access: self, top: top, selected: selected)
   }
 
@@ -271,14 +273,29 @@ final class DiscAccess {
     !delegated || libraries.contains(where: { root.inside($0) })
   }
 
-  private func checked(_ path: String, listingRoot: Bool = false) async throws -> APIService {
+  /// 选盘、重试和读取共用本次授权的恢复窗口。恢复后仍要核实连接和读盘账号。
+  func checkAuthorization() async throws {
     while let renewal { try await renewal.wait().get() }
-    return try currentService(path, listingRoot: listingRoot)
+    try validateAuthorization()
   }
 
-  private func currentService(_ path: String, listingRoot: Bool = false) throws -> APIService {
+  private func validateAuthorization() throws {
     try checkOwner()
-    guard lifetime.valid, authorization() == .valid, let api, let value = DiscPath(path),
+    guard lifetime.valid, authorization() == .valid else { throw DiscError.scope }
+  }
+
+  private func checked(_ path: String, listingRoot: Bool = false) async throws -> APIService {
+    try await checkAuthorization()
+    return try service(for: path, listingRoot: listingRoot)
+  }
+
+  private func currentService(_ path: String) throws -> APIService {
+    try validateAuthorization()
+    return try service(for: path)
+  }
+
+  private func service(for path: String, listingRoot: Bool = false) throws -> APIService {
+    guard let api, let value = DiscPath(path),
       allows(value) || (listingRoot && libraries.contains(value))
     else { throw DiscError.scope }
     return api
@@ -318,17 +335,16 @@ final class DiscAccess {
   }
 
   func nfoLibraries() async throws -> [DiscPath] {
-    try checkOwner()
-    guard lifetime.valid, let api else { throw DiscError.scope }
-    let configured = try await api.discLibraries()
+    try await checkAuthorization()
+    guard let api else { throw DiscError.scope }
+    let configured = try await api.discLibraries(continuing: true)
+    try await checkAuthorization()
     libraryLayout = configured
     let roots = configured.compactMap(\.root)
     for library in configured {
       if let root = library.root, let name = library.name?.nilIfBlank,
         !name.contains("/"), !name.contains("\\") { libraryNames[root] = name }
     }
-    try checkOwner()
-    guard lifetime.valid else { throw DiscError.scope }
     return roots.filter { !delegated || libraries.contains($0) }
   }
 

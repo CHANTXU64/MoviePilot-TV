@@ -96,8 +96,9 @@ nonisolated struct DiscEpisodeSelector: Sendable {
     return choices.sorted { abs($0.durationSeconds - runtime) < abs($1.durationSeconds - runtime) }
   }
 
-  @MainActor func choose(_ titles: [TitleInfo], target: VerifiedPlaybackTarget, fingerprint: Data,
+  @MainActor func choose(_ titles: [TitleInfo], access: DiscAccess, fingerprint: Data,
     root: DiscPath?) async throws -> Choice {
+    let target = access.target
     try target.scope.check()
     guard !fromQueue else { throw PlaybackError.episodeUnavailable("无法确认蓝光分集，请在详情页选择节目") }
     let choices = ranked(titles)
@@ -114,11 +115,12 @@ nonisolated struct DiscEpisodeSelector: Sendable {
         if matches.count == 1, let title = matches.first { return Choice(title: title) }
       }
     }
-    return try await Self.prompt(choices, for: number, target: target, key: key)
+    return try await Self.prompt(choices, for: number, access: access, key: key)
   }
 
-  @MainActor static func prompt(_ choices: [TitleInfo], for number: Int?, target: VerifiedPlaybackTarget,
+  @MainActor static func prompt(_ choices: [TitleInfo], for number: Int?, access: DiscAccess,
     key: String? = nil, incomplete: Bool = false) async throws -> Choice {
+    let target = access.target
     guard !choices.isEmpty else { throw DiscError.invalidTitle }
     let counts = Dictionary(grouping: choices, by: \.playlist).mapValues(\.count)
     let options = choices.map { entry in
@@ -131,7 +133,7 @@ nonisolated struct DiscEpisodeSelector: Sendable {
       episodeNumber: number, playlist: true)
     if decision.original { throw DiscLookupMiss(reason: .missing) }
     guard let index = options.firstIndex(where: { $0.id == decision.id }) else { throw CancellationError() }
-    try await target.revalidate()
+    try await access.revalidate()
     return Choice(title: choices[index], remember: decision.remember ? key : nil)
   }
 }

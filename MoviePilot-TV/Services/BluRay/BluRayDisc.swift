@@ -75,7 +75,7 @@ nonisolated final class BluRayDisc: Sendable, Equatable {
     self.recheck = recheck
   }
 
-  @concurrent static func prepare(_ snapshot: DiscSnapshot, independent: Bool, target: VerifiedPlaybackTarget,
+  @concurrent static func prepare(_ snapshot: DiscSnapshot, independent: Bool, access: DiscAccess,
     selector: DiscEpisodeSelector? = nil, resume: DiscHomeBookmark.Selection? = nil,
     recheck: @escaping @MainActor @Sendable () async throws -> Void) async throws -> BluRayDisc {
     let cancellation = ProbeCancellation()
@@ -108,14 +108,14 @@ nonisolated final class BluRayDisc: Sendable, Equatable {
         guard selector?.fromQueue != true else { throw DiscError.interrupted }
         let titles = probe.discTitles.filter { $0.durationSeconds.isFinite && $0.durationSeconds > 0 && $0.playlist != nil }
         let selected = try await DiscEpisodeSelector.prompt(selector?.ranked(titles) ?? titles, for: selector?.number,
-          target: target, incomplete: true)
+          access: access, incomplete: true)
         main = selected.title
       } else if let selector {
         if let title = automatic {
           main = title
           episodeRange = selector.range
         } else {
-          let selected = try await selector.choose(probe.discTitles, target: target, fingerprint: fingerprint, root: snapshot.discRoot)
+          let selected = try await selector.choose(probe.discTitles, access: access, fingerprint: fingerprint, root: snapshot.discRoot)
           choice = selected
           main = selected.title
         }
@@ -127,10 +127,10 @@ nonisolated final class BluRayDisc: Sendable, Equatable {
       try Task.checkCancellation()
       try await snapshot.prepareTitle(main)
       try Task.checkCancellation()
-      try await choice?.save(on: target)
+      try await choice?.save(on: access.target)
       return BluRayDisc(snapshot: snapshot, titles: probe.discTitles, main: main,
         fingerprint: fingerprint, episodeRange: episodeRange, independent: independent || snapshot.incompletePlaylists,
-        target: target, recheck: recheck)
+        target: access.target, recheck: recheck)
     } onCancel: {
       cancellation.cancel()
       reader.close()

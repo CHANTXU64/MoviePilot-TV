@@ -303,8 +303,9 @@ final class AdminSessionProxy {
     try target.scope.check()
     guard isReady, let login else { throw DiscLookupMiss(reason: .unavailable) }
     func locate() async throws -> BluRayDisc {
-      try await use { api in
-        try await MoviePilotDiscLocator.prepare(target, using: api, proxy: self) { [weak self, weak login] in
+      // 新请求必须已就绪。准备期间及交付时由同一份 DiscAccess 等待续登并复核双方身份。
+      try await SessionOperation.$verifiedMutation.withValue(nil) {
+        try await MoviePilotDiscLocator.prepare(target, using: login.client, proxy: self) { [weak self, weak login] in
           guard let self, let login, self.discAuthorization == .valid, self.login === login,
             self.currentMember === target.scope.apiService else { throw DiscError.scope }
         }

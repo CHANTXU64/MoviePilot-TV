@@ -707,7 +707,8 @@ actor SessionRefreshURLProtocolStub {
         }
       }
     }
-    if url.path == "/api/v1/storage/agent/list", !discListings.isEmpty, let body = request.readBodyForTesting() {
+    if url.path == "/api/v1/storage/agent/list" || url.path == "/api/v1/storage/list",
+      !discListings.isEmpty, let body = request.readBodyForTesting() {
       let path = try JSONDecoder().decode(DiscFileItem.self, from: body).path
       discRequests.append(path)
       if let data = discListings[path], let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil) {

@@ -260,7 +260,7 @@ extension PlaybackPlan {
       } catch is CancellationError { throw CancellationError() }
       catch let miss as DiscLookupMiss {
         if findDisc { throw miss.reason }
-        return nil
+        selected = nil
       }
       catch {
         try read.scope.check()

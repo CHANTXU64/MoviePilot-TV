@@ -34180,6 +34180,39 @@ extension PlaybackCoordinatorTests {
     XCTAssertNil(app.discPicker.request)
   }
 
+  func testBluRaySameDiscNextEpisodeDoesNotRestartServerStreamWhenDiscIsMissing() async throws {
+    configureMultiEpisodeFile()
+    PlaybackURLProtocol.stub.configure {
+      $0.items["\(Self.lan)|s1"] = Self.series()
+      $0.playbackInfoByItem["\(Self.lan)|e-s2e3-4"] = #"""
+        {"PlaySessionId":"ps","MediaSources":[{"Id":"disc","Container":"bluray","VideoType":"BluRay",
+        "Protocol":"File","Path":"/library/Show/Season 02/S02E03-E04 - BluRay","RunTimeTicks":36000000000}]}
+        """#
+      $0.localRoots = #"[{"library_storage":"local","library_path":"/library"}]"#
+      $0.transferHistory = "[]"
+    }
+    let app = makeCoordinator(makeService())
+    defer { app.endCurrentSession() }
+    let list = try defaultSeason2Episodes()
+    let context = context(group: nil)
+    await run(app, .episode(.init(context: context, episode: list[1], seasonEpisodes: list), accepting: .confirmedOnly))
+    let session = try XCTUnwrap(app.session)
+    let range = try XCTUnwrap(DiscEpisodeRange.parse("S02E03-E04", season: 2))
+    let program = DiscEpisodeProgram(itemID: session.item.id, sourceID: session.mediaSource.id, discID: "original", range: range)
+    let next = QueuedEpisode(context: context, episode: list[2], seasonEpisodes: list, discProgram: program)
+    let read = app.reporterForTesting.progressRead
+    var plan = try await app.episodeResolverForTesting.prepareSwitchedEpisode(session.item.id, next, on: session.connection)
+    plan.fromDiscQueue = true
+    XCTAssertTrue(plan.selection.version.source.isBluRayFolder)
+    XCTAssertEqual(plan.episode?.discProgram, program)
+    do {
+      _ = try await plan.prepareStream(using: read)
+      XCTFail("无法定位原盘时，不能把合并条目的整条流当成下一集")
+    } catch { XCTAssertEqual(error as? DiscError, .changed) }
+    XCTAssertGreaterThan(episodeStorageReads, 0)
+    XCTAssertNil(app.discPicker.request)
+  }
+
   func testBluRayProgramNavigationKeepsOneServerIDAndTwoEpisodeChoices() async throws {
     configureMultiEpisodeFile()
     let api = makeService()
