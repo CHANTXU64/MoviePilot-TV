@@ -771,6 +771,27 @@
           "仅对照官方源码、离线快照和本地替身。未连接真实 MoviePilot 或媒体服务器，未做 Apple TV 真机验收。"
         ]
       }
+    },
+    {
+      "tag": "v3.4.1",
+      "commit": "61e20d0cf345cddbe63a41913b57fdb62aedca54",
+      "web": "v3.4.1",
+      "webCommit": "055a871c84e62d1fa4a4e03273a090d9f5be0e30",
+      "summary": "本地媒体库索引、观看记录与分库合页改为持久化表驱动，内置 4K/HDR/3D 规则收紧，订阅 outbox 事件携带完整媒体信息；接口定义零变化，TV 已用路径无影响",
+      "review": {
+        "range": "v3.4.0 → v3.4.1",
+        "body": [
+          "对照官方后端 [dae0e5b8...v3.4.1](https://github.com/jxxghp/MoviePilot/compare/dae0e5b8ef99e045c96545256641e703a5b87ba6...61e20d0cf345cddbe63a41913b57fdb62aedca54)（`dae0e5b8e..61e20d0cf` 为 38 个提交、无合并、116 个文件）及 Web [21f4a254...055a871c](https://github.com/jxxghp/MoviePilot-Frontend/compare/21f4a2549e9a12c3a30011739f9194a4b4485347...055a871c84e62d1fa4a4e03273a090d9f5be0e30)（10 个提交、37 个文件）。两仓均为完整克隆，`git log`/`git diff --stat` 直接覆盖两个区间全部提交。登记起点 `dae0e5b8ef99e045c96545256641e703a5b87ba6` 是 v3.4.0 末尾只改 `app/runtime/config.py` 的 `build(plugin-market)` 快照；反向区间 `61e20d0cf..dae0e5b8e` 只有该快照提交，Web 反向区间为空，`version.py` 的 `FRONTEND_VERSION` 由 v3.4.0 变为 v3.4.1。核对时点 2026-12-30。",
+          "- **OpenAPI（A 项为零）**：`v3.4.0` 基线 → `v3.4.1` 无任何结构差异。paths 489 → 489、schemas 874 → 874，没有新增或移除的路径、方法级操作和 schema，顶层 `security` 与 `components.securitySchemes` 未变，唯一差别是 `info.version`。`--diff-baseline` 首行为 `v3.4.0 (baseline) -> v3.4.1` 并输出「无结构差异」。契约检查对照 `main` 的 141 个 TV 操作，0 failure、0 review，`blocking=false`；23 条覆盖缺口和 250 条信息都是既有长期项（opaqueSchema、pathOnly、roundTripOmission，以及 TV 早期就存在的 subscription 请求字段偏差），本轮上游没有新增。因此本轮没有需要送 OpenAPI 审批的 A 项。",
+          "- **行为审查（B01–B05，全部 PASS）**：B01 `f9ccffeb6` 把成员观看记录与续播索引从 `userconfig` 的 `LibraryWatch.` 键迁到独立 `localwatchrecord` 表并新增 `library.py:1693-1757` 的 `_load_indexed_resume`。新旧最终排序都是 `sorted(key=(updated, item_id), reverse=True)[:limit]`，候选条件同为「可见叶子 + `position>0` + 未标记已看」，`_resume_threshold` 用严格 `>` 不会截掉同时间戳并列项；迁移 `18ef53be214c` 按 `watch_order` 同一判据搬移旧行后删除旧键；TV 只读 `/mediaserver/playing`、`/mediaserver/detail`、`/mediaserver/played`、`/mediaserver/progress`，全仓没有 `/user/config` 调用。B02 `ba397cb01`/`9e753c354`/`dc0535841` 让合并分库改走数据库分页：`children()` 与旧 `descendants` 的两条归属规则逐字相同（`parent_id` 与 `series_id != parent_id`），`child_count`/`season_count`、`unplayed_count`/`played` 的赋值点也逐字相同，`_ordered_page` 的 `has_more`/`next_start_index`/`total_count` 与旧 `browse()` 尾部一致；TV 的 `/mediaserver/browse` 不带 `merged`/`member_library`，`played_filter`、`parent_id`、`genre` 等仍走旧路径。B03 `aea3b9c19` 收紧内置 4K/UHD/DOLBY/HDR/3D 正则，TV 的试看规则组只按名称引用 `1080P`/`720P`/`4K`，正则由服务端解析，TV 与 Web 拿到同一批候选。B04 `92b1117df` 让 outbox `subscribe.added` 事件带完整 mediainfo，TV 不消费 outbox，`/subscribe/*` 契约零差异。B05 `12bd3d617`/`0f73c6ea1` 把成员本地库候选匹配从「遍历全量授权视图」改为索引定点 `discover_candidates`，同时服务 `/mediaserver/exists` 与 `/media/status`：候选查询按命中作品的整剧编号取回全部 Season 行，seasons 组装语句与旧实现逐字相同；索引不可用或回执代不符时回退 `_load(None, history=False)`，与旧 `account_library(history=False)` 同一路径、同一结果集；唯一差异是标题比对改两侧 `casefold()`，只在「同一库内仅大小写不同且媒体号不同」时可能多出候选并触发歧义守卫，TV 传 TMDB 规范标题，实际不触发。",
+          "- **TV 不调用、或只影响服务端内部的改动**：`/mediaserver/favorites*` 与 `/favorite`（收藏预载）、`/mediaserver/browse/index`（字母索引改 `paged=True`）、`/user/config`（改 `async_get`）TV 均无调用；u115 直链 User-Agent、SMB 属性批量读取、TMDB 复用详情图片、lrclib 重试、stageabove 个人 Token、RSS 计数日志、待恢复站点仍查插件源以及本地库索引/刷新/迁移重构只改服务端内部行为与吞吐，`/mediaserver/*` 出参模型未变。",
+          "- **权限**：区间内 `/mediaserver/*` 的鉴权依赖（`_media_access`、`verify_token`）无 diff，`app/schemas` 零改动，没有新增或收紧的权限点。Web 与 TV 看到同一批可见范围，不存在 Web 已适配而 TV 未适配的入口。",
+          "- **mDNS 局域网发现**（`abbb705c2`，新增 `MDNS_ENABLED`/`MDNS_NAME` 默认开启）：只向 `_moviepilot._tcp.local.` 广播服务，不新增 HTTP 接口，TV 目前不自带 Bonjour 发现（`LogExportServer` 注释明确 tvOS 不用 Bonjour），仍按手动地址登录；作为功能候选项记录，不属兼容必修。",
+          "- **功能候选（写入 docs/frontend-update-todo.md）**：本地媒体库全局搜索（Web `487a4763`）、分库封面上传与优先展示（Web `53411bb2`）、单集/分季详情页展示所属剧集与季名（Web `0ce86b60`）、局域网 mDNS 自动发现（后端 `abbb705c2`）。TV 侧对应现状：库内搜索只在本库内按关键词浏览，媒体库卡片已能用 `image`/`image_list` 但无上传入口，本地库浏览卡片已用 `series_name` 作标题、不额外显示季名，登录页只能手填地址。",
+          "- **compatibility.json**：已发布 TV v0.101.0（`519fe704d6d9ff7479888439fd56c655dee8d982`）就是本轮 `origin/main`，发布以来 TV 零改动，因此不存在\"发布后才做的适配\"。独立审批复核了 A 项为零、B01–B05 在发布版中的同一调用链，并反查了发布树全部 68 个路径字面量：本次上游没有删除或改名任何 TV 在用接口/字段，`app/schemas` 零改动。审批首行 `APPROVAL: PASS`，已在 0.101.0 段追加 `v3.4.1`。Lite 仍只登记 `lite-v3.4.0`，本轮不追加 Lite。",
+          "- 仅对照官方源码、离线快照和本地替身。未连接真实 MoviePilot 或媒体服务器，未做 Apple TV 真机验收。"
+        ]
+      }
     }
   ],
   "liteVersions": [
