@@ -101,10 +101,17 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
 
   // MARK: 播放
 
+  /// 已入库只证明上次查到过。Local 目录暂不可读时，不用它推断当前能播。
+  private var readyTrial: (server: String, match: UncertainEpisodeMatch?)? {
+    guard case .ready(let server, let match) = trial.progress else { return nil }
+    if case .localIndexUnavailable = availability, server == PlaybackServer.localName { return nil }
+    return (server, match)
+  }
+
   /// 确定能播的服务器：查到确定能播，或试看的这一集已经入库、而且确定是这一集。
   var playableServer: String? {
     if case .playable(let server) = availability { return server }
-    if availability?.requiresManualConfirmation != true, case .ready(let server, nil) = trial.progress { return server }
+    if availability?.requiresManualConfirmation != true, let readyTrial, readyTrial.match == nil { return readyTrial.server }
     return nil
   }
 
@@ -115,7 +122,7 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
   var uncertainMatch: (server: String, match: UncertainEpisodeMatch)? {
     guard playableServer == nil else { return nil }
     if case .uncertain(let server, let match) = availability { return (server, match) }
-    if case .ready(let server, let match?) = trial.progress { return (server, match) }
+    if let readyTrial, let match = readyTrial.match { return (readyTrial.server, match) }
     return nil
   }
 
@@ -451,7 +458,7 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     switch availability {
     case .playable, .uncertain:
       return Panel(.ready, nil, buttons: [.play])
-    case .failed, .unidentifiable:
+    case .failed, .localIndexUnavailable, .unidentifiable:
       // 读取失败、这一集缺编号：都不能确认服务器上没有，不能试看。缺编号是 MoviePilot 的集列表没给，
       // 重新检查只会再读一遍服务器，结果不会变，不给这个按钮。
       return Panel(
@@ -510,16 +517,13 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     if isSeasonOccupied { return Self.seasonOccupiedText(trial.progress).joined }
     if isCheckingAvailability { return "正在检查服务器上有没有这一集，查完才能试看" }
     switch availability {
-    case .failed, .unidentifiable: return "确认服务器上没有这一集后才能试看"
+    case .failed, .localIndexUnavailable, .unidentifiable: return "确认服务器上没有这一集后才能试看"
     case .checking: return "正在核对服务器上的文件，核对完才能试看"
     default: return nil
     }
   }
 
-  var availabilityFailed: Bool {
-    if case .failed = availability { return true }
-    return false
-  }
+  var availabilityFailed: Bool { availability?.canRetryLibraryRead == true }
 
   private static func notAiredMessage(_ date: String) -> String { "这一集 \(date) 播出，播出后才能试看" }
 

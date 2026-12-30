@@ -620,10 +620,15 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertFalse(source.contains(".defaultFocus($focusedButton, preferredHeaderFocus)"))
     XCTAssertTrue(source.contains("private var shouldShowOtherInfo: Bool"))
     XCTAssertTrue(source.contains("case play, subscribe, search, otherInfo"))
-    // 核对入库期间，首位按钮与播放按钮共用焦点。
-    XCTAssertTrue(source.contains("let playbackTarget = viewModel.inAppPlaybackTarget"))
-    XCTAssertTrue(source.contains("viewModel.inAppPlaybackTarget != nil || viewModel.showsPlayButtonPlaceholder"))
-    XCTAssertTrue(source.contains("if showsHeaderPlay {"))
+    // 首焦点与实际按钮共用可见性，原盘也能成为播放目标。核对入库期间只占住焦点。
+    XCTAssertTrue(containsTokensInOrder(source, [
+      "private var showsHeaderPlay: Bool",
+      "viewModel.displayedPlaybackTarget != nil || viewModel.showsPlayButtonPlaceholder || settlingHeroButtons",
+      "private var preferredHeaderFocus: ButtonField", "showsPlay: showsHeaderPlay",
+      "if showsHeaderPlay { playbackOptionsButton }",
+      "private func heroActionButton(play: Bool)", "let playbackTarget = viewModel.displayedPlaybackTarget",
+      "guard !settlingHeroButtons else { return }", "viewModel.playFromHeader(playbackTarget)",
+    ]))
     XCTAssertFalse(source.contains("equals: .tmdbJump"))
     XCTAssertTrue(source.contains(".focused($focusedButton, equals: .otherInfo)"))
     // 渐进渲染：加载期头部按钮仍可聚焦（保证焦点进详情页、Menu 能 pop 而非退出 App），

@@ -47,7 +47,7 @@ nonisolated struct RequestRedirectPolicy: Sendable {
     from source: URL, to destination: URL, semantics: RequestSemantics, status: Int, isFirstRedirect: Bool
   ) -> RedirectRefusal? {
     // 303 的目标可以是正常的结果页，不能用它推断用户应改填的服务器地址。
-    if semantics.isMutation, status == 303 { return .unsafeReplay }
+    if semantics.hasSideEffects, status == 303 { return .unsafeReplay }
     guard isFirstRedirect, source != destination else { return .redirectLoop }
 
     // 同一端点只是降到 http：不论语义都拒绝，按协议问题提示，不归到端点或路径变化。
@@ -67,7 +67,7 @@ nonisolated struct RequestRedirectPolicy: Sendable {
     guard allows(destination) else { return refusal(for: destination) }
     guard Self.redirectStatusCodes.contains(status) else { return .unknown }
     switch semantics {
-    case .mutation:
+    case .mutation, .openPlaybackSession:
       guard normalization else { return .endpointChanged }
       if status == 307 || status == 308 { return nil }
       if upgradesToHTTPS, case .moviePilot = boundary { return refusal(for: destination, upgradeFrom: source) }

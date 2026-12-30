@@ -5,6 +5,24 @@ import Foundation
 /// 媒体服务器上的一个库。
 /// 回包里的 `server` 是适配器类型名，不是 MoviePilot 里的配置名，所以不解码；配置名用发请求时的那个（见 `MediaLibrary`）。
 nonisolated struct MediaServerLibrary: Decodable, Hashable, Sendable {
+  enum IndexState: String, Decodable, Sendable {
+    case indexing, offline
+
+    var label: String {
+      switch self {
+      case .indexing: "正在建立索引"
+      case .offline: "目录离线"
+      }
+    }
+
+    var episodeMessage: String {
+      switch self {
+      case .indexing: "本地媒体库正在建立索引，请稍后重新核对"
+      case .offline: "本地媒体库目录离线，请在目录恢复后重新核对"
+      }
+    }
+  }
+
   enum Kind: Hashable, Sendable {
     case movie, series, collection, mixed
   }
@@ -15,6 +33,7 @@ nonisolated struct MediaServerLibrary: Decodable, Hashable, Sendable {
   /// MoviePilot 的媒体类型文字：电影、电视剧、合集、音乐、未知。
   let type: String?
   let itemCount: Int?
+  let indexState: IndexState?
   let serverType: MediaServerType?
   let serverID: String?
   let link: String?
@@ -48,6 +67,7 @@ nonisolated struct MediaServerLibrary: Decodable, Hashable, Sendable {
     storageHints = []
     type = nil
     itemCount = nil
+    indexState = nil
     serverType = nil
     serverID = nil
     link = nil
@@ -59,7 +79,7 @@ nonisolated struct MediaServerLibrary: Decodable, Hashable, Sendable {
   }
 
   private enum CodingKeys: String, CodingKey {
-    case id, name, path, type, item_count, server_type, server_id, item_id, link, image, image_list, use_cookies
+    case id, name, path, type, item_count, index_state, server_type, server_id, item_id, link, image, image_list, use_cookies
   }
 
   init(from decoder: Decoder) throws {
@@ -75,6 +95,9 @@ nonisolated struct MediaServerLibrary: Decodable, Hashable, Sendable {
     itemCount = try? container.decodeIfPresent(Int.self, forKey: .item_count)
     serverType = try container.decodeIfPresent(MediaServerType.self, forKey: .server_type)
       .map { MediaServerType(rawValue: $0.rawValue.lowercased()) }
+    // 有的响应省略服务器类型，由请求所属的服务器判定。明确为外部库时忽略同名字段。
+    indexState = serverType == nil || serverType == .local
+      ? try? container.decode(IndexState.self, forKey: .index_state) : nil
     serverID = try container.decodeIfPresent(FlexibleString.self, forKey: .server_id)?.value
     link = try? container.decodeIfPresent(String.self, forKey: .link)
     image = (try? container.decodeIfPresent(String.self, forKey: .image))?.nilIfBlank
@@ -104,6 +127,9 @@ nonisolated struct MediaLibrary: Identifiable, Hashable, Sendable {
   var id: String { "\(isFavorites ? PlaybackServer.localName : server.name)|\(info.id)" }
   var name: String { info.name.nilIfBlank ?? "未命名的媒体库" }
   var isFavorites: Bool { info.isFavorites }
+  var indexState: MediaServerLibrary.IndexState? {
+    server.name == PlaybackServer.localName && !isFavorites ? info.indexState : nil
+  }
   /// 首页那一行的标题。库名以英文或数字开头时隔一个空格。
   var latestTitle: String { name.first?.isASCII == true ? "最新 \(name)" : "最新\(name)" }
 

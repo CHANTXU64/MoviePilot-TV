@@ -1647,11 +1647,17 @@ nonisolated struct MediaServerType: RawRepresentable, Codable, Hashable, Equatab
     self == .plex ? Self.plexRatingKey(id) ?? id : id
   }
 
+  private static let plexMetadataPrefix = "/library/metadata/"
+
+  /// 深链和收藏都接受完整的 Plex metadataKey，不能重复添加前缀。
+  static func plexMetadataKey(_ key: String) -> String {
+    key.hasPrefix(plexMetadataPrefix) ? key : plexMetadataPrefix + key
+  }
+
   /// 播放请求和进度接口共用数字 ratingKey，深链仍可使用完整 metadataKey。
   static func plexRatingKey(_ value: String?) -> String? {
     guard let value = value?.nilIfBlank else { return nil }
-    let prefix = "/library/metadata/"
-    let key = value.hasPrefix(prefix) ? String(value.dropFirst(prefix.count)) : value
+    let key = value.hasPrefix(plexMetadataPrefix) ? String(value.dropFirst(plexMetadataPrefix.count)) : value
     guard !key.isEmpty, key.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
     return key
   }

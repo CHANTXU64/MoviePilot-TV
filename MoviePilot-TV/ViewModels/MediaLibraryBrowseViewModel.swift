@@ -15,6 +15,7 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
   @Published private(set) var options: MediaLibraryBrowseOptions
   @Published private(set) var keyword = ""
   @Published private(set) var filters = MediaServerFilterOptions()
+  @Published private var indexState: MediaServerLibrary.IndexState?
   /// 保留网格位置。从其他 App 回来没有播放编号时，也用它定位要重读的页。
   var lastFocusedItemID: String?
 
@@ -32,6 +33,7 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
   init(request: MediaLibraryBrowseRequest, apiService: APIService) {
     self.request = request
     self.apiService = apiService
+    indexState = request.collectionID == nil ? request.library.indexState : nil
     var options = MediaLibraryBrowseOptions()
     if request.collectionID != nil {
       // 合集里按上映先后排，系列电影从第一部开始。
@@ -79,6 +81,12 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
     paginator.objectWillChange
       .sink { [weak self] _ in self?.objectWillChange.send() }
       .store(in: &cancellables)
+    // 导航时的索引状态只在尚未读到内容时有效。切换筛选条件不能让旧提示重新生效。
+    if indexState != nil {
+      paginator.$items.first { !$0.isEmpty }
+        .sink { [weak self] _ in self?.indexState = nil }
+        .store(in: &cancellables)
+    }
     paginator.$listIdentity.dropFirst()
       .sink { [weak self] _ in self?.resetWatchState() }
       .store(in: &cancellables)
@@ -105,6 +113,18 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
   /// 库本身才能搜索、排序和筛选；合集里的内容少，直接列出来。
   var supportsFiltering: Bool { !paginator.isRetired && request.collectionID == nil && request.library.supportsFiltering }
   var isFiltering: Bool { options.hasFilter || !keyword.isEmpty }
+
+  var emptyText: String {
+    if paginator.isRetired { return "媒体库已变更或不可用，请返回后重新打开" }
+    switch indexState {
+    case .indexing: return "正在建立本地媒体库索引，请稍后返回并重新打开这个库"
+    case .offline: return "媒体库目录离线，请在目录恢复后重新打开这个库"
+    case nil: break
+    }
+    if isFiltering { return "没有符合条件的内容" }
+    return request.collectionID == nil ? "这个库里还没有内容" : "这个合集里还没有内容"
+  }
+
   /// 和刚打开、什么都没动过时不一样，可以重置。
   var canReset: Bool { !keyword.isEmpty || options != MediaLibraryBrowseOptions() }
 

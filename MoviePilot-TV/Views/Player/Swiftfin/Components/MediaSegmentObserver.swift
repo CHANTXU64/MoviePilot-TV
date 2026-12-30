@@ -333,7 +333,8 @@ final class MediaSegmentObserver {
     if let target = request.segment.introSkipTarget {
       screen.seek(to: .seconds(target), skippingIntro: true)
     } else if let next = screen.queue?.confirmedNextItem {
-      screen.playNewItem(intent: next)
+      let skippingCredits = previous.map { screen.session.canAdoptPlayingPosition($0) } ?? false
+      screen.playNewItem(intent: next, skippingCredits: skippingCredits)
     }
   }
 }

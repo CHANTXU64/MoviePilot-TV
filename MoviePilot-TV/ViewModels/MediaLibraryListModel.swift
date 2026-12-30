@@ -259,9 +259,9 @@ final class MediaLibraryRowsModel: ObservableObject {
 
   func row(for library: MediaLibrary) -> Row { rows[Key(library)] ?? Row() }
 
-  /// 空库不占一行，「我的收藏」只有卡片。读出来全是空且没有下一页时才隐藏：有数量时等数量变化再试，无数量时等新一轮再试。
+  /// 未就绪的本地库和「我的收藏」只显示卡片。空库有数量时等数量变化再试，无数量时等新一轮再试。
   func isHidden(_ library: MediaLibrary) -> Bool {
-    if library.isFavorites || library.info.itemCount == 0 { return true }
+    if library.isFavorites || library.indexState != nil || library.info.itemCount == 0 { return true }
     let row = row(for: library)
     guard row.isLoaded, row.items.isEmpty, row.failure == nil, !row.hasMore else { return false }
     if let count = library.info.itemCount { return row.libraryCount == count }

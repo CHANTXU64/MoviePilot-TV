@@ -78,7 +78,7 @@ enum MediaLibraryAppLink {
           target = (String(pathParts[1]), key)
         }
         if let target {
-          let metadataKey = target.key.hasPrefix("/library/metadata/") ? target.key : "/library/metadata/\(target.key)"
+          let metadataKey = MediaServerType.plexMetadataKey(target.key)
           var deepLinkComponents = URLComponents()
           deepLinkComponents.scheme = "plex"
           deepLinkComponents.host = "preplay"

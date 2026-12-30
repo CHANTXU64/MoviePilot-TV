@@ -1246,15 +1246,18 @@ enum TVAPIContractCatalog {
       let identity = ["storage", "path", "type", "name"].map { TVAPIFields.field($0, .string, required: true) }
       let attributes = [
         TVAPIFields.field("size", .integer), TVAPIFields.field("fileid", .string),
-        TVAPIFields.field("modify_time", .number), TVAPIFields.field("modify_time_ns", .flexibleString),
-        TVAPIFields.field("change_time_ns", .flexibleString),
+        TVAPIFields.field("modify_time", .number),
       ]
-      for path in ["/storage/list", "/storage/agent/list"] {
-        items.append(TVAPIOperationBuilder.mutation("POST", path, body: identity + attributes,
-          response: .raw, requiredResponse: identity, dependedResponse: attributes, coverage: mutationUnit,
+      let timestamps = ["modify_time_ns", "change_time_ns"]
+      let input = identity + attributes + timestamps.map { TVAPIFields.field($0, .integer) }
+      let output = attributes + timestamps.map { TVAPIFields.field($0, .string) }
+      let lists = edition == .standard ? ["/storage/list", "/storage/agent/list"] : ["/storage/list"]
+      for path in lists {
+        items.append(TVAPIOperationBuilder.mutation("POST", path, body: input,
+          response: .moviePilotEnvelope, requiredResponse: identity, dependedResponse: output, coverage: mutationUnit,
           notes: "只读查询，代读使用服务端限制目录的 agent/list"))
       }
-      items.append(TVAPIOperationBuilder.mutation("POST", "/storage/download", body: identity + attributes,
+      items.append(TVAPIOperationBuilder.mutation("POST", "/storage/download", body: input,
         response: .binary, coverage: [.urlProtocol], notes: "只读文件，视频使用 Range 并校验 Content-Range"))
     }
     // 手动整理的媒体库目录自 v3.0.0 起由 `/storage/directories` 提供，只读 library 用途；

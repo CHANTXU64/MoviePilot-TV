@@ -545,10 +545,9 @@ final class EpisodeTrialService: ObservableObject {
   /// 读取失败、还在向 TMDB 核对的不动：不知道还在不在。查的途中才入库的也不动：那次结果可能是入库前读的。只用详情页已经读到的结果，不另发请求。
   func libraryRechecked(_ results: [String: EpisodeAvailability], readyBeforeCheck: Set<String>) {
     for key in readyBeforeCheck where progress[key]?.isReady == true {
-      switch results[key] {
-      case nil, .failed, .checking: continue
-      default: progress[key] = nil
-      }
+      guard let result = results[key], !result.canRetryLibraryRead else { continue }
+      if case .checking = result { continue }
+      progress[key] = nil
     }
   }
 

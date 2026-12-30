@@ -4,6 +4,7 @@ import Foundation
 nonisolated struct MoviePilotStreamInfo: Decodable, Sendable {
   let item_id, content_url: String
   let server, server_type, media_type, media_source_id, play_session_id, progress_sync_mode: String?
+  let resume_position_ms: LossyDecodable<Int>?
   let playback_routes: [LossyDecodable<Route>]?
   let subtitles: [LossyDecodable<Subtitle>]?
   let chapters: [LossyDecodable<MoviePilotMediaItem.Chapter>]?

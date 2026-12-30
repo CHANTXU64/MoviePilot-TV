@@ -25,12 +25,6 @@ struct MediaLibraryBrowseView: View {
 
   private var library: MediaLibrary { viewModel.request.library }
 
-  private var emptyText: String {
-    if viewModel.paginator.isRetired { return "媒体库已变更或不可用，请返回后重新打开" }
-    if viewModel.isFiltering { return "没有符合条件的内容" }
-    return viewModel.request.collectionID == nil ? "这个库里还没有内容" : "这个合集里还没有内容"
-  }
-
   var body: some View {
     let paginator = viewModel.paginator
     let itemIDs = paginator.items.map(\.id)
@@ -43,7 +37,7 @@ struct MediaLibraryBrowseView: View {
       isLoadingMore: paginator.isLoadingMore,
       hasError: paginator.hasError,
       failureReason: paginator.loadFailureReason,
-      emptyText: emptyText,
+      emptyText: viewModel.emptyText,
       onRetry: { paginator.startRetryAfterError() },
       onLoadMore: { paginator.startLoadMoreOrRetryAfterError($0) },
       onFocused: { item, _ in viewModel.lastFocusedItemID = item.id },

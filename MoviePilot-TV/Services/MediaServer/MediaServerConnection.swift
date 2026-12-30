@@ -623,6 +623,8 @@ struct PreparedStream: Sendable {
   /// 同一个文件、同一次会话的备用路由。
   let fallbacks: [PlaybackRoute]
   var routePolicy: RoutePolicy = .ordered
+  /// 服务端在创建播放会话时返回的断点。明确的 0 表示已清除旧断点。
+  var manifestResumeSeconds: Double?
   /// 取流时已经确定的限制。播放途中才发生的变化由同一条流的上报会话发布。
   var progressNotice: String?
 

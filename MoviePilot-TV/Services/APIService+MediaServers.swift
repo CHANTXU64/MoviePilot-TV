@@ -198,9 +198,9 @@ extension APIService {
 
   /// MP 只用配置名寻址。重登重发和接收结果时，配置名仍须指向原来的服务器和用户。
   private func libraryData(
-    on server: MediaLibraryServer, path: String, params: [String: String?]
+    on server: MediaLibraryServer, path: String, params: [String: String?], forceRefresh: Bool = false
   ) async throws -> Data {
-    let data = try await bearerRequest {
+    let data = try await bearerRequest(semantics: forceRefresh ? .freshRead : .read) {
       guard self.canBrowseLibrary(on: server) else { throw CancellationError() }
       return try self.buildEndpoint(path: path, params: params)
     }
@@ -219,7 +219,8 @@ extension APIService {
     ) { [weak self] in
       guard let self else { throw CancellationError() }
       let data = try await self.libraryData(
-        on: server, path: "/mediaserver/library", params: ["server": server.name, "hidden": "true"])
+        on: server, path: "/mediaserver/library", params: ["server": server.name, "hidden": "true"],
+        forceRefresh: forceRefresh)
       let entries = try await self.decodeOrUnwrap([LossyDecodable<MediaServerLibrary>].self, from: data)
       return try LossyDecodable.validValues(entries).filter { $0.kind != nil && $0.canBrowse }
     }

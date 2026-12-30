@@ -45,6 +45,7 @@ nonisolated struct PlaybackPart: Identifiable, Equatable, Sendable {
   var chapterPreview: ChapterPreview?
 
   private let listedSeconds: Double?
+  let resumePolicy: PlaybackResumePolicy
   let mediaSourceID: String?
   private let path: String?
   /// 列表片长始终保留给下次取流。预览独立文件时，菜单版本还不能确定实际片源。
@@ -71,6 +72,7 @@ nonisolated struct PlaybackPart: Identifiable, Equatable, Sendable {
   var lastPlayedAt: Date?
 
   init(_ item: ServerMediaItem, id: String? = nil) {
+    resumePolicy = item.resumePolicy
     mediaSourceID = item.partMediaSourceID
     self.id = id ?? item.id
     path = self.id == item.id ? item.path : nil
@@ -82,7 +84,7 @@ nonisolated struct PlaybackPart: Identifiable, Equatable, Sendable {
   }
 
   var resumePosition: Double? {
-    PlaybackResumePolicy.resumePosition(positionSeconds: position, durationSeconds: runtimeSeconds)
+    PlaybackResumePolicy.resumePosition(positionSeconds: position, durationSeconds: runtimeSeconds, policy: resumePolicy)
   }
 
   /// 重看时服务器会保留 Played，仍可从这次的有效位置继续。
@@ -90,7 +92,7 @@ nonisolated struct PlaybackPart: Identifiable, Equatable, Sendable {
     // 预览只按已确认的观看结果选段，取得片源后再核对段内落点。
     if case .preview = source, let recordedCompletion { return recordedCompletion }
     return (played && resumePosition == nil)
-      || PlaybackResumePolicy.isCompleted(positionSeconds: position, durationSeconds: runtimeSeconds)
+      || PlaybackResumePolicy.isCompleted(positionSeconds: position, durationSeconds: runtimeSeconds, policy: resumePolicy)
   }
 
   mutating func record(_ progress: WatchProgress, measurement: Measurement?) {
@@ -113,6 +115,7 @@ nonisolated struct PlaybackPart: Identifiable, Equatable, Sendable {
       id: id, kind: .other, runtimeSeconds: listedSeconds, resumePositionSeconds: position,
       played: played, lastPlayedAt: lastPlayedAt, path: path)
     file.partMediaSourceID = mediaSourceID
+    file.resumePolicy = resumePolicy
     return file
   }
 }
@@ -210,8 +213,10 @@ nonisolated struct PlaybackWatchState: Equatable, Sendable {
       }
       duration = first.runtimeSeconds.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
       watchedSeconds = position
-      completed = first.played || PlaybackResumePolicy.isCompleted(positionSeconds: position, durationSeconds: duration)
-      fraction = PlaybackResumePolicy.progressFraction(positionSeconds: position, durationSeconds: duration)
+      completed = first.played || PlaybackResumePolicy.isCompleted(
+        positionSeconds: position, durationSeconds: duration, policy: first.resumePolicy)
+      fraction = PlaybackResumePolicy.progressFraction(
+        positionSeconds: position, durationSeconds: duration, policy: first.resumePolicy)
       // 片长未知时仍可从有效位置续播，只是不显示百分比。
       resumes = first.resumePosition != nil
       return

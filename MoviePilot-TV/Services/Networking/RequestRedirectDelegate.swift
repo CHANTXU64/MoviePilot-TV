@@ -16,7 +16,7 @@ nonisolated final class RequestRedirectDelegate: NSObject, URLSessionTaskDelegat
 
   /// 同一业务操作可能先读后写，只按当前网络请求判断结果是否待确认。
   private func failure(_ reason: RedirectRefusal) -> RedirectFailure {
-    RedirectFailure(reason: reason, writeUnconfirmed: semantics.isMutation)
+    RedirectFailure(reason: reason, writeUnconfirmed: semantics.hasSideEffects)
   }
 
   /// 缺少 Location 时 URLSession 可能直接交付 3xx，跳转回调没有机会记录拒绝原因。
