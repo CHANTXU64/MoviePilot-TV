@@ -38699,6 +38699,182 @@ extension PlaybackCoordinatorTests {
     return QueuedEpisode(context: queued.context, episode: episodes[104], seasonEpisodes: episodes)
   }
 
+  private static let mpThird =
+    #"{"item_id":"e3","item_type":"Episode","title":"第三集","season_number":1,"episode_number":3,"series_id":"s1","duration_ms":3600000}"#
+
+  private static func threeEpisodes(thirdAirs: String = "2020-01-03") -> String {
+    #"[{"id":11,"season_number":1,"episode_number":1},{"id":12,"season_number":1,"episode_number":2},{"id":13,"season_number":1,"episode_number":3,"air_date":"\#(thirdAirs)"}]"#
+  }
+
+  /// 清单里没有第二集，`map` 是 MP 按季返回的「集号 → 条目」。目标是第二集。
+  private func mpCombined(
+    map: String = #"{"1":"e1","2":"e1","3":"e3"}"#, first: String = mpEpisode, others: [String] = [mpThird], tmdb: String = threeEpisodes()
+  ) throws -> QueuedEpisode {
+    let queued = try mpSeriesFixture(episode: first)
+    let episodes = MoviePilotEpisode.list(try JSONDecoder().decode([TmdbEpisode].self, from: Data(tmdb.utf8)), season: 1)
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|season-episodes|s1|season1"] = "[" + ([first] + others).joined(separator: ",") + "]"
+      $0.browse["mp|detail|e3"] = String(Self.mpThird.dropLast()) + #","media_sources":[{"id":"source3"}]}"#
+      $0.browse["mp|map|s1|1"] = map
+      $0.tmdbEpisodes["/api/v1/tmdb/100/1"] = tmdb
+    }
+    return QueuedEpisode(context: queued.context, episode: episodes[1], seasonEpisodes: episodes)
+  }
+
+  /// 经 MP 只能按季号集号对上，不算「确定」，但按一下就播。
+  private func playsOnClick(_ row: EpisodePlaybackLookup?) -> [Bool]? {
+    row?.availability.map { EpisodeEntry(availability: $0).primaryAction == .play }
+  }
+
+  func testMPCombinedFilePlaysItsLaterEpisodeAndQueuesTheNextFile() async throws {
+    for type in ["jellyfin", "emby"] {
+      let (coordinator, _, streams) = mpPlayback(servers: [#"{"name":"mp","type":"\#(type)","enabled":true}"#], admin: false)
+      defer { coordinator.endCurrentSession() }
+      PlaybackURLProtocol.stub.configure { $0.bindings = "[\(Self.mpBound(type))]" }
+      let target = try mpCombined()
+      let maps = seasonMapReads.count
+      let row = await coordinator.episodePlaybackLookup(for: target.seasonEpisodes, context: target.context)
+      XCTAssertEqual(playsOnClick(row), [true, true, true])
+      XCTAssertEqual(row?.combinedLabels, [
+        target.seasonEpisodes[0].id: "第 1–2 集合并", target.seasonEpisodes[1].id: "第 1–2 集合并",
+      ])
+      await run(coordinator, .episode(target, accepting: .confirmedOnly))
+      let session = try XCTUnwrap(coordinator.session)
+      XCTAssertEqual(streams.selected, ["mp|e1|source1"])
+      XCTAssertEqual(session.item.episodeNumberEnd, 2)
+      guard case .play(let next, _) = try await coordinator.adjacentEpisode(.next, from: session.playback)
+      else { return XCTFail("合并文件之后应接第三集") }
+      XCTAssertEqual(next.item.id, "e3")
+      XCTAssertEqual(seasonMapReads.count, maps + 1, "同一季的映射只读一次")
+    }
+  }
+
+  func testMPSeasonMapOnlyExtendsFilesInTheViewersOwnListing() async throws {
+    let maps = [
+      #"{"1":"e1","2":"hidden","3":"e3"}"#, #"{"1":"other","2":"e1","3":"e3"}"#, #"{"1":"e1","2":"e3","3":"e3"}"#, "{}", nil,
+    ]
+    for map in maps {
+      let (coordinator, _, streams) = mpPlayback(admin: false)
+      defer { coordinator.endCurrentSession() }
+      let target = try mpCombined(map: map ?? "{}")
+      PlaybackURLProtocol.stub.configure { $0.browseStatus = map == nil ? ["mp|map|s1|1": 502] : [:] }
+      let reads = mpReads.count
+      let row = await coordinator.episodePlaybackLookup(for: target.seasonEpisodes, context: target.context)
+      XCTAssertEqual(row?.availability[1], .notOnServer, map ?? "读取失败")
+      XCTAssertEqual(playsOnClick(row), [true, false, true])
+      XCTAssertEqual(row?.incompleteServers, [])
+      XCTAssertFalse(mpReads.dropFirst(reads).contains { mpQuery($0)["itemid"] == "hidden" })
+      await run(coordinator, .episode(
+        QueuedEpisode(context: target.context, episode: target.seasonEpisodes[0], seasonEpisodes: target.seasonEpisodes),
+        accepting: .confirmedOnly))
+      XCTAssertEqual(streams.selected, ["mp|e1|source1"])
+    }
+  }
+
+  func testMPSeasonMapIsNotReadWhenNoAiredEpisodeIsMissing() async throws {
+    let (coordinator, _, _) = mpPlayback(admin: false)
+    let second = Self.mpThird.replacingOccurrences(of: #""e3""#, with: #""e2""#)
+      .replacingOccurrences(of: #""episode_number":3"#, with: #""episode_number":2"#)
+    let target = try mpCombined(others: [second], tmdb: Self.threeEpisodes(thirdAirs: "2999-01-01"))
+    let row = await coordinator.episodePlaybackLookup(for: target.seasonEpisodes, context: target.context)
+    XCTAssertEqual(playsOnClick(row), [true, true, false])
+    XCTAssertTrue(seasonMapReads.isEmpty)
+  }
+
+  func testMPCombinedRangeIsWithdrawnWhenTheServerNoLongerReportsIt() async throws {
+    let (coordinator, _, streams) = mpPlayback(admin: false)
+    defer { coordinator.endCurrentSession() }
+    let target = try mpCombined()
+    func lookup() async -> EpisodePlaybackLookup? {
+      await coordinator.episodePlaybackLookup(for: target.seasonEpisodes, context: target.context, forceRefresh: true)
+    }
+    let combined = await lookup()
+    XCTAssertEqual(playsOnClick(combined), [true, true, true])
+    PlaybackURLProtocol.stub.configure { $0.browse["mp|map|s1|1"] = #"{"1":"e1","3":"e3"}"# }
+    let single = await lookup()
+    XCTAssertEqual(playsOnClick(single), [true, false, true])
+    XCTAssertEqual(single?.combinedLabels, [:])
+
+    _ = try mpCombined()
+    _ = await lookup()
+    let second = Self.mpThird.replacingOccurrences(of: #""e3""#, with: #""e2""#)
+      .replacingOccurrences(of: #""episode_number":3"#, with: #""episode_number":2"#)
+    _ = try mpCombined(others: [second, Self.mpThird])
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|e2"] = String(second.dropLast()) + #","media_sources":[{"id":"source2"}]}"#
+    }
+    let split = await lookup()
+    XCTAssertEqual(split?.combinedLabels, [:], "已有单独的第二集时不再算合并")
+    await run(coordinator, .episode(target, accepting: .confirmedOnly))
+    XCTAssertEqual(streams.selected, ["mp|e2|source2"])
+  }
+
+  /// 首页起播时还没有范围，查上下集才认出合并。从剧集卡片起播时映射刚好没读到，之后又读到了，也是一样。
+  func testMPCombinedRangeFoundDuringPlaybackStillAllowsVersionSwitchAndRetry() async throws {
+    for fromCard in [false, true] {
+      for detail in [#""tmdb_id":"11""#, #""tvdb_id":"10001""#] {
+        let (coordinator, _, streams) = mpPlayback(admin: false)
+        defer { coordinator.endCurrentSession() }
+        let target = try mpCombined()
+        PlaybackURLProtocol.stub.configure {
+          $0.browse["mp|detail|e1"] = String(Self.mpEpisode.dropLast())
+            + #",\#(detail),"media_sources":[{"id":"source1"},{"id":"other"}]}"#
+          $0.mediaDetails["/api/v1/media/100"] = #"{"tmdb_id":100,"source":"themoviedb","title":"长风渡","type":"电视剧"}"#
+          $0.browseStatus = fromCard ? ["mp|map|s1|1": 502] : [:]
+        }
+        if fromCard {
+          await run(coordinator, .episode(
+            QueuedEpisode(context: target.context, episode: target.seasonEpisodes[0], seasonEpisodes: target.seasonEpisodes),
+            accepting: .confirmedOnly))
+        } else {
+          await run(coordinator, .serverEpisode(serverName: "mp", itemID: "e1"))
+        }
+        let label = "fromCard=\(fromCard) \(detail)"
+        let session = try XCTUnwrap(coordinator.session, "\(label) \(String(describing: coordinator.failure))")
+        await session.episodeContextLoad?.value
+        XCTAssertNil(session.item.episodeNumberEnd, label)
+        PlaybackURLProtocol.stub.configure { $0.browseStatus = [:] }
+        let row = await coordinator.episodePlaybackLookup(for: target.seasonEpisodes, context: target.context, forceRefresh: true)
+        XCTAssertEqual(row?.combinedLabels.isEmpty, false, "\(label) 播放中已认出合并")
+
+        let other = session.mediaSource.id == "source1" ? "other" : "source1"
+        coordinator.switchItem(to: "e1", mediaSourceID: other, in: session)
+        await coordinator.switchTaskForTesting?.value
+        XCTAssertEqual(session.mediaSource.id, other, "\(label) 换版本")
+        let retry = try await PlaybackSwitch.restart(versionID: nil).prepare(from: XCTUnwrap(session.switchOrigin),
+          read: coordinator.reporterForTesting.progressRead, resolver: coordinator.episodeResolverForTesting)
+        XCTAssertEqual(retry.item.id, "e1", "\(label) 重试")
+        XCTAssertEqual(streams.selected.last, "mp|e1|\(other)", label)
+      }
+    }
+  }
+
+  /// MP 查询媒体服务器失败时也返回空映射。
+  func testMPCombinedRangeSurvivesAnEmptyMapReply() async throws {
+    let (coordinator, _, _) = mpPlayback(admin: false)
+    let target = try mpCombined()
+    for map in [nil, "{}", #"{"3":"unlisted"}"#] {
+      if let map { PlaybackURLProtocol.stub.configure { $0.browse["mp|map|s1|1"] = map } }
+      let maps = seasonMapReads.count
+      let row = await coordinator.episodePlaybackLookup(for: target.seasonEpisodes, context: target.context, forceRefresh: true)
+      XCTAssertEqual(playsOnClick(row), [true, true, true], map ?? "首次")
+      XCTAssertEqual(seasonMapReads.count, maps + 1)
+    }
+  }
+
+  func testMPHeaderContinuesAfterTheWholeCombinedFile() async throws {
+    let (coordinator, api, streams) = mpPlayback()
+    defer { coordinator.endCurrentSession() }
+    let done = Self.mpEpisode.replacingOccurrences(of: #""resume_position_ms":60000"#, with: #""played":true,"part_count":1"#)
+    _ = try mpCombined(first: done)
+    let model = try mpContinueDetail(api, episodes: Self.threeEpisodes())
+    defer { model.cancelForPop() }
+    try await waitUntil { model.seriesPlayAction != nil }
+    model.playFromHeader(try XCTUnwrap(model.inAppPlaybackTarget))
+    try await waitUntil { coordinator.failure != nil || coordinator.session != nil }
+    XCTAssertEqual(streams.selected, ["mp|e3|source3"], "不能把刚看完的合并文件当成第二集重放")
+  }
+
   private static let vyoLibrary = #"{"name":"mp","type":"mediavault","enabled":true}"#
 
   func testMPVyoSeasonFallbackAgreesAcrossListingSupplementAndPlayback() async throws {
@@ -39244,13 +39420,15 @@ extension PlaybackCoordinatorTests {
   func testMPSupplementSkipsOtherServersAndGroupNumbers() async throws {
     let (coordinator, _, _) = mpPlayback()
     let queued = try longSeason(count: 100)
-    _ = await coordinator.episodeAvailability(for: [queued.episode], context: queued.context, forceRefresh: true)
-    XCTAssertTrue(seasonMapReads.isEmpty)
+    let listed = await coordinator.episodeAvailability(for: [queued.episode], context: queued.context, forceRefresh: true)
+    XCTAssertEqual(listed, [.notOnServer], "映射只核对清单里的合并文件，不往清单里补条目")
+    XCTAssertFalse(mpReads.contains { mpQuery($0)["itemid"] == "e105" })
+    let maps = seasonMapReads.count
     let (vyo, _, _) = mpPlayback(servers: [Self.vyoLibrary])
     let grouped = await vyo.episodeAvailability(
       for: [queued.episode], context: context(group: "g", libraryServer: "mp"), forceRefresh: true)
     XCTAssertEqual(grouped?.first?.allowsTrial, false)
-    XCTAssertTrue(seasonMapReads.isEmpty)
+    XCTAssertEqual(seasonMapReads.count, maps)
   }
 
   func testMPVyoShortGroupStillAllowsTrialWhenNativeNumbersDoNotApply() async throws {

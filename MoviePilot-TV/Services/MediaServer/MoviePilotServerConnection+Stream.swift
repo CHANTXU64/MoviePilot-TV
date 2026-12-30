@@ -152,7 +152,7 @@ extension MoviePilotServerConnection {
       if recheck {
         guard let detail = try await client.detail(version.firstFileID, forceRefresh: true),
           let current = detail.item(partSourceID: version.item.partMediaSourceID, partSeconds: version.item.runtimeSeconds),
-          current.hasFile, current.kind == version.item.kind, version.item.admitsDetail(current),
+          current.hasFile, current.kind == version.item.kind, version.item.admitsDetail(current.keepingEpisodes(of: version.item)),
           let files = detail.media_sources else { throw StaleSource() }
         sources = files.map { ($0.id, size($0.size, remote: $0.direct_url?.nilIfBlank != nil, container: $0.container)) }
       } else {

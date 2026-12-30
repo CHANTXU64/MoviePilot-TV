@@ -604,6 +604,17 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
     externalIDs.merge(previous.externalIDs) { current, _ in current }
   }
 
+  /// 中转条目的结束集号来自按季映射，重新核对后可能补上，也可能撤掉。
+  mutating func setLastEpisode(_ number: Int?) { episodeNumberEnd = number }
+
+  /// 选中时还没认出合并、播放中才认出的，仍是同一个文件，复核时沿用选中时的集号。撤掉或改变已有范围照常算变化。
+  func keepingEpisodes(of selected: Self) -> Self {
+    guard id == selected.id, selected.episodeNumberEnd == nil, episodeNumberEnd != nil else { return self }
+    var result = self
+    result.episodeNumberEnd = nil
+    return result
+  }
+
   /// 只补齐同一集的判断依据，保留本轮读取和本机待写合并后的观看记录。
   mutating func supplementEpisode(from detail: ServerMediaItem) {
     guard isEpisodeSummary, ServerEpisodeIndex.matchesSummary(self, detail) else { return }

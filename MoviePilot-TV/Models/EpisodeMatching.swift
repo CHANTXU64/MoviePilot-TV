@@ -863,7 +863,7 @@ nonisolated struct ServerEpisodeIndex: Equatable, Sendable {
             hasConsistentSeasonOffset: hasOffset, serverHasNoMetadata: hasNoMetadata,
             identityConflict: evidence.conflicts(file), numberingConflict: plan.conflicts.contains(file.id),
             titleMatches: titleMatches,
-            permitsNumberPlayback: permitsNumberPlayback && file.seriesID != nil && single,
+            permitsNumberPlayback: permitsNumberPlayback && file.seriesID != nil,
             nativeAirDate: datedNative ? first?.airDate : nil,
             corroboratedByRecord: plan.possibleCombinations[file.id] != nil && file.seriesID != nil)
           uncertain[id, default: []].append(UncertainFile(item: file, match: match))

@@ -47,6 +47,23 @@ final class PlaybackItemCache {
 
   let episodeMaps: CoalescingCache<SeasonKey, SeasonMap>
 
+  /// 合并文件包含的集号，由 `MoviePilotMediaClient.combining` 核对后整季替换。清单和详情都补上同一份，起播前复核才对得上。
+  /// 它描述文件本身，不随详情缓存过期，否则播放中途换版会把同一份文件当成已变化。
+  private var combinedEpisodes: [Key: ClosedRange<Int>] = [:]
+
+  func setCombined(_ ranges: [String: ClosedRange<Int>], of items: some Sequence<String>, on server: PlaybackServer) {
+    for id in items { combinedEpisodes[Key(server: server, itemID: id)] = ranges[id] }
+  }
+
+  func covering(_ item: MoviePilotMediaItem, on server: PlaybackServer) -> MoviePilotMediaItem {
+    guard let id = item.item_id else { return item }
+    return item.covering(combinedEpisodes[Key(server: server, itemID: id)])
+  }
+
+  func cachedDetail(for key: Key) -> ServerMediaItem? {
+    moviePilotDetails.cachedValue(for: key)?.covering(combinedEpisodes[key]).item()
+  }
+
   private struct PartList: Sendable {
     let files: [PlaybackPart]
     let policy: AdditionalPartsCachePolicy
@@ -109,6 +126,7 @@ final class PlaybackItemCache {
   func invalidateParts() { parts.invalidateAll() }
 
   func invalidateAll() {
+    combinedEpisodes.removeAll()
     moviePilotDetails.invalidateAll()
     episodeMaps.invalidateAll()
     invalidateParts()

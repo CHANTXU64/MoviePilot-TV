@@ -757,6 +757,11 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   var favoriteCatalog: PlaybackServerCatalog? { scope.catalog }
 
+  /// 收藏自己读详情，合并文件的范围和播放共用一份。
+  func coveringCombined(_ detail: MoviePilotMediaItem, on server: PlaybackServer) -> MoviePilotMediaItem {
+    scope.items.covering(detail, on: server)
+  }
+
   var favoriteServers: [MediaLibraryServer] {
     scope.catalog?.browsableServers ?? []
   }

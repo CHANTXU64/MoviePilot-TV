@@ -218,6 +218,14 @@ final class EpisodeResolver {
       series.episodes = try await progressRead.includingParts(
         series.episodes, on: connection, workTMDBID: context.tmdbID, forceRefresh: forceRefresh,
         checkingContinuation: true)
+      // 看完的可能是合并文件。不先确认它包含到哪一集，就会把同一个文件当成下一集从头再放。
+      if let mp = connection as? MoviePilotServerConnection,
+        let last = PlaybackEpisodeProgress.lastWatched(in: series.episodes), let number = last.episodeNumber {
+        let season = last.seasonNumber
+        series.episodes = try await mp.client.combining(series.episodes, forceRefresh: forceRefresh) {
+          $0 == season && $1.contains(number + 1)
+        }
+      }
       try ServerEpisodeRead.checkContinuation(series.episodes, gaps: series.gaps)
       let progress = Self.seriesProgress(server: server, episodes: series.episodes, connection: connection)
       var snapshot = SeriesSnapshot(server: server, series: series, read: progressRead, progress: progress)
@@ -452,7 +460,7 @@ final class EpisodeResolver {
       // 复用详情页已确认的分卷。摘要没有分段数时只补核影响续播的最后一集，不逐集请求详情。
       for i in items.indices where items[i].isEpisodeSummary {
         let key = PlaybackItemCache.Key(server: server, itemID: items[i].id)
-        if let detail = self.scope.items.moviePilotDetails.cachedValue(for: key)?.item(), detail.hasMultipleParts {
+        if let detail = self.scope.items.cachedDetail(for: key), detail.hasMultipleParts {
           items[i].supplementEpisode(from: detail)
         }
       }
@@ -685,7 +693,7 @@ final class EpisodeResolver {
       guard let owner = file.ownerID else { throw PlaybackError.notFound }
       copy = owner
       let key = PlaybackItemCache.Key(server: mp.client.server, itemID: copy)
-      let known = mp.client.scope.items.moviePilotDetails.cachedValue(for: key)?.item()
+      let known = mp.client.scope.items.cachedDetail(for: key)
       do {
         guard let series = try await serverPool.currentItem(copy, on: connection), series.kind == .series,
           series.id == copy else { throw PlaybackError.notFound }
@@ -2627,6 +2635,16 @@ final class EpisodeResolver {
     _ series: SeriesRead, on connection: any MediaServerConnection, reads: MoviePilotReads,
     sources: EpisodeMatchingSources, preview: Bool = false
   ) async throws -> ServerEpisodeIndex {
+    var series = series
+    // 中转的合并文件只在后续集确实缺文件时核对。没播出的集不可能有文件，不为连载中的剧反复查询。
+    if !preview, let mp = connection as? MoviePilotServerConnection {
+      series.episodes = try await mp.client.combining(series.episodes) { season, followers in
+        guard let list = try? await reads.seasonList(.init(episodeGroup: nil, season: season)) else { return false }
+        return list.contains { episode in
+          episode.episodeNumber.map(followers.contains) == true && EpisodeEntry.notAiredDate(episode.airDate) == nil
+        }
+      }
+    }
     let incomplete = series.incompleteReason
     if !preview, let incomplete {
       Logger.warning("[Playback] “\(connection.serverName)”上这部剧没有读全: \(incomplete)")

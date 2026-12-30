@@ -3,6 +3,8 @@ import Foundation
 /// MP 列表和详情共用的字段。列表没有用户最后观看时间和单集外部编号。
 nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
   private var isMoviePilotLocal = false
+  /// MP 不返回结束集号，合并文件的范围由 `PlaybackItemCache.covering` 补上。
+  private var lastEpisode: Int?
   private(set) var item_id, series_id, season_id: String?
   let server: String?
   private(set) var server_type: String?
@@ -156,6 +158,14 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
     return copy
   }
 
+  /// 起始集变了说明条目已经不是原来的文件，不沿用范围。
+  func covering(_ episodes: ClosedRange<Int>?) -> Self {
+    guard let episodes, episodes.lowerBound == episode_number else { return self }
+    var copy = self
+    copy.lastEpisode = episodes.upperBound
+    return copy
+  }
+
   /// 季条目的编号用于分集列表、归属复核和按季补查。单集自己的 item_id 不能当作季编号。
   fileprivate var seasonItemID: String? { item_id?.nilIfBlank ?? season_id }
 
@@ -200,7 +210,7 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
     let workIDs = kind == .movie || (kind == .series && isMoviePilotLocal) ? discMetadata.identities(normalizedIDs) : nil
     var item = ServerMediaItem(
       id: id, kind: kind, name: title, seriesName: series_name, seasonNumber: season_number ?? season,
-      episodeNumber: episode_number, runtimeSeconds: seconds,
+      episodeNumber: episode_number, episodeNumberEnd: lastEpisode, runtimeSeconds: seconds,
       resumePositionSeconds: max(0, resume_position_ms ?? 0) / 1000, played: played == true,
       hasFile: (kind == .movie || kind == .episode || partVideo) && can_play != false,
       externalIDs: workIDs ?? normalizedIDs,
@@ -400,7 +410,7 @@ struct MoviePilotMediaClient: Sendable {
   func detail(_ id: String, timeout: TimeInterval? = nil, forceRefresh: Bool = false) async throws -> MoviePilotMediaItem? {
     let key = PlaybackItemCache.Key(server: server, itemID: id)
     do {
-      return try await browse(cached: true) {
+      let detail = try await browse(cached: true) {
         try await scope.items.moviePilotDetails.value(
           for: key, forceRefresh: forceRefresh, flightGroup: panelRead?.flightGroup, validate: check
         ) {
@@ -415,6 +425,7 @@ struct MoviePilotMediaClient: Sendable {
           return detail
         }
       }
+      return scope.items.covering(detail, on: server)
     } catch APIError.httpStatus(404, _, _) {
       try check()
       return nil
@@ -427,6 +438,7 @@ struct MoviePilotMediaClient: Sendable {
 
   /// 详情缺归属时，过期的列表或旧片源失效前的列表不能给当前条目补归属。
   func verifiedDetail(_ detail: ServerMediaItem, for item: ServerMediaItem, refreshing: Bool) async throws -> ServerMediaItem {
+    let detail = detail.keepingEpisodes(of: item)
     guard item.admitsDetail(detail) else { throw PlaybackError.notFound }
     var result = detail.usingListing(item)
     guard let readAt = item.episodeListingReadAt, let series = item.seriesID,
@@ -443,7 +455,7 @@ struct MoviePilotMediaClient: Sendable {
     }
     guard matching.count == 1, let season = matching.first else { throw PlaybackError.notFound }
     let entries = try await episodes(season, seriesID: series, semantics: .freshRead).filter { $0.id == item.id }
-    guard entries.count == 1, let current = entries.first, ServerEpisodeIndex.matchesSummary(current, detail)
+    guard entries.count == 1, let current = entries.first?.keepingEpisodes(of: item), ServerEpisodeIndex.matchesSummary(current, detail)
     else { throw PlaybackError.notFound }
     result.episodeListingReadAt = current.episodeListingReadAt
     return result
@@ -463,7 +475,7 @@ struct MoviePilotMediaClient: Sendable {
     }
     let readAt = scope.now()
     return try list.map { response in
-      let entry = response.normalized(for: server)
+      let entry = scope.items.covering(response.normalized(for: server), on: server)
       guard entry.belongs(to: server), var file = entry.item(seriesID: seriesID, season: number),
         file.kind == .episode, file.seriesID == seriesID,
         number == nil || file.seasonNumber == number, id == nil || entry.season_id == nil || entry.season_id == id
@@ -511,8 +523,8 @@ struct MoviePilotMediaClient: Sendable {
     }
   }
 
-  // Vyo v3.2.10 起季集浏览与分页映射均使用同一配置实例，不接受个人凭据。
-  // 经 MP 的其他媒体库尚不能由浏览身份推导映射身份。
+  // Vyo v3.2.10 起季集浏览与分页映射均使用同一配置实例，不接受个人凭据，映射里的条目可以直接补进清单。
+  // 经 MP 的其他媒体库浏览时用本人的用户、映射用配置的用户，只能核对清单里已有的文件，见 `combining`。
   private var usesConfiguredSeasonMap: Bool {
     server.access == .moviePilot && MediaServerType(rawValue: server.type.lowercased()) == .vyo
       && !requiresPersonalBinding && scope.binding(for: server).allowsVyoSeasonMap
@@ -524,6 +536,93 @@ struct MoviePilotMediaClient: Sendable {
     guard usesConfiguredSeasonMap else { throw invalidEpisodes }
   }
 
+  /// 直连的 Emby、Jellyfin 会给出合并文件的结束集号。中转没有这项，但按季映射会把文件包含的每一集都指到同一条目。
+  private var readsCombinedEpisodes: Bool {
+    server.access == .moviePilot && [.emby, .jellyfin].contains(MediaServerType(rawValue: server.type.lowercased()))
+  }
+
+  private nonisolated struct SeasonFiles: Hashable {
+    let series: String
+    let number: Int
+  }
+
+  /// 给本人清单里的合并文件补上结束集号。映射按服务器配置的用户读取，可能列出本人看不到的条目，所以其他条目一律不用。
+  /// `needs` 判断缺少的后续集是否值得查一次映射，读不到映射时清单保持原样。
+  func combining(
+    _ files: [ServerMediaItem], forceRefresh: Bool = false,
+    needs: @escaping @MainActor @Sendable (_ season: Int, _ followers: Set<Int>) async throws -> Bool
+  ) async throws -> [ServerMediaItem] {
+    guard readsCombinedEpisodes else { return files }
+    var seasons: [SeasonFiles: [ServerMediaItem]] = [:]
+    for file in files where file.kind == .episode && file.hasFile {
+      // 特别篇本来就常有缺集，不为它们逐部查询。
+      guard let series = file.seriesID, let season = file.seasonNumber, season > 0, file.episodeNumber != nil else { continue }
+      seasons[SeasonFiles(series: series, number: season), default: []].append(file)
+    }
+    var ranges: [String: ClosedRange<Int>] = [:]
+    try await withThrowingTaskGroup(of: [String: ClosedRange<Int>].self) { group in
+      var waiting = Array(seasons)[...]
+      func enqueue() {
+        guard let (season, files) = waiting.popFirst() else { return }
+        group.addTask { try await combinedRanges(of: files, in: season, forceRefresh: forceRefresh, needs: needs) }
+      }
+      for _ in 0..<Self.seasonConcurrency { enqueue() }
+      for try await found in group {
+        ranges.merge(found) { current, _ in current }
+        enqueue()
+      }
+    }
+    try Task.checkCancellation()
+    try check()
+    return files.map { file in
+      guard file.kind == .episode, file.episodeNumberEnd != ranges[file.id]?.upperBound else { return file }
+      var file = file
+      file.setLastEpisode(ranges[file.id]?.upperBound)
+      return file
+    }
+  }
+
+  private func combinedRanges(
+    of files: [ServerMediaItem], in season: SeasonFiles, forceRefresh: Bool,
+    needs: @MainActor @Sendable (_ season: Int, _ followers: Set<Int>) async throws -> Bool
+  ) async throws -> [String: ClosedRange<Int>] {
+    let numbers = Dictionary(files.compactMap { file in file.episodeNumber.map { (file.id, $0) } }, uniquingKeysWith: { first, _ in first })
+    let listed = Set(numbers.values)
+    // 清单里已有单独文件的集不算进合并范围，旧范围也按这一条重新核对。
+    func covers(_ range: ClosedRange<Int>) -> Bool { !listed.contains { $0 > range.lowerBound && range.contains($0) } }
+    var ranges: [String: ClosedRange<Int>] = [:]
+    for file in files {
+      if let first = file.episodeNumber, let last = file.episodeNumberEnd, last > first, covers(first...last) { ranges[file.id] = first...last }
+    }
+    defer { scope.items.setCombined(ranges, of: numbers.keys, on: server) }
+    let followers = Set(listed.map { $0 + 1 }).subtracting(listed)
+    guard try await needs(season.number, followers) else { return ranges }
+    let map: PlaybackItemCache.SeasonMap
+    do {
+      map = try await episodeIDs(
+        in: .init(seriesID: season.series, id: files.first?.episodeSeasonID, number: season.number, listed: numbers),
+        forceRefresh: forceRefresh, timeout: MediaServerHTTP.quickTimeout)
+    } catch {
+      try PlaybackServerPool.rethrowIfInterrupted(error)
+      try check()
+      Logger.info("[Playback] “\(server.name)”第 \(season.number) 季的合并文件未能核对：\(PlaybackError.message(for: error))")
+      return ranges
+    }
+    // MP 查询媒体服务器失败时也返回空映射，不能据此撤掉已经认出的范围。
+    guard map.entries.values.contains(where: { numbers[$0] != nil }) else {
+      Logger.info("[Playback] “\(server.name)”第 \(season.number) 季的映射里没有清单中的文件，沿用已认出的合并范围")
+      return ranges
+    }
+    let covered = Dictionary(grouping: map.entries.keys) { map.entries[$0] ?? "" }
+    ranges = numbers.reduce(into: [:]) { result, file in
+      guard let episodes = covered[file.key]?.sorted(), episodes.count > 1, episodes.count <= EpisodeTransferRecord.maximumEpisodesPerFile,
+        episodes[0] == file.value, let last = episodes.last, last - file.value == episodes.count - 1, covers(file.value...last)
+      else { return }
+      result[file.key] = file.value...last
+    }
+    return ranges
+  }
+
   private func mapKey(_ season: ServerEpisodeRead.Season) -> PlaybackItemCache.SeasonKey {
     .init(series: .init(server: server, itemID: season.seriesID), season: season)
   }
@@ -533,10 +632,15 @@ struct MoviePilotMediaClient: Sendable {
     scope.items.episodeMaps.invalidate { $0.series == series }
   }
 
-  private func episodeIDs(in season: ServerEpisodeRead.Season, forceRefresh: Bool) async throws -> PlaybackItemCache.SeasonMap {
+  private func episodeIDs(
+    in season: ServerEpisodeRead.Season, forceRefresh: Bool, timeout: TimeInterval? = nil
+  ) async throws -> PlaybackItemCache.SeasonMap {
     let key = mapKey(season)
+    func validate() throws {
+      if readsCombinedEpisodes { try check() } else { try checkSeasonMapAccess() }
+    }
     return try await scope.items.episodeMaps.value(
-      for: key, forceRefresh: forceRefresh, flightGroup: panelRead?.flightGroup, validate: checkSeasonMapAccess
+      for: key, forceRefresh: forceRefresh, flightGroup: panelRead?.flightGroup, validate: validate
     ) {
       let id = key.series.itemID
       guard !id.isEmpty, id != ".", id != "..", let segment = encodeMediaIDPathSegment(id),
@@ -547,13 +651,13 @@ struct MoviePilotMediaClient: Sendable {
       parts.percentEncodedPath += "/\(segment)/\(number)"
       guard let endpoint = parts.string else { throw APIError.invalidURL }
       return try await scope.withAPI { api in
-        let data = try await api.bearerRequest(semantics: .freshRead, timeoutInterval: panelRead?.requestTimeout) {
-          try checkSeasonMapAccess()
+        let data = try await api.bearerRequest(semantics: .freshRead, timeoutInterval: panelRead?.requestTimeout ?? timeout) {
+          try validate()
           return endpoint
         }
-        try checkSeasonMapAccess()
+        try validate()
         let raw = try await api.decodeOrUnwrap([String: String].self, from: data)
-        try checkSeasonMapAccess()
+        try validate()
         var entries: [Int: String] = [:]
         for (key, value) in raw {
           guard let number = Int(key), number >= 0, String(number) == key, value.nilIfBlank == value else {
@@ -700,7 +804,7 @@ struct MoviePilotMediaClient: Sendable {
     var unique = files.filter { !duplicates.contains($0.id) }
     for index in unique.indices {
       let key = PlaybackItemCache.Key(server: server, itemID: unique[index].id)
-      if let detail = scope.items.moviePilotDetails.cachedValue(for: key)?.item(), detail.tmdbEpisodeID != nil {
+      if let detail = scope.items.cachedDetail(for: key), detail.tmdbEpisodeID != nil {
         unique[index].supplementEpisode(from: detail)
       }
     }

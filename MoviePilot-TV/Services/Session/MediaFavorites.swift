@@ -204,15 +204,19 @@ final class MediaFavorites {
   ) async throws -> ServerMediaItem? {
     let fresh: ServerMediaItem?
     if recorded.episodeNumberEnd != nil {
-      // MP 详情不提供结束集号。直连文件的范围只能回原服务器核对，不能把旧范围补给新文件。
+      // MP 详情不提供结束集号。中转文件的范围来自按季映射，直连文件的范围回原服务器核对，不能把旧范围补给新文件。
       let coordinator = api.sessionScope.playbackCoordinator
       guard let server = coordinator.favoriteCatalog?.server(named: target.server),
         server.destination == target.destination, api.canFavorite(target) else { throw CancellationError() }
-      guard server.access == .embyDirect,
-        let items = await coordinator.libraryCardItems(server: server, itemIDs: [target.itemID])
-      else { throw APIError.serverMessage("暂时无法核对文件的集号范围，请稍后重试") }
-      guard let file = items[target.itemID], file.hasFile else { return nil }
-      fresh = file
+      if server.access == .moviePilot {
+        let detail = beforeSaving ? try await api.fetchFavoriteDetail(target) : try await checkDetail(target, api: api)
+        fresh = coordinator.coveringCombined(detail, on: server).item()
+      } else {
+        guard let items = await coordinator.libraryCardItems(server: server, itemIDs: [target.itemID])
+        else { throw APIError.serverMessage("暂时无法核对文件的集号范围，请稍后重试") }
+        guard let file = items[target.itemID], file.hasFile else { return nil }
+        fresh = file
+      }
     } else if beforeSaving {
       fresh = try await api.fetchFavoriteDetail(target).item()
     } else {
