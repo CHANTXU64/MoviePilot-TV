@@ -47,6 +47,8 @@ nonisolated enum AppSymbol {
   static let unsubscribe = "minus.circle"
   static let removeFromContinueWatching = "minus.circle"
   static let removeDiscMapping = "minus.circle"
+  /// 洗版：已经有一份，再换成更好的版本，用向上的箭头表示「升级」。
+  static let bestVersion = "arrow.up.circle"
   /// 已订阅就是「已加进来」：和操作成功同一个对勾。
   static let subscribed = success
   static let forkSubscription = "document.on.document"
@@ -107,8 +109,8 @@ nonisolated enum AppSymbol {
   static let popularity = "flame"
   static let downloader = "square.and.arrow.down"
   static let resolution = "4k.tv"
-  /// 订阅方式（洗版）。
-  static let subscribeMode = "arrow.triangle.2.circlepath"
+  /// 订阅方式只在不是普通订阅时标出来，就是洗版。
+  static let subscribeMode = bestVersion
   static let progress = "checklist"
   static let transferMode = "arrow.right.doc.on.clipboard"
   static let account = "person.crop.circle"

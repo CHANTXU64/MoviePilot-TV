@@ -864,7 +864,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     let ready = MediaDetailView.subscriptionLabel(
       detail: media, presentation: presentation, seasons: seasons, simplifySingleSeason: settings.simplifySingleSeason,
       subscribed: false, resolving: false)
-    XCTAssertEqual(ready.title, "订阅")
+    XCTAssertEqual(ready.title, "洗版", "这一季已经全部入库")
     XCTAssertFalse(ready.loading)
     XCTAssertEqual(MediaDetailView.subscriptionLabel(
       detail: media, presentation: presentation, seasons: seasons, simplifySingleSeason: true,
@@ -911,6 +911,43 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     XCTAssertEqual(seasons.detailSeasonPresentation(), .single(season))
     seasons.selectedGroupId = "alternate"
     XCTAssertEqual(seasons.detailSeasonPresentation(), .shelf)
+  }
+
+  func testHeaderOffersUpgradeOnlyForLibraryMovieAndFullyAvailableSingleSeason() async throws {
+    func label(
+      _ detail: MediaInfo, _ presentation: DetailSeasonPresentation = .shelf, seasons: SubscribeSeasonViewModel? = nil,
+      subscribed: Bool = false, resolving: Bool = false, upgradesMovie: Bool = false
+    ) -> MediaDetailView.SubscriptionLabel {
+      MediaDetailView.subscriptionLabel(
+        detail: detail, presentation: presentation, seasons: seasons, simplifySingleSeason: true,
+        subscribed: subscribed, resolving: resolving, upgradesMovie: upgradesMovie)
+    }
+    let movie = MediaInfo(tmdb_id: 1, title: "电影", type: "电影")
+    XCTAssertEqual(label(movie, upgradesMovie: true), .init(title: "洗版", icon: AppSymbol.bestVersion))
+    XCTAssertEqual(label(movie), .init(title: "订阅", icon: AppSymbol.subscribe))
+    XCTAssertEqual(
+      label(movie, subscribed: true, upgradesMovie: true), .init(title: "已订阅", icon: AppSymbol.subscribed))
+    XCTAssertEqual(
+      label(movie, resolving: true, upgradesMovie: true), label(movie, resolving: true), "转圈时不提前换字")
+
+    let season = try makeSeason(number: 1)
+    let show = MediaInfo(tmdb_id: 55, title: "单季剧", type: "电视剧", season_info: [season])
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self) }
+    let stub = SubscriptionSnapshotURLProtocol.stub
+    await stub.reset()
+    try await stub.setDefaultSubscriptions([])
+    let service = try singleSeasonService()
+    let seasons = SubscribeSeasonViewModel(mediaInfo: show, apiService: service)
+    let loaded = await seasons.checkSubscriptionStatus(forceRefresh: true)
+    XCTAssertTrue(loaded)
+    XCTAssertEqual(label(show, .single(season), seasons: seasons).title, "订阅", "入库状态没查到")
+    seasons.isSeasonAvailabilityLoaded = true
+    XCTAssertEqual(label(show, .single(season), seasons: seasons).title, "洗版")
+    XCTAssertEqual(label(show, .single(season), seasons: seasons).icon, AppSymbol.bestVersion)
+    XCTAssertEqual(label(show, seasons: seasons).title, "分季订阅", "多季剧不变")
+    seasons.seasonsNotExisted = [1: 1]
+    XCTAssertEqual(label(show, .single(season), seasons: seasons).title, "订阅", "只入库一部分还要追更")
   }
 
   func testSingleSeasonRequiresCompleteDefaultSeasonsAndSuccessfulEmptyGroups() async throws {
@@ -1007,13 +1044,16 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     XCTAssertNil(model.startSeasonAction(season: target, isSubscribed: false) { true })
     await gate.waitForWaiter()
     XCTAssertTrue(model.isSeasonSubscribing(3))
+    XCTAssertTrue(model.isSeasonFullyAvailable(3))
+    model.seasonsNotExisted = [3: 1]
+    XCTAssertFalse(model.isSeasonFullyAvailable(3))
     await gate.open()
     await first.value
     let form = try XCTUnwrap(model.sheetSubscribe)
     XCTAssertEqual(form.season, 3)
     XCTAssertEqual(form.mediaid, "tmdb:1234")
     XCTAssertNil(form.episode_group)
-    XCTAssertEqual(form.best_version_full, 1)
+    XCTAssertEqual(form.best_version_full, 1, "复查订阅期间更新的入库状态不改变按下时的全集洗版意图")
     XCTAssertFalse(model.isSeasonSubscribing(3))
     model.sheetSubscribe = nil
     let subscription = Subscribe(id: 92, name: "第三季", type: "电视剧", season: 3, tmdbid: 1234)

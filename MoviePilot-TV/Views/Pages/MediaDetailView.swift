@@ -714,7 +714,7 @@ struct MediaDetailView: View {
       isDirect: detail.canDirectlySubscribe,
       isEntryLoading: isEntryLoading,
       isAwaitingDetailTarget: isAwaitingDetailTarget,
-      isDirectSubscriptionStatusPending: preloadTask.isDirectSubscriptionStatusPending,
+      isDirectSubscriptionStatusPending: preloadTask.isDirectSubscriptionStatusPending || awaitsMovieLibrary,
       isSeasonLoading: isSeasonLoading,
       isSeasonDataLoaded: preloadTask.isSeasonDataLoaded,
       hasSeasonLoadError: hasSeasonLoadError,
@@ -724,14 +724,18 @@ struct MediaDetailView: View {
       detail: detail, presentation: seasonPresentation, seasons: preloadTask.seasonViewModel,
       simplifySingleSeason: apiService.accountData.bool(for: .simplifySingleSeason),
       subscribed: isSubscribed, resolving: waiting, unsubscribing: viewModel.isUnsubscribing,
-      unavailable: isSeasonInformationUnavailable, contentEntryLoading: contentEntry == .loading)
+      unavailable: isSeasonInformationUnavailable, contentEntryLoading: contentEntry == .loading,
+      upgradesMovie: viewModel.offersMovieUpgrade)
   }
+
+  /// 已订阅的电影写「已订阅」，不用等入库结果。
+  private var awaitsMovieLibrary: Bool { !isSubscribed && viewModel.awaitsMovieLibrary }
 
   static func subscriptionLabel(
     detail: MediaInfo, presentation: DetailSeasonPresentation, seasons: SubscribeSeasonViewModel?,
     simplifySingleSeason: Bool,
     subscribed: Bool, resolving: Bool, unsubscribing: Bool = false, unavailable: Bool = false,
-    contentEntryLoading: Bool = false
+    contentEntryLoading: Bool = false, upgradesMovie: Bool = false
   ) -> SubscriptionLabel {
     if detail.canDirectlySubscribe && unsubscribing {
       return SubscriptionLabel(title: "取消订阅中", icon: AppSymbol.subscribed, loading: true)
@@ -741,8 +745,12 @@ struct MediaDetailView: View {
       let title = detail.type == "电视剧" && !simplifySingleSeason ? "分季订阅" : "订阅"
       return SubscriptionLabel(title: title, icon: AppSymbol.subscribe, loading: true)
     }
-    let title = headerSubscribeButtonTitle(isSubscribed: subscribed, detail: detail, seasonPresentation: presentation)
-    let icon = subscribed ? AppSymbol.subscribed : AppSymbol.subscribe
+    // 和表单默认选的订阅方式一致：已经入库的写「洗版」。
+    let upgrades = presentation.singleSeason?.subscriptionSeason
+      .map { seasons?.isSeasonFullyAvailable($0) == true } ?? upgradesMovie
+    let title = headerSubscribeButtonTitle(
+      isSubscribed: subscribed, detail: detail, seasonPresentation: presentation, upgrades: upgrades)
+    let icon = subscribed ? AppSymbol.subscribed : upgrades ? AppSymbol.bestVersion : AppSymbol.subscribe
     if detail.canDirectlySubscribe { return SubscriptionLabel(title: title, icon: icon) }
     if let season = presentation.singleSeason, let number = season.subscriptionSeason, let seasons {
       let name = SeasonDisplayFormatter.name(seasonNumber: number, rawName: season.name)
@@ -1109,7 +1117,7 @@ struct MediaDetailView: View {
     .ignoresSafeArea()
     .onDisappear {
       rowScroll.reset()
-      singleSeasonAction?.cancel()
+      cancelHeaderSubscriptionActions()
       requestsSeasonFocus = false
       tmdbJumpTask?.cancel()
       handleRouteRemovalIfNeeded()
@@ -1206,8 +1214,7 @@ struct MediaDetailView: View {
       if value != .subscribe {
         if value != nil { keepsSeasonShelf = false }
         requestsSeasonFocus = false
-        singleSeasonAction?.cancel()
-        singleSeasonAction = nil
+        cancelHeaderSubscriptionActions()
       }
       if value != nil {
         onEntryFocusReady()
@@ -1239,6 +1246,7 @@ struct MediaDetailView: View {
       Task { @MainActor in
         await Self.refreshActiveSubscriptionStatusOnSceneActivation(
           scenePhase: phase,
+          refreshUnsubscribedMovie: { viewModel.refreshMovieLibraryForSubscription() },
           shouldRefresh: {
             Self.shouldRefreshActiveSubscriptionStatus(
               preloadTask: preloadTask,
@@ -1321,6 +1329,7 @@ struct MediaDetailView: View {
       Text(confirmation.message)
     }
     .onReceive(apiService.navigationResets) { _ in
+      cancelHeaderSubscriptionActions()
       subscriptionHandler.cancelPresentation()
       subscriptionHandler = SubscriptionHandler(apiService: apiService)
       sheetSubscribe = nil
@@ -1536,21 +1545,26 @@ struct MediaDetailView: View {
   @MainActor
   static func refreshActiveSubscriptionStatusOnSceneActivation(
     scenePhase: ScenePhase,
+    refreshUnsubscribedMovie: () -> Void = {},
     shouldRefresh: () -> Bool,
     refresh: () async -> Void
   ) async {
     guard scenePhase == .active else { return }
-    guard shouldRefresh() else { return }
-    await refresh()
+    if shouldRefresh() {
+      await refresh()
+    } else {
+      refreshUnsubscribedMovie()
+    }
   }
 
-  /// 能直接订阅的条目按下订阅时先不动：正在取消订阅，或订阅状态还在等 TMDB 编号的结论（按钮在转圈）。
-  /// 后者若照常执行，来源编号查到未订阅、实际已按 TMDB 编号订阅过的条目会打开新建表单。
+  /// 能直接订阅的条目按下订阅时先不动：正在取消订阅，或按钮还在转圈，等订阅状态和电影入库的结论。
+  /// 订阅状态没定就照常执行，来源编号查到未订阅、实际已按 TMDB 编号订阅过的条目会打开新建表单。
+  /// 入库没定就照常执行，已入库的电影会按普通订阅新建。
   static func blocksHeaderSubscribe(
-    detail: MediaInfo, isUnsubscribing: Bool, preloadTask: MediaPreloadTask
+    detail: MediaInfo, isUnsubscribing: Bool, preloadTask: MediaPreloadTask, awaitsMovieLibrary: Bool = false
   ) -> Bool {
     guard detail.canDirectlySubscribe else { return false }
-    return isUnsubscribing || preloadTask.isDirectSubscriptionStatusPending
+    return isUnsubscribing || preloadTask.isDirectSubscriptionStatusPending || awaitsMovieLibrary
   }
 
   static func performHeaderSubscribeAction(
@@ -1568,31 +1582,12 @@ struct MediaDetailView: View {
   static func performHeaderSubscribeAction(
     isSubscribed: Bool,
     refreshSubscribedState: () async -> Bool?,
-    showUnsubscribeConfirm: () -> Void,
+    showUnsubscribeConfirm: () async -> Void,
     startSubscribe: () -> Void
   ) async {
-    guard let latestSubscribedState = await refreshSubscribedState() else {
-      return
-    }
-    performHeaderSubscribeAction(
-      isSubscribed: isSubscribed,
-      latestSubscribedState: latestSubscribedState,
-      showUnsubscribeConfirm: showUnsubscribeConfirm,
-      startSubscribe: startSubscribe
-    )
-  }
-
-  static func performHeaderSubscribeAction(
-    isSubscribed: Bool,
-    latestSubscribedState: Bool,
-    showUnsubscribeConfirm: () -> Void,
-    startSubscribe: () -> Void
-  ) {
-    guard latestSubscribedState == isSubscribed else {
-      return
-    }
-    if latestSubscribedState {
-      showUnsubscribeConfirm()
+    guard await refreshSubscribedState() == isSubscribed, !Task.isCancelled else { return }
+    if isSubscribed {
+      await showUnsubscribeConfirm()
     } else {
       startSubscribe()
     }
@@ -1625,10 +1620,11 @@ struct MediaDetailView: View {
   }
 
   static func headerSubscribeButtonTitle(
-    isSubscribed: Bool, detail: MediaInfo, seasonPresentation: DetailSeasonPresentation = .shelf
+    isSubscribed: Bool, detail: MediaInfo, seasonPresentation: DetailSeasonPresentation = .shelf,
+    upgrades: Bool = false
   ) -> String {
     if detail.canDirectlySubscribe || seasonPresentation.singleSeason != nil {
-      return isSubscribed ? "已订阅" : "订阅"
+      return isSubscribed ? "已订阅" : upgrades ? "洗版" : "订阅"
     }
     return "分季订阅"
   }
@@ -1637,7 +1633,7 @@ struct MediaDetailView: View {
   ///
   /// 分季按钮在等 TMDB 目标（默认详情入口）期间也算加载：来源页的共享预载可能已经把来源分季拉回来，
   /// 目标页随后还会重新加载目标分季。不能在这中间停转再转，否则就是「加载完又加载」两次变化。
-  /// 直订条目维持原语义：页面就绪、订阅状态查询完成前都转圈。
+  /// 直订条目在页面就绪、订阅状态和电影入库都有结论前转圈，停转时一次写对。
   nonisolated static func headerSubscribeShowsLoadingIcon(
     isDirect: Bool,
     isEntryLoading: Bool,
@@ -1981,54 +1977,77 @@ struct MediaDetailView: View {
         requestsSeasonFocus = true
       } else {
         guard !Self.blocksHeaderSubscribe(
-          detail: detail, isUnsubscribing: viewModel.isUnsubscribing, preloadTask: preloadTask)
+          detail: detail, isUnsubscribing: viewModel.isUnsubscribing, preloadTask: preloadTask,
+          awaitsMovieLibrary: awaitsMovieLibrary)
         else { return }
         handleHeaderSubscribe(isSubscribed: subscribed)
       }
     }
   }
 
-  private func handleHeaderSubscribe(isSubscribed: Bool) {
-    let source = navigationCoordinator.sourceToken()
-    Task { @MainActor in
+  /// 打开表单就会创建订阅。查重期间到达的入库结果只能影响下一次按下。
+  @discardableResult
+  static func startHeaderSubscribeAction(
+    viewModel: MediaDetailViewModel, isSubscribed: Bool,
+    isCurrent: @escaping @MainActor () -> Bool,
+    showUnsubscribeConfirm: @escaping @MainActor () async -> Void,
+    startSubscribe: @escaping @MainActor (Subscribe) -> Void
+  ) -> Task<Void, Never>? {
+    let request = isSubscribed ? nil : viewModel.buildSubscribeRequest()
+    return viewModel.startHeaderSubscription {
+      guard isCurrent() else { return }
       await Self.performHeaderSubscribeAction(
         isSubscribed: isSubscribed,
         refreshSubscribedState: {
           let didRefresh = await viewModel.refreshSubscriptionStatus()
-          guard didRefresh, navigationCoordinator.isCurrent(source) else { return nil }
+          guard didRefresh, isCurrent() else { return nil }
           return viewModel.isSubscribed
         },
-        showUnsubscribeConfirm: {
-          Task { @MainActor in
-            do {
-              let confirmation = try await viewModel.prepareHeaderUnsubscribeConfirmation()
-              guard navigationCoordinator.isCurrent(source) else { return }
-              if let confirmation {
-                unsubscribeConfirmation = confirmation
-                showUnsubscribeConfirm = true
-              } else {
-                notificationManager.show(
-                  message: SubscriptionCancelConfirmation.unresolvedMessage(
-                    for: viewModel.detail, access: apiService.accessPolicy),
-                  type: .error
-                )
-              }
-            } catch is CancellationError {
-              return
-            } catch {
-              guard navigationCoordinator.isCurrent(source) else { return }
-              notificationManager.show(
-                message: SubscriptionCancelConfirmation.failureMessage,
-                type: .error
-              )
-            }
-          }
-        },
-        startSubscribe: {
-          sheetSubscribe = viewModel.buildSubscribeRequest()
-        }
+        showUnsubscribeConfirm: showUnsubscribeConfirm,
+        startSubscribe: { if let request { startSubscribe(request) } }
       )
     }
+  }
+
+  private func cancelHeaderSubscriptionActions() {
+    singleSeasonAction?.cancel()
+    singleSeasonAction = nil
+    viewModel.cancelHeaderSubscription()
+  }
+
+  private func handleHeaderSubscribe(isSubscribed: Bool) {
+    let source = navigationCoordinator.sourceToken()
+    let isCurrent = { @MainActor in
+      !Task.isCancelled && navigationCoordinator.isCurrent(source) && focusedButton == .subscribe
+        && sheetSubscribe == nil && !showUnsubscribeConfirm && !showsPlaybackOptions && selectedDoubanDiscussion == nil
+    }
+    guard isCurrent() else { return }
+    Self.startHeaderSubscribeAction(
+      viewModel: viewModel, isSubscribed: isSubscribed,
+      isCurrent: isCurrent,
+      showUnsubscribeConfirm: {
+        do {
+          let confirmation = try await viewModel.prepareHeaderUnsubscribeConfirmation()
+          guard isCurrent(), viewModel.isSubscribed else { return }
+          if let confirmation {
+            unsubscribeConfirmation = confirmation
+            showUnsubscribeConfirm = true
+          } else {
+            notificationManager.show(
+              message: SubscriptionCancelConfirmation.unresolvedMessage(
+                for: viewModel.detail, access: apiService.accessPolicy),
+              type: .error
+            )
+          }
+        } catch is CancellationError {
+          return
+        } catch {
+          guard isCurrent() else { return }
+          notificationManager.show(message: SubscriptionCancelConfirmation.failureMessage, type: .error)
+        }
+      },
+      startSubscribe: { sheetSubscribe = $0 }
+    )
   }
 
   private static let entryCaptionLineHeight = UIFont.preferredFont(forTextStyle: .caption1).lineHeight
@@ -2427,6 +2446,9 @@ struct MediaDetailView: View {
           // 按钮文字一律单行：按钮多时宁可截断，也不折成两行撑高按钮。
           .lineLimit(1)
           .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: heroButtonsAnimationKey)
+          .onChange(of: subscriptionLabel, initial: true) { _, label in
+            if !label.loading { viewModel.settleMovieButton() }
+          }
           .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: isEntryLoading)
           .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: preloadTask.fullDetail != nil)
           // 首帧按来源页摆好，推迟一轮主线程再换成本页的跳转按钮：同一轮改会和首帧合并，看不到动画。

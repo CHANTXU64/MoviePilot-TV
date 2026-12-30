@@ -63,6 +63,7 @@ extension PlaybackServerPool {
       switch try await recovering({ try await connection.item(id: originalID, timeout: MediaServerHTTP.quickTimeout) }) {
       case .success(let item):
         result.checkedIDs?.insert(originalID)
+        result.rejectedOriginalID = item.map { !expected.accepts($0, strict: false) } ?? true
         if let item, accepts(item, strict: strictness) { result.items.append(item) }
       case .failure(let error): result.failures.append(error)
       }
