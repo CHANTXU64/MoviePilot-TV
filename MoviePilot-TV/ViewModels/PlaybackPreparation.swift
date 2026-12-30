@@ -200,6 +200,10 @@ enum PlaybackPreparation {
         try read.scope.check()
         try connection.validateForReading()
         let message = reason + "。蓝光原盘读取失败，" + PlaybackError.message(for: error)
+        // 新盘失效不能否定之前正在播放的文件。回切仍要重取版本并精确核对原文件。
+        if case .previous = fallback {
+          return try await prepare(origin, recovering: fallback, reason: message, read: read)
+        }
         guard DiscError.allowsServerFallback(error) else { throw PlaybackError.server(message) }
         if case .next(let tried) = fallback, original.version.wholeFileAlternatives.isSubset(of: tried) {
           throw PlaybackError.server(message)

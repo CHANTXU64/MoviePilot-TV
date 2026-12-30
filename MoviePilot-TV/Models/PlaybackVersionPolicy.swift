@@ -164,12 +164,15 @@ nonisolated enum PlaybackVersionPolicy {
   enum Hint: Sendable {
     case ordinary, part, extra
 
-    init(name: String?, container: String?, path: String? = nil) {
+    init(name: String?, container: String?, path: String? = nil, ignoringDisc: Bool = false) {
       // 只看文件名，不让上级目录、地址参数或服务器的条目 ID 参与识别。
       let file = path?.split(whereSeparator: { $0 == "?" || $0 == "#" }).first?
         .split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init)
       let labels = [name, file].compactMap { $0?.lowercased() }
-      let hasPartLabel = labels.contains { $0.range(of: Self.partPattern, options: .regularExpression) != nil }
+      let hasPartLabel = labels.contains {
+        $0.range(of: Self.partPattern, options: .regularExpression) != nil
+          || (!ignoringDisc && $0.range(of: Self.discPattern, options: .regularExpression) != nil)
+      }
       let hasExtraLabel = labels.contains { $0.range(of: Self.extraPattern, options: .regularExpression) != nil }
       let isDiscContainer = ServerMediaSource.isOpticalDiscContainer(container)
         || ServerMediaSource.discImageFormat(inPath: file) != nil
@@ -179,15 +182,17 @@ nonisolated enum PlaybackVersionPolicy {
         self = .part
       } else if hasExtraLabel {
         self = .extra
-      } else if isDiscContainer {
+      } else if !ignoringDisc && isDiscContainer {
         self = .part
       } else {
         self = .ordinary
       }
     }
 
+    private static let discPattern =
+      #"(?:^|[^\p{L}\d])(?:disc|disk|cd)[ ._-]*\d+|第[一二三四五六七八九十\d]+[碟盘]"#
     private static let partPattern =
-      #"(?:^|[^\p{L}\d])(?:disc|disk|cd|part|pt|vol(?:ume)?)[ ._-]*\d+|第[一二三四五六七八九十\d]+[碟盘部卷]|[上中下][集部篇卷]"#
+      #"(?:^|[^\p{L}\d])(?:part|pt|vol(?:ume)?)[ ._-]*\d+|第[一二三四五六七八九十\d]+[部卷]|[上中下][集部篇卷]"#
     private static let extraPattern =
       #"(?:^|[^\p{L}\d])(?:trailers?|samples?|featurettes?|extras?)(?:$|[^\p{L}])|花絮|预告片?|预览片|样片"#
   }

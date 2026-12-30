@@ -88,29 +88,38 @@ extension PlaybackVersionPolicy.Preference {
 
 extension PlaybackVersion {
   func wholeFileFallback(on connection: any MediaServerConnection, excluding attempted: Set<String>) async throws -> PlaybackSelection? {
-    let allowed = wholeFileIDs.subtracting(attempted)
+    let tried = attempted.union([source.id])
+    let editions = sources.filter { tried.contains($0.id) && $0.isBluRayFolder }.map(\.discEdition)
+    let allowed = wholeFileIDs(matching: editions).subtracting(tried)
     guard !allowed.isEmpty else { return nil }
-    let excluded = attempted.union(sources.map(\.id).filter { !allowed.contains($0) })
+    let excluded = tried.union(sources.map(\.id).filter { !allowed.contains($0) })
     guard let next = try await connection.selectFallbackVersion(for: item, excluding: excluded),
-      allowed.contains(next.version.source.id), next.version.wholeFileIDs.contains(next.version.source.id)
+      allowed.contains(next.version.source.id),
+      next.version.wholeFileIDs(matching: editions).contains(next.version.source.id)
     else { return nil }
     return next
   }
 
   var wholeFileAlternatives: Set<String> {
-    source.isBluRayFolder ? wholeFileIDs : []
+    source.isBluRayFolder ? wholeFileIDs(matching: [source.discEdition]).subtracting([source.id]) : []
   }
 
-  /// 旧列表和重取的列表采用相同的筛选。部分服务器没有标注分卷，仍要检查原始名称。
-  private var wholeFileIDs: Set<String> {
-    guard !item.hasMultipleParts else { return [] }
+  /// 清晰度可以不同。带碟号的原盘或镜像只能替代同一碟，普通文件仍须是完整正片。
+  private func wholeFileIDs(matching editions: [DiscEdition]) -> Set<String> {
+    guard !item.hasMultipleParts, !editions.isEmpty else { return [] }
     let unique = PlaybackVersionPolicy.UniqueIDs(sources)
     return Set(PlaybackVersionPolicy.playable(sources).compactMap { _, other, role in
-      guard role == .regular, unique[other.id] != nil, other.versionHint == .ordinary,
-        PlaybackVersionPolicy.Hint(name: other.name, container: other.container) == .ordinary,
-        !other.isBluRayFolder, !other.isOpticalDisc else { return nil }
+      let disc = other.isBluRayFolder || ServerMediaSource.discImageFormat(other.container) != nil
+      guard role == .regular, unique[other.id] != nil, other.versionHint != .extra,
+        disc || (!other.isOpticalDisc && other.versionHint == .ordinary),
+        PlaybackVersionPolicy.Hint(name: other.discHint.rawName ?? other.name, container: other.container,
+          path: other.discHint.path, ignoringDisc: disc) == .ordinary else { return nil }
       let edition = other.discEdition
-      return edition.number == nil && !edition.conflict ? other.id : nil
+      guard !edition.conflict, editions.allSatisfy({ original in
+        !original.conflict && original.cut == edition.cut &&
+          (edition.number == nil || (disc && original.number == edition.number))
+      }) else { return nil }
+      return other.id
     })
   }
 }
@@ -218,7 +227,11 @@ extension PlaybackPlan {
         !version.item.hasMultipleParts, version.source.isDirectlyPlayable,
         DiscError.allowsServerFallback(error) else { throw error }
       guard version.source.isBluRayFolder else { return nil }
-      var stream = try await selection.openFile(reopening: version.identity)
+      var stream: PreparedStream
+      do { stream = try await selection.openFile(reopening: version.identity) }
+      catch is MoviePilotServerConnection.FolderStreamUnavailable {
+        throw MoviePilotServerConnection.FolderStreamUnavailable(triedDirectory: true)
+      }
       stream.applyDiscFallback(DiscAttempt(independent: false, fallbackReason: DiscError.sanitized(error)), on: connection)
       return discPlayback(stream, read: read, transition: transition)
     }

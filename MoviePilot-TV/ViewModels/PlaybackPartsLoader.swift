@@ -292,39 +292,52 @@ extension PlaybackPlan {
   func prepareStream(
     using read: PlaybackProgressRead, for transition: PlaybackTransition = .resume
   ) async throws -> PreparedPlayback {
-    var prepared: PreparedPlayback
-    do {
-      prepared = try await openSelectedFile(using: read, for: transition)
-    } catch is MoviePilotServerConnection.FolderStreamUnavailable {
-      try read.scope.check()
-      let version = selection.version
-      guard case .item = transition.operation, !findDisc, !version.item.hasMultipleParts,
-        !fromDiscQueue, !read.scope.prefersDisc(version, on: connection) else { throw DiscError.missing }
+    var plan = self
+    var request = transition
+    var refreshed = false
+    while true {
       do {
-        guard let disc = try await prepareDiscIfNeeded(using: read, for: transition, recovering: true)
-        else { throw DiscError.missing }
-        read.scope.rememberDiscRecovery(version, on: connection)
-        prepared = disc
-      } catch {
+        var prepared = try await plan.openSelectedFile(using: read, for: request)
+        prepared.discExpectation = discExpectation
+        return prepared
+      } catch let failure as MoviePilotServerConnection.FolderStreamUnavailable {
         try read.scope.check()
-        try connection.validateForReading()
-        guard DiscError.allowsServerFallback(error), let next = try await version.wholeFileFallback(on: connection, excluding: []) else { throw error }
-        var alternate = self
-        alternate.selection = next
-        alternate.pick = nil
-        let retry = PlaybackTransition(operation: .retry(attempted: [version.source.id, next.version.source.id]),
-          start: .resume(.item))
-        prepared = try await alternate.openSelectedFile(using: read, for: retry)
+        let version = plan.selection.version
+        guard !plan.findDisc, !version.item.hasMultipleParts, !plan.fromDiscQueue,
+          version.source.isBluRayFolder else { throw DiscError.missing }
+        var attempted: Set<String> = [version.source.id]
+        let canChangeVersion: Bool
+        switch request.operation {
+        case .item: canChangeVersion = true
+        case .retry(let tried):
+          attempted.formUnion(tried)
+          canChangeVersion = true
+        case .version, .restart(.version): canChangeVersion = false
+        case .restore, .part, .restart(.sameFile): throw DiscError.missing
+        }
+        do {
+          guard !failure.triedDirectory, read.scope.apiService?.canOfferDiscSearch == true,
+            var disc = try await plan.prepareDiscIfNeeded(using: read, for: request, recovering: true)
+          else { throw DiscError.missing }
+          read.scope.rememberDiscRecovery(version, on: connection)
+          disc.discExpectation = discExpectation
+          return disc
+        } catch {
+          try read.scope.check()
+          try connection.validateForReading()
+          guard canChangeVersion, DiscError.allowsServerFallback(error),
+            let next = try await version.wholeFileFallback(on: connection, excluding: attempted),
+            attempted.insert(next.version.source.id).inserted else { throw error }
+          plan = PlaybackPlan(connection: connection, selection: next, discExpectation: discExpectation,
+            episode: episode, moviePilot: moviePilot, workTMDBID: workTMDBID, groupEvidence: groupEvidence)
+          request = PlaybackTransition(operation: .retry(attempted: attempted), start: .resume(.item))
+        }
+      } catch let changed as PlaybackSelection.Changed where !refreshed {
+        try read.scope.check()
+        refreshed = true
+        plan.selection = changed.selection
       }
-    } catch let changed as PlaybackSelection.Changed {
-      try read.scope.check()
-      let refreshed = PlaybackPlan(
-        connection: connection, selection: changed.selection, discExpectation: discExpectation,
-        episode: episode, moviePilot: moviePilot, workTMDBID: workTMDBID, pick: pick, groupEvidence: groupEvidence)
-      prepared = try await refreshed.openSelectedFile(using: read, for: transition)
     }
-    prepared.discExpectation = discExpectation
-    return prepared
   }
 
   private func openSelectedFile(

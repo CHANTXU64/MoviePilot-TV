@@ -34664,6 +34664,10 @@ extension PlaybackCoordinatorTests {
   }
 
   func testBluRayManualSwitch404ReturnsToPreviouslyPlayingFile() async throws {
+    for changed in [false, true] { try await checkBluRaySwitchBack(changed: changed) }
+  }
+
+  private func checkBluRaySwitchBack(changed: Bool) async throws {
     configureMovie(playbackInfo: #"""
       {"MediaSources":[{"Id":"file","Container":"mkv","RunTimeTicks":72000000000},
         {"Id":"disc","Container":"bluray","RunTimeTicks":72000000000}]}
@@ -34682,12 +34686,52 @@ extension PlaybackCoordinatorTests {
     app.switchItem(to: "m1", mediaSourceID: "disc", in: session)
     await app.switchTaskForTesting?.value
     XCTAssertEqual(session.mediaSource.id, "disc")
+    if changed {
+      PlaybackURLProtocol.stub.configure {
+        $0.playbackInfo = #"{"MediaSources":[{"Id":"file","Container":"mkv","RunTimeTicks":72000000000},{"Id":"other","Container":"bluray"}]}"#
+      }
+    }
     engine.hasFirstFrame = false
     session.itemDidLoadForTesting()
     session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 404, message: "")))
     await app.switchTaskForTesting?.value
     XCTAssertEqual(app.session?.mediaSource.id, "file")
     XCTAssertEqual(session.startSeconds, 321)
+    app.endCurrentSession()
+  }
+
+  func testBluRayOriginalCanRecoverToSameDiscOrImageWithoutStorageAccess() async throws {
+    for number in ["", "DISC1"] {
+      configureMovie(playbackInfo: """
+        {"MediaSources":[
+          {"Id":"first","Name":"\(number) 4K","Container":"bluray"},
+          {"Id":"other","Name":"DISC2","Container":"bluray"},
+          {"Id":"cut","Name":"\(number) Director","Container":"bluray"},
+          {"Id":"part","Name":"\(number) Part 2","Container":"iso"},
+          {"Id":"extras","Name":"\(number) Extras","Container":"bluray"},
+          {"Id":"second","Name":"\(number) 1080p","Container":"bluray"},
+          {"Id":"image","Name":"\(number) 1080p","Container":"iso"}]}
+        """)
+      let (app, api, _) = mpPlayback(servers: [#"{"name":"emby","type":"emby","enabled":true}"#], admin: false)
+      let direct = stubEmbyConnection
+      app.serverPoolForTesting.connectionOverrideForTesting = { _ in direct }
+      let store = PlaybackVersionStore(accountData: api.accountData)
+      store.remember("first", for: .init(server: "emby", itemID: "m1"))
+      defer { store.clear() }
+      XCTAssertFalse(api.canOfferDiscSearch)
+      await run(app, .serverItem(serverName: "emby", itemID: "m1"))
+      let session = try XCTUnwrap(app.session, app.failure?.message ?? "")
+      XCTAssertEqual(session.mediaSource.id, "first")
+      XCTAssertEqual(session.playback.version.wholeFileAlternatives, ["second", "image"])
+      for expected in ["image", "second"] {
+        session.itemDidLoadForTesting()
+        session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 404, message: "")))
+        await app.switchTaskForTesting?.value
+        XCTAssertEqual(app.session?.mediaSource.id, expected, app.failure?.message ?? "")
+      }
+      XCTAssertEqual(episodeStorageReads, 0)
+      app.endCurrentSession()
+    }
   }
 
   func testBluRayRecoverySkipsOtherDiscsAndPartsAfterLookupOrPlayerFailure() async throws {
@@ -36466,6 +36510,57 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(streams.selected.count, 1)
   }
 
+  func testBluRayMPUnavailableStreamWithoutStorageAccessTriesAnotherFolder() async throws {
+    let (app, api, _) = mpPlayback(admin: false, version: "v3.3.9")
+    XCTAssertFalse(api.canOfferDiscSearch)
+    app.serverPoolForTesting.moviePilotConnector = MoviePilotConnector()
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|42"] = #"""
+        {"item_id":"42","item_type":"Movie","title":"电影","tmdb_id":"42","media_sources":[
+        {"id":"first","name":"4K","container":"bluray"},{"id":"v42","name":"1080p","container":"bluray"}]}
+        """#
+      $0.browseStatus["mp|stream-info|42|first"] = 404
+      $0.browse["mp|stream-info|42|v42"] = Self.manifest()
+    }
+    await run(app, .serverItem(serverName: "mp", itemID: "42"))
+    XCTAssertEqual(app.session?.mediaSource.id, "v42", app.failure?.message ?? "")
+    XCTAssertEqual(mpManifests.compactMap { mpQuery($0)["media_source_id"] }, ["first", "v42"])
+    XCTAssertTrue(transferHistoryQueries().isEmpty)
+    XCTAssertEqual(episodeStorageReads, 0)
+    app.endCurrentSession()
+  }
+
+  func testBluRayMPManualSwitchAndRestartTryDirectoryBeforeGivingUp() async throws {
+    for code in [404, 501] {
+      PlaybackURLProtocol.stub.reset()
+      let (app, _, _) = mpPlayback(version: "v3.3.9")
+      app.serverPoolForTesting.moviePilotConnector = MoviePilotConnector()
+      PlaybackURLProtocol.stub.configure {
+        $0.browse["mp|detail|42"] = #"""
+          {"item_id":"42","item_type":"Movie","title":"电影","tmdb_id":"42","media_sources":[
+          {"id":"v42","container":"mkv"},{"id":"one","name":"DISC1/Bluray","container":"bluray"}]}
+          """#
+        $0.browse["mp|stream-info|42|v42"] = Self.manifest()
+        $0.browseStatus["mp|stream-info|42|one"] = code
+        $0.transferHistoryStatus = 502
+      }
+      await run(app, .serverItem(serverName: "mp", itemID: "42"))
+      let session = try XCTUnwrap(app.session)
+      let change = PlaybackSwitch.item("42", sourceID: "one", position: 321, episode: nil)
+      let action = code == 404 ? change : .restart(versionID: "one")
+      do {
+        _ = try await action.prepare(from: session.switchOrigin, read: app.reporterForTesting.progressRead,
+          resolver: app.episodeResolverForTesting)
+        XCTFail("指定版本读盘失败不应擅自换片源")
+      } catch {
+        XCTAssertFalse(transferHistoryQueries().isEmpty, "\(error)")
+      }
+      XCTAssertEqual(app.session?.mediaSource.id, "v42")
+      XCTAssertEqual(mpManifests.compactMap { mpQuery($0)["media_source_id"] }, ["v42", "one"])
+      app.endCurrentSession()
+    }
+  }
+
   func testBluRayMPUnavailableStreamBeforePlayerFallsBackToWholeFile() async throws {
     for code in [404, 501] {
       PlaybackURLProtocol.stub.reset()
@@ -36476,10 +36571,12 @@ extension PlaybackCoordinatorTests {
           {"item_id":"42","item_type":"Movie","title":"电影","tmdb_id":"42","duration_ms":3600000,"media_sources":[
           {"id":"one","name":"DISC1/Bluray","container":"bluray"},
           {"id":"two","name":"DISC2/Bluray","container":"bluray"},
+          {"id":"copy","name":"DISC1 1080p/Bluray","container":"bluray"},
           {"id":"v42","name":"完整电影","container":"mkv","duration_ms":3600000},
           {"id":"v43","name":"另一份完整电影","container":"mp4","duration_ms":3600000}]}
           """#
         $0.browseStatus["mp|stream-info|42|one"] = code
+        $0.browseStatus["mp|stream-info|42|copy"] = code
         $0.browse["mp|stream-info|42|v42"] = Self.manifest()
         $0.browse["mp|stream-info|42|v43"] = Self.manifest(source: "v43")
         $0.transferHistoryStatus = 502
@@ -36492,7 +36589,7 @@ extension PlaybackCoordinatorTests {
       first.handleCurrent(.failed(.init(kind: "sourceOpenFailed", message: "")))
       await app.switchTaskForTesting?.value
       XCTAssertEqual(app.session?.mediaSource.id, "v43", app.failure?.message ?? "")
-      XCTAssertEqual(mpManifests.compactMap { mpQuery($0)["media_source_id"] }, ["one", "v42", "v43"])
+      XCTAssertEqual(mpManifests.compactMap { mpQuery($0)["media_source_id"] }, ["one", "copy", "v42", "v43"])
       app.endCurrentSession()
     }
   }
