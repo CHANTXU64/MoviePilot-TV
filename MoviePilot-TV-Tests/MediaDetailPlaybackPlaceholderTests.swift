@@ -2076,6 +2076,144 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
 
   // MARK: - 辅助
 
+  // MARK: - 已入库电影的「洗版」
+
+  func testLibraryMovieOffersUpgradeAndOtherMoviesKeepDefaultSubscription() async {
+    let cases: [(exists: String, status: Int, present: Bool)] = [
+      (Self.existsJSON(itemID: "e1", server: "Emby"), 200, true),
+      (Self.existsJSON(itemID: nil), 200, false),
+      (Self.existsJSON(itemID: nil), 500, false),
+    ]
+    for item in cases {
+      DetailPlaceholderURLProtocol.stub.reset()
+      DetailPlaceholderURLProtocol.stub.configure {
+        $0.mediaServers = Self.embyServerJSON
+        $0.existsStatus = item.status
+        $0.existsResponse = item.exists
+      }
+      let model = makeViewModel(detail: movie(title: "电影"), apiService: makeService())
+      XCTAssertTrue(model.awaitsMovieLibrary)
+      model.applyFullDetail(movie(title: "电影"))
+      XCTAssertTrue(model.awaitsMovieLibrary, "入库没有结论前按钮继续转圈")
+      await model.waitForMediaServerCheckForTesting()
+      XCTAssertFalse(model.awaitsMovieLibrary)
+      XCTAssertEqual(model.offersMovieUpgrade, item.present, item.exists)
+      let request = model.buildSubscribeRequest().addRequest
+      XCTAssertEqual(request.best_version, item.present ? 1 : nil)
+      XCTAssertEqual(request.best_version_full, item.present ? 0 : nil)
+    }
+  }
+
+  /// 豆瓣等来源的电影先按来源查不到，映射补齐后再查一次才命中。两次之间不能停转，否则按钮会变两次。
+  func testMappedMovieKeepsWaitingForTheSecondLibraryLookup() async throws {
+    let source = MediaInfo(douban_id: "1234", source: "douban", title: "来源", type: "电影")
+    let service = makeService(version: "v3.3.10")
+    let stub = DetailPlaceholderURLProtocol.stub
+    stub.configure {
+      $0.mediaServers = Self.embyServerJSON
+      $0.cardResponse = #"[{"item_id":"mapped","server":"Emby","subscribed":false}]"#
+      $0.holdCardStatus = true
+    }
+    let model = makeViewModel(detail: source, apiService: service)
+    model.applyFullDetail(source)
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertEqual(model.movieLibrary, .absent)
+    service.sessionScope.mappingDidResolve(identity: try XCTUnwrap(source.identity), type: "movie")
+    XCTAssertTrue(model.awaitsMovieLibrary, "映射一到就重新等待，和订阅补查之间没有空档")
+    let held = await waitUntil { stub.hasHeldCardStatus }
+    XCTAssertTrue(held)
+    stub.releaseCardStatus()
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertFalse(model.awaitsMovieLibrary)
+    XCTAssertTrue(model.offersMovieUpgrade)
+  }
+
+  /// 按钮已经写了「订阅」，之后才查到入库：不再转圈，直接换成「洗版」，表单跟着变。
+  func testSettledMovieButtonSwitchesToUpgradeWithoutSpinningAgain() async throws {
+    let source = MediaInfo(douban_id: "1234", source: "douban", title: "来源", type: "电影")
+    let service = makeService(version: "v3.3.10")
+    DetailPlaceholderURLProtocol.stub.configure {
+      $0.mediaServers = Self.embyServerJSON
+      $0.cardResponse = #"[{"item_id":"mapped","server":"Emby","subscribed":false}]"#
+    }
+    let model = makeViewModel(detail: source, apiService: service)
+    model.applyFullDetail(source)
+    await model.waitForMediaServerCheckForTesting()
+    model.settleMovieButton()
+    XCTAssertFalse(model.offersMovieUpgrade)
+    var states: [MediaDetailViewModel.MovieLibraryState] = []
+    let observer = model.$movieLibrary.sink { states.append($0) }
+    defer { observer.cancel() }
+    service.sessionScope.mappingDidResolve(identity: try XCTUnwrap(source.identity), type: "movie")
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertTrue(model.offersMovieUpgrade)
+    XCTAssertEqual(model.buildSubscribeRequest().best_version, 1)
+    XCTAssertFalse(states.contains(.checking), "停转后重查不能再转起来")
+    XCTAssertEqual(states.filter { $0 == .present }.count, 1, "只换一次字")
+  }
+
+  func testSlowLibraryLookupStopsWaitingThenSwitchesWhenResultArrives() async {
+    let stub = DetailPlaceholderURLProtocol.stub
+    stub.configure {
+      $0.mediaServers = Self.embyServerJSON
+      $0.holdExists = true
+      $0.existsResponse = Self.existsJSON(itemID: "late", server: "Emby")
+    }
+    let model = makeViewModel(detail: movie(title: "慢"), apiService: makeService())
+    model.applyFullDetail(movie(title: "慢"))
+    let ended = await waitUntil(timeout: MediaDetailViewModel.movieLibraryWait + .seconds(3)) {
+      !model.awaitsMovieLibrary
+    }
+    XCTAssertTrue(ended)
+    model.settleMovieButton()
+    XCTAssertFalse(model.offersMovieUpgrade)
+    XCTAssertNil(model.buildSubscribeRequest().best_version)
+    stub.releaseCardStatus()
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertTrue(model.offersMovieUpgrade)
+    XCTAssertEqual(model.buildSubscribeRequest().best_version, 1)
+  }
+
+  /// 关掉应用内播放后仍要知道电影有没有入库。首页卡片已确认的直接用，不多发请求。
+  func testMovieUpgradeWorksWithInAppPlaybackOff() async {
+    UserDefaults.standard.set(false, forKey: PlaybackPreferences.inAppPlaybackKey)
+    let stub = DetailPlaceholderURLProtocol.stub
+    stub.configure { $0.existsResponse = Self.existsJSON(itemID: "e1", server: "Emby") }
+    for snapshot in [nil, embySnapshot(confirmedByNavigation: true)] {
+      let before = stub.requests().filter { $0.path.hasSuffix("/mediaserver/exists") }.count
+      let detail = movie(title: "关闭播放")
+      let model = MediaDetailViewModel(
+        detail: detail, apiService: makeService(version: "v3.3.10"), libraryJumpSnapshot: snapshot,
+        allowsLibraryJump: false)
+      viewModels.append(model)
+      model.applyFullDetail(detail)
+      await model.waitForMediaServerCheckForTesting()
+      XCTAssertNil(model.inAppPlaybackTarget)
+      XCTAssertTrue(model.offersMovieUpgrade)
+      let after = stub.requests().filter { $0.path.hasSuffix("/mediaserver/exists") }.count
+      XCTAssertEqual(after - before, snapshot == nil ? 1 : 0)
+    }
+  }
+
+  /// 刚入库的片子 MoviePilot 还没同步到，查询说没有，首页卡片已确认的结论不能被它改回去。
+  func testConfirmedHomeCardKeepsUpgradeWhenLookupMisses() async {
+    let stub = DetailPlaceholderURLProtocol.stub
+    stub.configure {
+      $0.mediaServers = Self.embyServerJSON
+      $0.existsResponse = Self.existsJSON(itemID: nil)
+    }
+    let detail = movie(title: "刚入库")
+    let model = makeViewModel(
+      detail: detail, apiService: makeService(), libraryJumpSnapshot: embySnapshot(confirmedByNavigation: true))
+    var states: [MediaDetailViewModel.MovieLibraryState] = []
+    let observer = model.$movieLibrary.removeDuplicates().sink { states.append($0) }
+    defer { observer.cancel() }
+    model.applyFullDetail(detail)
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertTrue(stub.requests().contains { $0.path.hasSuffix("/mediaserver/exists") })
+    XCTAssertEqual(states, [.present])
+  }
+
   private func playLinkRequestCount() -> Int {
     DetailPlaceholderURLProtocol.stub.requests().filter {
       $0.path.hasPrefix("/api/v1/mediaserver/play/")
@@ -2234,6 +2372,7 @@ private final class DetailPlaceholderStub: @unchecked Sendable {
     var holdDetail = false
     var holdCredits = false
     var hasRecommendation = false
+    var holdExists = false
     var existsStatus = 200
     var existsResponse = #"{"success":true,"data":{"item":{}}}"#
     var playLinks: [String: String] = [:]
@@ -2327,6 +2466,10 @@ private final class DetailPlaceholderURLProtocol: URLProtocol {
         self.respond(statusCode: 200, body: scenario.hasRecommendation
           ? "[]" : #"[{"source":"themoviedb","id":"55","name":"演员"}]"#)
       }
+      return
+    }
+    if scenario.holdExists && url.path == "/api/v1/mediaserver/exists" {
+      Self.stub.hold { self.respond(statusCode: scenario.existsStatus, body: scenario.existsResponse) }
       return
     }
     if url.path == "/api/v1/system/setting/MediaServers" {

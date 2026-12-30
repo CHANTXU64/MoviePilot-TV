@@ -727,12 +727,15 @@ class SubscribeSeasonViewModel: ObservableObject {
     }
   }
 
+  /// 这一季的集都在媒体库里。没查到入库状态时按不确定处理，不算完整。
+  func isSeasonFullyAvailable(_ seasonNumber: Int) -> Bool {
+    isSeasonAvailabilityLoaded && (seasonsNotExisted[seasonNumber] ?? 0) == 0
+  }
+
   func prepareSubscription(seasonNumber: Int) {
     guard apiService?.accessPolicy.canSubscribe(to: "电视剧") == true else { return }
     // 已完整入库的季显式全集洗版；其他情况不传洗版字段，让后端应用默认配置。
-    let isFullyAvailable =
-      isSeasonAvailabilityLoaded
-      && (seasonsNotExisted[seasonNumber] == nil || seasonsNotExisted[seasonNumber] == 0)
+    let isFullyAvailable = isSeasonFullyAvailable(seasonNumber)
 
     self.sheetSubscribe = Subscribe(
       id: nil,
