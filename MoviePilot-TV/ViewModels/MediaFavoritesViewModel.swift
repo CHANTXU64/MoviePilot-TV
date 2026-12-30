@@ -17,8 +17,6 @@ final class MediaFavoritesViewModel: ObservableObject {
   private let apiService: APIService
   private let favorites: MediaFavorites
   private let position: Position
-  private let details = CoalescingCache<FavoriteTarget, MoviePilotMediaItem>(
-    ttl: MoviePilotMediaClient.detailTTL, capacity: 48, renewsTTLOnAccess: false, cancelsAbandonedLoads: true)
   private var initialLoad: Task<Void, Never>?
   private var refreshTask: Task<Void, Never>?
   private var needsRefresh = false
@@ -125,7 +123,6 @@ final class MediaFavoritesViewModel: ObservableObject {
 
   private func checkAvailability() {
     guard !paginator.isRetired else { return }
-    details.invalidateAll()
     guard apiService.canUseFavorites, !apiService.sessionScope.playbackCoordinator.favoriteServers.isEmpty else {
       refreshTask?.cancel()
       focusAfterRemoval = nil
@@ -251,16 +248,10 @@ final class MediaFavoritesViewModel: ObservableObject {
 
   // MARK: - 单季和单集
 
-  /// 卡片和面板共享短期读取。换服后，旧页面即使还在导航栈里也不能沿用旧详情。
   func detail(of target: FavoriteTarget) async throws -> MoviePilotMediaItem {
-    guard !paginator.isRetired, apiService.canFavorite(target),
-      let server = apiService.sessionScope.playbackCoordinator.favoriteServers.first(where: { $0.name == target.server })
-    else { throw CancellationError() }
-    let detail = try await apiService.sessionCachedValue(details, key: target) { [weak self] in
-      guard let self, !self.paginator.isRetired, self.apiService.canBrowseLibrary(on: server) else { throw CancellationError() }
-      return try await self.apiService.fetchFavoriteDetail(target)
-    }
-    guard !paginator.isRetired, apiService.canBrowseLibrary(on: server) else { throw CancellationError() }
+    guard !paginator.isRetired else { throw CancellationError() }
+    let detail = try await favorites.detail(of: target)
+    guard !paginator.isRetired else { throw CancellationError() }
     return detail
   }
 }

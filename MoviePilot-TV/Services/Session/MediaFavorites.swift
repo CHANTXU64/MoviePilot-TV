@@ -42,12 +42,21 @@ final class MediaFavorites {
     let season: Int
   }
 
+  @ObservationIgnored private var mappings: FavoriteMappingStore?
+  @ObservationIgnored private let now: () -> Date
   @ObservationIgnored private let seasons = CoalescingCache<FavoriteTarget, [Int: String]>(
-    ttl: MoviePilotMediaClient.detailTTL, capacity: 16, renewsTTLOnAccess: false, cancelsAbandonedLoads: true)
-  @ObservationIgnored private let episodes = CoalescingCache<SeasonKey, [ServerMediaItem]>(
-    ttl: MoviePilotMediaClient.detailTTL, capacity: 16, renewsTTLOnAccess: false, cancelsAbandonedLoads: true)
+    ttl: 0, capacity: 1, cancelsAbandonedLoads: true, ttlForValue: { _ in nil })
+  @ObservationIgnored private let episodes: CoalescingCache<SeasonKey, [ServerMediaItem]>
+  @ObservationIgnored private let details: CoalescingCache<FavoriteTarget, MoviePilotMediaItem>
+  @ObservationIgnored private let checks = CoalescingCache<FavoriteTarget, MoviePilotMediaItem>(
+    ttl: 0, capacity: 1, cancelsAbandonedLoads: true, ttlForValue: { _ in nil })
 
-  init(apiService: APIService) { self.apiService = apiService }
+  init(apiService: APIService, now: @escaping () -> Date = Date.init) {
+    self.apiService = apiService
+    self.now = now
+    episodes = CoalescingCache(ttl: 600, capacity: 256, renewsTTLOnAccess: false, cancelsAbandonedLoads: true, now: now)
+    details = CoalescingCache(ttl: 12 * 3600, capacity: 512, renewsTTLOnAccess: false, cancelsAbandonedLoads: true, now: now)
+  }
 
   func status(of target: FavoriteTarget) -> Status { statuses[target]?.status ?? .unknown }
   func isSaving(_ target: FavoriteTarget) -> Bool { saving[target] != nil }
@@ -70,8 +79,7 @@ final class MediaFavorites {
     case .failure(let error):
       if (error as? APIError)?.isNotFound == true {
         publish(.missing, for: target, requestedAt: read.started)
-        seasons.invalidate(target)
-        episodes.invalidate { $0.series == target }
+        await forgetMissing(target, api: apiService)
         return
       }
       Logger.warning("读取收藏状态失败: \(APIError.diagnosticCategory(error))")
@@ -148,6 +156,91 @@ final class MediaFavorites {
 
   // MARK: - 单季和单集
 
+  /// 收藏页的卡片和面板只复用展示信息，播放与收藏状态另行核对。
+  func detail(of target: FavoriteTarget) async throws -> MoviePilotMediaItem {
+    guard let api = apiService, api.canFavorite(target),
+      let server = api.sessionScope.playbackCoordinator.favoriteCatalog?.server(named: target.server),
+      api.sessionScope.playbackCoordinator.favoriteServers.contains(where: { $0.destination == server.destination }),
+      let bound = target.bound(to: server) else { throw CancellationError() }
+    let source = MediaLibraryServer(name: server.name, destination: server.destination)
+    guard api.canBrowseLibrary(on: source) else { throw CancellationError() }
+    let detail = try await api.sessionCachedValue(details, key: bound) {
+      guard api.canBrowseLibrary(on: source) else { throw CancellationError() }
+      return try await api.fetchFavoriteDetail(bound)
+    }
+    guard api.canBrowseLibrary(on: source), api.canFavorite(bound) else { throw CancellationError() }
+    return detail
+  }
+
+  private func mappingStore(_ api: APIService) async -> FavoriteMappingStore {
+    let account = api.accountData
+    let store: FavoriteMappingStore
+    if let mappings, mappings.file == account.favoriteMappingFile {
+      store = mappings
+    } else {
+      store = FavoriteMappingStore(account: account, now: now)
+      mappings = store
+    }
+    await store.prepare()
+    return store
+  }
+
+  private func seriesKey(_ series: FavoriteTarget, api: APIService) -> FavoriteMappingStore.Series? {
+    guard let destination = series.destination,
+      let namespace = api.sessionScope.playbackCoordinator.recognitionNamespace(
+        for: MediaLibraryServer(name: series.server, destination: destination)) else { return nil }
+    return .init(namespace: namespace, itemID: series.itemID)
+  }
+
+  private func forgetMissing(_ target: FavoriteTarget, api: APIService) async {
+    checks.invalidate(target)
+    details.invalidate(target)
+    seasons.invalidate(target)
+    episodes.invalidate { key in
+      guard key.series.server == target.server else { return false }
+      return key.series == target || episodes.cachedValue(for: key)?.contains {
+        $0.id == target.itemID || $0.episodeSeasonID == target.itemID
+      } == true
+    }
+    guard let server = api.sessionScope.playbackCoordinator.favoriteCatalog?.server(named: target.server),
+      let bound = target.bound(to: server), let key = seriesKey(bound, api: api) else { return }
+    let store = await mappingStore(api)
+    guard api.canListFavorite(bound), status(of: target) == .missing else { return }
+    // 季目录的在途读取按整剧编号合并，删除季条目时也要让这些读取重新取值。
+    let parents = store.remove(itemID: bound.itemID, namespace: key.namespace)
+    for parent in parents {
+      if let series = bound.child(parent.itemID) { seasons.invalidate(series) }
+    }
+  }
+
+  private func seasonIDs(
+    for child: FavoriteChild, series: FavoriteTarget, api: APIService
+  ) async throws -> [Int: String] {
+    let key = seriesKey(series, api: api)
+    let store = await mappingStore(api)
+    guard api.canListFavorite(series), !Task.isCancelled else { throw CancellationError() }
+    func containsMissingSeason(_ ids: [Int: String]) -> Bool {
+      ids.values.contains { id in
+        guard let target = series.child(id) else { return true }
+        return self.status(of: target) == .missing
+      }
+    }
+    // 普通季只需确认该季编号。剧集组还要判断有没有其他分季，沿用短期的完整目录。
+    if let key, let ids = store.seasons(for: key, needsFullCatalog: child.groupSeason != nil) {
+      if child.groupSeason != nil {
+        if !containsMissingSeason(ids) { return ids }
+      } else if let target = series.child(ids[child.season]), status(of: target) != .missing {
+        return ids
+      }
+    }
+    return try await api.sessionCachedValue(seasons, key: series) {
+      let ids = try await api.fetchFavoriteSeasons(series)
+      guard !Task.isCancelled, api.canListFavorite(series) else { throw CancellationError() }
+      if let key, !containsMissingSeason(ids) { store.record(ids, for: key) }
+      return ids
+    }
+  }
+
   func resolve(_ child: FavoriteChild) async -> FavoriteChild.Resolved? {
     guard let apiService, apiService.canFavorite(child.series), child.season >= 0,
       status(of: child.series) != .missing else { return nil }
@@ -163,9 +256,7 @@ final class MediaFavorites {
       if let episode = child.episode {
         target = try await resolveEpisode(episode, season: child.season, series: series, server: server, api: apiService)
       } else {
-        let ids = try await apiService.sessionCachedValue(seasons, key: series) {
-          try await apiService.fetchFavoriteSeasons(series)
-        }
+        let ids = try await seasonIDs(for: child, series: series, api: apiService)
         if let group = child.groupSeason {
           guard let number = try await groupedSeason(group, displayed: child.season, ids: ids,
             series: series, server: server, api: apiService) else { return nil }
@@ -283,22 +374,104 @@ final class MediaFavorites {
     let confirmed: Bool
   }
 
+  /// 收藏页展示的简介可以长期复用。用于确定收藏目标的文件身份必须以这次读取为准。
+  private func checkFile(_ target: FavoriteTarget, api: APIService) async throws -> ServerMediaItem? {
+    let detail = try await api.sessionCachedValue(checks, key: target) {
+      try await api.fetchFavoriteDetail(target)
+    }
+    return detail.item()
+  }
+
+  private func cachedMatch(
+    _ key: FavoriteMappingStore.Episode, series: FavoriteTarget, store: FavoriteMappingStore, api: APIService
+  ) async throws -> FileMatch? {
+    guard let id = store.episode(for: key), let target = series.child(id) else { return nil }
+    do {
+      if status(of: target) != .missing, let item = try await checkFile(target, api: api),
+        store.episode(for: key) == id, item.kind == .episode, item.seriesID == series.itemID, item.seasonNumber == key.season,
+        ServerEpisodeIndex.recheck(item, recorded: nil, tmdbEpisodeID: key.tmdbEpisode) == .same {
+        return FileMatch(target: target, seasonID: item.episodeSeasonID, confirmed: true)
+      }
+    } catch let error as APIError where error.isNotFound {}
+    guard api.canListFavorite(series), !Task.isCancelled else { throw CancellationError() }
+    details.invalidate(target)
+    if store.episode(for: key) == id { store.forget(key) }
+    return nil
+  }
+
   private func browseMatch(
     in season: Int, order: [TmdbEpisode], episodeIDs: Set<Int>, forSeason: Bool,
     seriesID: Int, series: FavoriteTarget, server: PlaybackServer, api: APIService
   ) async throws -> FileMatch? {
     guard !episodeIDs.isEmpty, api.canListFavorite(series) else { return nil }
-    let files = try await api.sessionCachedValue(episodes, key: SeasonKey(series: series, season: season)) {
-      try await api.fetchFavoriteEpisodes(series, season: season, on: server)
+    let key = SeasonKey(series: series, season: season)
+    let store = await mappingStore(api)
+    guard api.canListFavorite(series), !Task.isCancelled else { throw CancellationError() }
+    let owner = seriesKey(series, api: api)
+    var mapping: FavoriteMappingStore.Episode?
+    if !forSeason, let episode = episodeIDs.first, episode > 0, seriesID > 0, let owner {
+      let entry = FavoriteMappingStore.Episode(series: owner, season: season, tmdbSeries: seriesID, tmdbEpisode: episode)
+      mapping = entry
+      // 已经拿到完整清单时，按清单判断多版本和文件归属。冷启动时可直接按已确认的编号查一集。
+      if episodes.cachedValue(for: key) == nil,
+        let match = try await cachedMatch(entry, series: series, store: store, api: api) { return match }
     }
-    let index = ServerEpisodeIndex(serverName: series.server, hasSeries: true, episodes: files,
-      lists: [.init(episodeGroup: nil, season: season): order], permitsNumberPlayback: true)
-    let candidates = episodeIDs.sorted().flatMap { index.candidates(for: $0, series: seriesID, on: server) }
-    let confirmed = candidates.filter(\.confirmed)
-    let choices = confirmed.isEmpty ? candidates : confirmed
-    // 季面板只需核实该季是否包含本组的集，摘要缺编号时每季至多补读一条详情。
-    guard let file = choices.first, forSeason || choices.count == 1 else { return nil }
-    return try await verify(file, fromGroupPanel: false, series: series, server: server, api: api)
+    func candidates(in files: [ServerMediaItem]) -> [EpisodeFileCandidate]? {
+      let index = ServerEpisodeIndex(serverName: series.server, hasSeries: true, episodes: files,
+        lists: [.init(episodeGroup: nil, season: season): order], permitsNumberPlayback: true)
+      let all = episodeIDs.sorted().flatMap { index.candidates(for: $0, series: seriesID, on: server) }
+      let confirmed = all.filter(\.confirmed)
+      let choices = confirmed.isEmpty ? all : confirmed
+      guard forSeason || choices.count <= 1 else {
+        if let mapping { store.forget(mapping) }
+        return nil
+      }
+      return choices
+    }
+    func checked(
+      _ file: EpisodeFileCandidate, in files: [ServerMediaItem]
+    ) async throws -> (match: FileMatch?, stale: Bool) {
+      let listing = episodes.observe(files, for: key)
+      let previous = mapping.flatMap { store.episode(for: $0) }
+      let result: FileMatch?
+      var missing = false
+      do {
+        result = try await verify(file, fromGroupPanel: false, series: series, server: server, api: api)
+      } catch let error as APIError where error.isNotFound {
+        missing = true
+        result = nil
+      }
+      guard !listing.isSuperseded, api.canListFavorite(series), !Task.isCancelled else { throw CancellationError() }
+      if missing, let target = series.child(file.id.itemID) { details.invalidate(target) }
+      if let mapping {
+        if let result, result.confirmed, !file.confirmed || file.item.tmdbEpisodeID == mapping.tmdbEpisode {
+          if store.episode(for: mapping) != result.target.itemID { store.record(result.target.itemID, for: mapping) }
+        } else if store.episode(for: mapping) == file.id.itemID {
+          store.forget(mapping)
+        }
+      }
+      return (result, missing || (result == nil && previous == file.id.itemID))
+    }
+
+    // 清单中的文件已删除时，即使从未单独打开过这一集，也要重读一次清单。
+    var rejected: ServerFileRef?
+    if let files = episodes.cachedValue(for: key) {
+      guard let choices = candidates(in: files) else { return nil }
+      if let file = choices.first {
+        let result = try await checked(file, in: files)
+        guard result.stale else { return result.match }
+        rejected = file.id
+      }
+      episodes.removeCachedValue(forKey: key)
+    }
+    let files = try await api.sessionCachedValue(episodes, key: key) {
+      let rows = try await api.fetchFavoriteEpisodes(series, season: season, on: server)
+      guard !Task.isCancelled, api.canListFavorite(series) else { throw CancellationError() }
+      if let owner { store.reconcile(rows, for: owner, season: season) }
+      return rows
+    }
+    guard let file = candidates(in: files)?.first(where: { $0.id != rejected }) else { return nil }
+    return try await checked(file, in: files).match
   }
 
   /// 补查某一套分季失败不抹掉另一套的结果。取消、撤权和会话变化仍终止整个查找。
@@ -326,8 +499,7 @@ final class MediaFavorites {
     // 仅按编号命中的浏览摘要没有单集外部编号，详情补回的编号不能指向另一集。
     guard let match = file.match, match.hasNoContraryEvidence, !match.numberingConflict,
       match.acceptsCardPlayback || fromGroupPanel else { return nil }
-    let detail = try await api.fetchFavoriteDetail(target)
-    guard let fresh = detail.item(), fresh.kind == .episode,
+    guard let fresh = try await checkFile(target, api: api), fresh.kind == .episode,
       fresh.seriesID == nil || fresh.seriesID == series.itemID,
       ServerEpisodeIndex.recheck(fresh.usingListing(file.item), recorded: file.item, tmdbEpisodeID: file.episode) == .same
     else { return nil }
@@ -356,6 +528,8 @@ final class MediaFavorites {
   /// 服务器撤下时只移除对应的状态，其他服务器上同号的收藏和进行中的操作不受影响。
   func discard(where matches: (FavoriteTarget) -> Bool) {
     statusReads.invalidate(where: matches)
+    checks.invalidate(where: matches)
+    details.invalidate(where: matches)
     seasons.invalidate(where: matches)
     episodes.invalidate { matches($0.series) }
     saving = saving.filter { !matches($0.key) }
@@ -364,6 +538,9 @@ final class MediaFavorites {
 
   func removeAll() {
     statusReads.invalidateAll()
+    checks.invalidateAll()
+    details.invalidateAll()
+    mappings = nil
     seasons.invalidateAll()
     episodes.invalidateAll()
     saving.removeAll()

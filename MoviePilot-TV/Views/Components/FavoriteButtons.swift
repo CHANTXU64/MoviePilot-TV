@@ -19,7 +19,7 @@ extension MediaFavorites {
     of itemID: FavoriteTarget, target: String = "", listed: Bool? = nil, librarySeason: Int? = nil,
     allowsRemovingMissing: Bool = false
   ) -> Presentation? {
-    let season = librarySeason.map { $0 == 0 ? "媒体库特别篇" : "媒体库第 \($0) 季" }
+    let season = librarySeason.map { $0 == 0 ? "特别篇" : "第 \($0) 季" }
     let title = "收藏" + (season ?? target)
     let isLoading = isSaving(itemID)
     let status = status(of: itemID)
@@ -71,14 +71,22 @@ struct ChildFavoriteButton: View {
       if let resolved, resolved.child == child, favorites.status(of: child.series) != .missing {
         SheetFavoriteButton(
           favorites: favorites, itemID: resolved.result.target, target: child.episode == nil ? "这一季" : "这一集",
-          librarySeason: resolved.result.librarySeason)
+          librarySeason: resolved.result.librarySeason, refreshesOnAppear: false)
           .id(resolved.result.target)
       }
     }
     .task(id: child) {
       let target = await favorites.resolve(child)
       guard !Task.isCancelled else { return }
-      resolved = target.map { (child, $0) }
+      guard let item = target else { resolved = nil; return }
+      resolved = (child, item)
+      await favorites.refresh(item.target)
+      // 服务器删除并重新入库后，原编号可能已失效。在当前面板内重新定位一次。
+      guard !Task.isCancelled, favorites.status(of: item.target) == .missing, child.episode?.file == nil,
+        let replacement = await favorites.resolve(child), !Task.isCancelled, replacement.target != item.target
+      else { return }
+      resolved = (child, replacement)
+      await favorites.refresh(replacement.target)
     }
   }
 }
@@ -90,6 +98,7 @@ struct SheetFavoriteButton: View {
   /// 「这一季」或「这一集」。
   let target: String
   var librarySeason: Int?
+  var refreshesOnAppear = true
   var allowsRemovingMissing = false
   /// 需要默认聚焦时传入。
   var focus: FocusState<Bool>.Binding? = nil
@@ -119,7 +128,7 @@ struct SheetFavoriteButton: View {
     }
     .task(id: itemID) {
       problem = nil
-      await favorites.refresh(itemID)
+      if refreshesOnAppear { await favorites.refresh(itemID) }
     }
   }
 }

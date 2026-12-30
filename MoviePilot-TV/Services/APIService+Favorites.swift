@@ -262,12 +262,19 @@ extension APIService {
     struct Season: Decodable {
       let item_id: String
       let season_number: Int
+      let item_type, series_id, server, server_type: String?
     }
     let seasonData = try await favoriteData("/mediaserver/seasons", target: target, params: ["itemid": target.itemID])
     let rows = try await decodeOrUnwrap([LossyDecodable<Season>].self, from: seasonData)
-    let seasons = try LossyDecodable.validValues(rows).filter { $0.season_number >= 0 && $0.item_id.nilIfBlank != nil }
+    let seasons = try LossyDecodable.validValues(rows).filter { row in
+      row.season_number >= 0 && row.item_id.nilIfBlank != nil
+        && (row.item_type == nil || row.item_type?.lowercased() == "season")
+        && (row.server == nil || row.server == target.server)
+        && (row.server_type == nil || row.server_type?.lowercased() == target.serverType?.rawValue)
+        && (row.series_id == nil || target.child(row.series_id) == target)
+    }
     return Dictionary(grouping: seasons, by: \.season_number).compactMapValues { rows in
-      let ids = Set(rows.map(\.item_id))
+      let ids = Set(rows.compactMap { target.child($0.item_id)?.itemID })
       return ids.count == 1 ? ids.first : nil
     }
   }
