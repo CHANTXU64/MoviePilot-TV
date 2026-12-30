@@ -13,6 +13,7 @@ struct PlaybackPlan: Sendable {
   var resumeDiscWithOriginal = false
   var resumeDirectory = false
   var discExpectation: LibraryItemExpectation?
+  var movieInventory: DiscInventory?
   var episode: QueuedEpisode?
   var moviePilot: PlaybackMetadata?
   var workTMDBID: Int?
@@ -85,6 +86,7 @@ enum PlaybackPreparation {
       localDisc = await DiscWatchProgress.latest(requested, on: connection, scope: scope)?.context
     }
     let current: ServerMediaItem
+    var savedInventory: DiscInventory?
     if let localDisc {
       await DiscWatchProgress.checkBinding(on: connection, scope: scope)
       try scope.check()
@@ -96,6 +98,9 @@ enum PlaybackPreparation {
       guard current.id == localDisc.itemID, DiscWatchProgress.identity(of: current) == localDisc.identity else {
         if automaticCopy { throw PlaybackError.notFound }
         throw DiscError.changed
+      }
+      if localDisc.discBookmark != nil, target.movieFile?.pick == nil {
+        savedInventory = try DiscHomeBookmark.movie(for: localDisc, in: store)
       }
     } else { current = requested }
     let type = requested.kind == .movie ? "电影" : "电视剧"
@@ -111,16 +116,18 @@ enum PlaybackPreparation {
       for: item, on: connection, media: media, scope: scope, target: target, server: server, prewarm: prewarm)
     let versions: PlaybackVersions
     let canTryDirectory = item.kind == .movie && target.movieFile?.pick == nil && scope.apiService?.canOfferDiscSearch == true
-    if (localDisc != nil && localDisc?.sourceID == nil || canTryDirectory),
-      !item.hasFile || connection is EmbyServerConnection {
+    let checkDirectory = (localDisc != nil && localDisc?.sourceID == nil || canTryDirectory)
+      && (!item.hasFile || connection is EmbyServerConnection)
+    if savedInventory != nil || checkDirectory {
       let available: PlaybackVersions?
-      if item.hasFile, let emby = connection as? EmbyServerConnection {
+      if savedInventory == nil, item.hasFile, let emby = connection as? EmbyServerConnection {
         available = try await emby.versionsAllowingDisc(for: item, discRequested: localDisc != nil)
       } else { available = nil }
       guard let available else {
         let details = await lookup
         try scope.check()
         var plan = PlaybackPlan.discOnly(item, on: connection)
+        plan.movieInventory = savedInventory
         plan.discExpectation = target.discExpectation(media: media)
         plan.moviePilot = details.resolution?.metadata
         plan.workTMDBID = knownWork ?? details.resolution?.workTMDBID
@@ -147,7 +154,7 @@ enum PlaybackPreparation {
       localDisc: localDisc)
     let version = selection.version
     let resumeDirectory = localDisc?.readsDirectory == true && pick == nil
-      && localDisc?.matchesDirectory(version) == true
+      && version.uniqueSourceID != nil && localDisc?.directoryID(in: version.sources) == version.uniqueSourceID
     let resumeLookup = localDisc != nil && pick == nil && !resumeDirectory
       && (localDisc?.readsDirectory == true || version.choice.reason != .remembered)
       && scope.apiService?.canOfferDiscSearch == true
@@ -328,19 +335,13 @@ enum PlaybackPreparation {
     }
     try scope.check()
     guard let context else { return selected }
-    let id: String
-    if let sourceID = context.sourceID {
-      id = sourceID
-    } else if let label = context.label {
-      let matching = versions.sources.filter { $0.isBluRayFolder && $0.discEdition.label == label }
-      guard matching.count == 1, let source = matching.first else { return selected }
-      id = source.id
-    } else { return selected }
-    guard let index = PlaybackVersionPolicy.UniqueIDs(versions.sources)[id],
-      versions.sources[index].isBluRayFolder, versions.sources[index].isDirectlyPlayable,
-      versions.sources[index].versionHint != .extra,
-      context.label == nil || versions.sources[index].discEdition.label == nil || versions.sources[index].discEdition.label == context.label
-    else { return selected }
+    guard let id = context.directoryID(in: versions.sources),
+      let index = PlaybackVersionPolicy.UniqueIDs(versions.sources)[id],
+      versions.sources[index].isDirectlyPlayable, versions.sources[index].versionHint != .extra else {
+      if localDisc != nil, let label = context.label, let actual = selected.version.source.discEdition.label,
+        selected.version.source.isBluRayFolder, label != actual { throw DiscError.changed }
+      return selected
+    }
     return try versions.select(.remembered(id))
   }
 

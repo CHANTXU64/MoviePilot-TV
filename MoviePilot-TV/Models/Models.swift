@@ -1708,7 +1708,7 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
   let server_type: MediaServerType?
   var serverType: MediaServerType? { server_type.map { MediaServerType(rawValue: $0.rawValue.lowercased()) } }
   /// 已播放百分比（0…100），只有「继续观看」接口给；「最近添加」没有这个键。
-  let percent: Double?
+  var percent: Double?
   /// 「已看」或「N 集未看」，只有浏览媒体库的条目给。
   var watchText: String?
   /// 本地投影只存在于继续观看行，不进入媒体服务器协议。

@@ -3329,6 +3329,14 @@ extension AccountSwitchingTests {
     let api = manager.current
     let proxy = try XCTUnwrap(api.adminSessionProxy)
     let choice = DiscEpisodeSelector.Choice(title: disc.main, remember: "episode")
+    let damaged = Data([1, 2, 3])
+    XCTAssertTrue(api.accountData.setData(damaged, for: .bluRayPlaylists))
+    do {
+      try await choice.save(using: disc.accessForTesting)
+      XCTFail("不能覆盖无法解码的选集记忆")
+    } catch { XCTAssertEqual(error as? DiscError, .memory) }
+    XCTAssertEqual(api.accountData.data(for: .bluRayPlaylists), damaged)
+    XCTAssertTrue(api.accountData.setData(nil, for: .bluRayPlaylists))
     try await choice.save(using: disc.accessForTesting)
     XCTAssertEqual(api.accountData.decoded([String: String].self, for: .bluRayPlaylists)?["episode"]?.lowercased(), "00001.mpls")
     let previous = ["episode": "previous.mpls"]

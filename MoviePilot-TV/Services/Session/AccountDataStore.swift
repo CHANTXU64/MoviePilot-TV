@@ -624,8 +624,13 @@ final class AccountDataScope {
   }
 
   func decoded<T: Decodable>(_ type: T.Type, for id: AccountPreferenceID) -> T? {
-    guard let data = data(for: id) else { return nil }
-    return try? JSONDecoder().decode(type, from: data)
+    try? readDecoded(type, for: id)
+  }
+
+  /// 读改写时只允许在记录不存在时使用初值，保留暂时不可读或无法解码的原件。
+  func readDecoded<T: Decodable>(_ type: T.Type, for id: AccountPreferenceID) throws -> T? {
+    guard let data = try readData(for: id) else { return nil }
+    return try JSONDecoder().decode(type, from: data)
   }
 
   @discardableResult

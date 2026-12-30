@@ -13,7 +13,7 @@ struct LocalWatchPositions {
     var partition: String?
     var independent: Bool?
     var readsDirectory: Bool?
-    /// 纯 MP 原盘的续播书签。旧位置和其他来源无需此字段。
+    /// MP 目录和节目书签，纯本地和已关联服务器的电影都可恢复。
     var discBookmark: Data?
   }
 
@@ -39,8 +39,7 @@ struct LocalWatchPositions {
   }
 
   private func readLibrary() throws -> Library {
-    guard let data = try account.readData(for: storage) else { return [:] }
-    return try JSONDecoder().decode(Library.self, from: data)
+    try account.readDecoded(Library.self, for: storage) ?? [:]
   }
 
   private var saved: Library { (try? readLibrary()) ?? [:] }
@@ -73,7 +72,8 @@ struct LocalWatchPositions {
   }
 
   @discardableResult
-  func record(_ progress: WatchProgress, context: Context? = nil) -> Bool {
+  func record(_ progress: WatchProgress, context: Context? = nil,
+    replacing old: (server: String, key: String)? = nil) -> Bool {
     guard !server.isEmpty, !progress.itemID.isEmpty, progress.positionSeconds.isFinite,
       progress.positionSeconds >= 0, progress.durationSeconds.map({ $0.isFinite && $0 > 0 }) ?? true else { return false }
     guard var library = try? readLibrary() else { return false }
@@ -84,7 +84,12 @@ struct LocalWatchPositions {
     if let seconds {
       positions[progress.itemID] = Position(seconds: seconds, duration: progress.durationSeconds,
         updatedAt: progress.playedAt, context: context)
-    } else if positions.removeValue(forKey: progress.itemID) == nil { return true }
+    } else if positions.removeValue(forKey: progress.itemID) == nil && !(progress.completed && old != nil) { return true }
+    if let old, old.server != server, let previous = library[old.server]?[old.key],
+      (previous.updatedAt ?? .distantPast) <= progress.playedAt {
+      library[old.server]?[old.key] = nil
+      if library[old.server]?.isEmpty == true { library[old.server] = nil }
+    }
     library[server] = positions.isEmpty ? nil : positions
     return save(library, newestKey: progress.itemID)
   }

@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 
-/// 只有纯 MP 读盘没有可返回的服务器条目。把实际选中的盘和节目随已确认的进度一起保存。
+/// 把实际选中的 MP 目录和节目随已确认的进度保存。关联电影的书签只在原服务器分区恢复。
 nonisolated struct DiscHomeBookmark: Codable, Sendable {
   struct Selection: Equatable, Sendable {
     let partition, key, playlist, timeline: String
@@ -70,6 +70,22 @@ nonisolated struct DiscHomeBookmark: Codable, Sendable {
     return data
   }
 
+  private static func decode(_ data: Data, secret: Data, partition: String, key: String) throws -> Self {
+    let box = try AES.GCM.SealedBox(combined: data)
+    let bytes = try AES.GCM.open(box, using: SymmetricKey(data: secret), authenticating: binding(partition, key))
+    return try JSONDecoder().decode(Self.self, from: bytes)
+  }
+
+  @MainActor static func movie(for context: LocalWatchPositions.Context, in store: LocalWatchPositions) throws -> DiscInventory {
+    guard let data = context.discBookmark, context.partition == store.server,
+      let secret = store.account.decoded(Data.self, for: .bluRayBookmarkKey), secret.count == 32,
+      let key = store.all.first(where: { $0.value.context == context })?.key,
+      let record = try? decode(data, secret: secret, partition: store.server, key: key),
+      record.work.season == nil, record.episodeID == nil,
+      LibraryRecognitionHistory.digest([context.identity, "playlist", record.timeline]) == key else { throw DiscError.changed }
+    return record.inventory(partition: store.server, key: key, data: data)
+  }
+
   @MainActor static func cards(in store: LocalWatchPositions, limit: Int) -> [MediaServerPlayItem] {
     readCards(in: store, limit: limit, newestOnly: true)
   }
@@ -95,13 +111,17 @@ nonisolated struct DiscHomeBookmark: Codable, Sendable {
       guard items.count < limit else { break }
       guard let context = position.context, context.partition == store.server, context.independent == true,
         let fraction = position.fraction, let data = context.discBookmark,
-        let box = try? AES.GCM.SealedBox(combined: data),
-        let bytes = try? AES.GCM.open(box, using: SymmetricKey(data: secret), authenticating: binding(store.server, key)),
-        let record = try? JSONDecoder().decode(Self.self, from: bytes),
+        let record = try? decode(data, secret: secret, partition: store.server, key: key),
         let card = record.card(context: context, key: key, data: data), !newestOnly || seen.insert(card.id).inserted else { continue }
       items.append(MediaServerPlayItem(disc: card, percent: fraction * 100))
     }
     return items
+  }
+
+  private func inventory(partition: String, key: String, data: Data) -> DiscInventory {
+    var inventory = DiscInventory(work: work, entries: [entry], partial: false, singleCandidate: true)
+    inventory.resume = Selection(partition: partition, key: key, playlist: playlist, timeline: timeline, bookmark: data)
+    return inventory
   }
 
   @MainActor private func card(context: LocalWatchPositions.Context, key: String, data: Data) -> DiscHomeCard? {
@@ -127,8 +147,7 @@ nonisolated struct DiscHomeBookmark: Codable, Sendable {
     }
     let item = work.item(for: queued?.episode)
     guard item.id == context.itemID, DiscWatchProgress.identity(of: item) == context.identity else { return nil }
-    var inventory = DiscInventory(work: work, entries: [entry], partial: false, singleCandidate: true)
-    inventory.resume = Selection(partition: partition, key: key, playlist: playlist, timeline: timeline, bookmark: data)
+    let inventory = inventory(partition: partition, key: key, data: data)
     guard inventory.target(queued) != nil else { return nil }
     // 每部剧显示最近未看完的一集。不同电影盘、不同正片保留各自的位置。
     let id = "local-bdmv-" + LibraryRecognitionHistory.digest([partition, queued == nil ? key : work.identity])

@@ -155,7 +155,9 @@ nonisolated struct DiscEpisodeSelector: Sendable {
       guard let key = remember, let name = title.playlist else { return }
       try await access.checkAuthorization()
       guard let account = access.target.scope.apiService?.accountData else { throw DiscError.scope }
-      var saved = account.decoded([String: String].self, for: .bluRayPlaylists) ?? [:]
+      guard var saved = try? (account.readDecoded([String: String].self, for: .bluRayPlaylists) ?? [:]) else {
+        throw DiscError.memory
+      }
       if saved.count >= 128, let old = saved.keys.first { saved[old] = nil }
       saved[key] = name
       guard account.save(saved, for: .bluRayPlaylists) else { throw DiscError.memory }

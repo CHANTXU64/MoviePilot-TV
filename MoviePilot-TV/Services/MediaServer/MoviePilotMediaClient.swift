@@ -319,18 +319,24 @@ struct MoviePilotMediaClient: Sendable {
   }
 
   /// 没有批量条目接口时，只核实已有本地续播点的少量电影。一个条目失效不能清空整行。
-  func localResumeItems(_ ids: [String]) async -> [ServerMediaItem] {
-    await withTaskGroup(of: ServerMediaItem?.self) { group in
+  func localResumeItems(_ ids: [String]) async -> (items: [ServerMediaItem], pending: Set<String>) {
+    await withTaskGroup(of: (ServerMediaItem?, String?).self) { group in
       var items: [ServerMediaItem] = []
+      var pending = Set<String>()
+      func append(_ result: (ServerMediaItem?, String?)) {
+        if let item = result.0 { items.append(item) }
+        if let id = result.1 { pending.insert(id) }
+      }
       for (index, id) in ids.enumerated() {
-        if index >= Self.seasonConcurrency, let item = await group.next() ?? nil { items.append(item) }
-        guard !Task.isCancelled, (try? check()) != nil else { group.cancelAll(); return [] }
+        if index >= Self.seasonConcurrency, let result = await group.next() { append(result) }
+        guard !Task.isCancelled, (try? check()) != nil else { group.cancelAll(); return ([], []) }
         group.addTask {
-          try? await self.detail(id, timeout: MediaServerHTTP.quickTimeout, forceRefresh: true)?.item()
+          do { return (try await self.detail(id, timeout: MediaServerHTTP.quickTimeout, forceRefresh: true)?.item(), nil) }
+          catch { return (nil, MoviePilotDiscLocator.temporaryCheckFailure(error) ? id : nil) }
         }
       }
-      for await item in group { if let item { items.append(item) } }
-      return items
+      for await result in group { append(result) }
+      return (items, pending)
     }
   }
 

@@ -348,6 +348,18 @@ extension BluRayPlaybackTests {
     XCTAssertFalse(DiscWatchProgress.shouldDisplay(synchronized, for: newer))
     XCTAssertFalse(DiscWatchProgress.shouldDisplay(synchronized, for: completed))
     XCTAssertTrue(DiscWatchProgress.shouldDisplay(positions[0], for: completed))
+    var mixed = completed
+    mixed.discMetadata.hasOrdinarySource = true
+    XCTAssertFalse(DiscWatchProgress.shouldDisplay(positions[0], for: mixed))
+    XCTAssertTrue(DiscWatchProgress.cards(remote: [], verified: [mixed], positions: positions,
+      server: "A", type: .emby).isEmpty)
+    let pair = try JSONDecoder().decode(MediaServerPlayItem.self, from: Data(
+      #"{"item_id":"1","server_id":"s","title":"电影 1","type":"电影","server_type":"emby"}"#.utf8))
+    let combined = DiscWatchProgress.cards(remote: [pair], verified: verified, positions: [positions[0]],
+      server: "A", type: .emby)
+    XCTAssertEqual(combined.first?.id, pair.id)
+    XCTAssertNil(combined.first?.raw_id)
+    XCTAssertNotNil(combined.first?.localDisc)
     let recent = ServerMediaItem(id: "1", kind: .movie, name: "电影 1", runtimeSeconds: 3600,
       resumePositionSeconds: 1800, lastPlayedAt: Date().addingTimeInterval(10))
     let remoteMovie = MediaServerPlayItem(id: "1", title: "电影 1", type: "电影", server_type: .emby,

@@ -34279,14 +34279,18 @@ extension PlaybackCoordinatorTests {
       let choice = EpisodePlaybackChoice(file: file, isFileChosen: true,
         pick: .init(file: file.id, sourceID: "source1", isVersionChosen: true))
       let queued = QueuedEpisode.fromDetail(context: context, episode: episode, seasonEpisodes: list, choice: choice)
-      let search = try XCTUnwrap(DiscSearch(api, media: media, episode: episode, group: group, available: nil,
+      let work = try XCTUnwrap(DiscWork(media, season: episode.seasonNumber, group: group))
+      let old = DiscInventory(work: work, entries: [
+        .init(root: try XCTUnwrap(DiscPath("/library/old")), range: nil, verified: false)
+      ], partial: false)
+      let search = try XCTUnwrap(DiscSearch(api, media: media, episode: episode, group: group, available: group == nil ? nil : old,
         hasServerItem: entry.canLocateDisc) { inventory in
         XCTAssertNil(inventory)
         app.findDisc(for: .episode(queued, accepting: entry.panelPlaybackAcceptance), media: media)
       })
       XCTAssertTrue(search.viaServer)
       let start = PlaybackURLProtocol.stub.requests().count
-      search.play(nil)
+      XCTAssertFalse(search.startSearch(), "首次查找和已有旧候选的重新查找都应使用服务器文件")
       for _ in 0..<200 where app.isResolving && app.discPicker.request == nil { try await Task.sleep(for: .milliseconds(10)) }
       if let request = app.discPicker.request {
         XCTAssertEqual(request.options.count, 1)
@@ -34947,11 +34951,19 @@ extension PlaybackCoordinatorTests {
     XCTAssertTrue(refreshed.fillsGap(season[3], entry: missing, hasServer: true))
     let reopen = try DiscLibraryConnection(scope: scope, inventory: known)
     XCTAssertThrowsError(try reopen.confirm(known.entries[0], discID: "changed", range: range, fromQueue: false))
+    scope.discSearch.remember(both, api: api)
+    let retried = try XCTUnwrap(scope.discSearch.candidates(work, api: api, hints: []))
+    XCTAssertNil(retried.confirmedDiscs[entry.root])
+    XCTAssertEqual(retried.confirmedDiscs[second.root], "next")
+    let retry = try DiscLibraryConnection(scope: scope, inventory: retried)
+    try retry.confirm(retried.entries[0], discID: "changed", range: range, fromQueue: false)
+    XCTAssertThrowsError(try reopen.confirm(known.entries[0], discID: "changed", range: range, fromQueue: false))
+    XCTAssertEqual(scope.discSearch.candidates(work, api: api, hints: [])?.confirmedDiscs[entry.root], "changed")
     let reloaded = try XCTUnwrap(DiscSearchStore().candidates(work, api: api, hints: []))
     XCTAssertFalse(reloaded.fillsGap(season[2], entry: missing, hasServer: true))
   }
 
-  func testBluRayLocalQueueFollowsOnlyConfirmedDiscAndRejectsChangedProgram() throws {
+  func testBluRayLocalQueueFollowsOnlyConfirmedDiscAndRejectsChangedProgram() async throws {
     let series = MediaInfo(tmdb_id: 42, source: "themoviedb", media_id: "42", title: "剧", type: "电视剧")
     let work = try XCTUnwrap(DiscWork(series, season: 2))
     let range = try XCTUnwrap(DiscEpisodeRange(season: 2, numbers: [3, 4]))
@@ -34967,7 +34979,13 @@ extension PlaybackCoordinatorTests {
     guard case .playable = actual.queueStatus(season[2]) else { return XCTFail("同盘下一集可连播") }
     XCTAssertEqual(actual.entries.map(\.root), [chosen.root])
     XCTAssertTrue(actual.candidates(for: season[3]).isEmpty)
-    guard case .absent = actual.queueStatus(season[3]) else { return XCTFail("盘末正常结束") }
+    let last = season[2]
+    for (list, outcome) in [(season, EpisodeNavigator.Outcome.stop("这张盘已播完，请在详情页选择下一集")),
+                            (Array(season.prefix(3)), .end)] {
+      let queued = QueuedEpisode(context: context(group: nil), episode: last, seasonEpisodes: list)
+      let result = try await actual.adjacent(.next, from: queued, currentItemID: work.item(for: last).id)
+      XCTAssertEqual(result, outcome)
+    }
     let partial = DiscInventory(work: actual.work, entries: actual.entries, partial: true)
     guard case .unknown = partial.queueStatus(season[3]) else { return XCTFail("清单不全不能跳过缺集") }
     try connection.confirm(actual.entries[0], discID: "a", range: range, fromQueue: true)
@@ -36203,6 +36221,55 @@ extension PlaybackCoordinatorTests {
 
   }
 
+  func testBluRayCorruptSelectionMemoryCannotBeOverwrittenByAnotherMovie() async throws {
+    configureMovie(playbackInfo: #"""
+      {"MediaSources":[{"Id":"one","Name":"DISC1/Bluray","Container":"bluray","Path":"/first/movies/Film/DISC1"}]}
+      """#)
+    backendVersion = "v3.3.9"
+    try stubDeniedDisc(at: XCTUnwrap(DiscPath("/library/movies/Film/DISC1")))
+    try stubPlayableDirectory("movies/Film/DISC1", duration: 7200)
+    PlaybackURLProtocol.stub.configure {
+      $0.items["lan.playback-tests.local|m1"] = Self.movie().replacingOccurrences(of: #""Type":"Movie""#,
+        with: #""Type":"Movie","ProviderIds":{"Tmdb":"42"}"#)
+      $0.localRoots = #"[{"library_storage":"local","library_path":"/first/movies"},{"library_storage":"local","library_path":"/library/movies"}]"#
+      $0.discListings["/first/movies/Film/DISC1/"] = (404, "{}")
+      $0.discListings["/library/movies/Film/"] = (200, "[]")
+    }
+    let api = makeService()
+    let app = makeCoordinator(api)
+    let previous = api.accountData.data(for: .bluRayMemory)
+    defer {
+      app.cancelResolving()
+      app.endCurrentSession()
+      api.accountData.setData(previous, for: .bluRayMemory)
+    }
+    let damaged = Data([1, 2, 3])
+    XCTAssertTrue(api.accountData.setData(damaged, for: .bluRayMemory))
+    await run(app, .serverItem(serverName: "emby", itemID: "m1"))
+    let session = try XCTUnwrap(app.session)
+    let (screen, engine) = partScreen(app, session)
+    defer { screen.stop() }
+    var notices: [String] = []
+    session.onNotice = { notices.append($0) }
+    try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
+    session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 404, message: "")))
+    let request = try await waitForDiscChoice(app)
+    let option = try XCTUnwrap(request.options.first)
+    XCTAssertTrue(option.canRemember)
+    app.discPicker.pick(option, remember: true, for: request.id)
+    app.discPicker.finish(request.id)
+    await app.switchTaskForTesting?.value
+    XCTAssertEqual(api.accountData.data(for: .bluRayMemory), damaged)
+    XCTAssertNil(app.failure)
+    XCTAssertEqual(session.playback.stream.discAttempt?.readsDirectory, true)
+    try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
+    engine.finishReading(chapters: [])
+    engine.hasFirstFrame = true
+    try await waitUntil { screen.enginePlayer.loadReturnedAt != nil }
+    screen.enginePlayer.clockDidChange(1, status: .playing, hasFirstFrame: true, isSeeking: false, isBuffering: false)
+    try await waitUntil { notices.contains("未能记住这次蓝光选择，仅本次播放有效") }
+  }
+
   func testBluRayAnotherLibraryWithSameSuffixRequiresConfirmationWithoutIdentification() async throws {
     configureMovie(playbackInfo: #"{"MediaSources":[{"Id":"one","Name":"DISC1/Bluray","Container":"bluray","Path":"/first/movies/Film/DISC1"}]}"#)
     backendVersion = "v3.3.9"
@@ -36454,8 +36521,8 @@ extension PlaybackCoordinatorTests {
     XCTAssertTrue(positions.record(.init(itemID: "disc", completed: false, positionSeconds: 480,
       durationSeconds: 7200, playedAt: Date()), context: context))
     let cards = await app.includingLocalDiscs([], on: server)
-    XCTAssertEqual(cards.first?.title, item.name)
-    let local = try XCTUnwrap(cards.first?.localDisc)
+    XCTAssertTrue(cards.isEmpty, "详情已确认普通版有续播，远程列表缺这一项也不该把旧盘放回首页")
+    let local = context
     let remote = MediaServerPlayItem(id: "42", title: "电影", type: "电影", server_type: .jellyfin,
       percent: 22, item_id: FlexibleString("42"), item_type: "Movie")
     let merged = await app.includingLocalDiscs([remote], on: server)
@@ -36547,6 +36614,81 @@ extension PlaybackCoordinatorTests {
     XCTAssertTrue(store.record(.init(itemID: key, completed: false, positionSeconds: seconds,
       durationSeconds: 3600, playedAt: date), context: context))
     return key
+  }
+
+  func testBluRayKnownMovieKeepsSelectedFolderOnServerCardAndResumesItsPlaylist() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let (app, api, streams) = mpPlayback(version: "v3.3.9")
+    defer { app.cancelResolving(); app.endCurrentSession() }
+    _ = try homeDiscStore(app)
+    let root = try XCTUnwrap(DiscPath("/library/DISC2"))
+    try stubDeniedDisc(at: root)
+    try stubPlayableDirectory("DISC2", duration: 7200)
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|42"] = Self.mpMovieWithoutProgress
+      $0.localRoots = #"[{"library_storage":"local","library_path":"/library"}]"#
+      $0.browse["mp|playing"] = #"[{"server_id":"srv","item_id":"42","title":"电影","type":"电影","server_type":"jellyfin"}]"#
+    }
+    let media = MediaInfo(tmdb_id: 42, title: "电影", type: "电影")
+    let work = try XCTUnwrap(DiscWork(media))
+    let inventory = DiscInventory(work: work, entries: [.init(root: root, range: nil, verified: false)],
+      partial: false, singleCandidate: true)
+    let target = PlaybackTarget.serverItem(serverName: "mp", itemID: "42")
+    let home = HomeViewModel(apiService: api)
+    await home.refreshContinueWatching()
+    let serverID = try XCTUnwrap(home.continueWatching.first?.id)
+    let scope = app.serverPoolForTesting.scope
+    app.play(try XCTUnwrap(inventory.target()), media: media)
+    await app.resolveTaskForTesting?.value
+    let prior = try XCTUnwrap(app.session)
+    let old = try XCTUnwrap(prior.playback.stream.discAttempt?.local)
+    old.save(720, duration: 7200, on: prior.connection, scope: scope)
+    app.endCurrentSession()
+    XCTAssertEqual(app.localDiscCards(limit: 20).count, 1)
+    app.findDisc(for: target, media: media, inventory: inventory)
+    await app.resolveTaskForTesting?.value
+    let session = try XCTUnwrap(app.session, app.failure?.message ?? "")
+    XCTAssertEqual(session.connection.serverName, "mp")
+    let local = try XCTUnwrap(session.playback.stream.discAttempt?.local)
+    XCTAssertNotNil(local.context.discBookmark)
+    XCTAssertEqual(session.startSeconds, 720, "关联同一个节目后接着已有的本地位置播放")
+    XCTAssertEqual(app.localDiscCards(limit: 20).count, 1, "新位置成功落盘前保留旧卡")
+    local.save(960, duration: 7200, on: session.connection, scope: scope)
+    app.endCurrentSession()
+    XCTAssertTrue(app.localDiscCards(limit: 20).isEmpty)
+    await home.refreshContinueWatching()
+    XCTAssertEqual(home.continueWatching.map(\.id), [serverID])
+    let card = try XCTUnwrap(home.continueWatching.first?.localDisc)
+    XCTAssertEqual(card.label, "DISC 2")
+    app.play(target, localDisc: card)
+    await app.resolveTaskForTesting?.value
+    XCTAssertEqual(app.session?.startSeconds, 960, app.failure?.message ?? "")
+    XCTAssertEqual(app.session?.playback.stream.discAttempt?.local?.key, local.key)
+    XCTAssertTrue(streams.selected.isEmpty)
+    XCTAssertTrue(transferHistoryQueries().isEmpty)
+    let saved = try XCTUnwrap(api.accountData.data(for: .localWatchPositions))
+    XCTAssertNil(saved.range(of: Data(root.value.utf8)))
+  }
+
+  func testBluRayHomeRefreshesLocalCardsWhenAccountCheckFinishesWithoutVersionChange() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let (app, api, _) = mpPlayback(servers: [], version: "v3.3.9")
+    let store = try homeDiscStore(app)
+    let media = MediaInfo(tmdb_id: 42, title: "电影", type: "电影")
+    try saveHomeDisc(store, media: media, root: "/library/Film", playlist: "00001.mpls",
+      seconds: 600, at: Date())
+    let verified = api.session
+    var pending = verified
+    pending.ownership.pending = true
+    api.install(pending, cookies: [], check: nil, probe: true)
+    let home = HomeViewModel(apiService: api)
+    await home.refreshContinueWatching()
+    XCTAssertTrue(home.continueWatching.isEmpty)
+    api.install(verified, cookies: [], check: nil, probe: true)
+    XCTAssertEqual(home.continueWatching.compactMap(\.discHomeCard).count, 1)
+    api.install(pending, cookies: [], check: nil, probe: true)
+    XCTAssertTrue(home.continueWatching.isEmpty)
+    api.install(verified, cookies: [], check: nil, probe: true)
   }
 
   func testBluRayHomeLocalMovieWithNoServerResumesOnlySavedDiscAndRetiresCompletedCard() async throws {
@@ -36725,6 +36867,7 @@ extension PlaybackCoordinatorTests {
   func testBluRayHomeShowsRemoteWhileCheckingLocalAndDoesNotRemoveFocusedDiscDuringRefresh() async throws {
     enableInAppPlaybackPreferenceForTest()
     let (app, api, _) = mpPlayback(version: "v3.3.9")
+    PlaybackURLProtocol.stub.configure { $0.browse["mp|detail|42"] = Self.mpMovieWithoutProgress }
     // 本例只模拟服务器关联的本地进度，不能混入其他用例的纯 MP 原盘卡。
     _ = try homeDiscStore(app)
     XCTAssertTrue(app.localDiscCards(limit: 20).isEmpty)
@@ -36755,10 +36898,24 @@ extension PlaybackCoordinatorTests {
       await refresh.value
       XCTAssertEqual(home.continueWatching.compactMap(\.localDisc), [context])
     }
+    let ids = home.continueWatching.map(\.id)
+    PlaybackURLProtocol.stub.configure {
+      $0.browseGates.removeAll()
+      $0.browseStatus["mp|detail|42"] = 502
+    }
+    await home.refreshContinueWatching()
+    XCTAssertEqual(home.continueWatching.map(\.id), ids)
+    PlaybackURLProtocol.stub.configure { $0.browseStatus["mp|detail|42"] = 404 }
+    await home.refreshContinueWatching()
+    XCTAssertTrue(home.continueWatching.compactMap(\.localDisc).isEmpty)
   }
+
+  private static let mpMovieWithoutProgress =
+    #"{"item_id":"42","item_type":"Movie","title":"电影","tmdb_id":"42","media_sources":[{"id":"v42","container":"mkv"}]}"#
 
   func testBluRayLocalCardChecksRemoteBindingAfterForeground() async throws {
     let (app, api, _) = mpPlayback(version: "v3.3.9")
+    PlaybackURLProtocol.stub.configure { $0.browse["mp|detail|42"] = Self.mpMovieWithoutProgress }
     let pool = app.serverPoolForTesting
     let connection = try await mpConnection(app)
     let server = try XCTUnwrap(pool.currentServer(named: "mp"))
@@ -36778,7 +36935,7 @@ extension PlaybackCoordinatorTests {
     PlaybackURLProtocol.stub.configure {
       $0.bindings = #"[{"server":"mp","server_type":"jellyfin","status":"bound","remote_username":"B","updated_at":200}]"#
     }
-    let changed = await app.includingLocalDiscs([], on: server)
+    let changed = await app.includingLocalDiscs([], on: server, previous: initial)
     XCTAssertTrue(changed.isEmpty)
     XCTAssertNotEqual(DiscWatchProgress.positions(on: connection, scope: pool.scope)?.server, store.server)
     app.play(.serverItem(serverName: "mp", itemID: item.id), localDisc: context)
@@ -36823,6 +36980,24 @@ extension PlaybackCoordinatorTests {
     app.endCurrentSession()
     await run(app, target)
     XCTAssertEqual(app.session?.mediaSource.id, "file", "普通入口仍尊重原来选过的 MKV")
+  }
+
+  func testBluRayResumeWithReusedSourceIDFollowsOnlyMatchingLabel() async throws {
+    configureMovie(playbackInfo: #"""
+      {"MediaSources":[{"Id":"old","Name":"DISC1/Bluray","Container":"bluray","Path":"/library/DISC1"},
+      {"Id":"two","Name":"DISC2/Bluray","Container":"bluray","Path":"/library/DISC2","RunTimeTicks":72000000000}]}
+      """#)
+    try stubDiscTwoWithDeniedContents()
+    try stubPlayableDirectory("DISC2", duration: 7200)
+    let api = makeService()
+    let app = makeCoordinator(api)
+    defer { app.endCurrentSession() }
+    var card = try await discTwoCard(app, source: "old")
+    card.readsDirectory = true
+    app.play(.serverItem(serverName: "emby", itemID: "m1"), localDisc: card)
+    await app.resolveTaskForTesting?.value
+    XCTAssertEqual(app.session?.mediaSource.id, "two", app.failure?.message ?? "")
+    XCTAssertEqual(app.session?.playback.stream.discAttempt?.readsDirectory, true)
   }
 
   func testBluRayResumeFromLabelOpensDirectoryBeforeFirstRequestForStream() async throws {

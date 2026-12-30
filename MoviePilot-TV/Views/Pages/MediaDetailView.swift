@@ -1328,7 +1328,7 @@ struct MediaDetailView: View {
         header: viewModel.moviePlayDecision?.target.movieFile,
         loadFiles: { await viewModel.movieFileOptions(onUpdate: $0) },
         setPreferred: viewModel.movieFilePreferenceWriter,
-        searchDisc: movieSearch,
+        searchDisc: movieSearch(for:),
         onPlay: { choice in
           let snapshot = apiService.sessionSnapshot()
           let target = viewModel.inAppPlaybackTarget
@@ -1744,9 +1744,13 @@ struct MediaDetailView: View {
     }
   }
 
-  private var movieSearch: DiscSearch? {
+  private var movieSearch: DiscSearch? { movieSearch(for: nil) }
+
+  private func movieSearch(for file: MovieFile?) -> DiscSearch? {
     guard allowsRequests, !isEntryLoading, viewModel.detail.type == "电影" else { return nil }
-    let serverItem = viewModel.moviePlayDecision?.target ?? viewModel.inAppPlaybackTarget ?? viewModel.movieDiscSearchTarget
+    let header = viewModel.moviePlayDecision?.target ?? viewModel.inAppPlaybackTarget ?? viewModel.movieDiscSearchTarget
+    let serverItem = file.map { PlaybackTarget.movieFile($0.target(expected: LibraryItemExpectation(media: viewModel.detail)),
+      fallback: nil) } ?? header
     return DiscSearch(apiService, media: viewModel.detail, available: viewModel.movieDisc, hasServerItem: serverItem != nil) { inventory in
       let snapshot = apiService.sessionSnapshot()
       let play = {
@@ -1755,15 +1759,19 @@ struct MediaDetailView: View {
         let target: PlaybackTarget
         if let inventory, let local = inventory.target(),
           viewModel.movieDisc == inventory || coordinator.cachedDiscs(for: viewModel.detail) == inventory {
-          target = local
-        } else if inventory == nil, let serverItem, serverItem == (viewModel.moviePlayDecision?.target ?? viewModel.inAppPlaybackTarget ?? viewModel.movieDiscSearchTarget) {
+          target = serverItem ?? local
+        } else if inventory == nil, let serverItem {
           target = serverItem
         } else {
           coordinator.inform("原盘已变化，请重新进入详情页")
           return
         }
+        guard file != nil || header == (viewModel.moviePlayDecision?.target ?? viewModel.inAppPlaybackTarget ?? viewModel.movieDiscSearchTarget) else {
+          coordinator.inform("播放文件已变化，请重新选择")
+          return
+        }
         playbackFocusHandoff.play(returningTo: .detailHeader(routeID: routeID), on: coordinator) {
-          if inventory == nil { coordinator.findDisc(for: target, media: viewModel.detail) }
+          if serverItem != nil { coordinator.findDisc(for: target, media: viewModel.detail, inventory: inventory) }
           else { coordinator.play(target, media: viewModel.detail) }
         }
       }

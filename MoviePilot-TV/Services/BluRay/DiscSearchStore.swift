@@ -71,6 +71,19 @@ final class DiscSearchStore {
     changes.send()
   }
 
+  /// 旧播放请求不能撤销同一路径已经重新确认的新盘。
+  func discard(_ discID: String, root: DiscPath, work: DiscWork, api: APIService) {
+    guard var data = load(api) else { return }
+    confirmed.removeAll { $0.work == work && $0.entry.root == root && $0.id == discID }
+    let count = data.choices?.count
+    data.choices?.removeAll { $0.work == work && $0.entry.root == root && $0.discID == discID }
+    if data.choices?.count != count {
+      archive = data
+      api.accountData.save(data, for: .discSearchResults, policy: .maintenance)
+    }
+    changes.send()
+  }
+
   func updateServers(_ servers: [PlaybackServer]) {
     let usesMoviePilot = servers.contains { $0.isEnabled && $0.access == .moviePilot }
     if hasMoviePilotLibrary != usesMoviePilot {
@@ -92,7 +105,9 @@ final class DiscSearchStore {
     guard api.canReadLocalDisc, let account = api.discAccount else { return nil }
     if archive?.account != account {
       if archive != nil { confirmed.removeAll() }
-      let saved = api.accountData.decoded(Archive.self, for: .discSearchResults)
+      let saved: Archive?
+      do { saved = try api.accountData.readDecoded(Archive.self, for: .discSearchResults) }
+      catch { return nil }
       archive = saved?.account == account ? saved : Archive(account: account)
     }
     return archive

@@ -36,6 +36,12 @@ nonisolated final class BluRayDisc: Sendable, Equatable {
   private let snapshot: DiscSnapshot
   private let access: DiscAccess
   @MainActor func beginPlayback() { access.target.beginPlayback() }
+  @MainActor private(set) var selectionNotice: String?
+
+  @MainActor func selectionNotSaved() {
+    selectionNotice = "未能记住这次蓝光选择，仅本次播放有效"
+    Logger.warning("[Playback] 未能保存蓝光选择")
+  }
   #if TESTING
     var accessForTesting: DiscAccess { access }
   #endif
@@ -56,6 +62,11 @@ nonisolated final class BluRayDisc: Sendable, Equatable {
   static func == (lhs: BluRayDisc, rhs: BluRayDisc) -> Bool { lhs === rhs }
 
   func makeReader() -> MoviePilotDiscDirectoryReader { MoviePilotDiscDirectoryReader(snapshot) }
+  @MainActor var selectedMovie: (DiscWork, DiscInventory.Entry)? {
+    guard let inventory = access.target.movieInventory, let root = snapshot.discRoot,
+      let entry = inventory.entries.first(where: { $0.root == root }) else { return nil }
+    return (inventory.work, entry)
+  }
   var durationSeconds: Double { main.durationSeconds }
   var revoked: Bool { !snapshot.lifetime.valid }
   func closeReaders() { snapshot.lifetime.closeReaders() }
@@ -130,10 +141,12 @@ nonisolated final class BluRayDisc: Sendable, Equatable {
       try Task.checkCancellation()
       try await snapshot.prepareTitle(main)
       try Task.checkCancellation()
-      try await choice?.save(using: access)
-      return BluRayDisc(snapshot: snapshot, titles: probe.discTitles, main: main,
+      let disc = BluRayDisc(snapshot: snapshot, titles: probe.discTitles, main: main,
         fingerprint: fingerprint, episodeRange: episodeRange, independent: independent || snapshot.incompletePlaylists,
         access: access, recheck: recheck)
+      do { try await choice?.save(using: access) }
+      catch DiscError.memory { await disc.selectionNotSaved() }
+      return disc
     } onCancel: {
       cancellation.cancel()
       reader.close()

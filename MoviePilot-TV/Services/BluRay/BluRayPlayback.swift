@@ -304,7 +304,8 @@ extension PlaybackPlan {
       guard let found = try await VerifiedPlaybackTarget.resolve(
         resumeDiscWithOriginal ? PlaybackVersion(discOnly: version.item) : version,
         connection: connection, scope: read.scope, explicit: findDisc || resumeDiscWithOriginal,
-        pickerHost: host, expected: discExpectation, offersOriginal: resumeDiscWithOriginal, searchLibrary: searchLibrary)
+        pickerHost: host, expected: discExpectation, offersOriginal: resumeDiscWithOriginal, searchLibrary: searchLibrary,
+        inventory: movieInventory)
       else {
         if findDisc { throw DiscError.unavailable }
         if resumeDiscWithOriginal, version.source.isBluRayFolder { throw DiscLookupMiss(reason: .missing) }

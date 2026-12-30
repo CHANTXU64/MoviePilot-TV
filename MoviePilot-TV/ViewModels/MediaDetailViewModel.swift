@@ -3150,7 +3150,11 @@ class MediaDetailViewModel: ObservableObject {
         coordinator.inform("原盘已变化，请重新选择")
         return
       }
-      coordinator.play(refreshed, media: detail)
+      if let movieDiscSearchTarget {
+        coordinator.findDisc(for: movieDiscSearchTarget, media: detail, inventory: current)
+      } else {
+        coordinator.play(refreshed, media: detail)
+      }
       return
     }
     let isSeries = detail.type == "电视剧"

@@ -188,6 +188,12 @@ struct DiscSearch {
     self.available = local ? available : nil
     self.play = play
   }
+
+  /// 首次查找和重新查找都沿用单集面板选中的服务器文件与编号。
+  func startSearch() -> Bool {
+    if viaServer { play(nil) }
+    return !viaServer
+  }
 }
 
 struct DiscSearchButton: View {
@@ -201,8 +207,7 @@ struct DiscSearchButton: View {
     Button {
       if running { running = false }
       else if let available { search.play(available) }
-      else if search.viaServer { search.play(nil) }
-      else { running = true }
+      else { running = search.startSearch() }
     } label: {
       Label {
         Text(running ? "取消查找" : available == nil ? searchTitle : "播放蓝光原盘")
@@ -220,7 +225,7 @@ struct DiscSearchButton: View {
     }
     if available != nil, search.coordinator.offersDiscSearch {
       Button(searchTitle, systemImage: "arrow.clockwise") {
-        running = true
+        running = search.startSearch()
       }
         .disabled(running)
     }

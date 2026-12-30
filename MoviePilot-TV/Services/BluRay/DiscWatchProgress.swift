@@ -2,12 +2,17 @@ import AetherEngine
 import Foundation
 
 extension LocalWatchPositions.Context {
-  /// 无片源编号的旧书签只能用唯一碟标恢复。普通文件的关联原盘由选盘记忆核实。
-  @MainActor func matchesDirectory(_ version: PlaybackVersion) -> Bool {
-    guard version.source.isBluRayFolder else { return false }
-    if let sourceID { return version.uniqueSourceID == sourceID }
-    guard let label, version.source.discEdition.label == label else { return false }
-    return version.sources.filter { $0.isBluRayFolder && $0.discEdition.label == label }.count == 1
+  /// 片源编号可能在重新入库后复用。碟标明确冲突时，只能按唯一碟标找回原盘。
+  @MainActor func directoryID(in sources: [ServerMediaSource]) -> String? {
+    let ids = PlaybackVersionPolicy.UniqueIDs(sources)
+    if let sourceID, let index = ids[sourceID], sources[index].isBluRayFolder,
+      label == nil || sources[index].discEdition.label == nil || sources[index].discEdition.label == label {
+      return sourceID
+    }
+    guard let label else { return nil }
+    let matching = sources.filter { $0.isBluRayFolder && $0.discEdition.label == label }
+    guard matching.count == 1, let source = matching.first, ids[source.id] != nil else { return nil }
+    return source.id
   }
 }
 
@@ -18,6 +23,7 @@ nonisolated struct DiscWatchProgress: Sendable {
   let context: LocalWatchPositions.Context
   let resume: Double?
   let updatedAt: Date?
+  private var previous: (server: String, key: String)?
 
   @MainActor private static func prefix(_ name: String) -> String {
     "bdmv." + LibraryRecognitionHistory.digest([name]) + "."
@@ -73,12 +79,9 @@ nonisolated struct DiscWatchProgress: Sendable {
     await checkBinding(on: connection, scope: scope)
     guard scope.canContinue, (try? connection.validateForReading()) != nil else { return nil }
     guard let position = positions(on: connection, scope: scope)?.latest(for: item.id, identity: identity),
-      shouldDisplay(position, for: item), !undatedOrdinaryResume(item) else { return nil }
+      position.context?.discBookmark == nil || scope.apiService?.canReadLocalDisc == true,
+      shouldDisplay(position, for: item) else { return nil }
     return position
-  }
-
-  private static func undatedOrdinaryResume(_ item: ServerMediaItem) -> Bool {
-    item.discMetadata.hasOrdinarySource && item.watchState.lastPlayedAt == nil && item.watchState.resumes
   }
 
   /// 独立盘不能套用电影的共享时钟。同步单盘仅在服务器没有更权威的位置时补本机记录。
@@ -86,10 +89,10 @@ nonisolated struct DiscWatchProgress: Sendable {
     if position.context?.independent == true {
       // 同一条目下另一个版本有更新的观看或完播记录时，只让出默认入口，不删除分盘的时间轴。
       let remote = item.watchState
-      if remote.resumes || remote.completed, let date = remote.lastPlayedAt, date >= (position.updatedAt ?? .distantPast) {
-        return false
-      }
-      return true
+      guard remote.resumes || remote.completed else { return true }
+      // MP 中转可能没有观看时间。普通版有进度或已看完时让出默认入口，多碟共享的状态不代表每一盘。
+      guard let date = remote.lastPlayedAt else { return !item.discMetadata.hasOrdinarySource }
+      return date < (position.updatedAt ?? .distantPast)
     }
     return !item.played && item.resumePositionSeconds == 0
       && (item.lastPlayedAt ?? .distantPast) < (position.updatedAt ?? .distantPast)
@@ -105,14 +108,12 @@ nonisolated struct DiscWatchProgress: Sendable {
         let title = item.name?.nilIfBlank, shouldDisplay(position, for: item), used.insert(item.id).inserted else { continue }
       let index = result.firstIndex { $0.playbackKind == .movie && $0.playbackItemID(for: type) == item.id }
       let original = index.map { result[$0] }
-      if let original, original.localDisc == nil {
-        if undatedOrdinaryResume(item) { continue }
-        if (original.percent ?? 0) > 0, context.independent != true || item.lastPlayedAt == nil { continue }
-      }
-      var card = MediaServerPlayItem(id: original?.raw_id?.value ?? item.id, title: title,
-        subtitle: original?.subtitle, type: "电影", image: original?.image, link: original?.link,
-        use_cookies: original?.use_cookies, server_type: type, percent: fraction * 100,
-        item_id: FlexibleString(item.id), item_type: "Movie", server_id: original?.server_id)
+      if let original, original.localDisc == nil, (original.percent ?? 0) > 0,
+        context.independent != true || (item.lastPlayedAt == nil && item.discMetadata.hasOrdinarySource) { continue }
+      // 已有卡片保留后端原始字段和 SwiftUI 身份，尤其是只有 server_id + item_id 的卡。
+      var card = original ?? MediaServerPlayItem(id: item.id, title: title, type: "电影", server_type: type,
+        item_id: FlexibleString(item.id), item_type: "Movie")
+      card.percent = fraction * 100
       card.localDisc = context
       if let index { result[index] = card }
       else if !result.contains(where: { $0.id == card.id }) { result.append(card) }
@@ -141,15 +142,31 @@ nonisolated struct DiscWatchProgress: Sendable {
     var context = LocalWatchPositions.Context(itemID: stream.item.id, identity: identity,
       sourceID: source, label: label ?? stream.source.discEdition.label, title: stream.item.name,
       partition: store.server, independent: attempt.independent, readsDirectory: attempt.readsDirectory)
+    var previous: (server: String, key: String)?
+    var position = store.all[key]
     if let local = connection as? DiscLibraryConnection, let disc = stream.primary.payload.disc,
       let work = local.inventory?.work, let entry = local.selected, let playlist = disc.main.playlist?.nilIfBlank {
       let bookmark = DiscHomeBookmark(work: work, entry: entry, playlist: playlist, timeline: disc.timeline,
         source: local.source, poster: local.poster, backdrop: local.backdrop, queued: episode,
         verifiedRange: disc.episodeRange)
       context.discBookmark = try? bookmark.sealed(in: store, key: key)
+    } else if let disc = stream.primary.payload.disc, let (work, entry) = disc.selectedMovie,
+      let playlist = disc.main.playlist?.nilIfBlank {
+      let bookmark = DiscHomeBookmark(work: work, entry: entry, playlist: playlist, timeline: disc.timeline,
+        source: nil, poster: nil, backdrop: nil, queued: nil, verifiedRange: nil)
+      context.discBookmark = try? bookmark.sealed(in: store, key: key)
+      // 旧版本按纯本地原盘保存。仅认同一作品、同一盘指纹及播放列表，首次成功写入时一并迁移。
+      if context.discBookmark != nil, let local = try? DiscLibraryConnection(scope: scope),
+        let prior = positions(on: local, scope: scope), let identity = Self.identity(of: work.item(for: nil)) {
+        let oldKey = LibraryRecognitionHistory.digest([identity, "playlist", disc.timeline])
+        if let old = prior.all[oldKey], old.context?.identity == identity {
+          previous = (prior.server, oldKey)
+          if position == nil || (old.updatedAt ?? .distantPast) > (position?.updatedAt ?? .distantPast) { position = old }
+        }
+      }
     }
-    let position = store.all[key]
-    return Self(server: store.server, key: key, context: context, resume: position?.seconds, updatedAt: position?.updatedAt)
+    return Self(server: store.server, key: key, context: context, resume: position?.seconds, updatedAt: position?.updatedAt,
+      previous: previous)
   }
 
   @MainActor func save(_ position: Double, duration: Double?, on connection: any MediaServerConnection, scope: PlaybackScope) {
@@ -158,6 +175,6 @@ nonisolated struct DiscWatchProgress: Sendable {
     let progress = WatchProgress(itemID: key,
       completed: PlaybackResumePolicy.isCompleted(positionSeconds: position, durationSeconds: duration),
       positionSeconds: position, durationSeconds: duration, playedAt: Date())
-    if !store.record(progress, context: context) { Logger.warning("[Playback] 本机未能保存蓝光续播位置") }
+    if !store.record(progress, context: context, replacing: previous) { Logger.warning("[Playback] 本机未能保存蓝光续播位置") }
   }
 }

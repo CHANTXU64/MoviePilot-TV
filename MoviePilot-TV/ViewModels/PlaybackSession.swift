@@ -780,6 +780,7 @@ final class PlaybackSession: Identifiable {
       self.explainedProgress = (target, message)
       self.onNotice?(message)
     }
+    if let message = prepared.stream.primary.payload.disc?.selectionNotice { onNotice?(message) }
   }
 
   private func observe(_ player: AetherPlayer) {

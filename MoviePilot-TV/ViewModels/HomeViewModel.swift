@@ -153,6 +153,14 @@ class HomeViewModel: ObservableObject {
       }
       .store(in: &cancellables)
 
+    // 文件权限就绪、失效不一定跨越服务器版本门槛，只需重算当前账号的本地卡片。
+    service.automaticWriteConditionsChanged
+      .merge(with: service.objectWillChange.receive(on: DispatchQueue.main))
+      .map { [weak service] _ in service?.canReadLocalDisc == true ? service?.discAccount : nil }
+      .prepend(service.canReadLocalDisc ? service.discAccount : nil).removeDuplicates().dropFirst()
+      .sink { [weak self] _ in self?.refreshLocalDiscs(keepingOrder: true) }
+      .store(in: &cancellables)
+
     service.localMediaServerAvailabilityChanges
       .sink { [weak self] in self?.localMediaServerAvailabilityChanged() }
       .store(in: &cancellables)
@@ -397,7 +405,9 @@ class HomeViewModel: ObservableObject {
       }
       for name in pending {
         guard let server = catalog.server(named: name), let items = read.byServer[name] else { continue }
-        let cards = await coordinator.includingLocalDiscs(items, on: server)
+        let previous = continueWatchingCatalog?.server(named: name)?.identity == server.identity
+          ? continueWatchingByServer[name] ?? [] : []
+        let cards = await coordinator.includingLocalDiscs(items, on: server, previous: previous)
         guard !Task.isCancelled, apiService.isSessionUnchanged(from: session), mediaCatalog == catalog else { return }
         read.byServer[name] = cards
       }

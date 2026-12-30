@@ -113,6 +113,7 @@ final class VerifiedPlaybackTarget {
   let memoryKey: DiscMemory.Key?
   private(set) var searchLibrary = false
   private(set) var movieRoots = Set<DiscPath>()
+  private(set) var movieInventory: DiscInventory?
   private(set) var work: DiscWork?
   private(set) var episodeSelector: DiscEpisodeSelector?
 
@@ -319,7 +320,7 @@ final class VerifiedPlaybackTarget {
 
   static func resolve(_ version: PlaybackVersion, connection: any MediaServerConnection,
     scope: PlaybackScope, explicit: Bool, pickerHost: DiscPicker.Host, expected: LibraryItemExpectation?, offersOriginal: Bool = false,
-    searchLibrary: Bool = false) async throws -> BluRayDisc? {
+    searchLibrary: Bool = false, inventory: DiscInventory? = nil) async throws -> BluRayDisc? {
     guard version.item.kind == .movie, !version.isExtra, let owner = scope.apiService else { return nil }
     if !explicit, version.uniqueSourceID == nil, version.sources.count != 1 { return nil }
     if !explicit && !version.source.isBluRayFolder {
@@ -351,6 +352,11 @@ final class VerifiedPlaybackTarget {
         try connection.validateForReading()
       } else if owner.canOfferDiscSearch, !version.sources.isEmpty {
         try await target.verifySelection(on: item)
+      }
+      if let inventory {
+        guard explicit, owner.canReadLocalDisc, version.sources.isEmpty, inventory.work.matchesMovie(ids)
+        else { throw DiscError.changed }
+        target.movieInventory = inventory
       }
       target.searchLibrary = searchLibrary
       return try await target.locate(using: owner)
@@ -508,6 +514,9 @@ struct MoviePilotDiscLocator {
     let disc: BluRayDisc
     if target.item.kind == .episode {
       disc = try await target.locateEpisode(using: access, api: api)
+    } else if let inventory = target.movieInventory {
+      guard !delegated else { throw DiscError.scope }
+      disc = try await open(inventory, episode: nil, access: access, connection: nil, fromQueue: false)
     } else {
       let history = api.accessPolicy.canViewHistory ? api : nil
       let identity = owner.discAccount.flatMap { member in
@@ -612,6 +621,15 @@ struct MoviePilotDiscLocator {
     let target = VerifiedPlaybackTarget.local(work: work, episode: episode?.episode, connection: connection, scope: scope)
     let access = DiscAccess(api: api, owner: api, target: target, proxy: nil,
       settings: api.verifiedDiscSettings, verify: {})
+    return try await open(inventory, episode: episode, access: access, connection: connection, fromQueue: fromQueue)
+  }
+
+  private static func open(_ inventory: DiscInventory, episode: QueuedEpisode?, access: DiscAccess,
+    connection: DiscLibraryConnection?, fromQueue: Bool) async throws -> BluRayDisc {
+    let target = access.target
+    let scope = target.scope
+    guard let api = scope.apiService, api.canReadLocalDisc else { throw DiscError.unavailable }
+    let work = inventory.work
     let options = inventory.candidates(for: episode?.episode)
     guard let first = options.first else { throw DiscError.missing }
     let chosen: DiscInventory.Entry
@@ -635,6 +653,7 @@ struct MoviePilotDiscLocator {
       picked = true
     }
     func reload() async throws -> DiscSnapshot {
+      if connection == nil { try await access.revalidate() }
       let roots = Set(try await access.nfoLibraries())
       guard roots.contains(where: { chosen.root.inside($0) }) else { throw DiscError.changed }
       if episode != nil {
@@ -658,13 +677,13 @@ struct MoviePilotDiscLocator {
     }
     try await access.checkAuthorization()
     if let saved, saved.discID != disc.discID {
-      scope.discSearch.saveChoice(in: inventory, episode: episode?.episode, entry: chosen, discID: nil, api: api)
+      scope.discSearch.discard(saved.discID, root: chosen.root, work: work, api: api)
       throw DiscError.changed
     }
-    try connection.confirm(chosen, discID: disc.discID, range: disc.episodeRange, fromQueue: fromQueue)
+    try connection?.confirm(chosen, discID: disc.discID, range: disc.episodeRange, fromQueue: fromQueue)
     if picked, !work.ids.isEmpty,
       !scope.discSearch.saveChoice(in: inventory, episode: episode?.episode, entry: chosen, discID: disc.discID, api: api) {
-      Logger.warning("[Playback] 未能保存本地原盘选择")
+      disc.selectionNotSaved()
     }
     return disc
   }
@@ -986,17 +1005,19 @@ struct MoviePilotDiscLocator {
     if remember, let key = target.memoryKey {
       let fingerprint = await DiscMemory.fingerprint(snapshot)
       try await access.checkAuthorization()
-      var current = owner.accountData.decoded([DiscMemory].self, for: .bluRayMemory) ?? []
-      current.removeAll { $0.key == key }
-      current.append(try sealedMemory(for: selected, key: key, fingerprint: fingerprint))
-      guard owner.accountData.save(Array(current.suffix(128)), for: .bluRayMemory) else {
-        throw DiscError.memory
-      }
+      do {
+        guard var current = try? (owner.accountData.readDecoded([DiscMemory].self, for: .bluRayMemory) ?? []) else {
+          throw DiscError.memory
+        }
+        current.removeAll { $0.key == key }
+        current.append(try sealedMemory(for: selected, key: key, fingerprint: fingerprint))
+        guard owner.accountData.save(Array(current.suffix(128)), for: .bluRayMemory) else { throw DiscError.memory }
+      } catch DiscError.memory { disc.selectionNotSaved() }
     }
     return disc
   }
 
-  private static func temporaryCheckFailure(_ error: Error) -> Bool {
+  nonisolated static func temporaryCheckFailure(_ error: Error) -> Bool {
     if let api = error as? APIError { return api.isTemporary && api.temporaryFailure != .throttled }
     if let server = error as? MediaServerError {
       switch server.reason {
