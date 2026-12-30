@@ -293,6 +293,9 @@ extension PlaybackPlan {
     } catch let miss as DiscLookupMiss {
       try read.scope.check()
       try connection.validateForReading()
+      if recovering, miss.confirmedAbsent, version.choice.reason == .remembered, let id = version.uniqueSourceID {
+        read.scope.versionStore.forget(id, for: ServerFileRef(server: connection.serverName, itemID: version.item.id))
+      }
       guard !recovering, !findDisc, version.uniqueSourceID != nil || version.sources.count == 1 else { throw miss.reason }
       if version.item.hasMultipleParts { return nil }
       throw miss.reason

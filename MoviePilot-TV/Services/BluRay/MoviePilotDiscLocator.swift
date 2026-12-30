@@ -4,6 +4,7 @@ import Foundation
 /// 只有定位期的未命中允许回到选中版本的原播放通道。
 struct DiscLookupMiss: Error {
   let reason: DiscError
+  var confirmedAbsent = false
 
   static func classify(_ error: Error) throws -> Self {
     if error is CancellationError { throw CancellationError() }
@@ -686,7 +687,7 @@ struct MoviePilotDiscLocator {
         }
         if access.allows(root) { paths.append(root) }
       }
-      if let total = batch.total, page * 100 < total, batch.list.count < 100 { partial = true }
+      if let total = batch.total, (page - 1) * 100 + batch.list.count < total, batch.list.count < 100 { partial = true }
       if batch.list.count == 100, batch.total.map({ page * 100 < $0 }) ?? true { queue.append((term, page + 1)) }
     }
     return (paths, partial || !queue.isEmpty)
@@ -840,12 +841,15 @@ struct MoviePilotDiscLocator {
         }
         if !candidates.isEmpty { return (candidates, pinned || mappedScan.partial) }
         // 猜测的目录不存在时 MP 也可能回 403，不能挡住其他库的路径选项。
+        scan.partial = scan.partial || mappedScan.partial
         if delegated { scan.denied = scan.denied || mappedScan.denied }
       } catch { try target.scope.check(); try scan.skip(error) }
     }
     let found: (paths: [DiscPath], partial: Bool)
     if let previousSearch { found = previousSearch }
     else { found = try await roots() }
+    // 其他挂载点没查完不影响已找到的明确整理记录，但不能用空结果清除版本记忆。
+    let incompleteMounts = scan.partial
     scan.partial = pinned || found.partial
     for root in found.paths {
       do { try await add(root, exact: false, nfo: delegated ? .history : nil) }
@@ -870,7 +874,7 @@ struct MoviePilotDiscLocator {
       scan.partial = scan.partial || suggestions.partial
     }
     if candidates.isEmpty && scan.denied { throw DiscError.http(403) }
-    return (candidates, scan.partial)
+    return (candidates, scan.partial || (candidates.isEmpty && incompleteMounts))
   }
 
   private func prepare() async throws -> BluRayDisc {
@@ -883,7 +887,10 @@ struct MoviePilotDiscLocator {
     } catch {
       throw try DiscLookupMiss.classify(error)
     }
-    if candidates.isEmpty, target.offersOriginal || !target.explicit { throw DiscLookupMiss(reason: .missing) }
+    if candidates.isEmpty, target.offersOriginal || !target.explicit {
+      let complete = !partial && !delegated && history != nil && target.item.name?.nilIfBlank != nil
+      throw DiscLookupMiss(reason: partial ? .incompleteSearch : .missing, confirmedAbsent: complete)
+    }
     if candidates.isEmpty {
       // 只有存在可操作的补查范围才打断自动播放。被拒绝、无库、无可用身份仍走原通道。
       guard target.version.source.isBluRayFolder || target.explicit && !target.ids.isEmpty,

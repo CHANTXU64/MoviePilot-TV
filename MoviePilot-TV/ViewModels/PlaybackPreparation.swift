@@ -453,7 +453,7 @@ struct PlaybackTransition {
     var result = Self(operation: .retry(attempted: attempted), start: start)
     if case .retry = operation {
       result.failedAutomaticDisc = failedAutomaticDisc
-    } else if version.boundsDiscLookup(for: self) {
+    } else if version.source.isBluRayFolder, version.choice.reason != .manual {
       result.failedAutomaticDisc = version.uniqueSourceID
     }
     return result

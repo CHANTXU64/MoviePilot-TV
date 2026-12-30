@@ -737,7 +737,7 @@ final class PlaybackSession: Identifiable {
     }
     // 沿用当前载入代际的首个正片位置确认。请求受理、轨道就绪、首帧前退出都不产生版本记忆。
     let first = mainProgress.confirmed == nil
-    if first, !prepared.isTemporary, !isPlayingExtra { scope.confirmDiscFallback(prepared) }
+    if first, !isPlayingExtra { scope.confirmDiscFallback(prepared) }
     if first, !prepared.isTemporary, case .manual(let id) = prepared.version.preference,
       id == prepared.versionSource.id, !isPlayingExtra {
       versionStore.remember(
@@ -935,6 +935,8 @@ final class PlaybackSession: Identifiable {
   /// 可以自动换上的版本：明确标为花絮的和短片长被判成花絮的都不算，菜单里仍可手选。
   /// 只有片源确定不在了或 FFmpeg 认不出数据才遗忘；其它失败保留记忆，下次仍先试它。
   private func forgetRememberedVersionIfNeeded(_ failure: PlaybackFailure) {
+    // 蓝光静态流的 404 不能证明盘已不存在，目录查找完整结束后才能作此判断。
+    if prepared.versionSource.isBluRayFolder, failure.kind == "sourceRefused", failure.underlyingCode == 404 { return }
     guard !prepared.isTemporary, PlaybackFailureMessage.rememberedVersionAction(for: failure) == .forget,
       case .remembered(let id) = versionStore.preference(for: currentFile),
       id == prepared.version.uniqueSourceID

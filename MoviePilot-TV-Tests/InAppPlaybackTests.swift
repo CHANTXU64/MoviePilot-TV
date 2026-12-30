@@ -36687,7 +36687,80 @@ extension PlaybackCoordinatorTests {
     }
   }
 
-  func testBluRayAutomaticFallbackOnlyPrefersConfirmedReplacementTemporarily() async throws {
+  func testBluRayConfirmedAlternateSurvivesEmbyReconnectButNotUserChange() async throws {
+    configureMovie(playbackInfo: #"""
+      {"MediaSources":[{"Id":"disc","Container":"bluray","RunTimeTicks":72000000000},
+        {"Id":"movie","Name":"1080p","Container":"mkv","RunTimeTicks":72000000000}]}
+      """#)
+    PlaybackURLProtocol.stub.configure { $0.transferHistoryStatus = 502 }
+    var now = Date()
+    let api = makeService()
+    let versions = PlaybackVersionStore(accountData: api.accountData)
+    versions.clear()
+    let app = makeCoordinator(api, now: { now })
+    defer { app.endCurrentSession(); versions.clear() }
+    let target = PlaybackTarget.serverItem(serverName: "emby", itemID: "m1")
+    try await failDiscStream(app, target: target)
+    await app.switchTaskForTesting?.value
+    let first = try XCTUnwrap(app.session, app.failure?.message ?? "")
+    XCTAssertEqual(first.mediaSource.id, "movie")
+    first.itemDidLoadForTesting()
+    first.handleCurrent(.positionConfirmed(180, isPlaying: true))
+    app.endCurrentSession()
+    await app.reporterForTesting.waitForQueued()
+    now += 2400
+    await run(app, target)
+    let reconnected = try XCTUnwrap(app.session, app.failure?.message ?? "")
+    XCTAssertNotEqual(reconnected.connection.cacheIdentity, first.connection.cacheIdentity)
+    XCTAssertEqual(reconnected.mediaSource.id, "movie")
+    let previous = try await app.playbackServerCatalog().serverForDirectItem(named: "emby")
+    app.endCurrentSession()
+    PlaybackURLProtocol.stub.configure { $0.users = #"[{"Id":"new","Name":"admin"}]"# }
+    now += 2400
+    await run(app, .serverItem(serverName: "emby", itemID: "m1", destination: previous.destination))
+    XCTAssertNil(app.session, "旧账号的点播请求不能交给新账号")
+    let current = try await app.playbackServerCatalog().serverForDirectItem(named: "emby")
+    XCTAssertNotEqual(previous.destination, current.destination)
+    app.dismissFailure(try XCTUnwrap(app.failure).id)
+    await run(app, .serverItem(serverName: "emby", itemID: "m1", destination: current.destination))
+    XCTAssertEqual(app.session?.connection.userID, "new")
+    XCTAssertEqual(app.session?.mediaSource.id, "disc")
+  }
+
+  func testBluRayOnlyForgetsRememberedVersionAfterCompleteMiss() async throws {
+    for result in ["complete", "partial", "short", "offline", "denied"] {
+      PlaybackURLProtocol.stub.reset()
+      let (app, api, _) = mpPlayback(version: "v3.3.9")
+      app.serverPoolForTesting.moviePilotConnector = MoviePilotConnector()
+      let file = ServerFileRef(server: "mp", itemID: "42")
+      let versions = PlaybackVersionStore(accountData: api.accountData)
+      versions.remember("disc", for: file)
+      defer { versions.clear(); app.endCurrentSession() }
+      PlaybackURLProtocol.stub.configure {
+        $0.browse["mp|detail|42"] = #"""
+          {"item_id":"42","item_type":"Movie","title":"Film","tmdb_id":"42","resume_position_ms":480000,
+           "media_sources":[{"id":"v42","name":"备用","container":"mkv","duration_ms":3600000},
+            {"id":"disc","name":"4K","container":"bluray","duration_ms":3600000}]}
+          """#
+        $0.browseStatus["mp|stream-info|42|disc"] = 404
+        $0.browse["mp|stream-info|42|v42"] = Self.manifest()
+        let total = result == "partial" ? 101 : result == "short" ? 1 : 0
+        let page = #"{"list":[],"total":\#(total)}"#
+        $0.transferHistoryPages = ["Film*|1": page, "Film|1": page]
+        $0.transferHistoryStatus = result == "offline" ? 502 : result == "denied" ? 403 : 200
+      }
+      await run(app, .serverItem(serverName: "mp", itemID: "42"))
+      let session = try XCTUnwrap(app.session, "\(result) \(app.failure?.message ?? "")")
+      XCTAssertEqual(mpManifests.compactMap { mpQuery($0)["media_source_id"] }, ["disc", "v42"])
+      XCTAssertEqual(session.startSeconds, 480)
+      session.itemDidLoadForTesting()
+      session.handleCurrent(.positionConfirmed(490, isPlaying: true))
+      XCTAssertFalse(transferHistoryQueries().isEmpty)
+      XCTAssertEqual(versions.preference(for: file), result == "complete" ? .automatic : .remembered("disc"), result)
+    }
+  }
+
+  func testBluRayAutomaticFallbackRemembersConfirmedReplacementsPerItemForSession() async throws {
     var now = Date()
     let (app, api, _) = mpPlayback(version: "v3.3.9", now: { now })
     app.serverPoolForTesting.moviePilotConnector = MoviePilotConnector()
@@ -36718,21 +36791,40 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(versions.preference(for: file), .automatic)
     XCTAssertEqual(mpManifests.compactMap { mpQuery($0)["media_source_id"] }, ["disc", "v42", "disc", "v42"])
     PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|43"] = #"""
+        {"item_id":"43","item_type":"Movie","title":"另一部","tmdb_id":"43","media_sources":[
+        {"id":"disc","name":"4K","container":"bluray"},{"id":"v43","name":"1080p","container":"mkv"}]}
+        """#
+      $0.browseStatus["mp|stream-info|43|disc"] = 404
+      $0.browse["mp|stream-info|43|v43"] = Self.manifest("43", source: "v43")
+    }
+    await run(app, .serverItem(serverName: "mp", itemID: "43"))
+    let other = try XCTUnwrap(app.session)
+    XCTAssertEqual(other.mediaSource.id, "v43")
+    other.itemDidLoadForTesting()
+    other.handleCurrent(.positionConfirmed(123, isPlaying: true))
+    app.endCurrentSession()
+    now.addTimeInterval(40 * 60)
+    PlaybackURLProtocol.stub.configure {
       $0.browseStatus["mp|stream-info|42|disc"] = 200
       $0.browse["mp|stream-info|42|disc"] = Self.manifest(source: "disc")
     }
     await run(app, target)
     XCTAssertEqual(app.session?.mediaSource.id, "v42")
-    XCTAssertEqual(mpManifests.count, 5, "短期内直接开已经出画的备用版本")
+    XCTAssertEqual(mpManifests.compactMap { mpQuery($0)["media_source_id"] },
+      ["disc", "v42", "disc", "v42", "disc", "v43", "v42"], "看过另一部电影再回来仍可复用第一部的备用版本")
     app.endCurrentSession()
     versions.remember("disc", for: file)
     await run(app, target)
     XCTAssertEqual(app.session?.mediaSource.id, "disc", "有效的手选记忆优先")
     app.endCurrentSession()
     versions.clear()
-    now.addTimeInterval(601)
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|42"] = $0.browse["mp|detail|42"]?.replacingOccurrences(of: "1080p", with: "新版")
+    }
+    app.invalidateItemDetails()
     await run(app, target)
-    XCTAssertEqual(app.session?.mediaSource.id, "disc")
+    XCTAssertEqual(app.session?.mediaSource.id, "disc", "备用版本的标识发生变化时重新选版")
   }
 
   func testBluRayMPInitialSwitchAlreadyHasNoticeWhenPlayerOpens() async throws {

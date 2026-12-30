@@ -21,40 +21,56 @@ final class PlaybackScope {
       hit.edition == DiscMemory.editionKey(for: version.source, additionalIDs: [:]) else { return false }
     return true
   }
-  // 只记最近一次已经出画的备用版本。条目或任一片源发生变化时重新走正常选版。
-  private struct DiscFallback {
-    let connection: UUID
+
+  // 只保存本次会话里已确认播放的替代版本，手选、换人或片源变化时回到正常选版。
+  private struct DiscItem: Hashable {
+    let server: UUID
+    let owner: PlaybackReportingIdentity
+    let instance: String?
     let item: String
+  }
+
+  private func discItem(_ item: String, on connection: any MediaServerConnection) -> DiscItem {
+    // 直连重探后连接对象会换新，目录目标、服务器和用户没有变化时继续沿用已出画的版本。
+    let server = catalog?.server(named: connection.serverName)
+    let identity = connection is EmbyServerConnection && server?.access == .embyDirect ? server?.identity : nil
+    return DiscItem(server: identity ?? connection.cacheIdentity, owner: connection.reportingIdentity,
+      instance: connection.serverID, item: item)
+  }
+
+  private struct DiscFallback {
     let failed, alternate: String
     let failedEdition, alternateEdition: String
-    let date: Date
   }
-  private var discFallback: DiscFallback?
+  private var discFallbacks: [DiscItem: DiscFallback] = [:]
 
   func confirmDiscFallback(_ playback: PreparedPlayback) {
+    guard canContinue, !playback.isManualOnly, !playback.isAdditionalPart else { return }
     let version = playback.version
-    let connection = playback.connection.cacheIdentity
-    if let hit = discFallback, hit.connection == connection, hit.item == version.item.id,
-      (hit.failed == version.source.id || version.choice.reason == .manual) {
-      discFallback = nil
+    let key = discItem(version.item.id, on: playback.connection)
+    if version.choice.reason == .manual || discFallbacks[key]?.failed == version.source.id {
+      discFallbacks[key] = nil
     }
     guard let failed = playback.transition.failedAutomaticDisc, let alternate = version.uniqueSourceID,
       let index = PlaybackVersionPolicy.UniqueIDs(version.sources)[failed],
-      version.sources[index].isBluRayFolder, failed != alternate,
-      !playback.isIndependentDisc, !playback.isAdditionalPart else { return }
-    discFallback = DiscFallback(connection: connection, item: version.item.id, failed: failed, alternate: alternate,
+      version.sources[index].isBluRayFolder, failed != alternate, !playback.isIndependentDisc else { return }
+    discFallbacks[key] = DiscFallback(failed: failed, alternate: alternate,
       failedEdition: DiscMemory.editionKey(for: version.sources[index], additionalIDs: [:]),
-      alternateEdition: DiscMemory.editionKey(for: version.source, additionalIDs: [:]), date: now())
+      alternateEdition: DiscMemory.editionKey(for: version.source, additionalIDs: [:]))
   }
 
   func recentAlternative(for version: PlaybackVersion, in versions: PlaybackVersions,
     on connection: any MediaServerConnection) -> PlaybackSelection? {
-    guard let hit = discFallback, hit.connection == connection.cacheIdentity, hit.item == version.item.id,
-      now().timeIntervalSince(hit.date) < 600, hit.failed == version.uniqueSourceID,
-      version.boundsDiscLookup(), version.discAlternatives.contains(hit.alternate),
+    let key = discItem(version.item.id, on: connection)
+    guard let hit = discFallbacks[key], hit.failed == version.uniqueSourceID,
+      version.choice.reason != .remembered, version.choice.reason != .manual else { return nil }
+    guard version.discAlternatives.contains(hit.alternate),
       hit.failedEdition == DiscMemory.editionKey(for: version.source, additionalIDs: [:]),
       let next = try? versions.select(.fallback(hit.alternate)),
-      hit.alternateEdition == DiscMemory.editionKey(for: next.version.source, additionalIDs: [:]) else { return nil }
+      hit.alternateEdition == DiscMemory.editionKey(for: next.version.source, additionalIDs: [:]) else {
+      discFallbacks[key] = nil
+      return nil
+    }
     return next
   }
 
@@ -94,7 +110,11 @@ final class PlaybackScope {
       let current = Set(catalog?.servers.map(\.destination) ?? [])
       bindings = bindings.filter { current.contains($0.key) }
       let removed = Set(oldValue?.servers.map(\.destination) ?? []).subtracting(current)
-      if !removed.isEmpty { removedDestinations.send(removed) }
+      if !removed.isEmpty {
+        let retired = Set(oldValue?.servers.filter { removed.contains($0.destination) }.map(\.identity) ?? [])
+        discFallbacks = discFallbacks.filter { !retired.contains($0.key.server) }
+        removedDestinations.send(removed)
+      }
     }
   }
 
@@ -157,7 +177,7 @@ final class PlaybackScope {
     } else {
       changed = false
     }
-    if (changed || invalid), discFallback?.connection == server.identity { discFallback = nil }
+    if changed || invalid { discFallbacks = discFallbacks.filter { $0.key.server != server.identity } }
     if changed || (current.loss != nil && !invalid) {
       // 旧流始终保留旧对象。只有已确认的用户变化才替换目录目标，恢复读取不复活旧流。
       if current.loss == nil { current.loss = invalid ? .invalid : .changed }
