@@ -17,6 +17,35 @@ struct PlaybackPlan: Sendable {
   var pick: EpisodeFilePick?
   /// 只在本次起播前有效，已开始播放的会话和后续换版不再依赖这批目录。
   var groupEvidence: EpisodeGroupRecovery.Evidence?
+
+  /// MP 取流被拒和播放器首帧前被拒共用一次读盘机会。手动回切仍由持有原文件的调用方处理。
+  func recoverDisc(using read: PlaybackProgressRead, for transition: PlaybackTransition, triedDirectory: Bool,
+    fallback: PlaybackSwitch.Recovery, start: PlaybackStart) async throws -> PreparedPlayback {
+    try read.scope.check()
+    let version = selection.version
+    guard !findDisc, !version.item.hasMultipleParts, !fromDiscQueue, version.source.isBluRayFolder else {
+      throw DiscError.missing
+    }
+    do {
+      guard read.scope.apiService?.canOfferDiscSearch == true else { throw DiscError.unavailable }
+      guard !triedDirectory, var disc = try await prepareDiscIfNeeded(using: read, for: transition, recovering: true)
+      else { throw DiscError.missing }
+      read.scope.rememberDiscRecovery(version, on: connection)
+      disc.discExpectation = discExpectation
+      return disc
+    } catch is CancellationError { throw CancellationError() }
+    catch {
+      try read.scope.check()
+      try connection.validateForReading()
+      guard case .next(var tried) = fallback, DiscError.allowsServerFallback(error) else { throw error }
+      tried.insert(version.source.id)
+      guard let next = try await version.selectDiscFallback(on: connection, excluding: tried),
+        tried.insert(next.version.source.id).inserted else { throw error }
+      let plan = PlaybackPlan(connection: connection, selection: next, discExpectation: discExpectation,
+        episode: episode, moviePilot: moviePilot, workTMDBID: workTMDBID, groupEvidence: groupEvidence)
+      return try await plan.prepareStream(using: read, for: transition.retry(after: version, attempted: tried, start: start))
+    }
+  }
 }
 
 /// 从媒体服务器条目准备一次播放：电影、单集直接播，整部剧接着看到的那一集播；按集播放时沿用集列表的 MoviePilot 信息。
@@ -192,27 +221,16 @@ enum PlaybackPreparation {
       let plan = PlaybackPlan(connection: connection, selection: discSelection, discExpectation: original.discExpectation,
         episode: original.episode, moviePilot: original.moviePilot, workTMDBID: original.workTMDBID)
       do {
-        guard let opened = try await plan.prepareDiscIfNeeded(using: read, for: original.transition, recovering: true)
-        else { throw DiscError.missing }
-        read.scope.rememberDiscRecovery(original.version, on: connection)
-        return opened
-      } catch is CancellationError {
-        try read.scope.check()
-        guard case .previous = fallback else { throw CancellationError() }
-        return try await prepare(origin, recovering: fallback, reason: reason, read: read)
+        return try await plan.recoverDisc(using: read, for: original.transition, triedDirectory: false,
+          fallback: fallback, start: original.isIndependentDisc ? .resume(.item) : original.transition.start)
       } catch {
         try read.scope.check()
         try connection.validateForReading()
-        let message = reason + "。蓝光原盘读取失败，" + PlaybackError.message(for: error)
-        // 新盘失效不能否定之前正在播放的文件。回切仍要重取版本并精确核对原文件。
         if case .previous = fallback {
-          return try await prepare(origin, recovering: fallback, reason: message, read: read)
+          return try await prepare(origin, recovering: fallback, reason: reason, read: read)
         }
-        guard DiscError.allowsServerFallback(error) else { throw PlaybackError.server(message) }
-        if case .next(let tried) = fallback, original.version.discAlternatives.isSubset(of: tried) {
-          throw PlaybackError.server(message)
-        }
-        return try await prepare(origin, recovering: fallback, reason: message, read: read)
+        if error is CancellationError || error is PlaybackSwitch.Exhausted { throw error }
+        throw PlaybackError.server(reason + "。蓝光原盘读取失败，" + PlaybackError.message(for: error))
       }
     case .next(var tried):
       // 同一轮恢复中，即便已经切到普通文件，也不能再改播下一张碟。

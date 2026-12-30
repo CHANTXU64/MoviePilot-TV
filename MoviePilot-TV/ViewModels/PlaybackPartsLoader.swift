@@ -309,45 +309,22 @@ extension PlaybackPlan {
       }
     }
     var plan = self
-    var request = transition
     var refreshed = false
     while true {
       do {
-        var prepared = try await plan.openSelectedFile(using: read, for: request)
+        var prepared = try await plan.openSelectedFile(using: read, for: transition)
         prepared.discExpectation = discExpectation
         return prepared
       } catch let failure as MoviePilotServerConnection.FolderStreamUnavailable {
-        try read.scope.check()
-        let version = plan.selection.version
-        guard !plan.findDisc, !version.item.hasMultipleParts, !plan.fromDiscQueue,
-          version.source.isBluRayFolder else { throw DiscError.missing }
-        var attempted: Set<String> = [version.source.id]
-        let canChangeVersion: Bool
-        switch request.operation {
-        case .item: canChangeVersion = true
-        case .retry(let tried):
-          attempted.formUnion(tried)
-          canChangeVersion = true
-        case .version, .restart(.version): canChangeVersion = false
+        let fallback: PlaybackSwitch.Recovery
+        switch transition.operation {
+        case .item: fallback = .next(attempted: [])
+        case .retry(let tried): fallback = .next(attempted: tried)
+        case .version, .restart(.version): fallback = .stop
         case .restore, .part, .restart(.sameFile): throw DiscError.missing
         }
-        do {
-          guard !failure.triedDirectory, read.scope.apiService?.canOfferDiscSearch == true,
-            var disc = try await plan.prepareDiscIfNeeded(using: read, for: request, recovering: true)
-          else { throw DiscError.missing }
-          read.scope.rememberDiscRecovery(version, on: connection)
-          disc.discExpectation = discExpectation
-          return disc
-        } catch {
-          try read.scope.check()
-          try connection.validateForReading()
-          guard canChangeVersion, DiscError.allowsServerFallback(error),
-            let next = try await version.selectDiscFallback(on: connection, excluding: attempted),
-            attempted.insert(next.version.source.id).inserted else { throw error }
-          plan = PlaybackPlan(connection: connection, selection: next, discExpectation: discExpectation,
-            episode: episode, moviePilot: moviePilot, workTMDBID: workTMDBID, groupEvidence: groupEvidence)
-          request = request.retry(after: version, attempted: attempted, start: .resume(.item))
-        }
+        return try await plan.recoverDisc(using: read, for: transition, triedDirectory: failure.triedDirectory,
+          fallback: fallback, start: .resume(.item))
       } catch let changed as PlaybackSelection.Changed where !refreshed {
         try read.scope.check()
         refreshed = true

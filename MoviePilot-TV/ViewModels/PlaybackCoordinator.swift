@@ -2088,16 +2088,17 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         self.finishSession(session, next: .failed(Failure(message: failure.message)))
         return
       }
-      let oldName = session.playback.versionSource.name
+      let previous = session.playback.version
       self.switchItem(.recovery(action, reason: failure.message), in: session) { [weak session] result in
         guard case .switched = result, let session else { return }
         session.onAutomaticItemReplaced?()
-        switch action {
-        case .next:
-          session.onNotice?(PlaybackFailureMessage.versionSwitched(to: session.playback.versionSource.name))
-        case .previous(let target):
-          session.onNotice?(PlaybackFailureMessage.versionSwitchedBack(from: oldName, to: target.name))
-        case .stop, .disc: break
+        let actual = session.playback
+        switch actual.transition.operation {
+        case .retry where actual.version.identity != previous.identity:
+          session.onNotice?(PlaybackFailureMessage.versionSwitched(to: actual.versionSource.name))
+        case .restore(let target):
+          session.onNotice?(PlaybackFailureMessage.versionSwitchedBack(from: previous.source.name, to: target.name))
+        default: break
         }
       }
     }

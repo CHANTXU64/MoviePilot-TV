@@ -34768,6 +34768,8 @@ extension PlaybackCoordinatorTests {
     await app.switchTaskForTesting?.value
     XCTAssertEqual(app.session?.mediaSource.id, "file")
     XCTAssertEqual(session.startSeconds, 321)
+    XCTAssertTrue(screen.consumePlaybackNotice()?.contains("已切回") == true)
+    XCTAssertNil(screen.consumePlaybackNotice())
     app.endCurrentSession()
   }
 
@@ -34865,6 +34867,8 @@ extension PlaybackCoordinatorTests {
       await run(app, .serverItem(serverName: "emby", itemID: "m1"))
       let session = try XCTUnwrap(app.session)
       XCTAssertEqual(session.mediaSource.id, "one")
+      var notices = [String]()
+      session.onNotice = { notices.append($0) }
       XCTAssertEqual(session.playback.version.discAlternatives, ["movie", "part"])
       XCTAssertEqual(session.playback.stream.discAttempt?.triedDirectory, false)
       XCTAssertEqual(episodeStorageReads, 0)
@@ -34884,6 +34888,7 @@ extension PlaybackCoordinatorTests {
       }
       await app.switchTaskForTesting?.value
       XCTAssertEqual(app.session?.mediaSource.id, "movie", "\(kind): \(app.failure?.message ?? "")")
+      XCTAssertEqual(notices, ["该版本无法播放，已改播「Film」"])
       if kind == "original" || kind == "directory" { XCTAssertEqual(episodeStorageReads, 0) }
     }
   }
@@ -36728,6 +36733,27 @@ extension PlaybackCoordinatorTests {
     now.addTimeInterval(601)
     await run(app, target)
     XCTAssertEqual(app.session?.mediaSource.id, "disc")
+  }
+
+  func testBluRayMPInitialSwitchAlreadyHasNoticeWhenPlayerOpens() async throws {
+    let (app, _, _) = mpPlayback(version: "v3.3.9")
+    app.serverPoolForTesting.moviePilotConnector = MoviePilotConnector()
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|42"] = #"""
+        {"item_id":"42","item_type":"Movie","title":"电影","tmdb_id":"42","media_sources":[
+        {"id":"disc","container":"bluray"},{"id":"v42","name":"备用","container":"mkv"}]}
+        """#
+      $0.browseStatus["mp|stream-info|42|disc"] = 501
+      $0.browse["mp|stream-info|42|v42"] = Self.manifest()
+      $0.transferHistoryStatus = 502
+    }
+    await run(app, .serverItem(serverName: "mp", itemID: "42"))
+    let session = try XCTUnwrap(app.session)
+    XCTAssertEqual(session.mediaSource.id, "v42")
+    let (screen, _) = partScreen(app, session)
+    defer { screen.stop() }
+    XCTAssertEqual(screen.consumePlaybackNotice(), "该版本无法播放，已改播「备用」")
+    XCTAssertNil(screen.consumePlaybackNotice())
   }
 
   func testBluRayMPUnavailableStreamBeforePlayerFallsBackToWholeFile() async throws {

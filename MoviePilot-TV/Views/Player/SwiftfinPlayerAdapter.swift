@@ -513,6 +513,10 @@ final class MediaSession {
     hasStarted = true
     observeEvents()
     loadCurrentItem()
+    // MP 取流时就换了版本，播放器创建之前还没有提示接收方。
+    if case .retry = session.playback.transition.operation {
+      postNotice(PlaybackFailureMessage.versionSwitched(to: session.playback.versionSource.name))
+    }
   }
 
   /// 会话已换成新条目（播放中换集、换版本后），上一条目已由会话上报停止：重建条目状态并起播。
