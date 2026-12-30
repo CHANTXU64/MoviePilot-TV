@@ -93,9 +93,11 @@ nonisolated struct MediaServerLibrary: Decodable, Hashable, Sendable {
     let paths = (try? container.decode([String?].self, forKey: .path)) ?? [try? container.decode(String.self, forKey: .path)]
     storageHints = paths.compactMap(DiscPath.init)
     itemCount = try? container.decodeIfPresent(Int.self, forKey: .item_count)
-    indexState = try? container.decode(IndexState.self, forKey: .index_state)
     serverType = try container.decodeIfPresent(MediaServerType.self, forKey: .server_type)
       .map { MediaServerType(rawValue: $0.rawValue.lowercased()) }
+    // 有的响应省略服务器类型，由请求所属的服务器判定。明确为外部库时忽略同名字段。
+    indexState = serverType == nil || serverType == .local
+      ? try? container.decode(IndexState.self, forKey: .index_state) : nil
     serverID = try container.decodeIfPresent(FlexibleString.self, forKey: .server_id)?.value
     link = try? container.decodeIfPresent(String.self, forKey: .link)
     image = (try? container.decodeIfPresent(String.self, forKey: .image))?.nilIfBlank

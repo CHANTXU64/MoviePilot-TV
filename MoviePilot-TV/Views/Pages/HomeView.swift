@@ -21,6 +21,7 @@ struct HomeView: View {
   @StateObject private var navigationCoordinator: ImageNavigationCoordinator
   #if TESTING
     var pollingChangedForTesting: ((HomeViewModel, Bool) -> Void)?
+    var librariesLoadedForTesting: ((ImageNavigationCoordinator, MediaLibraryListModel) -> Void)?
   #endif
 
   init(apiService: APIService, isSelected: Bool = true) {
@@ -139,6 +140,9 @@ struct HomeView: View {
         // 库列表跟服务器目录走，单独读：后端要逐个库统计数量，不能拖慢上面两行。
         guard let load = libraryListLoad, !load.servers.isEmpty else { return }
         await libraryList.load(load.servers)
+        #if TESTING
+          librariesLoadedForTesting?(navigationCoordinator, libraryList)
+        #endif
       }
       .task(id: isSelected ? viewModel.mediaRowScope : nil) {
         // 成为当前 Tab 或跨越播放版本门槛时加载：首屏完整加载，再次进入重刷一次（「继续观看」不跟轮询，见 `loadData`）。

@@ -697,8 +697,8 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     stub.respond("/clients", #"[{"name":"家里","type":"emby"},{"name":"MoviePilot Local","type":"local"}]"#)
     stub.respond("/library", """
       [{"id":"a","name":"新库","type":"mixed","index_state":"indexing"},
-       {"id":"b","name":"离线库","type":"mixed","index_state":"offline"},
-       {"id":"c","name":"电影","type":"mixed","item_count":2},
+       {"id":"b","name":"离线库","type":"mixed","server_type":"Local","index_state":"offline"},
+       {"id":"c","name":"电影","type":"mixed","server_type":"emby","index_state":"offline","item_count":2},
        {"id":"d","name":"其他","type":"mixed","index_state":"future"}]
       """)
     await list.loadForSettings()
@@ -706,6 +706,7 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     XCTAssertEqual(local.count, 4)
     XCTAssertEqual(local.first { $0.info.id == "a" }?.indexState, .indexing)
     XCTAssertEqual(local.first { $0.info.id == "b" }?.indexState, .offline)
+    XCTAssertNil(local.first { $0.info.id == "c" }?.info.indexState)
     XCTAssertNil(local.first { $0.info.id == "c" }?.indexState)
     XCTAssertNil(local.first { $0.info.id == "d" }?.indexState)
     XCTAssertFalse(list.libraries.contains { $0.server.name == "家里" && $0.indexState != nil })
