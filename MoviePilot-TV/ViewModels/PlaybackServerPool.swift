@@ -103,6 +103,7 @@ final class PlaybackScope {
   private let snapshot: APIServiceSessionSnapshot
 
   let items: PlaybackItemCache
+  let localStreams = LocalStreamRequests()
   let strmReachability = STRMReachability()
   let removedDestinations = PassthroughSubject<[MediaLibraryServer], Never>()
   fileprivate(set) var catalog: PlaybackServerCatalog? {
@@ -488,6 +489,7 @@ final class PlaybackServerPool {
     scope.discMetadata.invalidateAll()
     scope.discInventories.invalidateAll()
     scope.items.invalidateAll()
+    scope.localStreams.cancelAll()
     scope.strmReachability.reset()
     targets.removeAll()
     scope.catalog = nil

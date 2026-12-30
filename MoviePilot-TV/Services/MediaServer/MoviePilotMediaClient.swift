@@ -237,6 +237,51 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
   }
 }
 
+/// Local 每次生成清单都会替换同一成员、同一条目的播放会话。已发出的请求由播放作用域
+/// 持有到结束，取消一次选版只让调用者离开，后续选版等它结束后再提交最后的选择。
+@MainActor
+final class LocalStreamRequests {
+  nonisolated deinit {}
+  private var active: [String: SharedAttempt<MoviePilotStreamInfo>] = [:]
+  private var waiting: [String: SharedResult<Void>] = [:]
+
+  func open(
+    itemID: String, load: @escaping @MainActor (_ beforeSend: @MainActor () throws -> Void) async throws -> MoviePilotStreamInfo
+  ) async throws -> MoviePilotStreamInfo {
+    try Task.checkCancellation()
+    let previous = waiting.removeValue(forKey: itemID)
+    previous?.complete(with: .failure(CancellationError()))
+    if active[itemID] != nil {
+      let turn = SharedResult<Void>()
+      waiting[itemID] = turn
+      defer { if waiting[itemID] === turn { waiting[itemID] = nil } }
+      try await turn.wait().get()
+      guard waiting[itemID] === turn else { throw CancellationError() }
+    }
+    let request = SharedAttempt<MoviePilotStreamInfo> { [weak self] id in
+      defer {
+        if self?.active[itemID]?.id == id {
+          self?.active[itemID] = nil
+          self?.waiting[itemID]?.complete(with: .success(()))
+        }
+      }
+      return try await load {
+        guard let current = self?.active[itemID], current.id == id,
+          current.completion.waiterCount > 0, self?.waiting[itemID] == nil else { throw CancellationError() }
+      }
+    }
+    active[itemID] = request
+    return try await request.value()
+  }
+
+  func cancelAll() {
+    for turn in waiting.values { turn.complete(with: .failure(CancellationError())) }
+    waiting.removeAll()
+    for request in active.values { request.task.cancel() }
+    active.removeAll()
+  }
+}
+
 @MainActor
 struct MoviePilotMediaClient: Sendable {
   // 详情含远端观看记录，只覆盖聚焦到按下播放这一小段时间，不因反复聚焦而续期。
@@ -274,14 +319,21 @@ struct MoviePilotMediaClient: Sendable {
   }
 
   func streamInfo(for version: PlaybackVersion) async throws -> MoviePilotStreamInfo {
-    try await read(
-      "/mediaserver/stream-info", itemID: version.firstFileID,
-      params: ["media_source_id": version.uniqueSourceID], semantics: .freshRead)
+    let itemID = version.firstFileID
+    let params = ["media_source_id": version.uniqueSourceID]
+    guard server.isMoviePilotLocal else {
+      return try await read("/mediaserver/stream-info", itemID: itemID, params: params, semantics: .freshRead)
+    }
+    try check()
+    return try await scope.localStreams.open(itemID: itemID) { beforeSend in
+      try await read("/mediaserver/stream-info", itemID: itemID, params: params,
+        semantics: .mutation(method: "GET"), beforeSend: beforeSend)
+    }
   }
 
   private func read<T: Decodable & Sendable>(
     _ path: String, itemID: String, params: [String: String?] = [:], timeout: TimeInterval? = nil,
-    semantics: RequestSemantics = .read
+    semantics: RequestSemantics = .read, beforeSend: @MainActor () throws -> Void = {}
   ) async throws -> T {
     guard itemID.nilIfBlank == itemID, server.name.nilIfBlank != nil else { throw PlaybackError.notFound }
     let endpoint = try relativeBackendEndpoint(
@@ -289,6 +341,7 @@ struct MoviePilotMediaClient: Sendable {
     return try await scope.withAPI { api in
       let data = try await api.bearerRequest(semantics: semantics, timeoutInterval: panelRead?.requestTimeout ?? timeout) {
         try check()
+        try beforeSend()
         return endpoint
       }
       try check()

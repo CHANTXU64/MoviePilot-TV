@@ -368,8 +368,9 @@ final class EpisodeResolver {
     let server = MediaLibraryServer(name: local.name, destination: local.destination)
     guard api.canBrowseLibrary(on: server) else { return nil }
     if let status = round.localMissingStatus { return status }
+    // 空集列表可能来自刚离线的目录，不能用首页缓存的在线状态确认缺集。
     let libraries = await PlaybackMetadataLookup.withinTimeout(round.panel?.remaining ?? PlaybackMetadataLookup.timeout) {
-      try? await api.fetchMediaServerLibraries(server: server, forceRefresh: round.forced)
+      try? await api.fetchMediaServerLibraries(server: server, forceRefresh: true)
     }
     try scope.check()
     try serverPool.checkDestination(local.destination)

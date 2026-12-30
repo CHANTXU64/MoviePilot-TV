@@ -302,6 +302,15 @@ struct PreparedPlayback {
     pendingUpdate = read?.pendingUpdate(for: self)
   }
 
+  /// Local 取流时已换到新的服务端会话。普通续播采用清单断点（包括零），
+  /// 旧会话尚未确认的写入不能再参与起点计算或首帧前的进度保护。
+  mutating func applyManifestResume() {
+    guard case .resume = transition.start, resumePolicy == .moviePilotLocal,
+      stream.discAttempt == nil, !item.hasMultipleParts, let seconds = stream.manifestResumeSeconds else { return }
+    pendingUpdate = nil
+    item.applyManifestResume(seconds)
+  }
+
   /// 当前文件的片源在取流后固定。界面和定时上报共用解析结果，实测片长变化时重新判定。
   private final class SegmentCache {
     nonisolated deinit {}
