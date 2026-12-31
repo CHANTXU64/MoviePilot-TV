@@ -812,10 +812,57 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   var favoriteCatalog: PlaybackServerCatalog? { scope.catalog }
 
-  func libraryMovieServer(_ movie: LibraryMovie) -> PlaybackServer? {
-    guard let server = scope.catalog?.server(named: movie.server.name), server.destination == movie.server.destination,
+  func libraryServer(_ source: MediaLibraryServer) -> PlaybackServer? {
+    guard let server = scope.catalog?.server(named: source.name), server.destination == source.destination,
       isCurrentDestination(server.destination) else { return nil }
     return server
+  }
+
+  /// 整剧目录只沿用这个目标。播放关闭时也允许读取本人可浏览的季集。
+  func libraryDirectory(
+    _ series: LibrarySeries, preferredSeason: Int? = nil, refresh: Bool = false,
+    preview: (@MainActor (LibraryEpisodeDirectory) -> Void)? = nil
+  ) async throws -> LibraryEpisodeDirectory {
+    guard let server = libraryServer(series.server), let api = apiService, api.playbackAvailability.canReadMediaRows,
+      series.id.nilIfBlank != nil else { throw CancellationError() }
+    let publish: @MainActor (ServerEpisodeRead) -> Void = { [weak self] read in
+      guard !Task.isCancelled, self?.libraryServer(series.server)?.identity == server.identity else { return }
+      preview?(LibraryEpisodeDirectory(series: series, read: read, partial: true))
+    }
+    let listing: ServerEpisodeRead
+    if allowsPlayback && server.isPlayable {
+      await reporter.waitForQueued(atMost: Self.pendingReportWait)
+      let progress = reporter.progressRead
+      listing = try await serverPool.withNamedConnection(to: server) { connection in
+        var result: ServerEpisodeRead
+        if let proxy = connection as? MoviePilotServerConnection {
+          result = try await proxy.client.episodes(seriesID: series.id, refresh: refresh, preferredSeason: preferredSeason,
+            preview: preview == nil ? nil : publish)
+          result.items = try await proxy.client.combining(result.items, forceRefresh: refresh) { _, followers in
+            !followers.isEmpty
+          }
+        } else {
+          result = try await connection.episodes(seriesID: series.id)
+        }
+        result.items = try await progress.includingParts(result.items, on: connection,
+          forceRefresh: refresh, checkingContinuation: true)
+        return result
+      }
+    } else {
+      guard api.canBrowseLibrary(on: series.server) else { throw PlaybackError.notFound }
+      let client = MoviePilotMediaClient(server: server, scope: scope) { [weak self] in
+        guard self?.libraryServer(series.server)?.identity == server.identity else { throw CancellationError() }
+      }
+      listing = try await client.episodes(seriesID: series.id, refresh: refresh, browseOnly: true,
+        preferredSeason: preferredSeason, preview: preview == nil ? nil : publish)
+    }
+    try scope.check()
+    guard libraryServer(series.server) != nil else { throw CancellationError() }
+    return LibraryEpisodeDirectory(series: series, read: listing)
+  }
+
+  func libraryMovieServer(_ movie: LibraryMovie) -> PlaybackServer? {
+    libraryServer(movie.server)
   }
 
   /// 通过 MP 读展示资料，和中转播放共用当前账号的详情缓存。直连的进度另从实际播放连接读取。

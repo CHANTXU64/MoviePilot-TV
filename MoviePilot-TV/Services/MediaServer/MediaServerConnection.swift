@@ -29,7 +29,9 @@ nonisolated struct ServerEpisodeRead: Sendable {
     }
   }
 
-  let items: [ServerMediaItem]
+  var items: [ServerMediaItem]
+  var seasonOrder: [LibraryEpisodeDirectory.Season] = []
+  var seasonTitles: [LibraryEpisodeDirectory.Season: String] = [:]
   var unreadSeasons: Set<UnreadSeason> = []
   var gaps: [Gap] = []
   var supplementalSeasons: [Season] = []

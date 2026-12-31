@@ -204,7 +204,7 @@ extension APIService {
   }
 
   /// MP 只用配置名寻址。重登重发和接收结果时，配置名仍须指向原来的服务器和用户。
-  private func libraryData(
+  func libraryData(
     on server: MediaLibraryServer, path: String, params: [String: String?], forceRefresh: Bool = false
   ) async throws -> Data {
     let data = try await bearerRequest(semantics: forceRefresh ? .freshRead : .read) {

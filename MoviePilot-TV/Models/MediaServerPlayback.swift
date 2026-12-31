@@ -515,7 +515,11 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
   /// 竖版海报；单集是所属剧的海报。图片地址不带密钥。
   let posterURL: URL?
   /// 横版图；单集是这一集的截图。
-  let thumbnailURL: URL?
+  var thumbnailURL: URL?
+
+  mutating func assignLibrarySeries(_ id: String) {
+    if kind == .episode && seriesID == nil { seriesID = id }
+  }
 
   init(
     id: String, kind: Kind, name: String? = nil, seriesName: String? = nil, seasonNumber: Int? = nil,
