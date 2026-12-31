@@ -527,6 +527,7 @@ enum ImageNavigationRoute: Hashable {
   case subscribeSeason(SubscribeSeasonRequest)
   case mediaEpisodes(MediaEpisodeGridRequest)
   case mediaLibrary(MediaLibraryBrowseRequest)
+  case libraryMovie(LibraryMovie)
 }
 
 struct ImageNavigationEntry: Identifiable, Hashable {
@@ -536,6 +537,7 @@ struct ImageNavigationEntry: Identifiable, Hashable {
   let presentationStyle: MediaDetailPresentationStyle
 
   var usesDetailDissolve: Bool {
+    if case .libraryMovie = route { return presentationStyle == .standard }
     guard case .media(let media) = route else { return false }
     return presentationStyle == .standard && media.collection_id == nil
   }
@@ -739,6 +741,7 @@ final class ImageNavigationCoordinator: ObservableObject {
 
   private func permits(_ entry: ImageNavigationEntry) -> Bool {
     switch entry.route {
+    case .libraryMovie: apiService.playbackAvailability.canReadMediaRows
     case .media, .mediaEpisodes: apiService.requireDetailAccess()
     case .person, .resourceSearch, .subtitleSearch, .subscribeSeason, .mediaLibrary: true
     }
@@ -1150,6 +1153,11 @@ final class ImageNavigationCoordinator: ObservableObject {
     push(.mediaLibrary(request))
   }
 
+  @discardableResult
+  func push(_ movie: LibraryMovie) -> ImageNavigationEntry {
+    push(.libraryMovie(movie))
+  }
+
   func lifecycle(for entry: ImageNavigationEntry) -> PageImageLifecycle {
     if let lifecycle = lifecycles[entry.id] {
       return lifecycle
@@ -1259,6 +1267,20 @@ final class ImageNavigationCoordinator: ObservableObject {
     let lifecycle = PageImageLifecycle(id: entry.id)
     lifecycles[entry.id] = lifecycle
     navigationRevision &+= 1
+
+    if case .libraryMovie(let movie) = entry.route {
+      // 复用卡片已显示的服务器海报，条目没有背景图时也能加载详情给出的海报。
+      var sources: [MediaDetailEntryPosterSource] = []
+      if let image = movie.card.image?.nilIfBlank {
+        for width in [MediaServerPosterCard.posterPixelWidth, nil] {
+          sources.append(.mediaServer(image: image, useCookies: movie.card.use_cookies?.value, cardPosterPixelWidth: width))
+        }
+      }
+      let urls = MediaDetailPlaceholderImage.resolveURLs(from: sources, using: apiService)
+      lifecycle.prepareDetailPoster(
+        sources: sources, urls: urls, cardPoster: sourceLifecycle?.detailPosterFromCard(for: urls, apiService: apiService),
+        apiService: apiService, startsMediaLoad: startsMediaLoad)
+    }
 
     if case .media(let media) = entry.route, media.shouldPreloadDetail {
       let images = media.imageURLs(using: apiService)

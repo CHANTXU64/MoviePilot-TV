@@ -341,6 +341,11 @@ final class MediaSession {
     session.onEpisodeContextResolved = { [weak self] in
       guard let self, !isStopped, let playbackItem else { return }
       // 只补资料和选集队列，保留播放器、轨道、偏移和分卷观察。
+      if playbackItem.baseItem.libraryEpisode?.directory.partial == true,
+        self.session.playback.libraryEpisode?.directory.partial == false {
+        queueObservation = nil
+        queue = nil
+      }
       playbackItem.baseItem = currentDescription()
       segments.refreshModes()
       videoScale = session.rememberedVideoScale ?? videoScale
@@ -627,7 +632,7 @@ final class MediaSession {
   }
 
   private func updateQueue() {
-    if playbackItem?.baseItem.type == .episode, session.episode != nil {
+    if playbackItem?.baseItem.type == .episode, session.playback.queueContext != nil {
       if queue == nil {
         let queue = MoviePilotEpisodeQueue()
         self.queue = queue
@@ -1063,7 +1068,7 @@ final class MediaSession {
     switchPlayback(.item(
       itemID, sourceID: intent.configuration.mediaSourceID,
       position: intent.configuration.startSeconds?.seconds ?? 0, episode: intent.item.queuedEpisode,
-      skippingCredits: skippingCredits))
+      skippingCredits: skippingCredits, libraryEpisode: intent.item.libraryEpisode))
   }
 
   private func switchPlayback(_ request: PlaybackSwitch) {

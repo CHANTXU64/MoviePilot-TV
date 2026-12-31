@@ -520,7 +520,6 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     ] {
       let item = try JSONDecoder().decode(MediaServerPlayItem.self, from: Data(entry.utf8))
       XCTAssertEqual(viewModel.continueWatchingAction(for: item, server: "emby"), .detail)
-      XCTAssertFalse(viewModel.opensMediaServerApp(item, server: "emby"))
     }
   }
 
@@ -740,8 +739,6 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     XCTAssertEqual(
       HomeViewModel.ContinueWatchingAction.play(.serverItem(serverName: "emby", itemID: "x")).badgeIcon,
       AppSymbol.play)
-    XCTAssertEqual(
-      HomeViewModel.ContinueWatchingAction.openInServerApp.badgeIcon, AppSymbol.openInLibrary)
     XCTAssertNil(HomeViewModel.ContinueWatchingAction.detail.badgeIcon, "打开详情页不带图标，同 MediaCard")
   }
 
@@ -757,6 +754,97 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     XCTAssertEqual(
       viewModel.continueWatchingAction(for: item, server: viewModel.selectedContinueWatchingServer),
       .play(.serverEpisode(serverName: "emby", itemID: "e1", destination: try embyDestination(service))))
+  }
+
+  func testHiddenRowsDistinguishUnreadableCatalogFromEmptyAndRecoverOnRetry() async throws {
+    let service = makeService(backendVersion: "v3.3.10")
+    let account = service.accountData
+    defer {
+      account.setData(nil, for: .showContinueWatching)
+      account.setData(nil, for: .showLatestMedia)
+    }
+    account.setBool(false, for: .showLatestMedia)
+    account.setBool(false, for: .showContinueWatching)
+    let model = HomeViewModel(apiService: service)
+    let stub = HomeContinueWatchingURLProtocol.stub
+    stub.setServersBody(#"{"unexpected":true}"#)
+    await model.loadData()
+    XCTAssertTrue(model.mediaLibraryServers.isEmpty)
+    XCTAssertNotNil(model.catalogFailureReason?.nilIfBlank)
+    XCTAssertFalse(model.showsLoadingPlaceholder)
+
+    stub.setServersBody(HomeContinueWatchingURLProtocol.serversBody(jellyfinEnabled: true))
+    await model.refreshData()
+    XCTAssertNil(model.catalogFailureReason)
+    XCTAssertFalse(model.mediaLibraryServers.isEmpty)
+
+    stub.setServersBody(#"{"value":[]}"#)
+    await model.refreshData()
+    XCTAssertNil(model.catalogFailureReason)
+    XCTAssertTrue(model.mediaLibraryServers.isEmpty)
+    XCTAssertEqual(requestCount(path: "/api/v1/mediaserver/playing"), 0)
+    XCTAssertEqual(requestCount(path: "/api/v1/mediaserver/latest"), 0)
+  }
+
+  func testHidingLastRowClearsCatalogFailureOnlyWhenBrowsingIsUnavailable() async throws {
+    let service = makeService(backendVersion: "v3.2.9")
+    let account = service.accountData
+    defer {
+      account.setData(nil, for: .showContinueWatching)
+      account.setData(nil, for: .showLatestMedia)
+    }
+    let model = HomeViewModel(apiService: service)
+    let endpoint = "/api/v1/system/setting/MediaServers"
+    HomeContinueWatchingURLProtocol.stub.setServersBody(#"{"unexpected":true}"#)
+    await model.loadData()
+    XCTAssertNotNil(model.catalogFailureReason)
+    account.setBool(false, for: .showLatestMedia)
+    XCTAssertNotNil(model.catalogFailureReason)
+    account.setBool(false, for: .showContinueWatching)
+    await model.loadData()
+    XCTAssertNil(model.catalogFailureReason)
+    XCTAssertFalse(model.latestLoadFailed)
+    XCTAssertFalse(model.continueWatchingLoadFailed)
+    XCTAssertEqual(requestCount(path: endpoint), 1)
+
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.10")
+    await model.loadData()
+    XCTAssertNotNil(model.catalogFailureReason)
+    XCTAssertEqual(requestCount(path: endpoint), 2)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    XCTAssertNil(model.catalogFailureReason)
+  }
+
+  func testHiddenRowsSkipReadsWithoutLosingLibraryCatalog() async throws {
+    let service = makeService(backendVersion: "v3.3.10")
+    let account = service.accountData
+    defer {
+      account.setData(nil, for: .showContinueWatching)
+      account.setData(nil, for: .showLatestMedia)
+    }
+    account.setBool(false, for: .showLatestMedia)
+    account.setBool(false, for: .showContinueWatching)
+    let model = HomeViewModel(apiService: service)
+    await model.loadData()
+    await model.refreshContinueWatching()
+    await model.refreshData(includeContinueWatching: false)
+    XCTAssertFalse(model.mediaLibraryServers.isEmpty)
+    XCTAssertFalse(model.showsLoadingPlaceholder)
+    XCTAssertEqual(requestCount(path: "/api/v1/mediaserver/playing"), 0)
+    XCTAssertEqual(requestCount(path: "/api/v1/mediaserver/latest"), 0)
+
+    account.setBool(true, for: .showContinueWatching)
+    await model.loadData()
+    XCTAssertFalse(model.continueWatching.isEmpty)
+    XCTAssertEqual(requestCount(path: "/api/v1/mediaserver/latest"), 0)
+    let reads = requestCount(path: "/api/v1/mediaserver/playing")
+    account.setBool(false, for: .showContinueWatching)
+    account.setBool(true, for: .showLatestMedia)
+    await model.loadData()
+    XCTAssertTrue(model.continueWatching.isEmpty)
+    XCTAssertTrue(model.continueWatchingServers.isEmpty)
+    XCTAssertFalse(model.latestMediaServers.isEmpty)
+    XCTAssertEqual(requestCount(path: "/api/v1/mediaserver/playing"), reads)
   }
 
   /// 定时轮询不重读「继续观看」：Jellyfin 后端会为每条续播条目向媒体服务器探测一次封面。
@@ -778,17 +866,17 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     HomeContinueWatchingURLProtocol.stub.requestQueries().filter { $0.path == path }.count
   }
 
-  func testPressFallsBackToServerAppWhenInAppPlaybackUnavailable() async throws {
-    // v3.2.6 以前没有应用内播放：Emby 支持深链，按下跳它自己的 App（同 Web）。
+  func testPressFallsBackToDetailWhenInAppPlaybackUnavailable() async throws {
+    // v3.2.6 以前没有应用内播放，详情仍可打开。
     let service = makeService(backendVersion: "v3.2.5")
     let viewModel = HomeViewModel(apiService: service)
     await viewModel.refreshData()
 
     let item = try XCTUnwrap(viewModel.continueWatching.first)
-    XCTAssertEqual(viewModel.continueWatchingAction(for: item, server: "emby"), .openInServerApp)
+    XCTAssertEqual(viewModel.continueWatchingAction(for: item, server: "emby"), .detail)
   }
 
-  func testSeriesUsesServerAppWhenInAppPlaybackIsDisabledOrUnsupported() async throws {
+  func testSeriesUsesDetailWhenInAppPlaybackIsDisabledOrUnsupported() async throws {
     let service = makeService()
     let viewModel = HomeViewModel(apiService: service)
     await viewModel.refreshData()
@@ -796,11 +884,12 @@ final class HomeContinueWatchingRowTests: XCTestCase {
       #"{"server_type":"Plex","type":"电视剧","item_type":"Show","item_id":"1"}"#.utf8))
     let emby = try JSONDecoder().decode(MediaServerPlayItem.self, from: Data(
       #"{"server_type":"Emby","type":"电视剧","item_type":"Series","item_id":"s1"}"#.utf8))
-    XCTAssertEqual(viewModel.continueWatchingAction(for: plex, server: "plex"), .openInServerApp)
+    XCTAssertEqual(viewModel.continueWatchingAction(for: plex, server: "plex"), .detail)
     XCTAssertEqual(viewModel.continueWatchingAction(for: emby, server: "emby"), .detail)
     PlaybackPreferences.setInAppPlaybackEnabled(false)
-    XCTAssertEqual(viewModel.continueWatchingAction(for: emby, server: "emby"), .openInServerApp)
-    XCTAssertTrue(viewModel.opensMediaServerApp(emby, server: "emby"))
+    XCTAssertEqual(viewModel.continueWatchingAction(for: emby, server: "emby"), .detail)
+    XCTAssertTrue(viewModel.canOpenMediaLibrary(emby))
+    XCTAssertTrue(viewModel.canOpenMediaLibrary(plex))
   }
 
   func testPressOpensDetailWhenServerHasNoDeepLink() async throws {
@@ -858,11 +947,9 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     XCTAssertEqual(
       viewModel.continueWatchingAction(for: item, server: "emby"),
       .play(.serverEpisode(serverName: "emby", itemID: "e1", destination: try embyDestination(service))))
-    XCTAssertFalse(viewModel.opensMediaServerApp(item, server: "emby"), "能在应用内播放时「最近添加」打开详情页")
 
     PlaybackPreferences.setInAppPlaybackEnabled(false)
-    XCTAssertEqual(viewModel.continueWatchingAction(for: item, server: "emby"), .openInServerApp)
-    XCTAssertTrue(viewModel.opensMediaServerApp(item, server: "emby"), "关掉应用内播放后「最近添加」跳到媒体服务器 App")
+    XCTAssertEqual(viewModel.continueWatchingAction(for: item, server: "emby"), .detail)
   }
 
   func testSelectionPersistsAcrossViewModels() async throws {

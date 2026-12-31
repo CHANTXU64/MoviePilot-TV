@@ -199,6 +199,8 @@ nonisolated struct InAppPlaybackAvailability {
   /// 从这个版本起可按普通账号的文件管理权限启用本地读盘。
   static let fileManagerDiscMinimumVersion = "v3.3.5"
   static let moviePilotMinimumVersion = "v3.3.2"
+  /// 飞牛的详情早于原始流播放上线，旧版详情里的 can_play 不能证明可以取流。
+  static let trimemediaStreamMinimumVersion = "v3.4.0"
   /// `/mediaserver/browse`、`/mediaserver/filters` 的起始版本。
   static let libraryBrowseMinimumVersion = "v3.2.10"
 
@@ -219,7 +221,9 @@ nonisolated struct InAppPlaybackAvailability {
     let canReadMediaRows: Bool
     let isSupported: Bool
     let supportsMoviePilotPlayback: Bool
+    var canReadContinueWatching = true
     var canReadLatest = true
+    var loadsCatalogOnly = false
     var supportsLocalMediaServer = false
   }
 
@@ -426,7 +430,7 @@ nonisolated enum ExternalMediaID {
 nonisolated struct ServerMediaItem: Equatable, Sendable {
   var discMetadata = BluRayMetadata()
   enum Kind: Equatable, Sendable {
-    case movie, series, episode, other
+    case movie, series, episode, video, other
   }
 
   /// 服务器自己的条目 ID
@@ -513,7 +517,11 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
   /// 竖版海报；单集是所属剧的海报。图片地址不带密钥。
   let posterURL: URL?
   /// 横版图；单集是这一集的截图。
-  let thumbnailURL: URL?
+  var thumbnailURL: URL?
+
+  mutating func assignLibrarySeries(_ id: String) {
+    if kind == .episode && seriesID == nil { seriesID = id }
+  }
 
   init(
     id: String, kind: Kind, name: String? = nil, seriesName: String? = nil, seasonNumber: Int? = nil,
@@ -564,6 +572,7 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
 
   /// 在选版、换源时沿用初次起播的单集判断，防止同条目重刮削后换到另一集。
   func admitsDetail(_ detail: Self) -> Bool {
+    if kind == .video { return detail.kind == .video && detail.id == id && detail.hasFile }
     if isEpisodeSummary || hasEpisodeListing {
       guard ServerEpisodeIndex.matchesSummary(self, detail) else { return false }
     }
@@ -1057,7 +1066,7 @@ nonisolated enum LibraryItemLink: Equatable, Sendable {
     switch item.kind {
     case .movie: mediaType = "电影"
     case .series: mediaType = "电视剧"
-    case .episode, .other: return nil
+    case .episode, .video, .other: return nil
     }
     if let id = MediaIdentifier.validNumericIdentifier(item.externalID(for: "tmdb").flatMap { Int($0) }) {
       self = .detail(tmdbID: id, mediaType: mediaType)

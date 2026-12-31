@@ -150,6 +150,16 @@ class SystemViewModel: ObservableObject {
     set { apiService.accountData.setBool(newValue, for: .focusEmphasis) }
   }
 
+  var showContinueWatching: Bool {
+    get { apiService.accountData.bool(for: .showContinueWatching) }
+    set { apiService.accountData.setBool(newValue, for: .showContinueWatching) }
+  }
+
+  var showLatestMedia: Bool {
+    get { apiService.accountData.bool(for: .showLatestMedia) }
+    set { apiService.accountData.setBool(newValue, for: .showLatestMedia) }
+  }
+
   var autoRecognizeLibraryItems: Bool {
     get { apiService.accountData.bool(for: .autoRecognizeLibraryItems) }
     set { apiService.accountData.setBool(newValue, for: .autoRecognizeLibraryItems) }
@@ -554,7 +564,7 @@ class SystemViewModel: ObservableObject {
     apiService.accountData.changes(for: [
       .defaultSearchSites, .defaultSubtitleSearchSites, .defaultMediaSearchSource,
       .hardFilterRuleID, .softFilterRuleID, .trackSettings, .skipIntro, .playNextAtCredits, .focusEmphasis,
-      .simplifySingleSeason, .doubanComments, .doubanRecommendations, .autoSearchNewSubscriptions, .autoRecognizeLibraryItems,
+      .simplifySingleSeason, .doubanComments, .doubanRecommendations, .autoSearchNewSubscriptions, .autoRecognizeLibraryItems, .showContinueWatching, .showLatestMedia,
     ])
     .sink { [weak self] ids in
       guard let self else { return }

@@ -226,16 +226,6 @@ final class HomeViewModelMediaServerLinkTests: XCTestCase {
       .failure("Vyo 暂不支持在 tvOS 打开媒体"))
   }
 
-  func testRecentCardsNeverPlayDirectlyAndOnlyJumpWhenTheServerAppCanOpen() {
-    // 能跳转、不能在应用内播放（含关掉了「应用内播放」）：跳到媒体服务器 App（卡片带跳转图标）。
-    XCTAssertTrue(HomeViewModel.opensMediaServerApp(canOpenMediaLibrary: true, canPlayInApp: false))
-    // 能在应用内播放：打开详情页。
-    XCTAssertFalse(HomeViewModel.opensMediaServerApp(canOpenMediaLibrary: true, canPlayInApp: true))
-    // 服务器不支持跳转（如 Jellyfin）：一律打开详情页。
-    XCTAssertFalse(HomeViewModel.opensMediaServerApp(canOpenMediaLibrary: false, canPlayInApp: false))
-    XCTAssertFalse(HomeViewModel.opensMediaServerApp(canOpenMediaLibrary: false, canPlayInApp: true))
-  }
-
   /// 解析不出条目时 Plex 只能打开 App 首页：结果必须是 appOnly，不能混进条目深链。
   func testPlexLinkWithoutItemTargetIsAppOnly() {
     let outcome = MediaLibraryAppLink.resolve(
@@ -349,7 +339,6 @@ final class HomeViewModelMediaServerLinkTests: XCTestCase {
     let home = makeHome(admin: false, version: "v3.3.1")
     let item = try decodePlayItem(#"{"item_id":"42","server_id":"srv","server_type":"emby","title":"电影","type":"电影"}"#)
     XCTAssertFalse(home.canOpenMediaLibrary(item))
-    XCTAssertFalse(home.opensMediaServerApp(item, server: "mp"))
     XCTAssertEqual(home.continueWatchingAction(for: item, server: "mp"), .detail)
     XCTAssertNil(home.libraryJumpSnapshot(for: item, server: "mp", confirmedByNavigation: true))
     home.openMediaItem(item, using: OpenURLAction { _ in

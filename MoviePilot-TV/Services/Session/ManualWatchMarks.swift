@@ -47,6 +47,12 @@ nonisolated struct WatchMarkTarget: Equatable {
       && lhs.fromCard == rhs.fromCard && lhs.cardTitle == rhs.cardTitle && lhs.cardYear == rhs.cardYear
   }
 
+  /// 两种详情页都按播放选择核对电影版本。播放面板已选定具体文件，按该文件标记。
+  static func detail(_ item: FavoriteTarget, kind: Kind, media: MediaInfo) -> Self {
+    Self(item: item, kind: kind, tmdbID: MediaIdentifier.validNumericIdentifier(media.tmdb_id),
+      expectedWork: LibraryItemExpectation(media: media), followsMoviePlayback: kind == .movie)
+  }
+
   static func file(
     _ ref: ServerFileRef, destination: PlaybackServer.Destination, versionItemID: String, media: MediaInfo
   ) -> Self? {
@@ -84,9 +90,12 @@ nonisolated struct WatchMarkTarget: Equatable {
     return Self.episode(resolved.target, parent: parent, recorded: recorded, expectedID: id)
   }
 
-  static func favoriteEpisode(_ item: FavoriteTarget, detail: MoviePilotMediaItem) -> Self? {
-    guard let recorded = detail.item(), recorded.kind == .episode, recorded.id == item.itemID else { return nil }
-    return episode(item, parent: recorded.seriesID, recorded: recorded, expectedID: recorded.tmdbEpisodeID)
+  static func libraryEpisode(_ item: FavoriteTarget, file: ServerMediaItem, versionItemID: String? = nil) -> Self? {
+    guard file.id == item.itemID, file.kind == .episode else { return nil }
+    // 独立版本不一定出现在集目录中。按目录文件核对集号，按选中版本读写观看状态。
+    guard let selected = item.child(versionItemID ?? file.id) else { return nil }
+    return episode(selected, parent: file.seriesID, recorded: file, expectedID: file.tmdbEpisodeID,
+      primaryItem: versionItemID == nil ? nil : file.id)
   }
 
   private static func episode(
@@ -109,7 +118,7 @@ nonisolated struct WatchMarkTarget: Equatable {
         destination: origin) else { return nil }
     var target = Self(item: item, kind: kind, parent: row.browseSeriesID, season: row.browseSeason,
       episode: row.browseEpisode, continuing: continuing, cardTitle: row.title.nilIfBlank, fromCard: true)
-    if kind == .movie || kind == .series { target.cardYear = row.favoriteYear }
+    if kind == .movie || kind == .series || kind == .video { target.cardYear = row.favoriteYear }
     // Plex 最近添加把季集信息拼在剧名后；浏览接口直接给剧名和结构化编号。
     if row.serverType == .plex, !continuing, row.item_id == nil {
       if kind == .series {
@@ -156,7 +165,7 @@ nonisolated struct WatchMarkPreview: Equatable {
       guard target.fromCard else { return true }
       if let expected = target.cardYear, let actual = year?.value.nilIfBlank, expected != actual { return false }
       guard let listed = target.cardTitle, listed != "None", let name = title.nilIfBlank else { return true }
-      if kind == .movie || kind == .series { return name == listed }
+      if kind == .movie || kind == .series || kind == .video { return name == listed }
       // 卡片可能显示剧名或单集名，缺少可比剧名时只核对结构化编号。
       guard let series = series_name?.nilIfBlank else { return true }
       return listed == name || listed == series
@@ -165,6 +174,7 @@ nonisolated struct WatchMarkPreview: Equatable {
     var kind: WatchMarkTarget.Kind? {
       switch item_type.lowercased() {
       case "movie": .movie
+      case "video": .video
       case "series", "show": .series
       case "season": .season
       case "episode": .episode
@@ -318,7 +328,7 @@ final class ManualWatchMarks {
     guard let type = item.serverType, type.playbackItemID(detail.item_id) == itemID,
       detail.server == nil || detail.server == item.server,
       detail.server_type == nil || detail.server_type?.lowercased() == type.rawValue,
-      let kind = detail.kind, kind == target.kind || (target.kind == .unspecifiedTV && kind != .movie),
+      let kind = detail.kind, kind == target.kind || (target.kind == .unspecifiedTV && [.series, .season, .episode].contains(kind)),
       detail.matchesCard(target),
       target.expectedWork.map({ detail.matchesWork($0) }) ?? true,
       target.expectedWork != nil || target.tmdbID == nil || (!target.requiresEpisodeID && detail.tmdb_id?.nilIfBlank == nil)

@@ -95,7 +95,7 @@ extension MediaServerPlayItem {
 }
 
 nonisolated struct MediaFavorite: Decodable, Identifiable, Equatable, Sendable {
-  enum Kind { case movie, series, season, episode, other }
+  enum Kind { case movie, video, series, season, episode, other }
 
   var target: FavoriteTarget
   var serverType: MediaServerType? { target.serverType }
@@ -118,6 +118,7 @@ nonisolated struct MediaFavorite: Decodable, Identifiable, Equatable, Sendable {
   var kind: Kind {
     switch itemType?.lowercased() {
     case "movie": .movie
+    case "video" where serverType == .emby || serverType == .jellyfin: .video
     case "series", "show": .series
     case "season": .season
     case "episode": .episode
@@ -353,7 +354,7 @@ extension APIService {
     let body = try JSONEncoder().encode(Request(
       server: target.server, item_id: itemID, favorite: favorite,
       title: field(snapshot?.title, limit: 500), server_type: field(snapshot?.serverType?.rawValue, limit: 40),
-      item_type: field(snapshot?.item_type, limit: 40), media_type: field(snapshot?.type, limit: 40),
+      item_type: field(snapshot?.item_type, limit: 40), media_type: snapshot?.playbackKind == .video ? nil : field(snapshot?.type, limit: 40),
       year: field(snapshot?.favoriteYear, limit: 16), use_cookies: snapshot?.use_cookies?.value))
     let data = try await bearerRequest(
       endpoint: "/mediaserver/favorite", semantics: .mutation(method: "POST"), body: body,

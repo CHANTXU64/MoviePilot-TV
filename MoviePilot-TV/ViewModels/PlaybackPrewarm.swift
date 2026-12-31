@@ -185,7 +185,7 @@ final class PlaybackPrewarmStore {
             let result = await PlaybackMetadataLookup.movieResolution(for: item, scope: scope)
           else { return .unavailable(workTMDBID: media?.tmdb_id) }
           return .movie(identity, result)
-        case .series, .other:
+        case .series, .video, .other:
           return .unavailable(workTMDBID: nil)
         }
       }
