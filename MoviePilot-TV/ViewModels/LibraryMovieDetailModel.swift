@@ -328,6 +328,15 @@ final class LibraryMovieDetailModel: ObservableObject {
     return await coordinator.movieFileOptions(for: target, workTMDBID: serverTMDBID, onUpdate: onUpdate)
   }
 
+  func confirmVideoPlayback(_ video: LibraryVideo, pick: EpisodeFilePick?) -> PlaybackTarget? {
+    guard playbackTarget == .libraryVideo(video) else {
+      coordinator.inform(PlaybackPreferences.isInAppPlaybackEnabled
+        ? "播放来源已变化，请重新打开详情页" : PlaybackError.message(for: PlaybackError.disabledInSettings))
+      return nil
+    }
+    return .libraryVideo(video, pick: pick)
+  }
+
   func playbackTarget(for choice: MoviePlaybackSheet.Choice?) -> PlaybackTarget? {
     guard let choice else { return playbackTarget }
     let file = choice.file
@@ -391,6 +400,20 @@ final class LibraryMovieDetailModel: ObservableObject {
   }
 
   var source: [String] { [movie.server.name, movie.library?.name].compactMap { $0 } }
+
+  func informationBlocks(includingMetadata: Bool) -> [ReadingBlock] {
+    var blocks: [ReadingBlock] = []
+    if includingMetadata {
+      blocks.append(.field("媒体库", source.joined(separator: " · ")))
+      if !facts.isEmpty { blocks.append(.field(movie.isVideo ? "视频" : "影片", facts.joined(separator: " · "))) }
+    }
+    if let overview = detail?.overview { blocks += ReadingSheetLayout.paragraphs(overview).map { ReadingBlock($0) } }
+    for summary in fileSummary {
+      if !blocks.isEmpty { blocks.append(.divider) }
+      blocks += ReadingSheetLayout.paragraphs(summary).map { ReadingBlock($0) }
+    }
+    return blocks
+  }
 
   var fileSummary: [String] {
     guard !movie.isSeries || standalone != nil else { return [] }

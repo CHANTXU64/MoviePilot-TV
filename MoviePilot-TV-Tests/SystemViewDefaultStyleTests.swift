@@ -438,6 +438,16 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .memoryOptimization, to: .advanced, availability: full), .memoryOptimization)
 
     // 权限或账号状态变化后返回，不能停在已经消失的行。
+    for hasAccount in [true, false] {
+      var noLibrary = full
+      noLibrary.canConfigureLibraryPage = false
+      noLibrary.hasCurrentAccount = hasAccount
+      for page in [SystemSettingsPage.librarySettings, .mediaLibraries, .libraryRecognition] {
+        XCTAssertEqual(
+          SystemSettingsNavigation.focusAfterPop(from: page, to: .root, availability: noLibrary),
+          hasAccount ? .accounts : .connection)
+      }
+    }
     var revoked = full
     revoked.canConfigureMediaLibraries = false
     XCTAssertEqual(

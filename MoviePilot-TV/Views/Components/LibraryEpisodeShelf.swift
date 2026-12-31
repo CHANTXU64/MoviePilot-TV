@@ -99,7 +99,7 @@ struct LibraryVideoOptions: View {
 
   var body: some View {
     ReadingSheet(
-      title: model.title, blocks: model.fileSummary.map { ReadingBlock($0) },
+      title: model.title, blocks: model.informationBlocks(includingMetadata: false),
       focusesBodyByDefault: false, size: .expanded, minimumReadingHeight: 160
     ) {
       SheetActionButton(title: model.progress?.resumes == true ? "继续播放" : "播放",

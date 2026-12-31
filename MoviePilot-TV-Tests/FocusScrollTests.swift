@@ -532,6 +532,39 @@ final class FocusScrollTests: XCTestCase {
     }
   }
 
+  func testHomeWithoutSummaryRowsReturnsToLibraryTitleFromShelves() async throws {
+    let libraries = try gridLibraries(count: 4)
+    let first = HomeRow.libraryCard(libraries[0].id)
+    let second = HomeRow.libraryCard(libraries[3].id)
+    let shelf = HomeRow.library(libraries[0].id)
+    for margin: CGFloat in [0, 157] {
+      let model = HomeShelfFixture()
+      let host = HomeShelfHost(libraries: libraries, model: model, showsSummaryRows: false)
+        .contentMargins(.top, margin, for: .scrollContent)
+      try await withWindow(host) { window in
+        try await wait { model.actual == first && !model.scrolling && model.y <= -margin }
+        let top = model.y
+        let initial = try XCTUnwrap(focusFrame(in: window))
+        for row in [second, shelf, second] {
+          try await wait { model.mounted.contains(row) }
+          let before = model.y
+          model.request = row
+          try await wait { model.actual == row && !model.scrolling && abs(model.y - before) > 1 }
+          XCTAssertGreaterThan(model.y, top + 1)
+          XCTAssertTrue(window.bounds.contains(try XCTUnwrap(focusFrame(in: window))))
+        }
+        model.request = first
+        try await wait("顶部留白 \(margin)，回顶偏移 \(model.y)，标题完整时 \(top)") {
+          model.actual == first && !model.scrolling && abs(model.y - top) < 1
+        }
+        // 等过补滚动画，避免只抓到焦点经过页顶的一帧。
+        try await Task.sleep(for: .milliseconds(450))
+        XCTAssertEqual(model.y, top, accuracy: 1)
+        XCTAssertEqual(try XCTUnwrap(focusFrame(in: window)).minY, initial.minY, accuracy: 1)
+      }
+    }
+  }
+
   func testSystemHomeScrollMatchesUnmodifiedScrollView() async throws {
     let libraries = try gridLibraries(count: 9)
     @MainActor func secondRowOffset(mode: HomeScrollMode?) async throws -> CGFloat {
@@ -2219,6 +2252,8 @@ private final class HomeShelfFixture: ObservableObject {
   nonisolated deinit {}
   @Published var request: HomeRow?
   var actual: HomeRow?
+  var y: CGFloat = 0
+  var scrolling = false
   var mounted: Set<HomeRow> = []
   var active: Set<HomeRow> = []
 }
@@ -2226,6 +2261,7 @@ private final class HomeShelfFixture: ObservableObject {
 private struct HomeShelfHost: View {
   let libraries: [MediaLibrary]
   @ObservedObject var model: HomeShelfFixture
+  var showsSummaryRows = true
   @FocusState private var focused: HomeRow?
   @FocusState private var requested: HomeRow?
   @State private var scroll = FocusRowScroll()
@@ -2253,23 +2289,29 @@ private struct HomeShelfHost: View {
       ScrollView {
         HomeScrollRows {
           VStack(spacing: 30) {
-            card(.continueWatching)
-              .background { scroll.rowMarker(HomeRow.continueWatching, centered: false) }
-            card(.latest)
-              .background { scroll.rowMarker(HomeRow.latest) }
+            if showsSummaryRows {
+              card(.continueWatching)
+                .background { scroll.rowMarker(HomeRow.continueWatching, centered: false) }
+              card(.latest)
+                .background { scroll.rowMarker(HomeRow.latest) }
+            }
           }
-          MediaLibraryCardRows(libraries: Array(libraries.prefix(4)), rowScroll: scroll) { library, nearby in
-            let row = HomeRow.libraryCard(library.id)
-            MediaLibraryCard(library: library, showsServerName: false, loadsImage: nearby) {}
-              .onChange(of: nearby, initial: true) { _, active in
-                if active { model.active.insert(row) } else { model.active.remove(row) }
-              }
-              .focused($requested, equals: row)
-              .focused($focused, equals: row)
-              .onAppear { model.mounted.insert(row) }
-              .onDisappear { model.mounted.remove(row) }
+          VStack(alignment: .leading, spacing: 0) {
+            Text("我的媒体库").font(.callout).bold()
+            MediaLibraryCardRows(libraries: Array(libraries.prefix(4)), rowScroll: scroll) { library, nearby in
+              let row = HomeRow.libraryCard(library.id)
+              MediaLibraryCard(library: library, showsServerName: false, loadsImage: nearby) {}
+                .onChange(of: nearby, initial: true) { _, active in
+                  if active { model.active.insert(row) } else { model.active.remove(row) }
+                }
+                .focused($requested, equals: row)
+                .focused($focused, equals: row)
+                .onAppear { model.mounted.insert(row) }
+                .onDisappear { model.mounted.remove(row) }
+            }
+            .padding(.vertical, 25)
+            .focusSection()
           }
-          .focusSection()
           HomeLibraryShelves(libraries: libraries, focusedRow: $focused) { library, active in
             FocusedCardScrollView {
               card(.library(library.id), active: active)
@@ -2281,10 +2323,15 @@ private struct HomeShelfHost: View {
         .background(scroll.trackedContentMarker)
       }
       .homeScrollTarget(.current, scroll: scroll)
-      .onScrollPhaseChange { _, phase in scroll.phaseChanged(phase) }
+      .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y } action: { _, y in model.y = y }
+      .onScrollPhaseChange { _, phase in
+        scroll.phaseChanged(phase)
+        model.scrolling = phase.isScrolling
+      }
       .background {
         HomeRowScroller(
-          focusedRow: $focused, proxy: proxy, mode: .current, firstRow: .continueWatching,
+          focusedRow: $focused, proxy: proxy, mode: .current,
+          firstRow: showsSummaryRows ? .continueWatching : .libraryCard(libraries[0].id),
           libraries: libraries, libraryRows: rows, isPageActive: true, rowScroll: scroll)
       }
     }

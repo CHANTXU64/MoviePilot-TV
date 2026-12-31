@@ -34881,7 +34881,12 @@ extension PlaybackCoordinatorTests {
     guard case .libraryVideo(let video, _) = model.playbackTarget else { return XCTFail("应使用原视频条目") }
     let options = try await coordinator.libraryVideoOptions(video)
     XCTAssertEqual(options.sources.first?.id, "v42")
-    await run(coordinator, .libraryVideo(video, pick: EpisodeFileSelection(options).pick))
+    let summary = try XCTUnwrap(model.fileSummary.first)
+    XCTAssertEqual(model.informationBlocks(includingMetadata: false), [ReadingBlock("拍摄记录"), .divider, ReadingBlock(summary)])
+    let pick = EpisodeFileSelection(options).pick
+    let selected = try XCTUnwrap(model.confirmVideoPlayback(video, pick: pick))
+    XCTAssertEqual(selected, .libraryVideo(video, pick: pick))
+    await run(coordinator, selected)
     defer { coordinator.endCurrentSession() }
     XCTAssertEqual(coordinator.session?.startSeconds, 61)
     XCTAssertEqual(coordinator.session?.item.kind, .video)
@@ -34897,6 +34902,43 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(mpEvents.last?["position_ms"] as? Int, 103000)
     XCTAssertEqual(titleSearchCount(), 0)
     XCTAssertTrue(mpReads.allSatisfy { $0.url.lastPathComponent == "detail" })
+  }
+
+  func testLibraryVideoOptionsKeepOriginalItemAndRejectLostPlaybackAccess() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let (coordinator, api, streams) = mpPlayback(admin: false, canExplore: true)
+    _ = try await mpConnection(coordinator)
+    let server = try XCTUnwrap(coordinator.favoriteCatalog?.server(named: "mp"))
+    let origin = MediaLibraryServer(name: "mp", destination: server.destination)
+    let card = MediaServerPlayItem(id: "42", title: "短片", type: "视频", server_type: .jellyfin,
+      item_id: FlexibleString("42"), item_type: "Video")
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|42"] = #"{"item_id":"42","item_type":"Video","title":"短片","overview":" 第一段\n\n第二段 "}"#
+    }
+    let model = LibraryMovieDetailModel(api: api, movie: .init(server: origin, itemID: "42", card: card, library: nil))
+    await model.load()
+    XCTAssertEqual(model.informationBlocks(includingMetadata: false), [ReadingBlock("第一段"), ReadingBlock("第二段")])
+    guard case .libraryVideo(let video, _) = model.playbackTarget else { return XCTFail("应能打开视频播放选项") }
+
+    PlaybackPreferences.setInAppPlaybackEnabled(false)
+    XCTAssertNil(model.playbackTarget)
+    XCTAssertEqual(model.movie.playbackTarget, .libraryVideo(video))
+    XCTAssertNil(model.confirmVideoPlayback(video, pick: nil))
+    XCTAssertEqual(coordinator.notice?.message, PlaybackError.disabledInSettings.errorDescription)
+
+    PlaybackPreferences.setInAppPlaybackEnabled(true)
+    XCTAssertEqual(model.confirmVideoPlayback(video, pick: nil), .libraryVideo(video))
+    coordinator.notice = nil
+    let pool = coordinator.serverPoolForTesting
+    _ = pool.catalog(in: [])
+    let replacement = try JSONDecoder().decode(MediaServerConf.self, from: Data(Self.mpLibrary.utf8))
+    _ = pool.catalog(in: [replacement])
+    XCTAssertFalse(model.isCurrent)
+    XCTAssertEqual(model.movie.playbackTarget, .libraryVideo(video))
+    XCTAssertNil(model.confirmVideoPlayback(video, pick: nil))
+    XCTAssertEqual(coordinator.notice?.message, "播放来源已变化，请重新打开详情页")
+    XCTAssertTrue(streams.selected.isEmpty)
+    XCTAssertNil(coordinator.session)
   }
 
   func testLibraryVideoDirectUsesSelectedSourceAndRejectsReplacement() async throws {

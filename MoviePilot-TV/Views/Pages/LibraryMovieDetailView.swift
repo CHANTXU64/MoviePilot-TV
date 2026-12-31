@@ -58,9 +58,10 @@ struct LibraryMovieDetailView: View {
   }
 
   private var coordinator: PlaybackCoordinator { api.sessionScope.playbackCoordinator }
-  private var active: Bool {
-    allowsRequests && phase == .active && imageLifecycle.phase == .active && model.isCurrent
+  private var isForeground: Bool {
+    allowsRequests && phase == .active && imageLifecycle.phase == .active
   }
+  private var active: Bool { isForeground && model.isCurrent }
 
   private var card: LibraryCardFocus? {
     model.headerCard.map { LibraryCardFocus(item: $0, server: model.movie.server.name, origin: model.movie.server.destination) }
@@ -167,7 +168,8 @@ struct LibraryMovieDetailView: View {
       defer { pendingPlayback = nil }
       if let pendingPlayback { play(pendingPlayback) }
     }) {
-      if case .libraryVideo(let video, _) = model.playbackTarget {
+      // 面板跟随入页时的原条目，播放权限或目录刷新只影响能否起播。
+      if case .libraryVideo(let video, _) = model.movie.playbackTarget {
         LibraryVideoOptions(video: video, model: model, api: api) { target in
           pendingPlayback = target
           showsOptions = false
@@ -345,20 +347,17 @@ struct LibraryMovieDetailView: View {
   }
 
   private func showInformation() {
-    var blocks = [ReadingBlock.field("媒体库", model.source.joined(separator: " · "))]
-    if !model.facts.isEmpty { blocks.append(.field(model.movie.isVideo ? "视频" : "影片", model.facts.joined(separator: " · "))) }
-    if let overview = model.detail?.overview { blocks += ReadingSheetLayout.paragraphs(overview).map { ReadingBlock($0) } }
-    for summary in model.fileSummary {
-      blocks.append(.divider)
-      blocks += ReadingSheetLayout.paragraphs(summary).map { ReadingBlock($0) }
-    }
-    reading = Reading(title: model.title, blocks: blocks)
+    reading = Reading(title: model.title, blocks: model.informationBlocks(includingMetadata: true))
   }
 
   private func play(_ selected: PlaybackTarget, returningTo focus: PlaybackFocusTarget? = nil) {
-    guard active, navigation.topEntryID == routeID else { return }
+    guard isForeground, navigation.topEntryID == routeID else { return }
     let target: PlaybackTarget
-    if case .libraryEpisode(let entry, let pick) = selected {
+    if case .libraryVideo(let video, let pick) = selected {
+      guard let current = model.confirmVideoPlayback(video, pick: pick) else { return }
+      target = current
+    } else if case .libraryEpisode(let entry, let pick) = selected {
+      guard model.isCurrent else { return }
       guard let current = model.playbackTarget(for: entry, pick: pick) else {
         coordinator.inform("剧集已变化，请重新选择")
         return
