@@ -138,7 +138,7 @@ final class MediaFavoritesTests: XCTestCase {
     XCTAssertNil(marks.bound(target))
     XCTAssertTrue(backend.requests("/detail").isEmpty)
     api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0")
-    try await waitUntil { probe.label == "观看状态" }
+    try await waitUntil { probe.label == "正在读取观看状态" }
     XCTAssertTrue(backend.requests("/detail").isEmpty)
     host.rootView = button(false)
     try await waitUntil { probe.label == "标为已看" }

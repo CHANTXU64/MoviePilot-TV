@@ -39,6 +39,9 @@ struct TrailerPresentation: ViewModifier {
 }
 
 extension TrailerPlan {
+  /// 头部按钮上的短名称；提示里仍用 `title`。
+  var buttonTitle: String { isExtra ? title : "预告" }
+
   var accessibilityHint: String {
     switch source {
     case .local: isExtra ? "在应用内播放制作花絮" : "本地预告片无法播放时会尝试打开 YouTube"

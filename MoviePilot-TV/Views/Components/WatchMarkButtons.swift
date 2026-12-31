@@ -75,7 +75,7 @@ final class WatchMarkInteraction {
   ) -> WatchMarkAction {
     let preview = loaded?.target == item ? loaded : nil
     if !active && !item.fromCard && preview == nil {
-      return WatchMarkAction(kind: item.kind, title: "观看状态", icon: AppSymbol.progress, busy: false) {}
+      return WatchMarkAction(kind: item.kind, title: "正在读取观看状态", icon: AppSymbol.unwatched, busy: true) {}
     }
     let saving = marks.isSaving(item)
     if active && (busy || saving || (!item.fromCard && current != item)) {
@@ -231,6 +231,8 @@ struct WatchMarkButton: View {
   let target: WatchMarkTarget
   var compact = false
   var disabled = false
+  /// 详情加载失败，不会再读观看状态：留在原处灰着，不转圈。
+  var unavailable = false
   @Environment(\.dismiss) private var dismiss
 
   var body: some View {
@@ -238,12 +240,13 @@ struct WatchMarkButton: View {
       if let action {
         if compact {
           Button(action: action.perform) {
-            LoadingIcon(systemImage: action.icon, isLoading: action.busy)
+            LoadingIcon(systemImage: action.icon, isLoading: action.busy && !unavailable)
               .foregroundStyle(.primary)
+              .opacity(unavailable ? 0.35 : 1)
           }
           .buttonBorderShape(.circle)
-          .disabled(disabled)
-          .accessibilityLabel(action.accessibilityLabel)
+          .disabled(disabled || unavailable)
+          .accessibilityLabel(unavailable ? "观看状态不可用" : action.accessibilityLabel)
           .accessibilityValue(target.item.server)
         } else {
           SheetActionButton(title: action.title, systemImage: action.icon, loadingTitle: action.title,
