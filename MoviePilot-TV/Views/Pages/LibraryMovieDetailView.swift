@@ -1,6 +1,15 @@
 import Combine
 import SwiftUI
 
+#if TESTING
+nonisolated struct LibraryHeroFocusKey: PreferenceKey {
+  static let defaultValue: DetailHeaderButton? = nil
+  static func reduce(value: inout DetailHeaderButton?, nextValue: () -> DetailHeaderButton?) {
+    value = nextValue() ?? value
+  }
+}
+#endif
+
 struct LibraryMovieDetailView: View {
   @EnvironmentObject private var navigation: ImageNavigationCoordinator
   @EnvironmentObject private var handler: MediaActionHandler
@@ -97,7 +106,7 @@ struct LibraryMovieDetailView: View {
       allowsRequests: allowsRequests, isHeaderLoading: showsEpisodes && model.directory == nil && model.episodeError == nil,
       isContentLoading: false, title: model.title,
       showsContentPage: $contentPage, focusedButton: $button, focusedAccessory: $accessory, focusedRow: $focusedRow,
-      preferredButton: { model.playbackTarget == nil && !waitingForEpisode ? .otherInfo : .play },
+      preferredButton: { showsPlayButton ? .play : .otherInfo },
       canReturnToPlay: { model.playbackTarget != nil },
       contentLayout: { layout }
     ) {
@@ -133,6 +142,13 @@ struct LibraryMovieDetailView: View {
     .onChange(of: active) { _, active in
       if !active { cancelRequests() }
     }
+    .onChange(of: showsPlayButton) { _, visible in
+      guard !visible, button == .play, active, navigation.topEntryID == routeID else { return }
+      button = .otherInfo
+    }
+    #if TESTING
+    .preference(key: LibraryHeroFocusKey.self, value: button)
+    #endif
     .onDisappear { cancelRequests() }
     .sheet(item: $episodeSheet, onDismiss: {
       defer { pendingPlayback = nil; pendingReturn = nil }
@@ -174,6 +190,8 @@ struct LibraryMovieDetailView: View {
       (model.directory == nil || model.directory?.partial == true) && model.playbackTarget == nil
   }
 
+  private var showsPlayButton: Bool { waitingForEpisode || model.playbackTarget != nil }
+
   private var hero: some View {
     DetailHero(
       title: model.title, primaryFacts: model.facts, overview: model.detail?.overview,
@@ -181,7 +199,7 @@ struct LibraryMovieDetailView: View {
       credits: model.credits, isLoading: false, isFailed: model.failed, statusMessage: nil, isVerifyingSignIn: false
     ) {
       HStack(spacing: 20) {
-        if waitingForEpisode || model.playbackTarget != nil {
+        if showsPlayButton {
           Button {
             if let target = model.playbackTarget { play(target) }
             else { coordinator.inform("正在读取剧集") }

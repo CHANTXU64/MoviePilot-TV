@@ -193,7 +193,7 @@ final class LibraryCardResolver: ObservableObject {
     if let result = confirmed() { return result }
     var addedAt = batchItems[key]?.addedAt
     if resume || item.needsSeriesTitle || item.playbackKind == .episode ||
-      (item.playbackKind == .movie && !api.playbackAvailability.isEnabled()) {
+      (item.isMovieOrSeries && !api.playbackAvailability.isEnabled()) {
       let work = await workLink(itemID: itemID, on: server, type: input.type, resume: resume, trigger: trigger)
       try validate()
       if let result = confirmed() { return result }

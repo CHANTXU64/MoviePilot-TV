@@ -21863,6 +21863,45 @@ extension PlaybackCoordinatorTests {
     XCTAssertNil(rejected.playbackTarget)
   }
 
+  func testLibrarySeriesUsesServerIdentityWithPlaybackOffButHonorsFolderAndDetailSettings() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    PlaybackPreferences.setInAppPlaybackEnabled(false)
+    let (_, api, _) = mpPlayback(admin: false, canExplore: true)
+    let home = HomeViewModel(apiService: api)
+    let handler = MediaActionHandler(apiService: api)
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaDetails["/api/v1/mediaserver/latest"] =
+        #"[{"item_id":"s1","title":"同名剧","type":"电视剧","item_type":"Series","server_type":"jellyfin"}]"#
+      $0.browse["mp|detail|s1"] = Self.mpSeries
+    }
+    await home.refreshData(includeContinueWatching: false)
+    let card = try XCTUnwrap(home.latestMedia.first)
+    let folder = try movieFolder(home, server: "mp")
+    let settings = LibraryMoviePreferences.shared
+    let prefer = settings.opensLibraryDetail
+    let recognized = settings.recognizes(folder, baseURL: api.baseURL)
+    defer {
+      settings.opensLibraryDetail = prefer
+      settings.setRecognition(recognized, for: folder, baseURL: api.baseURL)
+    }
+    settings.opensLibraryDetail = false
+    settings.setRecognition(true, for: folder, baseURL: api.baseURL)
+    XCTAssertNil(home.inAppPlaybackItemID(card, server: "mp"))
+    let detail = try await detailTarget(home.cardDestination(
+      for: card, server: "mp", using: handler, source: nil, library: folder))
+    XCTAssertEqual(detail.tmdb_id, 100)
+    XCTAssertEqual(detail.libraryMovie?.itemID, "s1")
+    XCTAssertEqual(titleSearchCount(), 0)
+    for preferLibrary in [false, true] {
+      settings.opensLibraryDetail = preferLibrary
+      settings.setRecognition(preferLibrary, for: folder, baseURL: api.baseURL)
+      let library = try libraryMovie(await home.cardDestination(
+        for: card, server: "mp", using: handler, source: nil, library: folder))
+      XCTAssertEqual(library.itemID, "s1")
+    }
+    XCTAssertEqual(titleSearchCount(), 0)
+  }
+
   func testLibraryMovieHeroKeepsFocusWhenServerRespondsAndNeverRecognizesOnEntry() async throws {
     backendVersion = "v3.2.10"
     let (home, _, card) = try await makeLatestCardHome(listsLatestItems: false)
@@ -21897,7 +21936,29 @@ extension PlaybackCoordinatorTests {
     XCTAssertNil(coordinator.session)
   }
 
-  private func checkLibraryHero(api: APIService, movie: LibraryMovie, gate: DispatchSemaphore) async throws {
+  func testLibrarySeriesMovesFocusToInfoWhenNoEpisodeIsAvailable() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let (coordinator, api, _) = mpPlayback()
+    _ = try await mpConnection(coordinator)
+    let server = try XCTUnwrap(coordinator.favoriteCatalog?.server(named: "mp"))
+    let origin = MediaLibraryServer(name: "mp", destination: server.destination)
+    let card = MediaServerPlayItem(id: "s1", title: "空剧", type: "电视剧", server_type: .jellyfin,
+      item_id: FlexibleString("s1"), item_type: "Series")
+    let gate = DispatchSemaphore(value: 0)
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|s1"] = #"{"item_id":"s1","title":"空剧","item_type":"Series"}"#
+      $0.browse["mp|seasons|s1"] = "[]"
+      $0.browseGates["mp|seasons|s1"] = gate
+    }
+    try await checkLibraryHero(api: api, movie: .init(server: origin, itemID: "s1", card: card, library: nil),
+      gate: gate, expected: .otherInfo)
+  }
+
+  private func checkLibraryHero(
+    api: APIService, movie: LibraryMovie, gate: DispatchSemaphore, expected: DetailHeaderButton = .play
+  ) async throws {
+    final class FocusProbe { var button: DetailHeaderButton? }
+    let focus = FocusProbe()
     let entry = ImageNavigationEntry(route: .libraryMovie(movie))
     let navigation = ImageNavigationCoordinator(apiService: api, initialEntry: entry, startsInitialMediaLoad: true)
     navigation.setStackForeground(true)
@@ -21906,6 +21967,7 @@ extension PlaybackCoordinatorTests {
     let window = UIWindow(windowScene: scene)
     let host = UIHostingController(rootView: NavigationStack {
       ImageNavigationDestination(entry: entry)
+        .onPreferenceChange(LibraryHeroFocusKey.self) { focus.button = $0 }
     }
     .environmentObject(navigation)
     .environmentObject(NotificationManager(manager: api.fixtureManager))
@@ -21922,11 +21984,13 @@ extension PlaybackCoordinatorTests {
       previous?.makeKey()
     }
     let system = try XCTUnwrap(UIFocusSystem.focusSystem(for: window))
-    try await waitUntil { system.focusedItem != nil && !self.mpReads.isEmpty }
+    try await waitUntil { system.focusedItem != nil && focus.button == .play && !self.mpReads.isEmpty }
     let first = try XCTUnwrap(system.focusedItem)
     gate.signal()
     try await Task.sleep(for: .milliseconds(650))
-    XCTAssertTrue(system.focusedItem === first)
+    XCTAssertNotNil(system.focusedItem)
+    XCTAssertEqual(focus.button, expected)
+    XCTAssertEqual(system.focusedItem === first, expected == .play)
     XCTAssertTrue(navigation.topEntryID == entry.id)
     XCTAssertNil(navigation.preloadTask(for: entry))
     let paths = PlaybackURLProtocol.stub.requests().map(\.url.path)

@@ -796,7 +796,7 @@ class HomeViewModel: ObservableObject {
   ) async throws -> LibraryCardResolver.Result {
     guard let server = mediaCatalog?.server(named: name), origin == nil || server.destination == origin
     else { throw CancellationError() }
-    let usesServerIdentity = resume || item.playbackKind == .movie || item.needsSeriesTitle
+    let usesServerIdentity = resume || item.isMovieOrSeries || item.needsSeriesTitle
       || (item.playbackKind == .episode && trigger.isExplicit)
     let id = usesServerIdentity ? serverItemID(item, server: name) : inAppPlaybackItemID(item, server: name)
     let result = try await cardResolver.resolve(item, on: server, itemID: id, resume: resume, library: library, trigger: trigger)
