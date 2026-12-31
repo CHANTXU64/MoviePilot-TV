@@ -2450,7 +2450,10 @@ final class AetherPlayer {
     }
     guard event.id == awaitedEventID else { return }
     switch event.outcome {
-    case .landed: resolveSeekWaiter(true)
+    case .landed(let time):
+      // 暂停时落点可能是最后一次位置通知。只更新进度条，观看记录仍等播放时钟确认。
+      if time.isFinite, !active.validatingDisc { positions.send(max(0, time)) }
+      resolveSeekWaiter(true)
     case .superseded where event.origin == .deferred: seekWaiter?.eventID = nil
     case .stalled, .rejected, .superseded: resolveSeekWaiter(false)
     case .began: break

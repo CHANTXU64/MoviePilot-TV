@@ -30,12 +30,13 @@ nonisolated struct DiscHomeBookmark: Codable, Sendable {
   private let work: DiscWork
   private let entry: DiscInventory.Entry
   private let playlist, timeline: String
-  private let source, poster, backdrop: String?
+  private let source, poster, backdrop, originalLanguage: String?
   private let episodeID: Int?
   private let episodes: [Episode]
 
   init(work: DiscWork, entry: DiscInventory.Entry, playlist: String, timeline: String,
-    source: String?, poster: String?, backdrop: String?, queued: QueuedEpisode?, verifiedRange: DiscEpisodeRange?) {
+    source: String?, poster: String?, backdrop: String?, originalLanguage: String?,
+    queued: QueuedEpisode?, verifiedRange: DiscEpisodeRange?) {
     self.work = work
     self.entry = entry
     self.playlist = playlist
@@ -43,6 +44,7 @@ nonisolated struct DiscHomeBookmark: Codable, Sendable {
     self.source = source
     self.poster = poster
     self.backdrop = backdrop
+    self.originalLanguage = originalLanguage
     episodeID = queued?.episode.tmdbEpisodeID
     // 只保留已核实的同盘分集。手选节目只还原这一集，不据此猜测下一集。
     if let queued, let range = verifiedRange, range == entry.range, range.season == work.season {
@@ -92,14 +94,21 @@ nonisolated struct DiscHomeBookmark: Codable, Sendable {
     return record
   }
 
+  struct MovieResume {
+    let inventory: DiscInventory
+    let position: LocalWatchPositions.Position
+    let originalLanguage: String?
+  }
+
   @MainActor static func movie(for context: LocalWatchPositions.Context, in store: LocalWatchPositions,
-    positions: [String: LocalWatchPositions.Position]) -> (inventory: DiscInventory, position: LocalWatchPositions.Position)? {
+    positions: [String: LocalWatchPositions.Position]) -> MovieResume? {
     guard let bookmark = context.discBookmark, context.partition == store.server else { return nil }
     for (key, position) in positions {
       guard let saved = position.context, saved.itemID == context.itemID, saved.identity == context.identity,
         let data = saved.discBookmark, let record = current(bookmark, key: key, position: position, in: store),
         record.work.season == nil, record.episodeID == nil else { continue }
-      return (record.inventory(partition: store.server, key: key, data: data), position)
+      return MovieResume(inventory: record.inventory(partition: store.server, key: key, data: data),
+        position: position, originalLanguage: record.originalLanguage)
     }
     return nil
   }
@@ -150,7 +159,7 @@ nonisolated struct DiscHomeBookmark: Codable, Sendable {
       imdb_id: work.ids["imdb"], tvdb_id: work.ids["tvdb"].flatMap(Int.init),
       source: source, media_id: source.flatMap { work.ids[ExternalMediaID.normalizedSource($0)] },
       title: title, original_title: work.titles.dropFirst().first, type: work.type, year: work.year,
-      poster_path: poster, backdrop_path: backdrop, episode_group: work.group)
+      poster_path: poster, backdrop_path: backdrop, episode_group: work.group, original_language: originalLanguage)
     guard DiscWork(media, season: work.season, group: work.group) == work else { return nil }
     let queued: QueuedEpisode?
     if let season = work.season {

@@ -11285,12 +11285,18 @@ final class PlaybackCoordinatorTests: XCTestCase {
       player.clockDidChange(nextTick, status: .paused, hasFirstFrame: true, isSeeking: false, isBuffering: false)
     }
     let before = screen.seconds
+    XCTAssertEqual(before, .seconds(nextTick ?? 2400), "重载前已显示实际跳转落点或后续确认的位置")
     session.handleCurrent(.failed(.init(kind: "audioBridgeProducedNoOutput", message: "")))
     try await engine.waitUntilEngineTakesOver(player)
     XCTAssertEqual(player.loadedStartTime, nextTick ?? 2400)
     XCTAssertEqual(engine.requestedAutoplay, false)
     player.clockDidChange(0, status: .loading, hasFirstFrame: false, isSeeking: false, isBuffering: false)
     XCTAssertEqual(screen.seconds, before, "自动换轨载入尚未返回时，保留重建前的位置")
+    player.clockDidChange(2401, status: .paused, hasFirstFrame: false, isSeeking: false, isBuffering: false)
+    XCTAssertEqual(screen.seconds, before, "重建中的非零时钟也不能覆盖已确认的位置")
+    engine.hasFirstFrame = true
+    try await waitUntil { player.hasFirstFrame }
+    XCTAssertEqual(screen.seconds, before, "首帧就绪时保持原位，直到收到下一次时钟采样")
     player.clockDidChange(2403, status: .paused, hasFirstFrame: true, isSeeking: false, isBuffering: false)
     XCTAssertEqual(screen.seconds, .seconds(2403))
     screen.stop()
@@ -25993,6 +25999,43 @@ extension PlaybackCoordinatorTests {
     coordinator.endCurrentSession()
   }
 
+  /// 直接检查取流结果，避免会话交接时补回的资料掩盖书签生成时的缺失。
+  func testMovieSwitchAndRecoveryCarryMetadataBeforeSessionReplacement() async throws {
+    configurePrewarmMovie()
+    PlaybackURLProtocol.stub.configure {
+      $0.playbackInfo = #"""
+        {"PlaySessionId":"ps","MediaSources":[
+          {"Id":"main","Container":"mkv","Protocol":"File"},
+          {"Id":"alt","Container":"mp4","Protocol":"File"}]}
+        """#
+    }
+    let app = makeCoordinator(makeService())
+    defer { app.endCurrentSession() }
+    let media = MediaInfo(tmdb_id: 777, title: "电影", type: "电影", original_language: "ko")
+    app.play(.serverItem(serverName: "emby", itemID: "e1"), media: media)
+    await app.resolveTaskForTesting?.value
+    let session = try XCTUnwrap(app.session, app.failure?.message ?? "")
+    let origin = session.switchOrigin
+    let original = origin.playback
+    XCTAssertEqual(original.moviePilot?.originalLanguage, "ko")
+    XCTAssertEqual(original.workTMDBID, 777)
+    let alternate = try XCTUnwrap(PlaybackSwitch.alternatives(to: original).first?.id)
+    let previous = PlaybackSwitch.ReturnTarget(item: original.item, identity: original.version.identity,
+      partIndex: 0, file: original.stream.version.identity, name: nil, position: 30, mainPosition: 30, measurement: nil)
+    let switches: [PlaybackSwitch] = [
+      .item(original.item.id, sourceID: alternate, position: 30, episode: nil),
+      .restart(versionID: alternate),
+      .recovery(.next(attempted: [original.versionSource.id]), reason: "换版"),
+      .recovery(.previous(previous), reason: "回切"),
+    ]
+    for request in switches {
+      let next = try await request.prepare(from: origin, read: app.reporterForTesting.progressRead,
+        resolver: app.episodeResolverForTesting)
+      XCTAssertEqual(next.moviePilot, original.moviePilot)
+      XCTAssertEqual(next.workTMDBID, 777)
+    }
+  }
+
   /// Emby 不分析 ISO。首页、详情页和单集入口都要在载入前把原始语言交给引擎，载入后再换会重建一次。
   func testDiscLoadsWithOriginalLanguageFromEveryEntry() async throws {
     let service = makeService()
@@ -37407,8 +37450,8 @@ extension PlaybackCoordinatorTests {
     let timeline = LibraryRecognitionHistory.digest([root, playlist])
     let key = LibraryRecognitionHistory.digest([identity, "playlist", timeline])
     let record = DiscHomeBookmark(work: work, entry: entry, playlist: playlist, timeline: timeline,
-      source: media.identity?.source, poster: media.poster_path, backdrop: media.backdrop_path, queued: queued,
-      verifiedRange: automatic ? range : nil)
+      source: media.identity?.source, poster: media.poster_path, backdrop: media.backdrop_path,
+      originalLanguage: media.original_language, queued: queued, verifiedRange: automatic ? range : nil)
     var context = LocalWatchPositions.Context(itemID: item.id, identity: identity, sourceID: nil,
       label: DiscEdition(entry.root.editionLabel).label, title: item.name, partition: store.server, independent: true)
     context.discBookmark = try record.sealed(in: store, key: key)
@@ -37430,7 +37473,7 @@ extension PlaybackCoordinatorTests {
       $0.localRoots = #"[{"library_storage":"local","library_path":"/library"}]"#
       $0.browse["mp|playing"] = #"[{"server_id":"srv","item_id":"42","title":"电影","type":"电影","server_type":"jellyfin"}]"#
     }
-    let media = MediaInfo(tmdb_id: 42, title: "电影", type: "电影")
+    let media = MediaInfo(tmdb_id: 42, title: "电影", type: "电影", original_language: "ja")
     let work = try XCTUnwrap(DiscWork(media))
     let inventory = DiscInventory(work: work, entries: [.init(root: root, range: nil, verified: false)],
       partial: false, singleCandidate: true)
@@ -37446,6 +37489,10 @@ extension PlaybackCoordinatorTests {
     old.save(720, duration: 7200, on: prior.connection, scope: scope)
     app.endCurrentSession()
     XCTAssertEqual(app.localDiscCards(limit: 20).count, 1)
+    let savedCard = try XCTUnwrap(app.localDiscCards(limit: 20).first?.discHomeCard)
+    let library = try DiscLibraryConnection(scope: scope, inventory: savedCard.inventory)
+    let resumedPlan = try await library.plan(for: nil, media: savedCard.media)
+    XCTAssertEqual(resumedPlan.moviePilot?.originalLanguage, "ja")
     app.findDisc(for: target, media: media, inventory: inventory)
     await app.resolveTaskForTesting?.value
     let session = try XCTUnwrap(app.session, app.failure?.message ?? "")
@@ -37466,14 +37513,23 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(app.session?.startSeconds, 960, app.failure?.message ?? "")
     XCTAssertEqual(app.session?.playback.stream.discAttempt?.local?.key, local.key)
     let resumed = try XCTUnwrap(app.session)
+    XCTAssertEqual(resumed.playback.moviePilot?.originalLanguage, "ja", "服务器关联的原盘也可从书签恢复原始语言")
     let replayed = try XCTUnwrap(resumed.playback.stream.discAttempt?.local)
     replayed.save(1200, duration: 7200, on: resumed.connection, scope: scope)
     app.endCurrentSession()
     // 首页还没刷新，点的仍是上一次生成的卡片。
-    app.play(target, localDisc: card)
+    let incomplete = MediaInfo(tmdb_id: 42, title: "电影新版", type: "电影", original_language: "und")
+    app.play(target, media: incomplete, localDisc: card)
     await app.resolveTaskForTesting?.value
     XCTAssertEqual(app.session?.startSeconds, 1200, app.failure?.message ?? "")
     XCTAssertEqual(app.session?.playback.stream.discAttempt?.local?.key, local.key)
+    XCTAssertEqual(app.session?.playback.moviePilot?.title, "电影新版")
+    XCTAssertEqual(app.session?.playback.moviePilot?.originalLanguage, "ja", "占位语言不能覆盖再保存的书签语言")
+    app.endCurrentSession()
+    let refreshed = MediaInfo(tmdb_id: 42, title: "电影", type: "电影", original_language: "ko")
+    app.play(target, media: refreshed, localDisc: card)
+    await app.resolveTaskForTesting?.value
+    XCTAssertEqual(app.session?.playback.moviePilot?.originalLanguage, "ko", "新详情优先于书签")
     app.endCurrentSession()
     PlaybackURLProtocol.stub.configure { $0.browseStatus["mp|detail|42"] = 502 }
     await home.refreshContinueWatching()
@@ -37570,7 +37626,8 @@ extension PlaybackCoordinatorTests {
     enableInAppPlaybackPreferenceForTest()
     let (app, api, _) = mpPlayback(servers: [], version: "v3.3.9")
     let store = try homeDiscStore(app)
-    let series = MediaInfo(tmdb_id: 42, tvdb_id: 567, title: "示例", original_name: "Show", type: "电视剧", year: "2016")
+    let series = MediaInfo(tmdb_id: 42, tvdb_id: 567, title: "示例", original_name: "Show", type: "电视剧", year: "2016",
+      original_language: "cn")
     let context = try XCTUnwrap(EpisodePlaybackContext(media: series, episodeGroup: "g1", seasons: [4], libraryItem: nil))
     let season = MoviePilotEpisode.list((16...20).map {
       TmdbEpisode(id: 500 + $0, episodeNumber: $0, name: "第\($0)集", stillPath: "/still.jpg", runtime: 24)
@@ -37600,6 +37657,7 @@ extension PlaybackCoordinatorTests {
     let local = try DiscLibraryConnection(scope: app.serverPoolForTesting.scope, inventory: inventory)
     let plan = try await local.plan(for: queued, media: card.discHomeCard?.media)
     XCTAssertEqual(plan.episode?.episode.tmdbEpisodeID, 517)
+    XCTAssertEqual(plan.moviePilot?.originalLanguage, "cn")
     XCTAssertNil(local.queue, "首页恢复时还需重新核盘才能连播")
     let manual = QueuedEpisode(context: context, episode: season[2], seasonEpisodes: season)
     try saveHomeDisc(store, media: series, root: "/library/Show/S04E16-E19", playlist: "00009.mpls",

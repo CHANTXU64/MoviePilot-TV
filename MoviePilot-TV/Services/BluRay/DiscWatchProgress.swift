@@ -130,7 +130,7 @@ nonisolated struct DiscWatchProgress: Sendable {
   }
 
   @MainActor static func make(for stream: PreparedStream, on connection: any MediaServerConnection,
-    scope: PlaybackScope, episode: QueuedEpisode? = nil) -> Self? {
+    scope: PlaybackScope, episode: QueuedEpisode?, originalLanguage: String?) -> Self? {
     guard let attempt = stream.discAttempt, !stream.isExtra, let identity = identity(of: stream.item),
       let store = positions(on: connection, scope: scope) else { return nil }
     let key: String
@@ -155,13 +155,13 @@ nonisolated struct DiscWatchProgress: Sendable {
     if let local = connection as? DiscLibraryConnection, let disc = stream.primary.payload.disc,
       let work = local.inventory?.work, let entry = local.selected, let playlist = disc.main.playlist?.nilIfBlank {
       let bookmark = DiscHomeBookmark(work: work, entry: entry, playlist: playlist, timeline: disc.timeline,
-        source: local.source, poster: local.poster, backdrop: local.backdrop, queued: episode,
-        verifiedRange: disc.episodeRange)
+        source: local.source, poster: local.poster, backdrop: local.backdrop, originalLanguage: originalLanguage,
+        queued: episode, verifiedRange: disc.episodeRange)
       context.discBookmark = try? bookmark.sealed(in: store, key: key)
     } else if let disc = stream.primary.payload.disc, let (work, entry) = disc.selectedMovie,
       let playlist = disc.main.playlist?.nilIfBlank {
       let bookmark = DiscHomeBookmark(work: work, entry: entry, playlist: playlist, timeline: disc.timeline,
-        source: nil, poster: nil, backdrop: nil, queued: nil, verifiedRange: nil)
+        source: nil, poster: nil, backdrop: nil, originalLanguage: originalLanguage, queued: nil, verifiedRange: nil)
       context.discBookmark = try? bookmark.sealed(in: store, key: key)
       // 旧版本按纯本地原盘保存。仅认同一作品、同一盘指纹及播放列表，首次成功写入时一并迁移。
       if context.discBookmark != nil, let local = try? DiscLibraryConnection(scope: scope),

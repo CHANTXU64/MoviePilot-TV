@@ -22,6 +22,17 @@ struct PlaybackPlan: Sendable {
   /// 只在本次起播前有效，已开始播放的会话和后续换版不再依赖这批目录。
   var groupEvidence: EpisodeGroupRecovery.Evidence?
 
+  /// 换版和回切会在取流期间生成原盘书签，此时就需要同一条目的作品信息。
+  fileprivate func continuing(_ original: PreparedPlayback) -> Self {
+    guard connection.cacheIdentity == original.connection.cacheIdentity, selection.version.item.id == original.item.id
+    else { return self }
+    var plan = self
+    plan.discExpectation = original.discExpectation
+    plan.moviePilot = moviePilot ?? original.moviePilot
+    plan.workTMDBID = workTMDBID ?? original.episode?.context.tmdbID ?? original.workTMDBID
+    return plan
+  }
+
   /// MP 取流被拒和播放器首帧前被拒共用一次读盘机会。手动回切仍由持有原文件的调用方处理。
   func recoverDisc(using read: PlaybackProgressRead, for transition: PlaybackTransition, triedDirectory: Bool,
     fallback: PlaybackSwitch.Recovery, start: PlaybackStart) async throws -> PreparedPlayback {
@@ -86,7 +97,7 @@ enum PlaybackPreparation {
       localDisc = await DiscWatchProgress.latest(requested, on: connection, scope: scope)?.context
     }
     let current: ServerMediaItem
-    var savedInventory: DiscInventory?
+    var savedMovie: DiscHomeBookmark.MovieResume?
     if let localDisc {
       await DiscWatchProgress.checkBinding(on: connection, scope: scope)
       try scope.check()
@@ -102,7 +113,7 @@ enum PlaybackPreparation {
       if localDisc.discBookmark != nil, target.movieFile?.pick == nil {
         guard let saved = DiscHomeBookmark.movie(for: localDisc, in: store, positions: store.all)
         else { throw DiscError.changed }
-        savedInventory = saved.inventory
+        savedMovie = saved
       }
     } else { current = requested }
     let type = requested.kind == .movie ? "电影" : "电视剧"
@@ -120,18 +131,24 @@ enum PlaybackPreparation {
     let canTryDirectory = item.kind == .movie && target.movieFile?.pick == nil && scope.apiService?.canOfferDiscSearch == true
     let checkDirectory = (localDisc != nil && localDisc?.sourceID == nil || canTryDirectory)
       && (!item.hasFile || connection is EmbyServerConnection)
-    if savedInventory != nil || checkDirectory {
+    if savedMovie != nil || checkDirectory {
       let available: PlaybackVersions?
-      if savedInventory == nil, item.hasFile, let emby = connection as? EmbyServerConnection {
+      if savedMovie == nil, item.hasFile, let emby = connection as? EmbyServerConnection {
         available = try await emby.versionsAllowingDisc(for: item, discRequested: localDisc != nil)
       } else { available = nil }
       guard let available else {
         let details = await lookup
         try scope.check()
         var plan = PlaybackPlan.discOnly(item, on: connection)
-        plan.movieInventory = savedInventory
+        plan.movieInventory = savedMovie?.inventory
         plan.discExpectation = target.discExpectation(media: media)
         plan.moviePilot = details.resolution?.metadata
+        if TrackSelectionPolicy.originalAudioLanguage(plan.moviePilot?.originalLanguage) == nil,
+          let language = TrackSelectionPolicy.originalAudioLanguage(savedMovie?.originalLanguage) {
+          var metadata = plan.moviePilot ?? PlaybackMetadata()
+          metadata.originalLanguage = language
+          plan.moviePilot = metadata
+        }
         plan.workTMDBID = knownWork ?? details.resolution?.workTMDBID
         return (plan, details.prewarm)
       }
@@ -236,8 +253,8 @@ enum PlaybackPreparation {
       let discSelection = PlaybackSelection(version: original.version, discReporting: original.stream.reporting) {
         throw DiscError.missing
       }
-      let plan = PlaybackPlan(connection: connection, selection: discSelection, discExpectation: original.discExpectation,
-        episode: original.episode, moviePilot: original.moviePilot, workTMDBID: original.workTMDBID)
+      let plan = PlaybackPlan(connection: connection, selection: discSelection, episode: original.episode)
+        .continuing(original)
       do {
         return try await plan.recoverDisc(using: read, for: original.transition, triedDirectory: false,
           fallback: fallback, start: original.isIndependentDisc ? .resume(.item) : original.transition.start)
@@ -273,13 +290,15 @@ enum PlaybackPreparation {
         start: original.isIndependentDisc ? .resume(.item) : original.transition.start)
     case .previous(let target):
       if target.disc != nil, target.identity.sourceID.isEmpty {
-        return try await PlaybackPlan.discOnly(target.item, on: connection).prepareStream(using: read, for: .restore(target))
+        return try await PlaybackPlan.discOnly(target.item, on: connection).continuing(original)
+          .prepareStream(using: read, for: .restore(target))
       }
       let versions = try await connection.playbackVersions(for: target.item, isPlayback: true)
       selection = try versions.reopen(target.identity)
       transition = .restore(target)
     }
-    let plan = PlaybackPlan(connection: connection, selection: selection, discExpectation: original.discExpectation, episode: original.episode, pick: original.pick)
+    let plan = PlaybackPlan(connection: connection, selection: selection, episode: original.episode, pick: original.pick)
+      .continuing(original)
     return try await plan.prepareStream(using: read, for: transition)
   }
 
@@ -687,8 +706,8 @@ enum PlaybackSwitch {
         let version = selection.version
         guard version.source.id == versionID, version.source.versionHint != .extra, !version.isExtra
         else { throw PlaybackError.notFound }
-        let plan = PlaybackPlan(connection: connection, selection: selection, discExpectation: original.discExpectation,
-          episode: original.episode, pick: original.pick)
+        let plan = PlaybackPlan(connection: connection, selection: selection, episode: original.episode, pick: original.pick)
+          .continuing(original)
         let start = origin.manualStart(for: version, requested: origin.interruptedAt)
         var next = try await plan.prepareStream(using: read, for: .init(operation: .restart(.version), start: start))
         next.item.keepEpisodeIdentity(from: original.item)
@@ -755,7 +774,7 @@ enum PlaybackSwitch {
       let version = plan.selection.version
       let transition: PlaybackTransition
       if sourceID != nil, version.item.id == original.item.id {
-        plan.discExpectation = original.discExpectation
+        plan = plan.continuing(original)
         transition = .init(operation: .version, start: origin.manualStart(for: version, requested: position))
       } else {
         transition = version.item.hasMultipleParts ? .resume : .item(position)

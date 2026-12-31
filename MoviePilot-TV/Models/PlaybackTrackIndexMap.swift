@@ -54,6 +54,24 @@ nonisolated struct TrackFeatures: Codable, Hashable, Sendable {
     }
   }
 
+  /// ISO 639-2/B 和 639-2/T 的二十组异名。只在比较时换算，保留已存的选轨特征。
+  private static let terminologicalCodes = [
+    "alb": "sqi", "arm": "hye", "baq": "eus", "bur": "mya", "chi": "zho",
+    "cze": "ces", "dut": "nld", "fre": "fra", "geo": "kat", "ger": "deu",
+    "gre": "ell", "ice": "isl", "mac": "mkd", "mao": "mri", "may": "msa",
+    "per": "fas", "rum": "ron", "slo": "slk", "tib": "bod", "wel": "cym",
+  ]
+
+  static func sameLanguageCode(_ lhs: String?, _ rhs: String?) -> Bool {
+    if lhs == rhs { return true }
+    guard let lhs, let rhs, lhs.count == 3 || rhs.count == 3 else { return false }
+    func code(_ tag: String) -> String {
+      if tag.count == 2 { return Locale.Language(identifier: tag).languageCode?.identifier(.alpha3) ?? tag }
+      return terminologicalCodes[tag] ?? tag
+    }
+    return code(lhs) == code(rhs)
+  }
+
   static func codec(_ name: String) -> String {
     switch name.lowercased() {
     case "subrip", "srt": "srt"
@@ -76,7 +94,7 @@ nonisolated struct TrackFeatures: Codable, Hashable, Sendable {
   /// 服务器可能只给中文，文件里却有脚本或地区。已明确且冲突的脚本不能互配。
   func corresponds(to other: Self) -> Bool {
     guard !codec.isEmpty, codec == other.codec else { return false }
-    return language == other.language
+    return Self.sameLanguageCode(language, other.language)
       || (language == "zh" && other.language?.hasPrefix("zh-") == true)
       || (other.language == "zh" && language?.hasPrefix("zh-") == true)
   }

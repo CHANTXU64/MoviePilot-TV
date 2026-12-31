@@ -261,6 +261,7 @@ struct PreparedPlayback {
     read: PlaybackProgressRead? = nil
   ) {
     self.connection = connection
+    self.moviePilot = original?.moviePilot ?? moviePilot
     // 首次播放、原通道重开、故障回切在这里汇合，始终按本次实际播放的版本重建本地时钟。
     var stream = stream
     if stream.discAttempt == nil, stream.version.source.isBluRayFolder, stream.version.isSeparateDisc,
@@ -268,7 +269,8 @@ struct PreparedPlayback {
       stream.discAttempt = DiscAttempt(independent: true, triedDirectory: false)
     }
     if stream.discAttempt != nil, let read {
-      let local = DiscWatchProgress.make(for: stream, on: connection, scope: read.scope, episode: original?.episode ?? episode)
+      let local = DiscWatchProgress.make(for: stream, on: connection, scope: read.scope,
+        episode: original?.episode ?? episode, originalLanguage: self.moviePilot?.originalLanguage)
       stream.discAttempt?.local = local
     }
     let discOnly = stream.discAttempt?.independent == true
@@ -303,7 +305,6 @@ struct PreparedPlayback {
     workTMDBID = original?.workTMDBID
     pick = original?.pick
     discExpectation = original?.discExpectation
-    self.moviePilot = original?.moviePilot ?? moviePilot
     setEpisodeContext(original?.episode ?? episode)
     pendingUpdate = read?.pendingUpdate(for: self)
   }
