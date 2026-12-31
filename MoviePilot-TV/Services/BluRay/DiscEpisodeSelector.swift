@@ -24,7 +24,7 @@ nonisolated struct DiscEpisodeSelector: Sendable {
   var range: DiscEpisodeRange?
   let runtime: Double?
   var fromQueue = false
-  /// 用户刚重新查找过，标题也重新选，不沿用上次记住的。
+  /// 本次由用户选标题，跳过自动识别和已有选择。
   var asksAgain = false
   var displayNumber: Int?
   var sameOrder = true
@@ -173,10 +173,9 @@ nonisolated struct DiscEpisodeSelector: Sendable {
   }
 
   @MainActor func choose(_ titles: [TitleInfo], access: DiscAccess, fingerprint: Data,
-    root: DiscPath?) async throws -> Choice {
+    root: DiscPath?, automatic: TitleInfo? = nil) async throws -> Choice {
     let target = access.target
     try target.scope.check()
-    guard !fromQueue else { throw PlaybackError.episodeUnavailable("没能确认下一集在盘里的位置，请在详情页选集") }
     let choices = ranked(titles)
     guard !choices.isEmpty else { throw DiscError.invalidTitle }
     var key: String?
@@ -188,9 +187,14 @@ nonisolated struct DiscEpisodeSelector: Sendable {
       key = candidate
       if !asksAgain, let saved = store.account.decoded([String: String].self, for: .bluRayPlaylists)?[candidate] {
         let matches = choices.filter { $0.playlist == saved }
-        if matches.count == 1, let title = matches.first { return Choice(title: title) }
+        if matches.count == 1, let title = matches.first {
+          guard !fromQueue || title.id == automatic?.id else { throw DiscError.changed }
+          return Choice(title: title)
+        }
       }
     }
+    if !asksAgain, let automatic { return Choice(title: automatic) }
+    guard !fromQueue else { throw PlaybackError.episodeUnavailable("没能确认下一集在盘里的位置，请在详情页选集") }
     return try await Self.prompt(choices, for: displayNumber ?? number, closest: closest(in: choices), access: access, key: key)
   }
 
@@ -207,8 +211,7 @@ nonisolated struct DiscEpisodeSelector: Sendable {
     guard !choices.isEmpty else { throw DiscError.invalidTitle }
     let counts = Dictionary(grouping: choices, by: \.playlist).mapValues(\.count)
     let options = choices.map { entry in
-      let seconds = Int(min(999999, entry.durationSeconds))
-      let length = seconds < 60 ? "\(seconds) 秒" : "\(seconds / 60) 分钟"
+      let length = Duration.seconds(entry.durationSeconds).formatted(.runtime)
       return DiscPicker.Option(title: "标题 \(entry.id + 1) · \(length)",
         detail: [entry.id == closest?.id ? "片长最接近" : nil, entry.playlist ?? entry.name]
           .compactMap { $0 }.joined(separator: " · "),

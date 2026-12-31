@@ -369,6 +369,11 @@ struct EpisodeActionSheet: View {
       }
       if !candidates.isEmpty || discs.discs(searchDisc) != nil { fileMenu }
       if usesDisc {
+        SheetPicker(title: "标题", selection: $discs.manualTitle, options: [
+          PickerOption(title: "自动", value: false), PickerOption(title: "播放时手动选择", value: true)
+        ])
+        .disabled(saving != nil || isRechecking)
+        .applySheetStyles()
         // 音轨和字幕要打开盘才知道。
         Text("音轨和字幕在播放时选择。").font(.caption).foregroundStyle(.secondary)
       } else if let problem = fileProblem {
@@ -424,24 +429,22 @@ struct EpisodeActionSheet: View {
         title: "文件 \(offset + 1) · \(item.sourceLabel)", value: PlaybackPanelItem.file(item.id),
         detail: panelCandidate(item).menuDetail(episodeNumbers: episodeNumbers))
     } + discOptions
-    return Menu {
-      ForEach(options) { option in
-        Button { choose(option.value) } label: { option.menuLabel(truncatesTitle: false) }
-      }
-    } label: {
+    let count = PlaybackPanelItem.countText(files: candidates.count, discs: discOptions.count)
+    return Group {
       if let disc {
         let option = discOptions.first { $0.value == disc.item }
-        EpisodeFileRowLabel(title: "文件", value: option?.title ?? "选择蓝光原盘", detail: option?.detail, isMenu: true)
+        PlaybackFileMenu(options: options, current: disc.item, value: option?.title ?? "选择蓝光原盘",
+          detail: [option?.detail, count].compactMap { $0 }.joined(separator: " · "), choose: choose)
       } else if let current, let index = candidates.firstIndex(where: { $0.id == current.id }) {
-        EpisodeFileRowLabel(
-          title: "文件", value: current.id.server,
-          detail: current.fileDetail(position: index + 1, count: candidates.count), isMenu: true)
-          .accessibilityLabel("文件 \(index + 1)，共 \(candidates.count) 份，\(current.label)")
+        PlaybackFileMenu(options: options, current: .file(current.id), value: current.id.server,
+          detail: count.map { [current.durationLabel, $0].compactMap { $0 }.joined(separator: " · ") }
+            ?? current.fileDetail(position: index + 1, count: candidates.count), choose: choose)
+          .accessibilityLabel("文件 \(index + 1)，\(count ?? "共 \(candidates.count) 份")，\(current.label)")
       } else {
-        EpisodeFileRowLabel(title: "文件", value: chosen == nil ? "选择文件" : "重新选择", detail: nil, isMenu: true)
+        PlaybackFileMenu(options: options, current: nil, value: chosen == nil ? "选择文件" : "重新选择",
+          detail: count, choose: choose)
       }
     }
-    .menuStyle(.button)
   }
 
   private func choose(_ item: PlaybackPanelItem) {

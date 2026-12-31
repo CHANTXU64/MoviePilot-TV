@@ -124,9 +124,11 @@ nonisolated struct DiscInventory: Codable, Equatable, Sendable {
   let partial: Bool
   /// 按本片或本集筛选后仅剩一个候选时可免选。不能代替读盘核验或开放连播。
   var singleCandidate = false
+  /// 部分查找沿用的目录，只作提示。重新读盘时仍按当前文件核对。
+  var uncheckedRoots: Set<DiscPath>?
   /// 用户在播放面板里点选了这张盘，打开时不再问，也不沿用上次的选择。
   private(set) var isChosen = false
-  /// 刚重新查找过。盘里的标题也重新选，不沿用上次记住的。
+  /// 仅本次起播手动选择本集标题。
   var asksAgain = false
   /// 只用于从本机继续观看卡打开该盘，不写入搜索缓存，也不传给下一集。
   var resume: DiscHomeBookmark.Selection?
@@ -146,7 +148,13 @@ nonisolated struct DiscInventory: Codable, Equatable, Sendable {
     return options.count == 1 && options[0].verified && options[0].range != nil && confirmedDiscs[options[0].root] != nil
   }
 
-  private enum CodingKeys: String, CodingKey { case work, entries, partial, singleCandidate }
+  private enum CodingKeys: String, CodingKey { case work, entries, partial, singleCandidate, uncheckedRoots }
+
+  func uncheckedEntries(from previous: [Entry]) -> [Entry] {
+    guard partial else { return [] }
+    let checked = Set(entries.map(\.root))
+    return previous.filter { !checked.contains($0.root) }.map { Entry(root: $0.root, range: $0.range, verified: false) }
+  }
 
   func candidates(for episode: MoviePilotEpisode?) -> [Entry] {
     guard let episode else { return work.season == nil ? entries : [] }
@@ -161,9 +169,11 @@ nonisolated struct DiscInventory: Codable, Equatable, Sendable {
     return entry
   }
 
-  func choosing(_ entry: Entry) -> DiscInventory {
-    var inventory = DiscInventory(work: work, entries: [entry], partial: partial)
-    inventory.isChosen = true
+  /// 只打开面板显示的那张。自动沿用时仍须核对上次播放的盘指纹。
+  func selecting(_ entry: Entry, explicitly: Bool) -> DiscInventory {
+    var inventory = DiscInventory(work: work, entries: [entry], partial: partial, singleCandidate: singleCandidate)
+    inventory.isChosen = explicitly
+    if !explicitly { inventory.confirmedDiscs[entry.root] = confirmedDiscs[entry.root] }
     return inventory
   }
 

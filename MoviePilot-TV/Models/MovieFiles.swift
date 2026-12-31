@@ -120,6 +120,15 @@ nonisolated struct MovieFileOption: Equatable, Sendable, Identifiable {
   var file: MovieFile
   var details: EpisodeFileDetails?
   var isReadingDetails = false
+  /// 只用于在文件菜单标出实际续播的原盘。起播仍走书签校验。
+  var resumeRoot: DiscPath?
+  var serverOption: Self {
+    var selected = self
+    selected.resumeRoot = nil
+    selected.file.localWatchState = nil
+    return selected
+  }
+
   var id: ServerFileRef { file.id }
   var canChangePreference: Bool {
     file.memoryOwner != nil && (file.isPreferred || !isReadingDetails)

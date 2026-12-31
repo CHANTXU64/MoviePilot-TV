@@ -591,7 +591,8 @@ struct MoviePilotDiscLocator {
 
   /// 只有用户发起的查找才允许在具体目标之外枚举媒体库。
   static func inventory(_ work: DiscWork, scope: PlaybackScope, search: Bool = true,
-    additionalIDs: [String: String] = [:]) async throws -> DiscInventory {
+    additionalIDs: [String: String] = [:],
+    mappedRoots: (@MainActor @Sendable (DiscSettings) async throws -> [DiscPath])? = nil) async throws -> DiscInventory {
     guard let owner = scope.apiService else { throw DiscError.unavailable }
     return try await owner.readingDiscs(retry: search) { api in
       let connection = try DiscLibraryConnection(scope: scope, searching: true)
@@ -599,12 +600,21 @@ struct MoviePilotDiscLocator {
         additionalIDs: additionalIDs)
       let access = DiscAccess(api: api, owner: owner, target: target, proxy: api === owner ? nil : owner.adminSessionProxy,
         settings: api.verifiedDiscSettings, verify: {})
-      return try await inventory(work, target: target, access: access, api: api, search: search)
+      let settings = access.settings
+      var paths: [DiscPath]? = []
+      if let mappedRoots, work.season == nil, !settings.mappings.isEmpty {
+        // 映射是额外的线索。媒体服务器超时不能让原来的整理记录和目录查找一起失败。
+        paths = await PlaybackMetadataLookup.withinTimeout(.seconds(MediaServerHTTP.quickTimeout)) {
+          try? await mappedRoots(settings)
+        }
+        try scope.check()
+      }
+      return try await inventory(work, target: target, access: access, api: api, search: search, mapped: paths)
     }
   }
 
   fileprivate static func inventory(_ work: DiscWork, target: VerifiedPlaybackTarget, access: DiscAccess,
-    api: APIService, search: Bool) async throws -> DiscInventory {
+    api: APIService, search: Bool, mapped: [DiscPath]? = []) async throws -> DiscInventory {
     let scope = target.scope
     let connection = target.connection
     let libraries = try await access.nfoLibraries()
@@ -634,9 +644,10 @@ struct MoviePilotDiscLocator {
     let serverNumbered = target.item.kind == .episode && !(connection is DiscLibraryConnection)
       && target.item.seasonNumber == work.season && (target.item.episodeNumber ?? 0) > 0
     let result = try await access.nfoFinder(for: target).inventory(work: work, libraries: libraries,
-      history: history, hints: scope.libraryHints(for: work), search: search, serverNumbered: serverNumbered)
+      history: history, hints: scope.libraryHints(for: work), search: search, serverNumbered: serverNumbered,
+      mapped: mapped ?? [])
     try connection.validateForReading()
-    return DiscInventory(work: work, entries: result.entries, partial: result.partial || historyIncomplete)
+    return DiscInventory(work: work, entries: result.entries, partial: result.partial || historyIncomplete || mapped == nil)
   }
 
   private static func records(for work: DiscWork, scope: PlaybackScope, api: APIService,

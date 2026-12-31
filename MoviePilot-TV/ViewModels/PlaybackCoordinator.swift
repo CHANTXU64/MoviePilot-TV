@@ -454,6 +454,28 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     let message: String
     /// 有值时失败弹窗提供「跳转媒体库」。
     var libraryAppURL: URL? = nil
+    fileprivate var retry: DiscRetry?
+    var canRetry: Bool { retry != nil }
+  }
+
+  /// 只重做已确定目标的读盘准备，不能再次调用页面上的选片逻辑。
+  fileprivate struct DiscRetry: Equatable {
+    let target: PlaybackTarget
+    let media: MediaInfo?
+    let request: DiscRequest?
+    let localDisc: LocalWatchPositions.Context?
+
+    func allows(_ error: Error) -> Bool {
+      let local: Bool
+      if case .localDisc = target { local = true } else { local = false }
+      guard local || request != nil || localDisc != nil || target.movieFile?.localDisc != nil || error is DiscError
+      else { return false }
+      switch error {
+      case DiscError.probeTimeout, DiscError.seriesUnavailable, DiscError.http(500), DiscError.http(408),
+        PlaybackError.unreachable(_, false): return true
+      default: return DiscError.canRetryRead(error) || MoviePilotDiscLocator.temporaryCheckFailure(error)
+      }
+    }
   }
 
   enum Phase {
@@ -662,6 +684,13 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     phase = .idle
   }
 
+  func retryDiscPreparation(_ id: UUID) {
+    guard let failure, failure.id == id, let retry = failure.retry, presentation != nil else { return }
+    guard scope.canContinue else { phase = .idle; return }
+    resolve(media: retry.media, prewarmRequest: nil, requested: .now, discRequest: retry.request,
+      localDisc: retry.localDisc) { retry.target }
+  }
+
   func takeLibraryURLAfterDismissal() -> URL? {
     defer { pendingLibraryURL = nil }
     guard scope.canContinue, canOpenMediaLibrary else { return nil }
@@ -695,13 +724,38 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     apiService?.playbackAvailability.isEnabled(userEnabled: isEnabledInSettings()) == true
   }
 
+  /// 只采纳本人连接上核对过的电影原盘路径。中转没有提供本地路径时，仍按作品查找。
+  private func mappedMovieRoots(_ target: PlaybackTarget?, work: DiscWork, settings: DiscSettings) async throws -> [DiscPath] {
+    guard work.season == nil, let target, let id = target.itemID,
+      let name = target.movieFile?.file.server ?? target.libraryItemRef?.server ?? target.serverFile?.server,
+      settings.mappings.contains(where: { $0.server == name }) else { return [] }
+    let destination: PlaybackServer.Destination?
+    if case .server(let owner) = target.libraryOrigin { destination = owner }
+    else { destination = target.destination }
+    return try await serverPool.withCatalog { catalog in
+      let server = try catalog.serverForDirectItem(named: name, destination: destination)
+      guard server.access == .embyDirect else { return [] }
+      return try await self.serverPool.withConnection(to: server) { connection in
+        guard let emby = connection as? EmbyServerConnection,
+          let item = try await self.serverPool.currentItem(id, on: emby), item.id == id, item.kind == .movie,
+          !item.discMetadata.denied, let ids = item.discMetadata.identities(item.externalIDs), work.matchesMovie(ids)
+        else { return [] }
+        let paths = try await emby.movieDiscRoots(for: item)
+        return try paths.filter { settings.hasMapping(for: $0, server: name) }
+          .map { try settings.mapped($0, server: name) }.sorted { $0.value < $1.value }
+      }
+    }
+  }
+
   func searchDiscs(for media: MediaInfo, season: Int? = nil, group: String? = nil,
-    forceRefresh: Bool = true) async throws -> DiscInventory {
+    forceRefresh: Bool = true, movieTarget: PlaybackTarget? = nil) async throws -> DiscInventory {
     guard allowsPlayback, let api = scope.apiService, api.canOfferDiscSearch,
       let work = DiscWork(media, season: season, group: group) else { throw DiscError.unavailable }
     let result = try await scope.discInventories.value(for: work, forceRefresh: forceRefresh,
       validate: { try self.scope.check() }) {
-      let inventory = try await MoviePilotDiscLocator.inventory(work, scope: self.scope)
+      let inventory = try await MoviePilotDiscLocator.inventory(work, scope: self.scope) { settings in
+        try await self.mappedMovieRoots(movieTarget, work: work, settings: settings)
+      }
       return (self.scope.now(), inventory)
     }.result
     try scope.check()
@@ -959,7 +1013,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     play(media: media, prewarmRequest: nil, requested: .now, discRequest: .init(inventory: inventory)) { target }
   }
 
-  private struct DiscRequest {
+  fileprivate struct DiscRequest: Equatable {
     /// 播放面板或详情页已经查到的盘，只在这批里打开，不重新扫库。
     let inventory: DiscInventory?
   }
@@ -1014,6 +1068,17 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       fail(error)
       return
     }
+    presentation = Presentation()
+    presentation?.log("接受播放请求")
+    resolve(media: media, prewarmRequest: prewarmRequest, requested: requested, discRequest: discRequest,
+      localDisc: localDisc, deciding: decide)
+  }
+
+  private func resolve(
+    media: MediaInfo?, prewarmRequest: PlaybackPrewarmRequest?, requested: ContinuousClock.Instant,
+    discRequest: DiscRequest?, localDisc: LocalWatchPositions.Context?,
+    deciding decide: @escaping @MainActor () async throws -> PlaybackTarget?
+  ) {
     // 等待媒体服务器时，同账号换票仍能沿用准备结果。换账号或权限变化后作用域失效，旧结果不能接管播放器。
     let pendingMark = manualWatchSettle
     let task = Task { [weak self] in
@@ -1055,15 +1120,14 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       case .success(let result):
         self.start(result.playback, target: target, requested: requested, prewarm: result.prewarm)
       case .failure(let error):
-        self.failPreparation(error, for: target)
+        self.failPreparation(error, for: target,
+          retry: DiscRetry(target: target, media: media, request: discRequest, localDisc: localDisc))
       }
     }
-    presentation = Presentation()
-    presentation?.log("接受播放请求")
     phase = .resolving(task)
   }
 
-  private func failPreparation(_ error: Error, for target: PlaybackTarget) {
+  private func failPreparation(_ error: Error, for target: PlaybackTarget, retry: DiscRetry? = nil) {
     if error is CancellationError {
       phase = .idle
       return
@@ -1073,7 +1137,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       fail(PlaybackError.episodeUnavailable(Self.seriesFileChangedMessage))
       return
     }
-    fail(error)
+    phase = failurePhase(error, retry: retry?.allows(error) == true ? retry : nil)
     if error is PlaybackServerPool.CatalogChange {
       switch target {
       case .seriesFile(_, _, let tmdbID, _, _):
@@ -1831,7 +1895,12 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
                 id: id, destination: server.destination, item: current,
                 memoryOwner: owner, requiresExternalMatch: verified,
                 localWatchState: local.map(PlaybackWatchState.init(local:)))
-              result.append(MovieFileOption(file: file, details: nil, isReadingDetails: panel != nil))
+              var option = MovieFileOption(file: file, details: nil, isReadingDetails: panel != nil)
+              if panel != nil, let context = local?.context, context.discBookmark != nil,
+                let store = DiscWatchProgress.positions(on: connection, scope: read.scope) {
+                option.resumeRoot = DiscHomeBookmark.movie(for: context, in: store, positions: store.all)?.inventory.entries.first?.root
+              }
+              result.append(option)
             }
             return result
           }
@@ -2602,9 +2671,9 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     phase = failurePhase(error)
   }
 
-  private func failurePhase(_ error: Error) -> Phase {
+  private func failurePhase(_ error: Error, retry: DiscRetry? = nil) -> Phase {
     let message = scope.failureMessage(for: error)
     Logger.error("[Playback] 应用内播放失败: \(message)")
-    return .failed(Failure(message: message))
+    return .failed(Failure(message: message, retry: retry))
   }
 }

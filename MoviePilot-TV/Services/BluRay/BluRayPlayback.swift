@@ -225,7 +225,10 @@ extension PlaybackPlan {
       return .ready(try await open(disc, read: read, transition: transition, forceIndependent: previous.discAttempt?.independent == true))
     }
     // 用户明确选回普通文件时只打开这份文件。下次从详情页正常播放仍可使用选盘记忆。
-    if !findDisc, case .manual = version.preference, !version.source.isBluRayFolder, !fromDiscQueue { return .server(nil) }
+    if !findDisc, !version.source.isBluRayFolder, !fromDiscQueue {
+      if selectedServerFile { return .server(nil) }
+      if case .manual = version.preference { return .server(nil) }
+    }
     let host: DiscPicker.Host = switch transition.operation {
     case .restart: .interruption
     default: .player

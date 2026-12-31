@@ -57,7 +57,7 @@ nonisolated struct EpisodeFileCandidate: Equatable, Sendable, Identifiable {
     !isManualOnly && item.seriesID != nil && item.seasonNumber != nil && item.episodeNumber != nil
   }
 
-  private var durationLabel: String? {
+  var durationLabel: String? {
     guard let seconds = item.runtimeSeconds, seconds.isFinite, seconds >= 60 else { return nil }
     return "\(Int(min(seconds / 60, 99999))) 分钟"
   }

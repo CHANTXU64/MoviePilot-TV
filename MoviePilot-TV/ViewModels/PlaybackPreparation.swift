@@ -12,6 +12,8 @@ struct PlaybackPlan: Sendable {
   var fromDiscQueue = false
   var resumeDiscWithOriginal = false
   var resumeDirectory = false
+  /// 在文件菜单里明确选了媒体库文件，不用曾与普通版本关联的原盘替换它。
+  var selectedServerFile = false
   var discExpectation: LibraryItemExpectation?
   /// 已经查到的盘。有它就只在这批盘里打开，不重新扫库。
   var discInventory: DiscInventory?
@@ -129,6 +131,9 @@ enum PlaybackPreparation {
     async let lookup = details(
       for: item, on: connection, media: media, scope: scope, target: target, server: server, prewarm: prewarm)
     let versions: PlaybackVersions
+    let selectedFile: Bool
+    if case .movieFile(_, nil) = target { selectedFile = localDisc == nil }
+    else { selectedFile = false }
     let canTryDirectory = item.kind == .movie && target.movieFile?.pick == nil && scope.apiService?.canOfferDiscSearch == true
     let checkDirectory = (localDisc != nil && localDisc?.sourceID == nil || canTryDirectory)
       && (!item.hasFile || connection is EmbyServerConnection)
@@ -178,6 +183,7 @@ enum PlaybackPreparation {
         ? scope.recentAlternative(for: selection.version, in: versions, on: connection) : nil,
       resumeDiscWithOriginal: resumeLookup,
       resumeDirectory: resumeDirectory,
+      selectedServerFile: selectedFile,
       discExpectation: item.kind == .movie ? target.discExpectation(media: media) : nil,
       episode: episode, moviePilot: details.resolution?.metadata,
       workTMDBID: workTMDBID, pick: pick)

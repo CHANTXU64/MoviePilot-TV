@@ -208,26 +208,30 @@ final class DiscSearchStore {
       entries[index] = .init(root: disc.entry.root, range: disc.entry.range, verified: true)
       discs[disc.entry.root] = disc.id
     }
-    return DiscInventory(work: work, entries: entries, partial: partial, singleCandidate: skipPicker, confirmedDiscs: discs)
+    return DiscInventory(work: work, entries: entries, partial: partial, singleCandidate: skipPicker,
+      uncheckedRoots: manual?.uncheckedRoots, confirmedDiscs: discs)
   }
 
   func remember(_ inventory: DiscInventory, api: APIService) {
-    guard !inventory.partial || !inventory.entries.isEmpty, var data = load(api) else { return }
+    guard var data = load(api) else { return }
+    let previous = data.searches.last { $0.work == inventory.work }
+    if inventory.partial, inventory.entries.isEmpty, previous == nil { return }
     if !inventory.partial {
       confirmed.removeAll { disc in
         disc.work == inventory.work && !inventory.entries.contains { $0.root == disc.entry.root && $0.range == disc.entry.range }
       }
+      data.choices?.removeAll { choice in
+        choice.work == inventory.work && !inventory.entries.contains {
+          $0.root == choice.entry.root && $0.range == choice.entry.range
+        }
+      }
     }
-    // 用户重新完整查找时允许改选，失败或只查到部分目录不能抹掉原来的选择。
-    if !inventory.partial { data.choices?.removeAll { $0.work == inventory.work } }
-    var entries = inventory.entries
-    if inventory.partial, let previous = data.searches.last(where: { $0.work == inventory.work }) {
-      let checked = Set(entries.map(\.root))
-      entries += previous.entries.filter { !checked.contains($0.root) }
-    }
+    let old = inventory.uncheckedEntries(from: previous?.entries ?? []).prefix(max(0, 16 - inventory.entries.count))
+    let entries = Array(inventory.entries.prefix(16)) + Array(old)
     data.searches.removeAll { $0.work == inventory.work }
     if !entries.isEmpty {
-      data.searches.append(DiscInventory(work: inventory.work, entries: Array(entries.prefix(16)), partial: inventory.partial))
+      data.searches.append(DiscInventory(work: inventory.work, entries: entries, partial: inventory.partial,
+        uncheckedRoots: old.isEmpty ? nil : Set(old.map(\.root))))
       data.searches = Array(data.searches.suffix(128))
     }
     archive = data

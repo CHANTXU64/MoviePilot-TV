@@ -35,7 +35,35 @@ struct DiscSearchModeMenu<Label: View>: View {
   }
 }
 
-/// 设置页「蓝光目录映射」：自动对应不对时，由管理员手动指定。左边是已添加的，右边添加，改动立即保存。
+extension DiscSettings {
+  /// 编辑时原位替换，不能占用同一服务器上另一条映射的源目录。
+  func saving(_ rule: DiscMapping, replacing original: DiscMapping?) -> Self? {
+    guard !mappings.contains(where: {
+      $0 != original && $0.server == rule.server && DiscPath($0.source) == DiscPath(rule.source)
+    }) else { return nil }
+    var next = self
+    if let original {
+      guard let index = mappings.firstIndex(of: original) else { return nil }
+      next.mappings[index] = rule
+    } else {
+      next.mappings.append(rule)
+    }
+    return next
+  }
+}
+
+extension DiscMapping {
+  /// MP 对空目录和不存在的目录都可能返回空列表。只能判断目标能否列出内容。
+  @MainActor func warning(using api: APIService) async -> String? {
+    guard let path = DiscPath(destination) else { return DiscError.mapping.localizedDescription }
+    let unreadable = "映射已保存，但暂时读不到 MoviePilot 目录，请检查路径或 NAS 连接。"
+    guard let files = try? await api.localStorageItems(.directory(path), verified: false) else { return unreadable }
+    if files.isEmpty { return "映射已保存。MoviePilot 目录为空或不存在，请核对路径。" }
+    return files.contains { $0.storage == "local" && DiscPath($0.path)?.inside(path) == true } ? nil : unreadable
+  }
+}
+
+/// 设置页「蓝光目录映射」：左边管理已有映射，右边添加或编辑。
 struct DiscMappingSheet: View {
   @ObservedObject var api: APIService
   @State private var settings = DiscSettings()
@@ -47,6 +75,8 @@ struct DiscMappingSheet: View {
   @State private var problem: String?
   @State private var phase = Phase.loading
   @State private var deleting: DiscMapping?
+  @State private var editing: DiscMapping?
+  @State private var checking: DiscMapping?
   @State private var retry = 0
   @FocusState private var isServerFocused: Bool
 
@@ -86,10 +116,22 @@ struct DiscMappingSheet: View {
       if loadedKey != loadKey { loadedKey = loadKey }
     }
     .task(id: loadedKey ?? loadKey) { await load() }
+    .task(id: checking) {
+      guard let rule = checking, admin else { return }
+      let snapshot = api.sessionSnapshot()
+      let warning = await rule.warning(using: api)
+      guard !Task.isCancelled, checking == rule, api.isSessionUnchanged(from: snapshot), admin else { return }
+      checking = nil
+      if problem == nil { problem = warning }
+    }
     .onChange(of: loadKey) { _, key in loadedKey = key }
     .alert("删除这条目录映射？", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
       presenting: deleting) { rule in
-      Button("删除", role: .destructive) { update { $0.mappings.removeAll { $0 == rule } } }
+      Button("删除", role: .destructive) {
+        var next = settings
+        next.mappings.removeAll { $0 == rule }
+        if update(next), editing == rule { endEditing() }
+      }
       Button("取消", role: .cancel) {}
     } message: { rule in
       Text("\(rule.server)\n\(rule.source) → \(rule.destination)")
@@ -127,8 +169,20 @@ struct DiscMappingSheet: View {
   private var mappings: some View {
     VStack(spacing: 18) {
       ForEach(settings.mappings, id: \.self) { rule in
-        Button {
-          deleting = rule
+        Menu {
+          Button("编辑") {
+            checking = nil
+            problem = nil
+            editing = rule
+            server = rule.server
+            from = rule.source
+            to = rule.destination
+            isServerFocused = true
+          }
+          .disabled(phase != .loaded || servers.isEmpty)
+          Button(role: .destructive) { deleting = rule } label: {
+            Label("删除", systemImage: AppSymbol.removeDiscMapping)
+          }
         } label: {
           HStack(spacing: 24) {
             VStack(alignment: .leading, spacing: 4) {
@@ -142,12 +196,13 @@ struct DiscMappingSheet: View {
             }
             .multilineTextAlignment(.leading)
             .frame(maxWidth: .infinity, alignment: .leading)
-            Image(systemName: AppSymbol.removeDiscMapping)
+            Image(systemName: editing == rule ? AppSymbol.save : AppSymbol.menuDisclosure)
               .foregroundStyle(.secondary)
               .accessibilityHidden(true)
           }
         }
-        .accessibilityHint("删除")
+        .menuStyle(.button)
+        .accessibilityHint("编辑或删除")
       }
     }
   }
@@ -155,7 +210,7 @@ struct DiscMappingSheet: View {
   @ViewBuilder
   private var form: some View {
     if phase == .loaded, servers.isEmpty {
-      Text("MoviePilot 里没有 Emby 或 Jellyfin，不需要添加目录映射。")
+      Text("没有可选的 Emby 或 Jellyfin，请检查 MoviePilot 中的媒体服务器配置和名称是否重复。")
         .foregroundStyle(.secondary)
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -180,37 +235,52 @@ struct DiscMappingSheet: View {
         isServerFocused = true
       }
       SheetActionButton(
-        title: "添加", systemImage: AppSymbol.addDiscMapping, loadingTitle: "加载中",
-        isLoading: phase == .loading, isDisabled: phase == .failed, action: add)
+        title: editing == nil ? "添加" : "保存", systemImage: editing == nil ? AppSymbol.addDiscMapping : AppSymbol.save,
+        loadingTitle: "加载中", isLoading: phase == .loading, isDisabled: phase == .failed, action: save)
         .padding(.top, 28)
+      if editing != nil {
+        Button("取消编辑") { endEditing() }.padding(.top, 18)
+      }
     }
   }
 
-  private func add() {
-    guard let source = DiscPath(from), let target = DiscPath(to), servers.contains(server) else {
+  private func endEditing() {
+    editing = nil
+    if !servers.contains(server) { server = servers.first ?? "" }
+    from = ""
+    to = ""
+    problem = nil
+  }
+
+  private func save() {
+    guard servers.contains(server) else {
+      problem = "请重新选择媒体服务器"
+      return
+    }
+    guard let source = DiscPath(from), let target = DiscPath(to) else {
       problem = "两个目录都要填完整，以 / 开头"
       return
     }
-    guard !settings.mappings.contains(where: { $0.server == server && $0.source == source.value }) else {
-      problem = "这个媒体服务器目录已经添加过，要改请先删除原来的"
+    let rule = DiscMapping(server: server, source: source.value, destination: target.value)
+    guard let next = settings.saving(rule, replacing: editing) else {
+      problem = "这个媒体服务器目录已经添加过，请在左侧选择对应的映射进行编辑"
       return
     }
-    if update({ $0.mappings.append(.init(server: server, source: source.value, destination: target.value)) }) {
-      from = ""
-      to = ""
+    if update(next) {
+      endEditing()
+      checking = rule
     }
   }
 
-  @discardableResult
-  private func update(_ apply: (inout DiscSettings) -> Void) -> Bool {
-    var next = settings
-    apply(&next)
+  private func update(_ next: DiscSettings) -> Bool {
     guard admin, api.isValid, let identity = api.discAccount, next.account == identity,
+      settings == api.verifiedDiscSettings,
       api.accountData.save(next, for: .bluRaySettings) else {
       problem = "没能保存，请确认当前账号仍在登录状态后重试"
       return false
     }
     settings = next
+    checking = nil
     problem = nil
     return true
   }
@@ -218,7 +288,12 @@ struct DiscMappingSheet: View {
   private func load() async {
     phase = .loading
     servers = []
-    server = ""
+    checking = nil
+    deleting = nil
+    if settings.account != api.discAccount || !admin {
+      endEditing()
+      server = ""
+    }
     problem = nil
     settings = api.verifiedDiscSettings
     guard admin else { return fail() }
@@ -228,7 +303,7 @@ struct DiscMappingSheet: View {
       guard api.isSessionUnchanged(from: snapshot), !Task.isCancelled, admin else { return }
       let names = clients.filter { ["emby", "jellyfin"].contains($0.type.lowercased()) }.map(\.name)
       servers = names.filter { name in clients.filter { $0.name == name }.count == 1 }.sorted()
-      server = servers.first ?? ""
+      if !servers.contains(server), editing == nil { server = servers.first ?? "" }
       phase = .loaded
     } catch {
       guard api.isSessionUnchanged(from: snapshot), !Task.isCancelled else { return }

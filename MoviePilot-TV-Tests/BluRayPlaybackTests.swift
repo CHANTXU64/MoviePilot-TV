@@ -386,6 +386,20 @@ extension BluRayPlaybackTests {
       server: "A", type: .emby).isEmpty)
   }
 
+  func testDiscMappingEditKeepsOtherRulesAndRejectsDuplicateSource() throws {
+    let original = DiscMapping(server: "Emby", source: "/data", destination: "/old")
+    let second = DiscMapping(server: "Emby", source: "/tv", destination: "/series")
+    let edited = DiscMapping(server: "Emby", source: "/data", destination: "/movies")
+    let settings = DiscSettings(account: "a", mappings: [original, second])
+    let saved = try XCTUnwrap(settings.saving(edited, replacing: original))
+    XCTAssertEqual(saved.mappings, [edited, second])
+    XCTAssertEqual(saved.account, "a")
+    XCTAssertNil(saved.saving(edited, replacing: nil))
+    XCTAssertNil(saved.saving(second, replacing: edited))
+    XCTAssertNil(saved.saving(original, replacing: original))
+    XCTAssertNotNil(saved.saving(.init(server: "Jellyfin", source: "/data", destination: "/movies"), replacing: nil))
+  }
+
   func testDiscMappingsRequireTheSameVerifiedAccountOwner() {
     let profile = "https://mp.invalid|user:1"
     let a = AccountIdentity(profileKey: profile, owner: .verified(String(repeating: "a", count: 32)))

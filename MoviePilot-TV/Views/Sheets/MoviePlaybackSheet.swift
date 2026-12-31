@@ -15,7 +15,10 @@ struct MoviePlaybackPanel {
   private var selections: [ServerFileRef: EpisodeFileSelection] = [:]
 
   var current: MovieFileOption? {
-    if let chosen { return options.first { chosen.matches($0.file) } }
+    if let chosen {
+      // 手选媒体库文件时使用该文件自己的进度，首屏和自动选择仍可恢复关联原盘。
+      return options.first(where: { chosen.matches($0.file) })?.serverOption
+    }
     return options.first { $0.id == automatic }
   }
 
@@ -319,8 +322,11 @@ struct MoviePlaybackSheet: View {
   }
 
   private var fileControls: some View {
-    let disc = selectedDisc
-    let discOptions = discs.discs(search)?.options ?? []
+    let available = discs.discs(search)
+    // 书签续播只改变勾选和展示。按「继续播放」仍需核对保存的节目和进度。
+    let resume = available?.entries.first { $0.root == current?.resumeRoot }
+    let disc = selectedDisc ?? resume.map(DiscPanelSelection.Current.disc)
+    let discOptions = available?.options ?? []
     return VStack(alignment: .leading, spacing: 16) {
       if let disc {
         discRow(disc, options: fileOptions + discOptions)
@@ -387,8 +393,9 @@ struct MoviePlaybackSheet: View {
   }
 
   private var fileOptions: [PickerOption<PlaybackPanelItem>] {
-    options.enumerated().map { index, option in
-      PickerOption(title: "文件 \(index + 1) · \(option.title)", value: .file(option.id), detail: option.detail)
+    options.enumerated().map { index, original in
+      let option = original.file.localWatchState?.localDisc?.discBookmark == nil ? original : original.serverOption
+      return PickerOption(title: "文件 \(index + 1) · \(option.title)", value: .file(option.id), detail: option.detail)
     }
   }
 
@@ -407,15 +414,10 @@ struct MoviePlaybackSheet: View {
   private func discRow(_ disc: DiscPanelSelection.Current, options: [PickerOption<PlaybackPanelItem>]) -> some View {
     let option = options.first { $0.value == disc.item }
     if option == nil || options.count > 1 {
-      Menu {
-        ForEach(options) { option in
-          Button { choose(option.value) } label: { option.menuLabel(truncatesTitle: false) }
-        }
-      } label: {
-        EpisodeFileRowLabel(title: "文件", value: option?.title ?? "选择蓝光原盘", detail: option?.detail, isMenu: true)
-      }
-      .menuStyle(.button)
-      .applySheetStyles()
+      let count = PlaybackPanelItem.countText(files: panel.options.count, discs: options.count - panel.options.count)
+      PlaybackFileMenu(options: options, current: disc.item, value: option?.title ?? "选择蓝光原盘",
+        detail: [option?.detail, count].compactMap { $0 }.joined(separator: " · "), choose: choose)
+        .applySheetStyles()
     } else if let option {
       EpisodeFileRow(title: "文件", value: option.title, detail: option.detail, options: [], selection: .constant(option.value))
     }
@@ -424,9 +426,8 @@ struct MoviePlaybackSheet: View {
   private func fileRow(_ current: MovieFileOption, options items: [PickerOption<PlaybackPanelItem>]) -> some View {
     HStack(spacing: 20) {
       if items.count > 1 {
-        EpisodeFileRow(
-          title: "文件", value: current.file.id.server, detail: current.rowDetail(in: options),
-          options: items, selection: Binding(get: { .file(current.id) }, set: choose))
+        PlaybackFileMenu(options: items, current: .file(current.id), value: current.file.id.server,
+          detail: current.rowDetail(in: options, discs: items.count - options.count), choose: choose)
       } else {
         Text(current.file.isPreferred ? "首选文件" : current.title).font(.caption).foregroundStyle(.secondary)
         Spacer()
@@ -463,8 +464,9 @@ extension MovieFileOption {
       .compactMap { $0 }.joined(separator: " · ").nilIfBlank
   }
 
-  func rowDetail(in options: [MovieFileOption]) -> String? {
+  func rowDetail(in options: [MovieFileOption], discs: Int = 0) -> String? {
     guard let index = options.firstIndex(where: { $0.id == id }) else { return nil }
-    return [duration, "文件 \(index + 1)（共 \(options.count) 份）"].compactMap { $0 }.joined(separator: " · ")
+    let count = PlaybackPanelItem.countText(files: options.count, discs: discs) ?? "文件 \(index + 1)（共 \(options.count) 份）"
+    return [duration, count].compactMap { $0 }.joined(separator: " · ")
   }
 }

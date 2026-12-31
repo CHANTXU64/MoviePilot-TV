@@ -190,6 +190,6 @@ private extension DiscPicker.Request {
 
   var note: String? {
     guard playlist, episodeNumber != nil else { return nil }
-    return "没能确定盘里哪个标题是这一集，可以按片长选。选合集会整段播放。"
+    return "可以参考本集片长选择标题。选合集会整段播放。"
   }
 }

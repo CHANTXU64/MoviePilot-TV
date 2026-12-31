@@ -7,8 +7,22 @@ struct PanelDiscs: Equatable {
   let entries: [DiscInventory.Entry]
   /// 集号和详情页不同，只能从媒体库里的那一集打开。
   var needsServerItem = false
+  var unchecked: Set<DiscPath> { inventory.uncheckedRoots?.intersection(entries.map(\.root)) ?? [] }
 
-  var labels: [DiscLabel] { DiscLabel.list(entries) }
+  var labels: [DiscLabel] {
+    DiscLabel.list(entries, note: { inventory.uncheckedRoots?.contains($0) == true ? "上次找到，本次未核实" : nil })
+  }
+
+  /// 查找没读完时，保留同一作品上次可选的盘。跨编排的结果只适用于当次服务器文件。
+  func retaining(_ previous: Self?) -> Self {
+    guard inventory.partial, !needsServerItem, let previous, !previous.needsServerItem,
+      inventory.work == previous.inventory.work else { return self }
+    let old = inventory.uncheckedEntries(from: previous.entries)
+    guard !old.isEmpty else { return self }
+    let merged = DiscInventory(work: inventory.work, entries: inventory.entries + old, partial: true,
+      uncheckedRoots: Set(old.map(\.root)))
+    return Self(inventory: merged, entries: entries + old)
+  }
 }
 
 /// 两个播放面板共用的查找和播放。查找只把盘列进「文件」，按「播放」才打开。
@@ -42,12 +56,24 @@ struct DiscSearch {
     self.serverTarget = serverTarget
   }
 
-  func find() async throws -> PanelDiscs {
-    if episode != nil, let serverTarget { return try await coordinator.searchDiscs(from: serverTarget, media: media) }
-    let found = try await coordinator.searchDiscs(for: media, season: episode?.seasonNumber, group: group)
-    let entries = found.candidates(for: episode)
-    guard !entries.isEmpty else { throw found.partial ? DiscError.incompleteSearch : DiscError.missing }
-    return PanelDiscs(inventory: found, entries: entries)
+  func find(retaining previous: PanelDiscs? = nil) async throws -> PanelDiscs {
+    let previous = previous ?? known
+    let result: PanelDiscs
+    do {
+      if episode != nil, let serverTarget {
+        result = try await coordinator.searchDiscs(from: serverTarget, media: media)
+      } else {
+        let found = try await coordinator.searchDiscs(for: media, season: episode?.seasonNumber, group: group,
+          movieTarget: serverTarget)
+        let entries = found.candidates(for: episode)
+        guard !entries.isEmpty else { throw found.partial ? DiscError.incompleteSearch : DiscError.missing }
+        result = PanelDiscs(inventory: found, entries: entries)
+      }
+    } catch DiscError.incompleteSearch {
+      guard let previous, !previous.needsServerItem else { throw DiscError.incompleteSearch }
+      result = PanelDiscs(inventory: .init(work: previous.inventory.work, entries: [], partial: true), entries: [])
+    }
+    return result.retaining(previous)
   }
 
   fileprivate func play(_ inventory: DiscInventory, needsServerItem: Bool, queued: QueuedEpisode?) {
@@ -74,6 +100,39 @@ struct DiscPlayback {
 enum PlaybackPanelItem: Hashable {
   case file(ServerFileRef)
   case disc(DiscPath)
+
+  static func countText(files: Int, discs: Int) -> String? {
+    guard discs > 0 else { return nil }
+    return files > 0 ? "\(files) 个文件 · \(discs) 张原盘" : "\(discs) 张原盘"
+  }
+}
+
+/// 已选文件和原盘都用系统单选菜单。没有默认项时保留选择提示，不替用户勾选第一项。
+struct PlaybackFileMenu: View {
+  let options: [PickerOption<PlaybackPanelItem>]
+  let current: PlaybackPanelItem?
+  let value: String
+  let detail: String?
+  let choose: (PlaybackPanelItem) -> Void
+
+  var body: some View {
+    if let current {
+      EpisodeFileRow(title: "文件", value: value, detail: detail, options: options,
+        selection: Binding(get: { current }, set: { choose($0) }))
+        .menuOrder(.fixed)
+    } else {
+      Menu {
+        ForEach(options) { option in
+          Button { choose(option.value) } label: { option.menuLabel(truncatesTitle: false) }
+        }
+      } label: {
+        EpisodeFileRowLabel(title: "文件", value: value, detail: detail, isMenu: true)
+          .accessibilityElement(children: .combine)
+      }
+      .menuStyle(.button)
+      .menuOrder(.fixed)
+    }
+  }
 }
 
 extension PanelDiscs {
@@ -98,6 +157,7 @@ struct DiscPanelSelection {
 
   private(set) var found: PanelDiscs?
   private var pick = Pick.automatic
+  var manualTitle = false
   fileprivate var isSearching = false
   fileprivate var message: String?
 
@@ -123,13 +183,22 @@ struct DiscPanelSelection {
   @MainActor func playback(in search: DiscSearch?, hasFile: Bool) -> DiscPlayback? {
     guard let search, let discs = discs(search), let current = current(in: search, hasFile: hasFile) else { return nil }
     var inventory = discs.inventory
-    if case .disc(let entry) = current { inventory = inventory.choosing(entry) }
-    inventory.asksAgain = found != nil
+    if case .disc(let entry) = current {
+      inventory = inventory.selecting(entry, explicitly: pick == .disc(entry.root))
+    }
+    inventory.asksAgain = search.episode != nil && manualTitle
     return DiscPlayback(search: search, inventory: inventory, needsServerItem: discs.needsServerItem)
   }
 
-  mutating func choose(_ root: DiscPath) { pick = .disc(root) }
-  mutating func chooseFile() { pick = .file }
+  mutating func choose(_ root: DiscPath) {
+    pick = .disc(root)
+    message = nil
+  }
+  mutating func chooseFile() {
+    pick = .file
+    manualTitle = false
+    message = nil
+  }
 
   mutating func finish(_ discs: PanelDiscs?) {
     found = discs
@@ -186,7 +255,7 @@ struct DiscSearchButton: View {
 
   private func find() async {
     do {
-      let discs = try await search.find()
+      let discs = try await search.find(retaining: selection.discs(search))
       try Task.checkCancellation()
       selection.finish(discs)
       selection.message = Self.summary(discs, isSelected: selection.current(in: search, hasFile: hasFile)?.item != nil)
@@ -198,7 +267,9 @@ struct DiscSearchButton: View {
   }
 
   static func summary(_ discs: PanelDiscs, isSelected: Bool) -> String {
-    let count = "找到 \(discs.entries.count) 张蓝光原盘"
+    let matches = discs.entries.count - discs.unchecked.count
+    guard matches > 0 else { return "有些目录没读到，仍显示上次找到的原盘。" }
+    let count = "找到 \(matches) 张蓝光原盘"
     let next = isSelected && discs.entries.count == 1 ? "\(count)，按“播放”观看。" : "\(count)，可在“文件”里选择。"
     return discs.inventory.partial ? next + "有些目录没读到，可能还有别的盘。" : next
   }

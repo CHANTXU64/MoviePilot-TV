@@ -7,13 +7,16 @@ import SwiftUI
 final class PlaybackFailurePrompt {
   let failure: PlaybackCoordinator.Failure
   private var opensLibrary = false
+  private var retries = false
 
   init(_ failure: PlaybackCoordinator.Failure) { self.failure = failure }
   nonisolated deinit {}
 
   func selectLibrary() { opensLibrary = true }
+  func selectRetry() { retries = failure.canRetry }
 
   func finish(on coordinator: PlaybackCoordinator) {
+    if retries { return coordinator.retryDiscPreparation(failure.id) }
     coordinator.dismissFailure(failure.id) { self.opensLibrary }
   }
 }
@@ -106,6 +109,9 @@ struct PlaybackPrompts: ViewModifier {
         ),
         presenting: alert
       ) { prompt in
+        if prompt.failure.canRetry {
+          Button("重试") { prompt.selectRetry() }
+        }
         if prompt.failure.libraryAppURL != nil {
           Button {
             prompt.selectLibrary()

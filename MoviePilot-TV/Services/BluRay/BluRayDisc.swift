@@ -125,14 +125,11 @@ nonisolated final class BluRayDisc: Sendable, Equatable {
           closest: selector?.closest(in: titles), access: access, incomplete: true)
         main = selected.title
       } else if let selector {
-        if let title = automatic {
-          main = title
-          episodeRange = selector.queueRange
-        } else {
-          let selected = try await selector.choose(probe.discTitles, access: access, fingerprint: fingerprint, root: snapshot.discRoot)
-          choice = selected
-          main = selected.title
-        }
+        let selected = try await selector.choose(probe.discTitles, access: access, fingerprint: fingerprint,
+          root: snapshot.discRoot, automatic: automatic)
+        choice = selected
+        main = selected.title
+        if automatic?.id == main.id { episodeRange = selector.queueRange }
       } else {
         guard let id = probe.selectedDiscTitleID, let title = probe.discTitles.first(where: { $0.id == id }),
           title.durationSeconds.isFinite, title.durationSeconds > 0 else { throw DiscError.invalidTitle }
