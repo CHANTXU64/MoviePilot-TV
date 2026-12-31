@@ -364,7 +364,8 @@ final class PageImageSlot: PageImageResource, GridImageDemandResource {
     var options = service.imageOptions(for: url)
     options.append(.processor(processor))
     if let serializer = processor as? any CacheSerializer {
-      options.append(.cacheSerializer(serializer))
+      // 等写进磁盘再显示：动图要从缓存文件里读。
+      options += [.cacheSerializer(serializer), .waitForCache]
     }
     if let scaleFactor {
       options.append(.scaleFactor(scaleFactor))
@@ -421,6 +422,12 @@ final class PageImageSlot: PageImageResource, GridImageDemandResource {
       }
       surface.notifySuccess(for: key)
     }
+  }
+
+  /// 读出动图的帧；静态图返回 nil。
+  func loadAnimation() async -> AnimatedImageFrames? {
+    guard let processor = processor as? AnimatedImageProcessor, let service else { return nil }
+    return await processor.frames(cacheKey: service.imageSource(for: url).cacheKey, scale: scaleFactor ?? 1)
   }
 
   /// 接收一次失败结果。下载回调与状态机测试共用同一生产转换入口。
@@ -583,7 +590,8 @@ final class PageManagedImageView: UIImageView {
   var playsAnimation = false {
     didSet { if playsAnimation != oldValue { updatePlayback() } }
   }
-  private var animatedImage: AnimatedImage?
+  /// 图片已经完整显示出来（淡入结束），可以开始换帧。
+  private var isImageSettled = false
   private var frameIndex = 0
   private var playback: Task<Void, Never>?
 
@@ -699,10 +707,13 @@ final class PageManagedImageView: UIImageView {
   fileprivate func install(_ image: UIImage, fadeDuration: TimeInterval, replacesCurrentImage: Bool = false) {
     layer.removeAllAnimations()
     lastInstallFadeDuration = fadeDuration
-    setAnimatedImage(nil)
+    isImageSettled = false
+    frameIndex = 0
+    updatePlayback()
     guard fadeDuration > 0, self.image == nil || replacesCurrentImage else {
       self.image = image
-      setAnimatedImage(image as? AnimatedImage)
+      isImageSettled = true
+      updatePlayback()
       return
     }
     UIView.transition(
@@ -713,7 +724,8 @@ final class PageManagedImageView: UIImageView {
       completion: { [weak self] _ in
         // 淡入时换帧看不到，淡入完再播，免得一下跳过好几帧。
         guard let self, self.image === image else { return }
-        self.setAnimatedImage(image as? AnimatedImage)
+        self.isImageSettled = true
+        self.updatePlayback()
       }
     )
   }
@@ -721,7 +733,8 @@ final class PageManagedImageView: UIImageView {
   fileprivate func clearRenderedImage() {
     layer.removeAllAnimations()
     lastInstallFadeDuration = nil
-    setAnimatedImage(nil)
+    isImageSettled = false
+    updatePlayback()
     image = nil
     layer.contents = nil
   }
@@ -731,24 +744,19 @@ final class PageManagedImageView: UIImageView {
     updatePlayback()
   }
 
-  private func setAnimatedImage(_ newImage: AnimatedImage?) {
-    animatedImage = newImage
-    frameIndex = 0
-    updatePlayback()
-  }
-
-  /// 封面要一直动，不看文件里写的循环次数。
+  /// 每次播放现读动图，停下就释放。封面要一直动，不看文件里写的循环次数。
   private func updatePlayback() {
     playback?.cancel()
     playback = nil
-    guard playsAnimation, window != nil, let animatedImage else { return }
-    playback = Task { [weak self, frameIndex] in
-      var index = frameIndex
+    guard playsAnimation, isImageSettled, window != nil, let slot else { return }
+    playback = Task { [weak self, weak slot, frameIndex] in
+      guard let animation = await slot?.loadAnimation() else { return }
+      var index = frameIndex % animation.delays.count
       while !Task.isCancelled {
-        let due = ContinuousClock.now + .seconds(animatedImage.delays[index])
-        index = (index + 1) % animatedImage.delays.count
+        let due = ContinuousClock.now + .seconds(animation.delays[index])
+        index = (index + 1) % animation.delays.count
         // 趁上一帧还在显示先解好下一帧；解不出来就停在当前画面。
-        guard let frame = await animatedImage.frame(at: index) else { return }
+        guard let frame = await animation.frame(at: index) else { return }
         try? await Task.sleep(until: due, clock: .continuous)
         guard !Task.isCancelled, let self else { return }
         self.image = frame

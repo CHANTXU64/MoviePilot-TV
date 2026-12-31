@@ -6,7 +6,7 @@ import XCTest
 
 @testable import MoviePilot_TV
 
-/// 媒体库动图封面：缩小、缓存后仍是动图，只在要求播放时逐帧前进。
+/// 媒体库动图封面：平时只留静态的第一帧，要求播放时从磁盘缓存读出动图逐帧前进。
 @MainActor
 final class AnimatedImageTests: XCTestCase {
   private lazy var fixtureClient = APIService.isolatedTestingInstance()
@@ -16,16 +16,15 @@ final class AnimatedImageTests: XCTestCase {
   func testGIFAndAPNGKeepEveryFrameWhenDownsampled() async throws {
     for type in [UTType.gif, .png] {
       let data = try makeImageData(type: type, colors: [.red, .blue, .green], delay: 0.2)
-      let image = try XCTUnwrap(
-        processor.process(item: .data(data), options: options) as? AnimatedImage, "\(type) 应保留动画")
-
-      XCTAssertEqual(image.delays.count, 3)
-      XCTAssertEqual(image.size, CGSize(width: 32, height: 18))
-      XCTAssertEqual(image.delays[1], 0.2, accuracy: 0.001)
-      XCTAssertEqual(try dominantChannel(of: image), 0, "本身是第一帧")
-      let second = await image.frame(at: 1)
-      XCTAssertEqual(try dominantChannel(of: XCTUnwrap(second)), 2)
-      XCTAssertEqual(second?.size, image.size)
+      let animation = try XCTUnwrap(AnimatedImageFrames(data: data, maxPixelSize: 32), "\(type) 应识别为动图")
+      XCTAssertEqual(animation.delays.count, 3)
+      XCTAssertEqual(animation.delays[1], 0.2, accuracy: 0.001)
+      for (index, channel) in [0, 2, 1].enumerated() {
+        let decoded = await animation.frame(at: index)
+        let frame = try XCTUnwrap(decoded)
+        XCTAssertEqual(frame.size, CGSize(width: 32, height: 18))
+        XCTAssertEqual(try dominantChannel(of: frame), channel)
+      }
     }
   }
 
@@ -33,127 +32,151 @@ final class AnimatedImageTests: XCTestCase {
   func testOnlyTooShortDelaysAreSlowedDown() throws {
     for (delay, expected) in [(0.016, 0.016), (0.02, 0.02), (0.01, 0.1), (0.001, 0.1)] {
       let data = try makeImageData(type: .png, colors: [.red, .blue], delay: delay)
-      let image = try XCTUnwrap(AnimatedImage(data: data, maxPixelSize: 32))
-      XCTAssertEqual(image.delays[0], expected, accuracy: 0.001)
+      let animation = try XCTUnwrap(AnimatedImageFrames(data: data, maxPixelSize: 32))
+      XCTAssertEqual(animation.delays[0], expected, accuracy: 0.001)
     }
   }
 
-  func testStillAndDamagedImagesFallBackToDownsampling() throws {
-    let still = try makeImageData(type: .png, colors: [.red], delay: nil)
-    let image = try XCTUnwrap(processor.process(item: .data(still), options: options))
-    XCTAssertFalse(image is AnimatedImage)
-    XCTAssertEqual(image.size, CGSize(width: 32, height: 18))
+  /// 显示和缓存读回的都是缩小后的静态第一帧，只有动图才在磁盘上存原始数据。
+  func testCoverStaysStillAndOnlyAnimationsKeepOriginalData() throws {
+    for (colors, isAnimated) in [([UIColor.red, .blue], true), ([UIColor.red], false)] {
+      let original = try makeImageData(type: .png, colors: colors, delay: isAnimated ? 0.2 : nil)
+      let image = try XCTUnwrap(processor.process(item: .data(original), options: options))
+      XCTAssertEqual(image.size, CGSize(width: 32, height: 18))
+
+      let cached = try XCTUnwrap(processor.data(with: image, original: original))
+      XCTAssertEqual(cached == original, isAnimated)
+      let restored = try XCTUnwrap(processor.image(with: cached, options: options))
+      XCTAssertEqual(restored.size, CGSize(width: 32, height: 18))
+      XCTAssertEqual(try dominantChannel(of: restored), 0)
+    }
     XCTAssertNil(processor.process(item: .data(Data("not an image".utf8)), options: options))
   }
 
-  /// 从真实加载入口走一遍：第一次解码后写盘，第二次从磁盘读回来仍是动图。
-  func testCoverLoadedFromDiskCacheStillAnimates() async throws {
-    for (colors, isAnimated) in [([UIColor.red, .blue], true), ([UIColor.red], false)] {
-      let data = try makeImageData(type: .png, colors: colors, delay: isAnimated ? 0.2 : nil)
-      let url = FileManager.default.temporaryDirectory.appending(path: "\(UUID().uuidString).png")
-      try data.write(to: url)
-      let cacheKey = fixtureClient.imageSource(for: url).cacheKey
-      defer {
-        try? FileManager.default.removeItem(at: url)
-        ImageCache.default.removeImage(forKey: cacheKey, processorIdentifier: processor.identifier)
-      }
+  func testOnlyPlaysOnRequestAndResumesFromTheNextFrame() async throws {
+    let cover = try makeCover(colors: [.red, .blue, .green])
+    try await waitUntil { cover.view.image != nil }
+    let first = cover.view.image
+    try await Task.sleep(for: .milliseconds(300))
+    XCTAssertTrue(cover.view.image === first, "没要求播放时停在第一帧")
 
-      let first = try await load(url)
-      XCTAssertEqual(first is AnimatedImage, isAnimated)
-      try await waitUntil {
-        ImageCache.default.imageCachedType(forKey: cacheKey, processorIdentifier: self.processor.identifier) == .disk
-      }
+    cover.view.playsAnimation = true
+    try await waitUntil { cover.shown.count >= 4 }
+    cover.view.playsAnimation = false
+    // 红、蓝、绿：从第二帧开始按顺序换。
+    XCTAssertEqual(try cover.shown.prefix(4).map(dominantChannel), [2, 1, 0, 2])
 
-      // 源文件没了，只能来自磁盘缓存。
-      try FileManager.default.removeItem(at: url)
-      let cached = try await load(url)
-      XCTAssertEqual((cached as? AnimatedImage)?.delays.count, isAnimated ? 2 : nil)
-    }
+    let paused = try dominantChannel(of: XCTUnwrap(cover.view.image))
+    cover.shown.removeAll()
+    try await Task.sleep(for: .milliseconds(300))
+    XCTAssertTrue(cover.shown.isEmpty, "停下后保持当前这一帧")
+
+    cover.view.playsAnimation = true
+    try await waitUntil { !cover.shown.isEmpty }
+    XCTAssertEqual(try dominantChannel(of: cover.shown[0]), [0: 2, 2: 1, 1: 0][paused], "接着放下一帧，不从头开始")
   }
 
-  func testOnlyPlaysOnRequestAndPausesOnTheCurrentFrame() async throws {
-    let data = try makeImageData(type: .gif, colors: [.red, .blue, .green], delay: 0.05)
-    let image = try XCTUnwrap(AnimatedImage(data: data, maxPixelSize: 32))
-    let (slot, surface, window) = makeSurface()
-    defer {
-      surface.detach()
-      window.isHidden = true
-    }
-
-    slot.acceptRetrievedImage(image)
-    try await Task.sleep(for: .milliseconds(300))
-    XCTAssertTrue(surface.image === image, "没要求播放时停在第一帧")
-
-    surface.playsAnimation = true
-    try await waitUntil { surface.image !== image }
-
-    surface.playsAnimation = false
-    let paused = surface.image
-    try await Task.sleep(for: .milliseconds(300))
-    XCTAssertTrue(surface.image === paused, "停下后保持当前这一帧")
-
-    surface.playsAnimation = true
-    try await waitUntil { surface.image !== paused }
+  /// 淡入远比 0.4 秒长：这期间一直是第一帧，说明没有边淡入边换帧。
+  func testDoesNotAdvanceWhileFadingIn() async throws {
+    let cover = try makeCover(colors: [.red, .blue], fadeDuration: 30)
+    cover.view.playsAnimation = true
+    try await waitUntil { cover.view.image != nil }
+    let first = cover.view.image
+    try await Task.sleep(for: .milliseconds(400))
+    XCTAssertTrue(cover.view.image === first)
   }
 
   func testPlaysAfterFadingIn() async throws {
-    let data = try makeImageData(type: .gif, colors: [.red, .blue], delay: 0.05)
-    let image = try XCTUnwrap(AnimatedImage(data: data, maxPixelSize: 32))
-    let (slot, surface, window) = makeSurface(fadeDuration: 0.1)
-    defer {
-      surface.detach()
-      window.isHidden = true
-    }
-    surface.playsAnimation = true
-    slot.acceptRetrievedImage(image)
-    XCTAssertTrue(surface.image === image)
-    try await waitUntil { surface.image !== image }
+    let cover = try makeCover(colors: [.red, .blue], fadeDuration: 0.1)
+    cover.view.playsAnimation = true
+    try await waitUntil { cover.shown.count >= 3 }
   }
 
   func testReleasedImageDoesNotComeBackFromPlayback() async throws {
-    let data = try makeImageData(type: .gif, colors: [.red, .blue], delay: 0.05)
-    let image = try XCTUnwrap(AnimatedImage(data: data, maxPixelSize: 32))
-    let (slot, surface, window) = makeSurface()
-    defer {
-      surface.detach()
-      window.isHidden = true
-    }
-    surface.playsAnimation = true
-    slot.acceptRetrievedImage(image)
-    try await waitUntil { surface.image !== image }
+    let cover = try makeCover(colors: [.red, .blue])
+    cover.view.playsAnimation = true
+    try await waitUntil { cover.shown.count >= 3 }
 
-    slot.setPageImageAllowed(false)
+    cover.configure(isEnabled: false)
     try await Task.sleep(for: .milliseconds(300))
-    XCTAssertNil(surface.image)
+    XCTAssertNil(cover.view.image)
+  }
+
+  func testStillCoverIsUnaffectedByPlayback() async throws {
+    let cover = try makeCover(colors: [.red])
+    try await waitUntil { cover.view.image != nil }
+    let still = cover.view.image
+    cover.view.playsAnimation = true
+    try await Task.sleep(for: .milliseconds(300))
+    XCTAssertTrue(cover.view.image === still)
   }
 
   // MARK: - 辅助
 
-  private let lease = PageImageDemandLease()
+  /// 一张走真实加载入口的封面：读文件、写磁盘缓存、显示在窗口里，并按顺序记下显示过的图。
+  @MainActor
+  private final class Cover {
+    let view: PageManagedImageView
+    /// 换上的帧，不含刚装上的第一张。
+    var shown: [UIImage] = []
+    private var isInstalled = false
+    private let url: URL
+    private let processor: AnimatedImageProcessor
+    private let fadeDuration: TimeInterval
+    private let lease = PageImageDemandLease()
+    private let window: UIWindow
+    private var observation: NSKeyValueObservation?
 
-  private func makeSurface(fadeDuration: TimeInterval = 0) -> (PageImageSlot, PageManagedImageView, UIWindow) {
-    let slot = PageImageSlot(
-      key: UUID().uuidString, url: URL(string: "https://example.invalid/cover.gif")!, processor: processor,
-      role: .content, skipsMemoryCache: true, loadsDiskFileSynchronously: false, fadeDuration: fadeDuration,
-      performsImageRetrieval: false, apiService: fixtureClient)
-    let surface = PageManagedImageView(apiService: fixtureClient)
-    lease.bind(to: slot, isEnabled: true)
-    slot.attach(surface, demandID: lease.id)
-    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 32, height: 18))
-    window.addSubview(surface)
-    window.isHidden = false
-    return (slot, surface, window)
+    init(url: URL, processor: AnimatedImageProcessor, fadeDuration: TimeInterval, apiService: APIService) throws {
+      // 窗口要挂在场景上才会真正渲染，否则淡入一开始就算结束。
+      let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+      window = UIWindow(windowScene: scene)
+      self.url = url
+      self.processor = processor
+      self.fadeDuration = fadeDuration
+      view = PageManagedImageView(apiService: apiService)
+      view.frame = CGRect(x: 0, y: 0, width: 32, height: 18)
+      window.addSubview(view)
+      window.isHidden = false
+      observation = view.observe(\.image) { [weak self] _, _ in
+        MainActor.assumeIsolated { self?.recordImage() }
+      }
+    }
+
+    private func recordImage() {
+      guard let image = view.image else { return }
+      if isInstalled { shown.append(image) }
+      isInstalled = true
+    }
+
+    func configure(isEnabled: Bool) {
+      view.configure(
+        url: url, processor: processor, isEnabled: isEnabled, role: .content, participatesInPageLifecycle: false,
+        skipsMemoryCache: true, loadsDiskFileSynchronously: false, fadeDuration: fadeDuration,
+        onSuccess: nil, onFailure: nil, lifecycle: nil, gridImageDemandContext: nil, demandLease: lease)
+    }
+
+    func tearDown() {
+      observation = nil
+      view.detach()
+      lease.cancel()
+      window.isHidden = true
+    }
   }
 
-  private func load(_ url: URL) async throws -> UIImage {
-    let slot = PageImageSlot(
-      key: UUID().uuidString, url: url, processor: processor, role: .content,
-      skipsMemoryCache: true, loadsDiskFileSynchronously: false, fadeDuration: 0, apiService: fixtureClient)
-    let id = UUID()
-    slot.setDemand(id: id, isEnabled: true)
-    defer { slot.removeDemand(id: id) }
-    try await waitUntil { slot.hasLoadedPageImage }
-    return try XCTUnwrap(slot.decodedImage)
+  private func makeCover(colors: [UIColor], fadeDuration: TimeInterval = 0) throws -> Cover {
+    let url = FileManager.default.temporaryDirectory.appending(path: "\(UUID().uuidString).png")
+    try makeImageData(type: .png, colors: colors, delay: colors.count > 1 ? 0.05 : nil).write(to: url)
+    let cover = try Cover(url: url, processor: processor, fadeDuration: fadeDuration, apiService: fixtureClient)
+    let cacheKey = fixtureClient.imageSource(for: url).cacheKey
+    let identifier = processor.identifier
+    addTeardownBlock { @MainActor in
+      cover.tearDown()
+      try? FileManager.default.removeItem(at: url)
+      ImageCache.default.removeImage(forKey: cacheKey, processorIdentifier: identifier)
+    }
+    cover.configure(isEnabled: true)
+    return cover
   }
 
   private func waitUntil(
