@@ -85,6 +85,7 @@ final class MoviePilotEpisodeQueue: MediaPlayerQueue {
         let seriesID: String
         let seasonID: String
         let program: DiscEpisodeProgram?
+        let directory: ObjectIdentifier?
     }
 
     @ObservationIgnored
@@ -193,7 +194,8 @@ final class MoviePilotEpisodeQueue: MediaPlayerQueue {
         }
 
         // 同一季内切入、离开分集原盘会改变合并条目的展开方式。同盘换集仍可复用列表。
-        let next = Season(seriesID: seriesID, seasonID: seasonID, program: item.queuedEpisode?.discProgram)
+        let next = Season(seriesID: seriesID, seasonID: seasonID, program: item.queuedEpisode?.discProgram,
+                          directory: item.libraryEpisode.map { ObjectIdentifier($0.directory) })
         guard next != season else { return }
         resetSeason()
         season = next

@@ -435,7 +435,7 @@ enum PlaybackPreparation {
       guard let first = PlaybackEpisodeProgress.upNext(in: episodes)?.episode ?? PlaybackEpisodeOrder.firstEpisode(in: episodes)
       else { throw PlaybackError.noEpisodes }
       return first
-    case .other:
+    case .video, .other:
       throw PlaybackError.unsupportedItemType
     }
   }
@@ -521,6 +521,11 @@ struct PlaybackTransition {
     Self(operation: .item, start: .fixed(.carryOver(requested: position)))
   }
 
+  /// 集列表可能没有分段数，切集时以选定的播放版本为准。
+  static func switchingItem(to version: PlaybackVersion, position: Double) -> Self {
+    version.item.hasMultipleParts ? .resume : .item(position)
+  }
+
   static func part(_ origin: PlaybackSwitch.PartStart) -> Self {
     let start: PlaybackStart = switch origin {
     case .manual: .resume(.part)
@@ -552,7 +557,8 @@ struct PlaybackTransition {
 }
 
 enum PlaybackSwitch {
-  case item(String, sourceID: String?, position: Double, episode: QueuedEpisode?, skippingCredits: Bool = false)
+  case item(String, sourceID: String?, position: Double, episode: QueuedEpisode?,
+            skippingCredits: Bool = false, libraryEpisode: LibraryQueuedEpisode? = nil)
   case part(String, PartStart)
   /// 从普通版本切回这次播放里播过的蓝光原盘。
   case disc(LinkedDisc)
@@ -561,7 +567,7 @@ enum PlaybackSwitch {
   case restart(versionID: String?)
 
   var skipsCredits: Bool {
-    if case .item(_, _, _, _, true) = self { return true }
+    if case .item(_, _, _, _, true, _) = self { return true }
     return false
   }
 
@@ -672,7 +678,7 @@ enum PlaybackSwitch {
 
   private func continues(_ original: PreparedPlayback) -> Bool {
     switch self {
-    case .item(let id, let sourceID, _, _, _): sourceID != nil && id == original.item.id
+    case .item(let id, let sourceID, _, _, _, _): sourceID != nil && id == original.item.id
     case .recovery(.previous(let target), _): target.item.id == original.item.id
     case .part, .disc, .restart, .recovery: true
     }
@@ -712,7 +718,8 @@ enum PlaybackSwitch {
         guard Self.alternatives(to: original).contains(where: { $0.id == versionID }) else {
           throw PlaybackError.notFound
         }
-        let item = original.item.kind == .episode ? try await versionItem(for: original, on: connection) : original.item
+        let item = original.item.kind == .episode || original.item.kind == .video
+          ? try await versionItem(for: original, on: connection) : original.item
         let versions = try await connection.playbackVersions(for: item, isPlayback: true)
         let selection = try versions.select(.manual(versionID))
         let version = selection.version
@@ -753,7 +760,12 @@ enum PlaybackSwitch {
       return try await PlaybackPlan.returning(to: link, from: original, using: read)
     case .part(let id, let start):
       return try await original.switchingPart(to: id, start: start, using: read)
-    case .item(let id, let sourceID, let position, let episode, _):
+    case .item(let id, let sourceID, let position, let episode, _, let library):
+      if let library, sourceID == nil {
+        guard library.id == id, original.libraryEpisode?.series == library.series else { throw PlaybackError.notFound }
+        try resolver.serverPool.checkDestination(library.series.server.destination)
+        return try await library.prepare(on: connection, read: read, switchPosition: position)
+      }
       var queued = episode.flatMap { requested in
         original.episode.map {
           QueuedEpisode(context: $0.context, episode: requested.episode, seasonEpisodes: requested.seasonEpisodes,
@@ -761,7 +773,11 @@ enum PlaybackSwitch {
         }
       }
       var plan: PlaybackPlan
-      if let queued, sourceID == nil {
+      if original.item.kind == .video {
+        guard let sourceID, id == original.item.id else { throw PlaybackError.notFound }
+        let item = try await versionItem(for: original, on: connection)
+        plan = try await LibraryVideo.plan(for: item, on: connection, scope: read.scope, preferredSourceID: sourceID)
+      } else if let queued, sourceID == nil {
         if let local = connection as? DiscLibraryConnection {
           guard let inventory = local.queue?.inventory, case .playable(let item) = inventory.queueStatus(queued.episode),
             item.id == id else { throw DiscError.changed }
@@ -791,7 +807,7 @@ enum PlaybackSwitch {
         plan = plan.continuing(original)
         transition = .init(operation: .version, start: origin.manualStart(for: version, requested: position))
       } else {
-        transition = version.item.hasMultipleParts ? .resume : .item(position)
+        transition = .switchingItem(to: version, position: position)
       }
       var next = try await plan.prepareStream(using: read, for: transition)
       if case .version = transition.operation {

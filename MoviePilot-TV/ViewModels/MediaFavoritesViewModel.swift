@@ -264,6 +264,7 @@ extension MediaServerPlayItem {
   init(_ favorite: MediaFavorite) {
     let type: String? = switch favorite.kind {
     case .movie: "电影"
+    case .video: "视频"
     case .series, .season, .episode: "电视剧"
     case .other: favorite.mediaType
     }
@@ -273,6 +274,7 @@ extension MediaServerPlayItem {
       server_type: favorite.serverType, item_id: FlexibleString(favorite.target.itemID), item_type: favorite.itemType,
       watchText: favorite.watchText, favorite: true, year: favorite.year, server: favorite.target.server)
     played = favorite.playedFlag
+    needsSeriesTitle = favorite.kind == .episode || favorite.kind == .season
   }
 
   /// 收藏的单季所属的整剧。

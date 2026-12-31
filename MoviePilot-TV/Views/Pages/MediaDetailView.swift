@@ -387,6 +387,8 @@ struct MediaDetailView: View {
     return SubscriptionLabel(title: title, icon: AppSymbol.subscribe)
   }
 
+  private let libraryMovie: LibraryMovie?
+
   private var heroPlayLabel: HeroPlayLabel? {
     Self.heroPlayLabel(
       isReady: viewModel.isPlayLabelReady || (viewModel.inAppPlaybackTarget == nil && viewModel.movieDisc != nil),
@@ -433,6 +435,7 @@ struct MediaDetailView: View {
     onEntryFocusReady: @escaping () -> Void = {}
   ) {
     self.apiService = apiService
+    libraryMovie = routeMedia?.libraryMovie
     _subscriptionHandler = State(initialValue: SubscriptionHandler(apiService: apiService))
     let vm = MediaDetailViewModel(
       detail: detail,
@@ -1651,6 +1654,22 @@ struct MediaDetailView: View {
             : (preloadTask.isDetailFailed || !allowsRequests ? "不可用" : ""))
         .transition(.opacity)
         .focused($focusedAuxiliaryHeader, equals: .source)
+      }
+
+      if let libraryMovie, apiService.playbackAvailability.canReadMediaRows {
+        Button {
+          guard allowsRequests else { return }
+          let coordinator = apiService.sessionScope.playbackCoordinator
+          guard coordinator.libraryMovieServer(libraryMovie) != nil else {
+            coordinator.inform("媒体库已变更，请返回后重新打开")
+            return
+          }
+          navigationCoordinator.push(libraryMovie)
+        } label: {
+          Label("媒体库详情", systemImage: AppSymbol.details)
+            .foregroundStyle(.primary)
+        }
+        .focused($focusedAuxiliaryHeader, equals: .libraryDetail)
       }
 
       /* 暂停 Hero 媒体库跳转。恢复时同步打开初始化中的 allowsLibraryJump。

@@ -199,6 +199,10 @@ struct TrackMemoryStore {
         id = item.seriesID
         // 单集自身的外部编号属于这一集，不能拿来标识整部剧。
         tmdb = MediaIdentifier.validNumericIdentifier(workTMDBID)
+      case .video:
+        type = "video"
+        id = item.id
+        tmdb = nil
       case .series, .other: return nil
       }
       let local = server.nilIfBlank.flatMap { name in

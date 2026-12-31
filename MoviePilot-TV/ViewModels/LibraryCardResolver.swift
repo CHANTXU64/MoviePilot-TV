@@ -32,6 +32,7 @@ final class LibraryCardResolver: ObservableObject {
     let isConfirmedByItem: Bool
     var input: MediaRecognitionOrigin?
     var seriesItemID: String?
+    var seriesTitle: String?
   }
 
   private struct Key: Hashable {
@@ -52,9 +53,10 @@ final class LibraryCardResolver: ObservableObject {
 
   init(apiService: APIService) { api = apiService }
 
-  var canAutoRecognize: Bool {
+  func canAutoRecognize(in library: MediaLibrary?) -> Bool {
     api.isValid && api.playbackAvailability.canReadMediaRows && api.accessPolicy.canViewDetails
-      && api.accountData.bool(for: .autoRecognizeLibraryItems)
+      && (library.map { LibraryMoviePreferences.shared.recognizes($0, baseURL: api.baseURL) }
+        ?? api.accountData.bool(for: .autoRecognizeLibraryItems))
   }
 
   func clear(servers: Set<String>? = nil) {
@@ -69,10 +71,11 @@ final class LibraryCardResolver: ObservableObject {
   }
 
   func link(for item: MediaServerPlayItem, server: String, playableID: String?, resume: Bool = false) -> Result? {
-    let input = LibraryRecognitionInput(item, resume: resume)
-    guard let result = links[Key(server: server, id: playableID ?? input.id)],
-      result.isConfirmedByItem || result.input == input.origin else { return nil }
-    return result
+    let id = playableID ?? LibraryRecognitionInput(item, resume: resume).id
+    guard let result = links[Key(server: server, id: id)] else { return nil }
+    if result.isConfirmedByItem { return result }
+    let input = LibraryRecognitionInput(item, resume: resume, seriesTitle: result.seriesTitle)
+    return result.input == input.origin ? result : nil
   }
 
   private func isCurrent(_ server: PlaybackServer, session: APIServiceSessionSnapshot) -> Bool {
@@ -93,7 +96,7 @@ final class LibraryCardResolver: ObservableObject {
     let session = api.sessionSnapshot()
     let library = MediaLibraryServer(name: server.name, destination: server.destination)
     let input = LibraryRecognitionInput(item, resume: resume)
-    guard !item.isCollection, isCurrent(server, session: session),
+    guard !item.isCollection, !item.needsSeriesTitle, isCurrent(server, session: session),
       let namespace = api.sessionScope.playbackCoordinator.recognitionNamespace(for: library),
       let id = api.sessionScope.libraryRecognition.match(input.key(namespace), account: api.accountData),
       !(await isRejected(id, for: input)), isCurrent(server, session: session) else { return nil }
@@ -145,21 +148,24 @@ final class LibraryCardResolver: ObservableObject {
       file = nil
     }
     guard let work = await api.sessionScope.playbackCoordinator.lookupServerWork(
-      serverName: server.name, itemID: itemID, destination: server.destination, focusedItem: file),
-      let info = work.identity, let id = MediaIdentifier.validNumericIdentifier(info.tmdb_id) else { return nil }
+      serverName: server.name, itemID: itemID, destination: server.destination, focusedItem: file) else { return nil }
+    let seriesTitle = work.type == "电视剧" ? work.title : nil
+    guard let info = work.identity, let id = MediaIdentifier.validNumericIdentifier(info.tmdb_id) else {
+      return Result(link: .libraryOnly, isConfirmedByItem: false, seriesTitle: seriesTitle)
+    }
     return Result(link: .detail(tmdbID: id, mediaType: info.type ?? type ?? ""), isConfirmedByItem: true,
-      seriesItemID: work.type == "电视剧" ? work.itemID : nil)
+      seriesItemID: work.type == "电视剧" ? work.itemID : nil, seriesTitle: seriesTitle)
   }
 
   func resolve(
     _ item: MediaServerPlayItem, on server: PlaybackServer, itemID: String?,
-    resume: Bool, trigger: Trigger
+    resume: Bool, library: MediaLibrary? = nil, trigger: Trigger
   ) async throws -> Result {
     let session = api.sessionSnapshot()
     func validate() throws {
       guard isCurrent(server, session: session) else { throw CancellationError() }
       let allowed = switch trigger {
-      case .focus: canAutoRecognize
+      case .focus: canAutoRecognize(in: library)
       case .press(let attempt), .detail(let attempt): attempt.canPublish
       case .manual(let attempt): attempt?.canPublish != false
       }
@@ -170,7 +176,7 @@ final class LibraryCardResolver: ObservableObject {
     let libraryServer = MediaLibraryServer(name: server.name, destination: server.destination)
     guard !item.isCollection, let namespace = coordinator.recognitionNamespace(for: libraryServer)
     else { throw CancellationError() }
-    let input = LibraryRecognitionInput(item, resume: resume)
+    var input = LibraryRecognitionInput(item, resume: resume)
     let key = Key(server: server.name, id: itemID ?? input.id)
     func confirmed() -> Result? {
       guard itemID != nil, let link = batchItems[key]?.link, link.tmdbID != nil else { return nil }
@@ -186,11 +192,16 @@ final class LibraryCardResolver: ObservableObject {
 
     if let result = confirmed() { return result }
     var addedAt = batchItems[key]?.addedAt
-    if resume || item.playbackKind == .episode {
+    if resume || item.needsSeriesTitle || item.playbackKind == .episode ||
+      (item.isMovieOrSeries && !api.playbackAvailability.isEnabled()) {
       let work = await workLink(itemID: itemID, on: server, type: input.type, resume: resume, trigger: trigger)
       try validate()
       if let result = confirmed() { return result }
-      if let work { return publish(work) }
+      if let work, work.isConfirmedByItem { return publish(work) }
+      if item.needsSeriesTitle {
+        guard let title = work?.seriesTitle else { return Result(link: .libraryOnly, isConfirmedByItem: false) }
+        input = LibraryRecognitionInput(item, seriesTitle: title)
+      }
     } else if let itemID, batchItems[key] == nil || trigger.refreshesServerItem {
       let raw = await coordinator.libraryCardItem(server: server, itemID: itemID)
       try validate()
@@ -222,7 +233,7 @@ final class LibraryCardResolver: ObservableObject {
     switch trigger {
     case .manual: shouldSearch = true
     case .detail: shouldSearch = match == nil
-    case .focus, .press: shouldSearch = canAutoRecognize && history.shouldCheck(historyKey, addedAt: addedAt)
+    case .focus, .press: shouldSearch = canAutoRecognize(in: library) && history.shouldCheck(historyKey, addedAt: addedAt)
     }
     if shouldSearch {
       do {
@@ -239,12 +250,12 @@ final class LibraryCardResolver: ObservableObject {
       }
       try validate()
       if let result = confirmed() { return result }
-      guard trigger.isExplicit || canAutoRecognize else { throw CancellationError() }
+      guard trigger.isExplicit || canAutoRecognize(in: library) else { throw CancellationError() }
       history.record(match, key: historyKey, addedAt: addedAt, account: api.accountData)
     }
     let result = Result(
       link: match.map { .detail(tmdbID: $0, mediaType: input.type ?? "") } ?? .libraryOnly,
-      isConfirmedByItem: false, input: input.origin)
+      isConfirmedByItem: false, input: input.origin, seriesTitle: item.needsSeriesTitle ? input.title : nil)
     // 本次可直接播放不代表已经确认无匹配。跳过查询时保留原来的卡片状态。
     guard shouldSearch || match != nil || history.hasConfirmedMiss(historyKey) else { return result }
     return publish(result)

@@ -339,7 +339,20 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     )
 
     XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .root, availability: full), .accounts)
-    XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .displayAndPages, availability: full), .mediaLibraries)
+    XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .librarySettings, availability: full), .showContinueWatching)
+    XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .displayAndPages, availability: full), .recommendation)
+    XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .librarySettings, to: .root, availability: full), .librarySettings)
+    XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .libraryRecognition, availability: full), .legacyRecognition)
+    XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .libraryRecognition, availability: full,
+      firstLibraryID: "server|movies"), .libraryFolder("server|movies"))
+    XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .libraryRecognition, to: .librarySettings,
+      availability: full), .autoRecognizeLibraryItems)
+    for (row, shared) in [(SystemSettingsFocus.autoRecognizeLibraryItems, false), (.legacyRecognition, false),
+                          (.showIndependentVideos, true), (.showContinueWatching, false), (.showLatestMedia, false),
+      (.libraryFolder("movies"), true), (.defaultLibraryDetail, true)] {
+      XCTAssertEqual(row.showsSharedIndicator(accountCount: 2, tmdbDetailSupported: true,
+        playbackSupported: true, upscaleSupported: true), shared)
+    }
     XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .detail, availability: full), .defaultOpenTMDBDetail)
     XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .search, availability: full), .mediaSourceSelection)
     XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .about, availability: full), .appInfo)
@@ -353,7 +366,9 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .root, availability: narrowed), .connection)
 
     narrowed.canConfigureMediaLibraries = false
-    XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .displayAndPages, availability: narrowed), .autoRecognizeLibraryItems)
+    XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .libraryRecognition, availability: narrowed,
+      firstLibraryID: "server|movies"), .legacyRecognition)
+    XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .librarySettings, availability: narrowed), .showContinueWatching)
     narrowed.canConfigureLibraryRecognition = false
     XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .displayAndPages, availability: narrowed), .recommendation)
     narrowed.canConfigureRecommendations = false
@@ -408,7 +423,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .about, to: .root, availability: full), .about)
 
     // 三级页返回二级分类页，焦点回到进入它的那一行。
-    XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .mediaLibraries, to: .displayAndPages, availability: full), .mediaLibraries)
+    XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .mediaLibraries, to: .librarySettings, availability: full), .mediaLibraries)
     XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .recommendation, to: .displayAndPages, availability: full), .recommendation)
     XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .exploreContent, to: .displayAndPages, availability: full), .exploreContent)
     XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .mediaSourceSelection, to: .search, availability: full), .mediaSourceSelection)
@@ -423,11 +438,21 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .memoryOptimization, to: .advanced, availability: full), .memoryOptimization)
 
     // 权限或账号状态变化后返回，不能停在已经消失的行。
+    for hasAccount in [true, false] {
+      var noLibrary = full
+      noLibrary.canConfigureLibraryPage = false
+      noLibrary.hasCurrentAccount = hasAccount
+      for page in [SystemSettingsPage.librarySettings, .mediaLibraries, .libraryRecognition] {
+        XCTAssertEqual(
+          SystemSettingsNavigation.focusAfterPop(from: page, to: .root, availability: noLibrary),
+          hasAccount ? .accounts : .connection)
+      }
+    }
     var revoked = full
     revoked.canConfigureMediaLibraries = false
     XCTAssertEqual(
-      SystemSettingsNavigation.focusAfterPop(from: .mediaLibraries, to: .displayAndPages, availability: revoked),
-      .autoRecognizeLibraryItems)
+      SystemSettingsNavigation.focusAfterPop(from: .mediaLibraries, to: .librarySettings, availability: revoked),
+      .showContinueWatching)
     revoked.hasPlaybackPreferences = false
     XCTAssertEqual(
       SystemSettingsNavigation.focusAfterPop(from: .playbackPreferences, to: .root, availability: revoked), .playbackSettings)
@@ -475,7 +500,9 @@ final class SystemViewDefaultStyleTests: XCTestCase {
 
     XCTAssertEqual(
       SystemSettingsNavigation.rootCategorySummary(for: .displayAndPages, availability: full),
-      "媒体库、推荐、探索和聚焦增强显示。")
+      "推荐、探索和聚焦增强显示。")
+    XCTAssertEqual(SystemSettingsNavigation.rootCategorySummary(for: .librarySettings, availability: full),
+      "页面内容、媒体库与顺序和详情与识别。")
     XCTAssertEqual(
       SystemSettingsNavigation.rootCategorySummary(for: .detailSettings, availability: full),
       "TMDB 详情、单季订阅、豆瓣短评和豆瓣推荐。")

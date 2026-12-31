@@ -15,7 +15,7 @@ enum DetailHeaderButton {
 /// 它们不进 `DetailHeaderButton`：TMDB 识别期与播放返回都不该把焦点写到这些按钮上。
 /// 但判断「焦点是否还在头部按钮上」时必须算上它们，否则焦点停在这些按钮上时第二页会被误锁。
 enum DetailHeaderAccessory {
-  case playbackOptions, favorite, watchMark, trailer, discSearch, tmdb, douban, source, library
+  case playbackOptions, favorite, watchMark, trailer, discSearch, tmdb, douban, source, library, libraryDetail, retry
 }
 
 /// 请第二页的某一行接住焦点。每次按下都是新的请求。

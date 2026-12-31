@@ -41,10 +41,10 @@ struct HomeView: View {
             if viewModel.showsLoadingPlaceholder {
               // 整页加载的转圈由 ScrollView 外层的 pageLoadingOverlay 居中显示。
               EmptyView()
-            } else if !showsContinueWatchingRow && !showsLatestMediaRow {
+            } else if !showsContinueWatchingRow && !showsLatestMediaRow && !showsLibraries {
               // 全页失败或空态不放进行容器：重试成功或轮询拿到第一行时直接挂载行容器，
               // 不走延迟淡入（避免整屏先闪空、焦点落到透明行），也不让「暂无内容」下移淡出。
-              if viewModel.latestLoadFailed || viewModel.continueWatchingLoadFailed {
+              if viewModel.catalogFailureReason != nil || viewModel.latestLoadFailed || viewModel.continueWatchingLoadFailed {
                 VStack(spacing: 12) {
                   Text(viewModel.catalogFailureReason ?? "加载失败，请重试")
                     .font(.headline)
@@ -130,7 +130,7 @@ struct HomeView: View {
         .background {
           HomeRowScroller(
             focusedRow: $focusedRow, proxy: proxy, mode: .current,
-            firstRow: showsContinueWatchingRow ? .continueWatching : .latest,
+            firstRow: firstRow,
             libraries: viewModel.mediaLibraryServers.isEmpty ? [] : libraryList.visibleLibraries,
             libraryRows: libraryRows, isPageActive: isPageActive, rowScroll: rowScroll)
         }
@@ -199,6 +199,17 @@ struct HomeView: View {
 
   // MARK: - 行的存在性
 
+  private var showsLibraries: Bool {
+    !viewModel.mediaLibraryServers.isEmpty &&
+      (libraryList.isLoading || !libraryList.failures.isEmpty || !libraryList.visibleLibraries.isEmpty)
+  }
+
+  private var firstRow: HomeRow {
+    if showsContinueWatchingRow { return .continueWatching }
+    if showsLatestMediaRow { return .latest }
+    return libraryList.visibleLibraries.first.map { .libraryCard($0.id) } ?? .libraryFailures
+  }
+
   /// 两行是否存在。行自己的 `if` 和插入动画的键共用这一份判断。
   private var showsContinueWatchingRow: Bool { !viewModel.continueWatching.isEmpty || !viewModel.continueWatchingServers.isEmpty }
   private var showsLatestMediaRow: Bool { !viewModel.latestMediaServers.isEmpty }
@@ -221,7 +232,7 @@ struct HomeView: View {
   /// 行进入显示范围时复用预读结果，再按需补齐播放信息。
   private func libraryRow(_ library: MediaLibrary, nearby: Bool) -> some View {
     let row = libraryRows.row(for: library)
-    let server = viewModel.playableServer(for: library.server)
+    let server = viewModel.recognitionServer(for: library)
     return MediaSectionView(
       content: .library(library),
       title: library.latestTitle,
@@ -243,7 +254,7 @@ struct HomeView: View {
       guard nearby, isPageActive else { return }
       await libraryRows.load(library)
       guard let server else { return }
-      await viewModel.loadLibraryLinks(for: libraryRows.row(for: library).shownItems, on: server)
+      await viewModel.loadLibraryLinks(for: libraryRows.row(for: library).shownItems, on: server, library: library)
     }
   }
 
@@ -899,7 +910,7 @@ private struct MediaSectionView: View {
       server: selectedServer,
       origin: library?.server.destination ?? viewModel.mediaServerDestination(named: selectedServer),
       loadsImage: loadsImage,
-      onPlay: { play($0, from: item) },
+      library: library,
       onOpenCollection: library.map { library in
         { navigationCoordinator.push(MediaLibraryBrowseRequest(library: library, collection: item)) }
       },
@@ -968,8 +979,6 @@ private struct MediaSectionView: View {
         switch action {
         case .play(let target):
           play(target, from: item, prewarm: true)
-        case .openInServerApp:
-          openMediaItem(item)
         case .detail:
           openDetail(item, server: server, origin: origin)
         }
@@ -989,14 +998,14 @@ private struct MediaSectionView: View {
       active: isPageActive && navigationCoordinator.isStackInteractive, continuing: true) {
       MediaFavoriteMenuButton(card: LibraryCardFocus(item: item, server: server, origin: origin), continuing: true)
       // 按下做的那一种不再重复列出。
-      if action != .detail && navigationCoordinator.canViewDetails {
+      if action != .detail && viewModel.canReadMediaRows {
         Button {
           openDetail(item, server: server, origin: origin)
         } label: {
           Label("详情", systemImage: AppSymbol.details)
         }
       }
-      if case .play = action, viewModel.canOpenMediaLibrary(item) {
+      if viewModel.canOpenMediaLibrary(item) {
         Button {
           openMediaItem(item)
         } label: {
@@ -1048,13 +1057,19 @@ private struct MediaSectionView: View {
       coordinator: navigationCoordinator, token: navigationSource)
     let loadingPosterURL = item.imageURLs(using: apiService).image
     Task {
-      guard let target = await viewModel.continueWatchingDetailTarget(
-        for: item, server: server, origin: origin, using: mediaActionHandler, source: actionSource)
-      else { return }
-      let sourcePosterSources = cardPosterSources(for: item, server: server)
-      navigationCoordinator.push(
-        target, loadingPosterURL: loadingPosterURL, sourcePosterSources: sourcePosterSources,
-        ifCurrent: navigationSource)
+      switch await viewModel.cardDestination(
+        for: item, server: server, origin: origin, using: mediaActionHandler, source: actionSource, resume: true)
+      {
+      case .libraryMovie(let movie):
+        guard navigationCoordinator.isCurrent(navigationSource) else { return }
+        navigationCoordinator.push(movie)
+      case .detail(let target):
+        let sourcePosterSources = cardPosterSources(for: item, server: server)
+        navigationCoordinator.push(
+          target, loadingPosterURL: loadingPosterURL, sourcePosterSources: sourcePosterSources,
+          ifCurrent: navigationSource)
+      case nil: break
+      }
     }
   }
 

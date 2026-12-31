@@ -138,6 +138,9 @@ final class SessionScope {
     ttl: 0, capacity: 1, cancelsAbandonedLoads: true, ttlForValue: { _ in nil })
 
   let mediaSourceCatalogCache = CoalescingCache<String, [MediaSourceInfo]>(ttl: 300, capacity: 1)
+  /// 只合并在途的播放目录读取。两份配置各自保留原来的缓存和有效期。
+  let playbackServerReads = CoalescingCache<String, [MediaServerConf]>(
+    ttl: 0, capacity: 1, cancelsAbandonedLoads: true, ttlForValue: { _ in nil })
   /// 各台媒体服务器上的库通常存 10 分钟，本地分库未就绪时缩短到 15 秒，便于重新进入时发现恢复。
   let mediaServerLibrariesCache = CoalescingCache<MediaLibraryServer, [MediaServerLibrary]>(
     // 列表仍按期刷新，单集记忆只取同一目标最近已核实的服务器标识。
@@ -324,6 +327,7 @@ final class SessionScope {
     groupSeasonsCache.invalidateAll()
     tmdbEpisodesCache.invalidateAll()
     mediaSourceCatalogCache.invalidateAll()
+    playbackServerReads.invalidateAll()
     mediaServerLibrariesCache.invalidateAll()
     libraryRecognitionCache.invalidateAll()
     doubanRecognitionCache.invalidateAll()

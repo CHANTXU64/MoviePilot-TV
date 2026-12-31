@@ -282,8 +282,8 @@ final class MediaDetailEpisodeShelfTests: XCTestCase {
   }
 
   func testLargeSeasonMenuGroupsKeepSpecialsAndEverySeasonReachable() {
-    let special = PickerOption(title: "特别篇", value: 0)
-    let regular = (1...1_003).map { PickerOption(title: "第 \($0) 季", value: $0) }
+    let special = EpisodeSeasonOption(id: 0, title: "特别篇", number: 0)
+    let regular = (1...1_003).map { EpisodeSeasonOption(id: $0, title: "第 \($0) 季", number: $0) }
     XCTAssertTrue(MediaDetailEpisodeSeasons.menuGroups(regular.prefix(49) + [special]).isEmpty)
     XCTAssertEqual(MediaDetailEpisodeSeasons.menuGroups(regular.prefix(50) + [special]).count, 2)
 
@@ -293,6 +293,16 @@ final class MediaDetailEpisodeShelfTests: XCTestCase {
     XCTAssertNil(groups.last?.title, "特别篇单独一组，放在最后")
     XCTAssertTrue(groups.allSatisfy { $0.options.count <= 50 })
     XCTAssertEqual(groups.flatMap(\.options).map(\.value), Array(1...1_003) + [0])
+  }
+
+  func testLibraryMenuUsesSeasonNumbersInsteadOfOffsetsAndKeepsUnnumberedSeasons() {
+    var choices = (0..<51).map { EpisodeSeasonOption(id: $0, title: "正片", number: $0 + 1) }
+    choices.append(.init(id: 51, title: "花絮", number: nil))
+    choices.append(.init(id: 52, title: "特别篇", number: 0))
+    let groups = MediaDetailEpisodeSeasons.menuGroups(choices)
+    XCTAssertEqual(groups.first?.title, "第 1–50 季")
+    XCTAssertEqual(groups.last?.options.map(\.value), [52])
+    XCTAssertEqual(groups.flatMap(\.options).map(\.value), Array(0...52))
   }
 
   func testEpisodePagesCoverAllEpisodesAndExpansionOpensTheContainingRange() {
