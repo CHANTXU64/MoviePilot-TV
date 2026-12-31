@@ -84,6 +84,27 @@ extension DiscMapping {
   }
 }
 
+/// 给目录按钮预留位置，列表返回时不挤动正在输入的路径。
+struct DiscDirectoryMenu: View {
+  let directories: [DiscPath]
+  let choose: (DiscPath) -> Void
+
+  var body: some View {
+    Menu {
+      ForEach(directories, id: \.self) { path in
+        Button(path.value) { choose(path) }
+      }
+    } label: {
+      Image(systemName: AppSymbol.discMappingDirectory)
+    }
+    .menuStyle(.button)
+    .accessibilityLabel("选择 MoviePilot 媒体库目录")
+    .disabled(directories.isEmpty)
+    .accessibilityHidden(directories.isEmpty)
+    .opacity(directories.isEmpty ? 0 : 1)
+  }
+}
+
 /// 设置页「蓝光目录映射」：左边管理已有映射，右边添加或编辑。
 struct DiscMappingSheet: View {
   @ObservedObject var api: APIService
@@ -266,18 +287,10 @@ struct DiscMappingSheet: View {
         HStack(spacing: 16) {
           SheetInlineTextField(title: "MoviePilot 目录", text: $to)
             .textInputAutocapitalization(.never).autocorrectionDisabled()
-          Menu {
-            ForEach(directories, id: \.self) { path in
-              Button(path.value) { to = path.value; problem = nil }
-            }
-          } label: {
-            Image(systemName: AppSymbol.discMappingDirectory)
+          DiscDirectoryMenu(directories: directories) { path in
+            to = path.value
+            problem = nil
           }
-          .menuStyle(.button)
-          .accessibilityLabel("选择 MoviePilot 媒体库目录")
-          .disabled(directories.isEmpty)
-          .accessibilityHidden(directories.isEmpty)
-          .opacity(directories.isEmpty ? 0 : 1)
         }
       }
       SheetRetryingMessage(

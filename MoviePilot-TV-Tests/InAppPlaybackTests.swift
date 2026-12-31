@@ -37482,6 +37482,34 @@ extension PlaybackCoordinatorTests {
     return (search, library, entry.root, store, progress)
   }
 
+  func testBluRayMovieFolderWaitsForRefreshingBookmarksAndKeepsResume() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let (app, api, _) = mpPlayback(version: "v3.3.9")
+    defer { app.cancelResolving(); app.endCurrentSession() }
+    let (search, library, root, _, _) = try await movieDiscWithBookmark(app, api: api)
+    let files = await app.movieFileOptions(for: library, workTMDBID: 42)
+    var panel = MoviePlaybackPanel()
+    panel.load(files)
+    var discs = DiscPanelSelection()
+    let id = try XCTUnwrap(panel.current?.id)
+    XCTAssertTrue(panel.choose(.file(id), available: nil, discs: &discs))
+    XCTAssertNil(panel.current?.resumeRoot)
+    discs.searchFailed(DiscError.missing, isEpisode: false)
+    XCTAssertTrue(discs.canEnterFolder(in: search))
+    panel.beginRefresh()
+    XCTAssertFalse(panel.canChooseDisc, "重读旧书签期间不能打开手动目录")
+    panel.load(files)
+    XCTAssertTrue(panel.canChooseDisc)
+    discs.includeFolder(try await app.checkMovieDisc(root, for: search.media), in: search)
+    XCTAssertTrue(panel.choose(.disc(root), available: discs.discs(search), discs: &discs))
+    XCTAssertEqual(panel.current?.resumeRoot, root)
+    let choice = try XCTUnwrap(panel.choice)
+    let target = choice.file.target(expected: expectation(tmdb: "42"), pick: choice.pick)
+    app.play(.movieFile(target, fallback: nil), media: search.media)
+    await app.resolvingTask?.value
+    XCTAssertEqual(app.session?.startSeconds, 960, app.failure?.message ?? "")
+  }
+
   func testBluRayReselectReplacedMovieDiscFromSearchAndManualFolder() async throws {
     enableInAppPlaybackPreferenceForTest()
     let (app, api, streams) = mpPlayback(version: "v3.3.9")
@@ -37623,6 +37651,49 @@ extension PlaybackCoordinatorTests {
     XCTAssertNotNil(app.session, app.failure?.message ?? "")
   }
 
+  func testBluRayMovieFolderFocusSurvivesDelayedDirectoryMenu() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let (app, api, _) = mpPlayback(version: "v3.4.1")
+    _ = try await app.playbackServerCatalog()
+    let media = MediaInfo(tmdb_id: 42, title: "电影", type: "电影")
+    let search = try XCTUnwrap(DiscSearch(api, media: media, known: nil, serverTarget: nil))
+    let gate = DispatchSemaphore(value: 0)
+    PlaybackURLProtocol.stub.configure {
+      $0.localRootsGate = gate
+      $0.localRoots = #"[{"library_storage":"local","library_path":"/NAS 1/电影/"}]"#
+    }
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    let host = UIHostingController(rootView: MovieDiscFolderSheet(search: search) { _ in XCTFail("选库不能直接起播") })
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      gate.signal()
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+    let focus = try XCTUnwrap(UIFocusSystem.focusSystem(for: window))
+    try await waitUntil {
+      focus.focusedItem != nil && PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/storage/directories") }
+    }
+    let field = try XCTUnwrap(focus.focusedItem as? UITextField)
+    let width = field.bounds.width
+    func stops(in container: any UIFocusItemContainer) -> Int {
+      container.focusItems(in: container.coordinateSpace.bounds).reduce(0) { count, item in
+        count + (item.canBecomeFocused ? 1 : 0) + (item.focusItemContainer.map(stops) ?? 0)
+      }
+    }
+    let container = try XCTUnwrap(host.view.focusItemContainer)
+    let before = stops(in: container)
+    gate.signal()
+    try await waitUntil { stops(in: container) == before + 1 }
+    XCTAssertTrue(focus.focusedItem === field)
+    XCTAssertEqual(field.bounds.width, width, accuracy: 1)
+    XCTAssertNil(app.session)
+  }
+
   func testBluRayManualMovieDirectoryAfterIncompleteSearch() async throws {
     enableInAppPlaybackPreferenceForTest()
     let (app, api, _) = mpPlayback(version: "v3.3.9")
@@ -37669,6 +37740,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(selection.found?.entries.map(\.root), [root, old.root])
     XCTAssertEqual(selection.found?.unchecked, [old.root])
     var panel = MoviePlaybackPanel()
+    XCTAssertTrue(panel.canChooseDisc, "首次加载文件时不必等待媒体库")
     let entries = selection.discs(search)
     XCTAssertTrue(panel.choose(.disc(root), available: entries, discs: &selection))
     try XCTUnwrap(selection.playback(in: search, hasFile: false)).start()

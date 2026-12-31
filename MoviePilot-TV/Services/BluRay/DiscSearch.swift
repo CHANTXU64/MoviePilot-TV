@@ -75,7 +75,7 @@ struct DiscSearch {
     guard case .episode(let queued, _) = serverTarget else { return nil }
     return DiscEpisodeFile(queued)
   }
-  private let readsOwnDiscs: Bool
+  let readsOwnDiscs: Bool
 
   init?(_ api: APIService, media: MediaInfo, episode: MoviePilotEpisode? = nil, group: String? = nil,
     known: DiscInventory?, serverTarget: PlaybackTarget?) {

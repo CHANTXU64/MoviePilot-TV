@@ -3881,6 +3881,8 @@ extension AccountSwitchingTests {
     let search = try XCTUnwrap(DiscSearch(api, media: media, known: nil, serverTarget: target))
     XCTAssertTrue(search.canSearch)
     XCTAssertNil(search.known)
+    let shortcuts = try await app.movieDiscDirectories()
+    XCTAssertTrue(shortcuts.isEmpty, "借用管理员读盘不能向普通用户公开管理员的媒体库根目录")
     await stub.respond("/mediaserver/detail", status: 404)
     app.findDisc(for: target)
     await app.resolvingTask?.value

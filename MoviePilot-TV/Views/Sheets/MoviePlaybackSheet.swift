@@ -30,6 +30,8 @@ struct MoviePlaybackPanel {
   }
 
   var isLoading: Bool { phase.blocksControls }
+  /// 重读期间旧文件上的书签还不能选。没有文件时，手动读盘无需等待媒体库。
+  var canChooseDisc: Bool { !isLoading || options.isEmpty }
   var isRefreshing: Bool { phase.isRetrying }
   var needsReselection: Bool { !searching && !options.isEmpty && chosen != nil && current == nil }
   /// 已经读完，媒体库里没有能播的文件。
@@ -177,13 +179,13 @@ struct MoviePlaybackPanel {
       choose(option.file)
       discs.chooseFile()
     case .disc(let root):
+      guard canChooseDisc else { return false }
       let matches = options.flatMap { option in
         option.bookmarks.filter { $0.root == root }.map { (option.file, $0) }
       }
       if let (file, bookmark) = matches.max(by: {
         ($0.1.state.lastPlayedAt ?? .distantPast) < ($1.1.state.lastPlayedAt ?? .distantPast)
       }) {
-        guard !isLoading else { return false }
         chosen = file
         chosenBookmark = bookmark
         discs.chooseFile()
@@ -317,7 +319,7 @@ struct MoviePlaybackSheet: View {
       let root = result.entries.first?.root else { return }
     discs.includeFolder(result, in: search)
     choose(.disc(root))
-    if canPlay { focusedButton = .play }
+    if problem == nil && canPlay { focusedButton = .play }
   }
 
   private func apply(_ change: PreferenceChange) {
@@ -375,7 +377,7 @@ struct MoviePlaybackSheet: View {
           .focused($focusedButton, equals: .search)
           if discs.canEnterFolder(in: search) {
             SheetActionButton(title: "手动指定目录", systemImage: AppSymbol.discMappingDirectory,
-              loadingTitle: "", isLoading: false) { showsFolderEntry = true }
+              loadingTitle: "", isLoading: false, isDisabled: inLibrary && !panel.canChooseDisc) { showsFolderEntry = true }
           }
         }
         if let watchMarks, selectedDisc == nil, let target = panel.watchMarkTarget(for: movie) {
@@ -435,7 +437,7 @@ struct MoviePlaybackSheet: View {
         .transition(.opacity)
       }
     }
-    .disabled(inLibrary && panel.isLoading && (!options.isEmpty || discOptions.isEmpty))
+    .disabled(inLibrary && (discOptions.isEmpty ? panel.isLoading : !panel.canChooseDisc))
     .animation(.default, value: panel.isLoading)
     .padding(.top, 24)
   }
@@ -474,7 +476,7 @@ struct MoviePlaybackSheet: View {
 
   private func choose(_ item: PlaybackPanelItem) {
     let available = discs.discs(search)
-    if panel.choose(item, available: available, discs: &discs) { problem = nil }
+    problem = panel.choose(item, available: available, discs: &discs) ? nil : "播放文件已变化，请在“文件”里重新选择"
   }
 
   @ViewBuilder
@@ -510,12 +512,14 @@ struct MoviePlaybackSheet: View {
   }
 }
 
-private struct MovieDiscFolderSheet: View {
+struct MovieDiscFolderSheet: View {
   let search: DiscSearch
   let onFound: (DiscInventory) -> Void
   @State private var path = ""
   @State private var checking: DiscPath?
   @State private var problem: String?
+  @State private var directories: [DiscPath] = []
+  @FocusState private var pathFocused: Bool
 
   var body: some View {
     SheetCompactPanel {
@@ -523,9 +527,23 @@ private struct MovieDiscFolderSheet: View {
         Text("手动指定目录").font(.headline)
         Text("请输入 MoviePilot 本地媒体库中包含 BDMV 的电影目录。核对后回到播放选项，按“播放”观看。")
           .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-        SheetInlineTextField(title: "MoviePilot 原盘目录", text: $path)
-          .textInputAutocapitalization(.never).autocorrectionDisabled()
-          .disabled(checking != nil)
+        HStack(spacing: 16) {
+          SheetInlineTextField(title: "MoviePilot 原盘目录", text: $path)
+            .textInputAutocapitalization(.never).autocorrectionDisabled()
+            .focused($pathFocused)
+          if search.readsOwnDiscs {
+            DiscDirectoryMenu(directories: directories) { root in
+              path = root.value + "/"
+              problem = nil
+              pathFocused = true
+            }
+            .task {
+              guard let roots = try? await search.coordinator.movieDiscDirectories(), !Task.isCancelled else { return }
+              directories = roots
+            }
+          }
+        }
+        .disabled(checking != nil)
         if let problem { SheetMessageBlock(message: problem) }
         SheetActionButton(title: "核对并选择", loadingTitle: "正在核对目录…", isLoading: checking != nil) {
           problem = DiscSettings.pathProblem(path, field: "原盘目录")
@@ -536,6 +554,7 @@ private struct MovieDiscFolderSheet: View {
         SheetActionButton(title: "取消", loadingTitle: "", isLoading: false, closesSheet: true) {}
       }
     }
+    .defaultFocus($pathFocused, true)
     .task(id: checking) {
       guard let checking else { return }
       do {

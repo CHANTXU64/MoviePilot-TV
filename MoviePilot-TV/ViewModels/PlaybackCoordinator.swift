@@ -802,6 +802,15 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     return result
   }
 
+  /// 目录快捷填入只列出本人能浏览的库，不通过管理员代读。
+  func movieDiscDirectories() async throws -> [DiscPath] {
+    try await withPlaybackAccess {
+      guard let api = self.apiService, api.canReadLocalDisc else { return [] }
+      let libraries = try await api.discLibraries()
+      return api.canReadLocalDisc ? DiscSettings.directoryChoices(libraries) : []
+    }
+  }
+
   /// 手输目录只检查这一张盘，不能把它当作整部电影的完整查找结果。
   func checkMovieDisc(_ root: DiscPath, for media: MediaInfo) async throws -> DiscInventory {
     guard let api = scope.apiService, api.canOfferDiscSearch, let work = DiscWork(media) else { throw DiscError.unavailable }
