@@ -15,7 +15,7 @@ jobs:
   test:
     name: Build and test tvOS app
     runs-on: xcode-27
-    timeout-minutes: 45
+    timeout-minutes: 60
 
     steps:
       - name: Checkout

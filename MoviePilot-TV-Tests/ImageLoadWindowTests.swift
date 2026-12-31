@@ -895,7 +895,7 @@ final class ImageLoadWindowTests: XCTestCase {
     lifecycle.updateDetailBackground(request)
     let backdrop = makeSlot(
       key: "restore", lifecycle: lifecycle, role: .detailBackdrop,
-      fadeDuration: MediaDetailView.heroBackdropFadeDuration)
+      fadeDuration: DetailPageBackground.heroBackdropFadeDuration)
     let surface = PageManagedImageView(apiService: fixtureClient)
     let demand = PageImageDemandLease()
     backdrop.attach(surface, demandID: demand.id)
@@ -904,7 +904,7 @@ final class ImageLoadWindowTests: XCTestCase {
     let image = try XCTUnwrap(UIImage(systemName: "film"))
 
     backdrop.acceptRetrievedImage(image)
-    XCTAssertEqual(surface.lastInstallFadeDuration, MediaDetailView.heroBackdropFadeDuration, "首次加载从占位淡入")
+    XCTAssertEqual(surface.lastInstallFadeDuration, DetailPageBackground.heroBackdropFadeDuration, "首次加载从占位淡入")
     lifecycle.detailBackdropDidDisplay(for: request.backdrop)
     XCTAssertEqual(lifecycle.detailBackdropPresentation, .displayed)
 
@@ -931,13 +931,13 @@ final class ImageLoadWindowTests: XCTestCase {
 
     let slotKey = PageManagedImageView.slotKey(
       url: url, processor: processor, role: .detailBackdrop,
-      skipsMemoryCache: true, fadeDuration: MediaDetailView.heroBackdropFadeDuration, scaleFactor: nil,
+      skipsMemoryCache: true, fadeDuration: DetailPageBackground.heroBackdropFadeDuration, scaleFactor: nil,
       apiService: fixtureClient)
     let slot = lifecycle.retainedImageResource(for: slotKey) {
       PageImageSlot(
         key: slotKey, url: url, processor: processor, role: .detailBackdrop,
         skipsMemoryCache: true, loadsDiskFileSynchronously: false,
-        fadeDuration: MediaDetailView.heroBackdropFadeDuration,
+        fadeDuration: DetailPageBackground.heroBackdropFadeDuration,
         performsImageRetrieval: false, lifecycle: lifecycle,
         apiService: fixtureClient)
     }
@@ -947,7 +947,7 @@ final class ImageLoadWindowTests: XCTestCase {
     initialSurface.configure(
       url: url, processor: processor, isEnabled: true, role: .detailBackdrop,
       participatesInPageLifecycle: true, skipsMemoryCache: true, loadsDiskFileSynchronously: false,
-      fadeDuration: MediaDetailView.heroBackdropFadeDuration,
+      fadeDuration: DetailPageBackground.heroBackdropFadeDuration,
       onSuccess: { lifecycle.detailBackdropDidDisplay(for: request.backdrop) },
       onFailure: { lifecycle.detailBackdropDidFail(for: request.backdrop) },
       lifecycle: lifecycle, gridImageDemandContext: nil, demandLease: demand)
@@ -970,7 +970,7 @@ final class ImageLoadWindowTests: XCTestCase {
     reattachedSurface.configure(
       url: url, processor: processor, isEnabled: true, role: .detailBackdrop,
       participatesInPageLifecycle: true, skipsMemoryCache: true, loadsDiskFileSynchronously: false,
-      fadeDuration: MediaDetailView.heroBackdropFadeDuration,
+      fadeDuration: DetailPageBackground.heroBackdropFadeDuration,
       onSuccess: {
         lifecycle.detailBackdropDidDisplay(for: request.backdrop)
         displayed.fulfill()
@@ -994,7 +994,7 @@ final class ImageLoadWindowTests: XCTestCase {
     fallbackSurface.configure(
       url: url, processor: processor, isEnabled: true, role: .detailBackdrop,
       participatesInPageLifecycle: true, skipsMemoryCache: true, loadsDiskFileSynchronously: false,
-      fadeDuration: MediaDetailView.heroBackdropFadeDuration,
+      fadeDuration: DetailPageBackground.heroBackdropFadeDuration,
       onSuccess: { XCTFail("失败复装不应触发成功回调") },
       onFailure: {
         lifecycle.detailBackdropDidFail(for: request.backdrop)
@@ -1014,7 +1014,7 @@ final class ImageLoadWindowTests: XCTestCase {
     canceledSurface.configure(
       url: url, processor: processor, isEnabled: true, role: .detailBackdrop,
       participatesInPageLifecycle: true, skipsMemoryCache: true, loadsDiskFileSynchronously: false,
-      fadeDuration: MediaDetailView.heroBackdropFadeDuration,
+      fadeDuration: DetailPageBackground.heroBackdropFadeDuration,
       onSuccess: { staleNotified = true },
       onFailure: nil,
       lifecycle: lifecycle, gridImageDemandContext: nil, demandLease: demand)

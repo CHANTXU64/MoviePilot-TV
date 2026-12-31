@@ -239,27 +239,25 @@ final class MediaDetailEpisodeShelfTests: XCTestCase {
       .deletingLastPathComponent()
       .deletingLastPathComponent()
     let source = try String(
-      contentsOf: repositoryRoot.appendingPathComponent("MoviePilot-TV/Views/Pages/MediaDetailEpisodesView.swift"),
+      contentsOf: repositoryRoot.appendingPathComponent("MoviePilot-TV/Views/Components/EpisodeShelf.swift"),
       encoding: .utf8)
-    let start = try XCTUnwrap(source.range(of: "case .shelf(let showsHeader, _):"))
-    let end = try XCTUnwrap(
-      source.range(of: ".focusLiftRow(cardImageSize: EpisodeCardLayout.stillSize)", range: start.upperBound..<source.endIndex))
-    let shelf = String(source[start.lowerBound..<end.lowerBound])
+    let start = try XCTUnwrap(source.range(of: "struct EpisodeShelf<Controls: View, Card: View>: View {"))
+    let end = try XCTUnwrap(source.range(of: "private var header: some View {", range: start.upperBound..<source.endIndex))
+    let shelf = source[start.lowerBound..<end.lowerBound]
 
     XCTAssertFalse(shelf.contains("FocusRedirector("), "不再落地后用代码转交焦点")
-    let modifiers = source[end.upperBound...].prefix(600)
     XCTAssertTrue(
-      modifiers.contains(".defaultFocus(")
-        && modifiers.contains("shelfEntryFocus(showsHeader: showsHeader)")
-        && modifiers.contains("priority: .userInitiated"),
+      shelf.contains(".focusLiftRow(cardImageSize: EpisodeCardLayout.stillSize)")
+        && shelf.contains(".defaultFocus(focus, defaultFocus, priority: .userInitiated)"),
       "用户移进这一行由系统默认焦点落到入口那一集")
 
-    let contentStart = try XCTUnwrap(source.range(of: "private var shelfContent: some View {"))
+    let contentStart = try XCTUnwrap(source.range(of: "private var row: some View {"))
     let statusStart = try XCTUnwrap(
       source.range(of: "case .status", range: contentStart.upperBound..<source.endIndex))
     let episodeRow = source[contentStart.upperBound..<statusStart.lowerBound]
     XCTAssertTrue(
-      episodeRow.contains("let rowID = shelfRowID(for: page)") && episodeRow.contains(".id(rowID)"),
+      shelf.contains("EpisodeShelfHeader.RowID(groupID: groupID, firstEpisodeID: content.episodes.first?.id)")
+        && episodeRow.contains(".id(rowID)"),
       "横排以当前剧集组和页首集为身份，组或页改变时重建")
     XCTAssertTrue(
       episodeRow.contains("else if rowAnchor?.rowID == rowID") && episodeRow.contains("rowAnchor = nil"),

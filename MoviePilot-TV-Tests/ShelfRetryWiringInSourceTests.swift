@@ -17,9 +17,11 @@ final class ShelfRetryWiringInSourceTests: XCTestCase {
         source.contains("onRetry: { viewModel.retryShelf(viewModel.\(paginator)) }"),
         "\(paginator) 的重试没有接到自己的分页器")
     }
-    XCTAssertTrue(source.contains("ShelfRetryTail(height: 315)"), "演员行没有行尾重试")
+    let credits = try Self.source(at: "MoviePilot-TV/Views/Components/DetailCreditsRow.swift")
+    XCTAssertTrue(credits.contains("ShelfRetryTail(height: 315)"), "演员行没有行尾重试")
     XCTAssertTrue(
-      source.contains("viewModel.retryShelf(viewModel.actorsPaginator)"),
+      source.contains("castTail: viewModel.shelfTail(for: viewModel.actorsPaginator)")
+        && source.contains("onRetryCast: { viewModel.retryShelf(viewModel.actorsPaginator) }"),
       "演员行的重试没有接到演员分页器")
     XCTAssertTrue(
       source.contains("RowLoadingTail(height: DoubanDiscussionCard.cardHeight, footerHeight: 0)"),
