@@ -35792,7 +35792,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/storage/download") })
     PlaybackURLProtocol.stub.configure { $0.discListings[root.value + "/BDMV/"] = (200, "[]") }
     await run(app, target)
-    XCTAssertEqual(app.failure?.message, DiscError.changed.localizedDescription)
+    XCTAssertEqual(app.failure?.message, app.serverPoolForTesting.scope.failureMessage(for: DiscError.changed))
     XCTAssertNil(app.session)
   }
 
@@ -36284,7 +36284,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertTrue(app.offersDiscSearch)
     await app.loadDiscHints(for: media)
     let other = makeService(userID: 2)
-    let (mixed, _, _) = mpPlayback(servers: [#"{"name":"mp","type":"emby","enabled":true}"#,
+    let (mixed, mixedAPI, _) = mpPlayback(servers: [#"{"name":"mp","type":"emby","enabled":true}"#,
       #"{"name":"other","type":"plex","enabled":true}"#], version: "v3.3.9")
     let catalog = try await mixed.playbackServerCatalog()
     let secondAccount = DiscSearchStore()
@@ -36307,10 +36307,51 @@ extension PlaybackCoordinatorTests {
     XCTAssertFalse(forced.offersDiscSearch)
     XCTAssertFalse(mixed.offersDiscSearch)
     XCTAssertFalse(secondAccount.offersSearch(other))
-    await mixed.loadDiscHints(for: media)
-    XCTAssertNil(mixed.cachedDiscs(for: media))
     XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/history/transfer") })
+    let row = #"{"id":1,"status":true,"type":"电影","media_source":"themoviedb","media_id":"42","dest_storage":"local","dest_fileitem":{"type":"dir","path":"/library/Film/"}}"#
+    PlaybackURLProtocol.stub.configure { $0.transferHistoryPages["电影|1"] = Self.transferPage([row], total: 1) }
+    await mixed.loadDiscHints(for: media)
+    let known = try XCTUnwrap(mixed.cachedDiscs(for: media), "隐藏只收起查找按钮，已经知道的盘照常列出")
+    XCTAssertEqual(known.entries.map(\.root.value), ["/library/Film"])
+    let search = try XCTUnwrap(DiscSearch(mixedAPI, media: media, known: known, serverTarget: nil))
+    XCTAssertFalse(search.canSearch)
+    XCTAssertNotNil(DiscPanelSelection().playback(in: search, hasFile: false), "没有查找按钮也能按播放打开")
     XCTAssertEqual(episodeStorageReads, 0)
+  }
+
+  func testBluRayNotFoundAfter404ExplainsNextStepInsteadOfAskingForISO() async throws {
+    let defaults = UserDefaults.standard
+    let key = PlaybackPreferences.discSearchModeKey
+    let old = defaults.object(forKey: key)
+    defer { defaults.set(old, forKey: key) }
+    for mode in ["show", "hide"] {
+      for triedFirst in [false, true] {
+        PlaybackURLProtocol.stub.reset()
+        defaults.set(mode, forKey: key)
+        let (app, _, _) = mpPlayback(version: "v3.3.9")
+        try stubDiscTwoWithDeniedContents()
+        PlaybackURLProtocol.stub.configure { $0.transferHistory = "[]" }
+        if triedFirst {
+          // 起播前已经读盘失败，退回服务器原流后又被拒绝。
+          await run(app, .serverItem(serverName: "mp", itemID: "42"))
+          let session = try XCTUnwrap(app.session)
+          var stream = session.playback.stream
+          stream.discAttempt = .init(independent: false, fallbackReason: .missing)
+          session.replaceItem(with: PreparedPlayback(connection: session.connection, stream: stream, transition: .resume),
+            startup: .init(requested: .now))
+          session.itemDidLoadForTesting()
+          session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 404, message: "")))
+        } else {
+          try await failDiscStream(app, target: .serverItem(serverName: "mp", itemID: "42"))
+        }
+        await app.switchTaskForTesting?.value
+        try await waitUntil { app.failure != nil }
+        let message = try XCTUnwrap(app.failure?.message)
+        XCTAssertTrue(message.contains("没有找到对应的蓝光原盘"), message)
+        XCTAssertFalse(message.contains("ISO"), message)
+        XCTAssertEqual(message.contains("改成“始终显示”"), mode == "hide", message)
+      }
+    }
   }
 
   func testBluRayOnlyConfirmedProgramFillsMissingEpisodeAndNeverReplacesServerPlayback() throws {
@@ -36897,7 +36938,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertNil(regrouped)
     PlaybackURLProtocol.stub.configure { $0.discListings[path.value + "/BDMV/"] = (200, "[]") }
     await run(app, target)
-    XCTAssertEqual(app.failure?.message, DiscError.changed.localizedDescription)
+    XCTAssertEqual(app.failure?.message, app.serverPoolForTesting.scope.failureMessage(for: DiscError.changed))
     XCTAssertNil(app.session)
     XCTAssertTrue(streams.selected.isEmpty)
     XCTAssertNil(app.discPicker.request)
@@ -37243,7 +37284,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(inventory.entries.count, 1)
     try stubMovieNFO(tmdb: 43)
     await run(app, try XCTUnwrap(inventory.target()))
-    XCTAssertEqual(app.failure?.message, DiscError.changed.localizedDescription)
+    XCTAssertEqual(app.failure?.message, app.serverPoolForTesting.scope.failureMessage(for: DiscError.changed))
     XCTAssertNil(app.session)
     XCTAssertEqual(PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/storage/download") }.count, 2)
   }
@@ -37516,7 +37557,7 @@ extension PlaybackCoordinatorTests {
     try await failDiscStream(coordinator, target: .serverItem(serverName: "mp", itemID: "42"))
     await coordinator.switchTaskForTesting?.value
     XCTAssertNil(coordinator.session)
-    XCTAssertEqual(coordinator.failure?.message.hasSuffix("。" + DiscError.http(403).localizedDescription), true)
+    XCTAssertEqual(coordinator.failure?.message, DiscError.http(403).localizedDescription)
     XCTAssertEqual(streams.selected, ["mp|42|two"])
   }
 
@@ -37578,7 +37619,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(paths.filter { $0 == "/library/Film/" }.count, 2)
     XCTAssertEqual(paths.filter { $0 == "/library/Film/BDMV/" }.count, 2)
     XCTAssertEqual(paths.filter { $0 == "/library/Film/BDMV/PLAYLIST/" }.count, 1)
-    XCTAssertEqual(app.failure?.message.hasSuffix("。" + DiscError.http(403).localizedDescription), true)
+    XCTAssertEqual(app.failure?.message, DiscError.http(403).localizedDescription)
   }
 
   func testBluRayPrefixFallbackFindsOnlyDiscOneWithoutManualConfiguration() async throws {
@@ -37597,7 +37638,7 @@ extension PlaybackCoordinatorTests {
     try await failDiscStream(app, target: .serverItem(serverName: "emby", itemID: "m1"))
     await app.switchTaskForTesting?.value
     XCTAssertNil(app.discPicker.request)
-    XCTAssertEqual(app.failure?.message.hasSuffix("。" + DiscError.http(403).localizedDescription), true, "只有实际打开自动匹配盘的 PLAYLIST 才返回内容拒绝")
+    XCTAssertEqual(app.failure?.message, DiscError.http(403).localizedDescription, "只有实际打开自动匹配盘的 PLAYLIST 才返回内容拒绝")
     XCTAssertTrue(PlaybackURLProtocol.stub.requests().contains {
       $0.url.path.hasSuffix("/storage/list") && String(decoding: $0.body, as: UTF8.self).contains("PLAYLIST")
     })
@@ -37624,7 +37665,7 @@ extension PlaybackCoordinatorTests {
     app.discPicker.finish(prompt.id)
     await app.resolveTaskForTesting?.value
     XCTAssertNil(app.session)
-    XCTAssertEqual(app.failure?.message, DiscError.changed.localizedDescription)
+    XCTAssertEqual(app.failure?.message, app.serverPoolForTesting.scope.failureMessage(for: DiscError.changed))
     XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { String(decoding: $0.body, as: UTF8.self).contains("PLAYLIST") })
   }
 
@@ -38233,7 +38274,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertTrue(home.continueWatching.isEmpty)
     await run(app, target)
     XCTAssertNil(app.session)
-    XCTAssertEqual(app.failure?.message, DiscError.changed.localizedDescription)
+    XCTAssertEqual(app.failure?.message, app.serverPoolForTesting.scope.failureMessage(for: DiscError.changed))
     XCTAssertTrue(streams.selected.isEmpty)
     XCTAssertEqual(episodeStorageReads, 0)
   }

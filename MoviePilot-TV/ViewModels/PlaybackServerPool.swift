@@ -9,6 +9,20 @@ final class PlaybackScope {
   let discSearch = DiscSearchStore()
   private var recoveredSource: (connection: UUID, item: DiscItem, source: String, edition: String, date: Date)?
 
+  /// 播放失败时给用户看的原因。需要重新查找、页面上又没有查找按钮时，写明去哪里打开。
+  func failureMessage(for error: Error) -> String {
+    let reason: String
+    switch error as? DiscError {
+    case .missing: reason = "没有找到对应的蓝光原盘"
+    case .changed, .fileMismatch: reason = "蓝光原盘有变化"
+    default: return PlaybackError.message(for: error)
+    }
+    guard let api = apiService, api.canOfferDiscSearch, !discSearch.offersSearch(api) else {
+      return PlaybackError.message(for: error)
+    }
+    return reason + "。要手动查找，请到“设置 → 播放 → 蓝光原盘”，把“查找蓝光原盘”改成“始终显示”"
+  }
+
   func rememberDiscRecovery(_ version: PlaybackVersion, on connection: any MediaServerConnection) {
     guard let source = version.uniqueSourceID, version.source.isBluRayFolder else { return }
     recoveredSource = (connection.cacheIdentity, discItem(version.item.id, on: connection), source,

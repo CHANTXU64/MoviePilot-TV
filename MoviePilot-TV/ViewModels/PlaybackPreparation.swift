@@ -260,9 +260,9 @@ enum PlaybackPreparation {
           return try await prepare(origin, recovering: fallback, reason: reason, read: read)
         }
         if error is CancellationError || error is PlaybackSwitch.Exhausted { throw error }
-        // 读盘的错误自己写明了原因，网络等其他错误要补一句是在读蓝光原盘时发生的。
+        // 已经读过盘，不再提原流失败时的“转成 ISO”。网络等其他错误要补一句是在读蓝光原盘时发生的。
         throw PlaybackError.server(
-          reason + (error is DiscError ? "。" : "。蓝光原盘读取失败，") + PlaybackError.message(for: error))
+          (error is DiscError ? "" : "蓝光原盘读取失败，") + read.scope.failureMessage(for: error))
       }
     case .next(var tried):
       // 同一轮恢复中，即便已经切到普通文件，也不能再改播下一张碟。

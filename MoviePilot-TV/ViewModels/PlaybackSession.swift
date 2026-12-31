@@ -903,7 +903,10 @@ final class PlaybackSession: Identifiable {
       var message = resolved.kind == "bdmv" ? resolved.message : PlaybackFailureMessage.message(
         for: resolved, source: mediaSource, beforeFirstFrame: beforeFirstFrame)
       if beforeFirstFrame, let reason = prepared.stream.discAttempt?.fallbackReason {
-        message = reason.localizedDescription + "。原版本播放失败，" + message
+        // 盘没读成，服务器也播不了这个文件夹时，只说读盘的原因。
+        let discMessage = scope.failureMessage(for: reason)
+        message = message == PlaybackFailureMessage.unsupportedDiscFolder
+          ? discMessage : discMessage + "。原版本播放失败，" + message
       }
       // 首帧前恢复失败只更新面板原因。后续段的文件名和时钟都可能与所选版本不同。
       if restart != nil {

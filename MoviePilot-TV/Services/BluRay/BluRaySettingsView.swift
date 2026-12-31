@@ -31,7 +31,7 @@ struct BluRaySettingsView: View {
   private var sharesSettings: Bool { (accountBook?.accounts.count ?? 0) > 1 }
 
   static func searchDescription(shared: Bool) -> String {
-    let text = "查找 NAS 上的蓝光文件夹，入口在电影和单集的播放选项里。选“自动”时，有媒体库经 MoviePilot 播放才显示。选“隐藏”后，只显示媒体服务器已收录的原盘。"
+    let text = "查找 NAS 上的蓝光文件夹，入口在电影和单集的播放选项里。选“自动”时，有媒体库经 MoviePilot 播放才显示。选“隐藏”只收起查找入口，已经找到的原盘照常显示和播放。"
     return shared ? text + "所有账号共用这项设置。" : text
   }
 

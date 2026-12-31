@@ -520,12 +520,18 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     return discSearch.offersSearch(api)
   }
 
+  /// 设置只决定有没有查找按钮，已经知道的盘照常显示和播放。
+  private var discReader: APIService? {
+    guard allowsPlayback, let api = scope.apiService, api.canOfferDiscSearch else { return nil }
+    return api
+  }
+
   /// 浏览时只查询本片的整理记录。整剧各季复用同一批记录，目录访问留到用户查找或播放时。
   func loadDiscHints(for media: MediaInfo, season: Int? = nil, group: String? = nil) async {
-    guard offersDiscSearch, discSearch.hasMoviePilotLibrary, let api = scope.apiService,
+    guard let api = discReader, discSearch.hasMoviePilotLibrary,
       let work = DiscWork(media, season: season, group: group), !work.ids.isEmpty else { return }
     for title in work.titles.prefix(2) {
-      guard !Task.isCancelled, offersDiscSearch, discSearch.hasMoviePilotLibrary else { return }
+      guard !Task.isCancelled, discReader != nil, discSearch.hasMoviePilotLibrary else { return }
       _ = try? await scope.discHints.value(for: title, validate: { try self.scope.check() }) {
         let requestedAt = self.scope.now()
         let page = try await api.readingTransferHistory {
@@ -539,8 +545,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   }
 
   func cachedDiscs(for media: MediaInfo, season: Int? = nil, group: String? = nil) -> DiscInventory? {
-    guard allowsPlayback, let api = scope.apiService, api.canOfferDiscSearch, PlaybackPreferences.discSearchMode != .hide,
-      let work = DiscWork(media, season: season, group: group) else { return nil }
+    guard let api = discReader, let work = DiscWork(media, season: season, group: group) else { return nil }
     // 只用比最近一次完整查找更新的线索。早发晚到的记录不能恢复已排除的盘，也不影响其他季。
     let checkedAt = scope.discInventories.cachedValue(for: work, allowExpired: true)?.checkedAt
     let hints = work.titles.compactMap { scope.discHints.cachedValue(for: $0, allowExpired: true) }
@@ -2571,7 +2576,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
           result = .discarded
         case .failure(let error) where session.interruption != nil:
           // 旧文件在准备换集时中断，换集又失败，仍然可以重试旧文件。
-          let message = PlaybackError.message(for: error)
+          let message = self.scope.failureMessage(for: error)
           result = .failed(request.isRestart ? message : session.interruption?.message ?? message)
         case .failure(let failure as PlaybackSwitch.Exhausted):
           self.presentVersionFailure(failure, in: session)
@@ -2583,7 +2588,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         case .failure(let error) where error is CancellationError:
           result = .discarded
         case .failure(let error):
-          let message = PlaybackError.message(for: error)
+          let message = self.scope.failureMessage(for: error)
           Logger.warning("[Playback] 切换条目失败: \(message)")
           result = .failed(message)
         }
@@ -2598,7 +2603,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   }
 
   private func failurePhase(_ error: Error) -> Phase {
-    let message = PlaybackError.message(for: error)
+    let message = scope.failureMessage(for: error)
     Logger.error("[Playback] 应用内播放失败: \(message)")
     return .failed(Failure(message: message))
   }
