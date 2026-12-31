@@ -213,10 +213,7 @@ final class MediaFavorites {
         let detail = beforeSaving ? try await api.fetchFavoriteDetail(target) : try await checkDetail(target, api: api)
         fresh = coordinator.coveringCombined(detail, on: server).item()
       } else {
-        guard let items = await coordinator.libraryCardItems(server: server, itemIDs: [target.itemID])
-        else { throw APIError.serverMessage("暂时无法核对文件的集号范围，请稍后重试") }
-        guard let file = items[target.itemID], file.hasFile else { return nil }
-        fresh = file
+        fresh = try await coordinator.directEpisode(target.itemID, on: server)
       }
     } else if beforeSaving {
       fresh = try await api.fetchFavoriteDetail(target).item()
@@ -449,14 +446,12 @@ final class MediaFavorites {
       return try await verify(selected, fromGroupPanel: episode.groupID != nil,
         series: series, server: server, api: api)?.target
     }
-    guard let list = episode.listing else { return nil }
+    guard let order = episode.order else { return nil }
     func match(_ number: Int, _ order: [TmdbEpisode]) async throws -> FileMatch? {
       try await browseMatch(in: number, order: order, episodeIDs: [episode.id], forSeason: false,
         seriesID: episode.seriesID, series: series, server: server, api: api)
     }
     guard let groupID = episode.groupID else {
-      let order = list.map { TmdbEpisode(id: $0.tmdbEpisodeID, episodeNumber: $0.episodeNumber,
-        seasonNumber: $0.seasonNumber, name: $0.name, airDate: $0.airDate) }
       return try await match(season, order)?.target
     }
 
@@ -524,9 +519,8 @@ final class MediaFavorites {
         let match = try await cachedMatch(entry, series: series, store: store, api: api) { return match }
     }
     func candidates(in files: [ServerMediaItem]) -> [EpisodeFileCandidate]? {
-      let index = ServerEpisodeIndex(serverName: series.server, hasSeries: true, episodes: files,
-        lists: [.init(episodeGroup: nil, season: season): order], permitsNumberPlayback: true)
-      let all = episodeIDs.sorted().flatMap { index.candidates(for: $0, series: seriesID, on: server) }
+      let all = FavoriteChild.Episode.candidates(in: files, season: season, order: order,
+        episodeIDs: episodeIDs, seriesID: seriesID, server: server)
       let confirmed = all.filter(\.confirmed)
       let choices = confirmed.isEmpty ? all : confirmed
       guard forSeason || choices.count <= 1 else {

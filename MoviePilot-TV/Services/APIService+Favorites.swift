@@ -181,6 +181,20 @@ nonisolated struct FavoriteChild: Equatable, Sendable {
     let listing: [MoviePilotEpisode]?
     var groupID: String?
     var file: EpisodeFileCandidate?
+
+    var order: [TmdbEpisode]? {
+      listing?.map { TmdbEpisode(id: $0.tmdbEpisodeID, episodeNumber: $0.episodeNumber,
+        seasonNumber: $0.seasonNumber, name: $0.name, airDate: $0.airDate) }
+    }
+
+    @MainActor static func candidates(
+      in files: [ServerMediaItem], season: Int, order: [TmdbEpisode], episodeIDs: Set<Int>,
+      seriesID: Int, server: PlaybackServer
+    ) -> [EpisodeFileCandidate] {
+      let index = ServerEpisodeIndex(serverName: server.name, hasSeries: true, episodes: files,
+        lists: [.init(episodeGroup: nil, season: season): order], permitsNumberPlayback: true)
+      return episodeIDs.sorted().flatMap { index.candidates(for: $0, series: seriesID, on: server) }
+    }
   }
 
   struct GroupSeason: Equatable, Sendable {

@@ -464,6 +464,13 @@ final class EpisodeFileSelectionTests: XCTestCase {
     XCTAssertEqual(EpisodePanelSelection.panel(for: entry, chosen: nil, current: nil), entry.panel)
   }
 
+  func testSharedVersionUsesPrimaryItemButAmbiguousVersionCannotBeMarked() {
+    let shared = selection([ServerMediaSource(id: "source1"), ServerMediaSource(id: "source2", itemID: "e1")])
+    XCTAssertEqual(shared.watchMarkItemID, "e1")
+    let ambiguous = selection([ServerMediaSource(id: "source1"), ServerMediaSource(id: "source2", itemID: "e2")])
+    XCTAssertNil(ambiguous.watchMarkItemID)
+  }
+
   func testEpisodeWatchMarkRequiresReadyVersionAndStableFile() async throws {
     let details = selection([ServerMediaSource(id: "source", itemID: "other")]).details
     let candidate = EpisodeFileCandidate(id: details.file, destination: .init(), series: 100, episode: 101,
@@ -486,7 +493,8 @@ final class EpisodeFileSelectionTests: XCTestCase {
     XCTAssertNil(ready.watchMarkTarget(rechecking: false, saving: true))
     let failed = EpisodePanelFile(file.request)
     await failed.load { _ in nil }
-    XCTAssertEqual(presentation(failed).watchMarkTarget(rechecking: false, saving: false)?.item.itemID, "e1")
+    XCTAssertNil(presentation(failed).watchMarkTarget(rechecking: false, saving: false))
+    XCTAssertNotNil(presentation(failed).choice.file, "版本读取失败仍可播放")
   }
 
   func testRecheckingKeepsChosenFileAndItsTracksWhileOnlyOtherServerHasReturned() async throws {

@@ -28,7 +28,12 @@ final class PlaybackItemCache {
     var notifiedSeries: Set<Int> = []
     var verified: [Int: (series: Int, target: MoviePilotEpisode, file: ServerMediaItem)] = [:]
 
-    init(_ entries: [Int: String]) { self.entries = entries }
+    let numbersByItem: [String: [Int]]
+
+    init(_ entries: [Int: String]) {
+      self.entries = entries
+      numbersByItem = Dictionary(grouping: entries.keys) { entries[$0] ?? "" }
+    }
 
     enum Comparison { case same, additional, incomplete, conflictingIDs }
 
@@ -53,6 +58,11 @@ final class PlaybackItemCache {
 
   func setCombined(_ ranges: [String: ClosedRange<Int>], of items: some Sequence<String>, on server: PlaybackServer) {
     for id in items { combinedEpisodes[Key(server: server, itemID: id)] = ranges[id] }
+  }
+
+  func isCombined(_ id: String, first: Int, on server: PlaybackServer) -> Bool {
+    guard let range = combinedEpisodes[Key(server: server, itemID: id)] else { return false }
+    return range.lowerBound == first && range.upperBound > first
   }
 
   func covering(_ item: MoviePilotMediaItem, on server: PlaybackServer) -> MoviePilotMediaItem {

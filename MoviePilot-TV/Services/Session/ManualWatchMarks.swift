@@ -6,6 +6,15 @@ nonisolated struct MediaPlayedRequest: Encodable {
   let played: Bool
 }
 
+extension EpisodeFileSelection {
+  /// 中转版本可能共用主条目。已有独立版本但当前归属不明时，不能替用户选回主条目。
+  var watchMarkItemID: String? {
+    if let id = source?.itemID?.nilIfBlank { return id }
+    let primary = details.file.itemID
+    return details.sources.allSatisfy { ($0.itemID?.nilIfBlank ?? primary) == primary } ? primary : nil
+  }
+}
+
 /// 单次操作只属于一个媒体库条目。多版本可共用一个条目，媒体源 ID 不能代替条目 ID。
 nonisolated struct WatchMarkTarget: Equatable {
   typealias Kind = MediaServerPlayItem.PlaybackKind
@@ -17,6 +26,7 @@ nonisolated struct WatchMarkTarget: Equatable {
   var episode: Int?
   var tmdbID: Int?
   var expectedWork: LibraryItemExpectation?
+  var followsMoviePlayback = false
   var grouped = false
   var requiresEpisodeID = false
   var continuing = false
@@ -26,6 +36,7 @@ nonisolated struct WatchMarkTarget: Equatable {
 
   static func == (lhs: Self, rhs: Self) -> Bool {
     lhs.item.requestID == rhs.item.requestID && lhs.kind == rhs.kind && lhs.parent == rhs.parent
+      && lhs.followsMoviePlayback == rhs.followsMoviePlayback
       && lhs.primaryItem == rhs.primaryItem && lhs.expectedWork == rhs.expectedWork
       && lhs.season == rhs.season && lhs.episode == rhs.episode && lhs.tmdbID == rhs.tmdbID && lhs.grouped == rhs.grouped
       && lhs.requiresEpisodeID == rhs.requiresEpisodeID && lhs.continuing == rhs.continuing
@@ -33,9 +44,9 @@ nonisolated struct WatchMarkTarget: Equatable {
   }
 
   static func file(
-    _ ref: ServerFileRef, destination: PlaybackServer.Destination, versionItemID: String? = nil, media: MediaInfo
+    _ ref: ServerFileRef, destination: PlaybackServer.Destination, versionItemID: String, media: MediaInfo
   ) -> Self? {
-    guard let item = FavoriteTarget(server: ref.server, itemID: versionItemID?.nilIfBlank ?? ref.itemID,
+    guard let item = FavoriteTarget(server: ref.server, itemID: versionItemID,
       destination: destination) else { return nil }
     return Self(item: item, kind: .movie, primaryItem: ref.itemID, tmdbID: MediaIdentifier.validNumericIdentifier(media.tmdb_id),
       expectedWork: LibraryItemExpectation(media: media))
@@ -69,8 +80,13 @@ nonisolated struct WatchMarkTarget: Equatable {
     return Self.episode(resolved.target, parent: parent, recorded: recorded, expectedID: id)
   }
 
+  static func favoriteEpisode(_ item: FavoriteTarget, detail: MoviePilotMediaItem) -> Self? {
+    guard let recorded = detail.item(), recorded.kind == .episode, recorded.id == item.itemID else { return nil }
+    return episode(item, parent: recorded.seriesID, recorded: recorded, expectedID: recorded.tmdbEpisodeID)
+  }
+
   private static func episode(
-    _ item: FavoriteTarget, parent: String, recorded: ServerMediaItem, expectedID: Int, primaryItem: String? = nil
+    _ item: FavoriteTarget, parent: String?, recorded: ServerMediaItem, expectedID: Int?, primaryItem: String? = nil
   ) -> Self? {
     // MP 详情缺少结束集号，无法确认合并文件仍覆盖所选的集。
     guard recorded.episodeNumberEnd == nil || recorded.episodeNumberEnd == recorded.episodeNumber,
@@ -154,6 +170,8 @@ nonisolated struct WatchMarkPreview: Equatable {
   }
 
   let target: WatchMarkTarget
+  /// 核对后的写入编号。详情页的默认版本可能拥有独立条目。
+  let itemID: String
   let detail: Detail
   let account: EmbyAccountBinding?
 
@@ -168,7 +186,7 @@ nonisolated struct WatchMarkPreview: Equatable {
       || target.cardYear == nil || detail.year?.value.nilIfBlank == nil)
   }
   var change: WatchStateChange {
-    let ids = [target.item.itemID, target.primaryItem, detail.series_id, detail.season_id, target.parent].compactMap { $0 }
+    let ids = [itemID, target.item.itemID, target.primaryItem, detail.series_id, detail.season_id, target.parent].compactMap { $0 }
     let workID = detail.kind == .movie || detail.kind == .series ? target.tmdbID : nil
     return WatchStateChange(tmdbID: workID, itemIDs: Set(ids.map { target.item.serverType?.playbackItemID($0) ?? $0 }),
       serverName: target.item.server)
@@ -211,7 +229,9 @@ final class ManualWatchMarks {
   }
 
   func bound(_ target: WatchMarkTarget?) -> WatchMarkTarget? {
+    // v3.3.0 之前 /playing 按 MP 用户名查续播，/played 却写绑定账号。
     guard let target, let api = availableService, api.canUseWatchMarks,
+      !target.continuing || api.backendVersion.confirmedSupports("v3.3.0"),
       let catalog = coordinator?.favoriteCatalog, catalog.enabledServerNames.filter({ $0 == target.item.server }).count == 1,
       let server = catalog.server(named: target.item.server), server.isEnabled,
       let item = target.item.bound(to: server), let type = item.serverType,
@@ -242,17 +262,14 @@ final class ManualWatchMarks {
   func resolveWithoutFavorites(_ child: FavoriteChild) async -> FavoriteChild.Resolved? {
     guard let episode = child.episode else { return await seasonWithoutFavorites(child) }
     guard let api, !api.canUseFavorites, child.season >= 0, episode.groupID == nil, episode.file == nil,
-      let list = episode.listing, list.filter({ $0.tmdbEpisodeID == episode.id }).count == 1,
+      let order = episode.order, order.filter({ $0.id == episode.id }).count == 1,
       let series = bound(.init(item: child.series, kind: .series)),
       let server = coordinator?.favoriteCatalog?.server(named: series.item.server),
       let files = try? await api.libraryEpisodes(series.item, season: child.season, on: server,
         allowed: { self.bound(series) == series }), !Task.isCancelled, bound(series) == series
     else { return nil }
-    let rows = list.map { TmdbEpisode(id: $0.tmdbEpisodeID, episodeNumber: $0.episodeNumber,
-      seasonNumber: $0.seasonNumber, name: $0.name, airDate: $0.airDate) }
-    let index = ServerEpisodeIndex(serverName: server.name, hasSeries: true, episodes: files,
-      lists: [.init(episodeGroup: nil, season: child.season): rows], permitsNumberPlayback: true)
-    let candidates = index.candidates(for: episode.id, series: episode.seriesID, on: server)
+    let candidates = FavoriteChild.Episode.candidates(in: files, season: child.season, order: order,
+      episodeIDs: [episode.id], seriesID: episode.seriesID, server: server)
     guard candidates.count == 1, let file = candidates.first, WatchMarkTarget.episode(file, versionItemID: nil) != nil,
       var target = series.item.child(file.id.itemID) else { return nil }
     target.childCheck = .episode(series: series.item.itemID, judgement: .init(file: file.item, tmdbEpisodeID: episode.id))
@@ -285,14 +302,26 @@ final class ManualWatchMarks {
     guard bound(target) == target else { throw CancellationError() }
     // 打开面板时先核对账号；确认写入时先读条目，最后再核对绑定，避免等待详情期间发生换绑。
     var binding = verifying ? nil : try await account(item, api: api)
+    guard let server = coordinator.favoriteCatalog?.server(named: item.server), bound(target) == target
+    else { throw CancellationError() }
+    let itemID: String
+    if target.followsMoviePlayback, let work = target.expectedWork {
+      itemID = try await coordinator.movieWatchMarkID(item.itemID, on: server, expected: work, tmdbID: target.tmdbID)
+      var selected = target
+      guard let version = item.child(itemID) else { throw APIError.invalidResponse("未能确认电影版本") }
+      selected.item = version
+      guard bound(selected) == selected else { throw APIError.requestRejected("无法核对当前电影版本，请重新选择") }
+    } else {
+      itemID = item.itemID
+    }
     let data = try await api.bearerRequest(semantics: .freshRead) {
       guard self.bound(target) == target else { throw CancellationError() }
-      return try api.buildEndpoint(path: "/mediaserver/detail", params: ["server": item.server, "itemid": item.itemID])
+      return try api.buildEndpoint(path: "/mediaserver/detail", params: ["server": item.server, "itemid": itemID])
     }
     let detail = try await api.decodeOrUnwrap(WatchMarkPreview.Detail.self, from: data)
     try Task.checkCancellation()
     guard bound(target) == target else { throw CancellationError() }
-    guard let type = item.serverType, type.playbackItemID(detail.item_id) == item.itemID,
+    guard let type = item.serverType, type.playbackItemID(detail.item_id) == itemID,
       detail.server == nil || detail.server == item.server,
       detail.server_type == nil || detail.server_type?.lowercased() == type.rawValue,
       let kind = detail.kind, kind == target.kind || (target.kind == .unspecifiedTV && kind != .movie),
@@ -304,11 +333,20 @@ final class ManualWatchMarks {
       target.season == nil || detail.season_number == target.season,
       target.episode == nil || detail.episode_number == target.episode
     else { throw APIError.requestRejected("媒体库条目已变化，请重新选择") }
+    if kind == .episode, type == .emby || type == .jellyfin {
+      guard let series = detail.series_id?.nilIfBlank, let season = detail.season_number, season >= 0,
+        let number = detail.episode_number, number >= 0,
+        try await coordinator.isSingleEpisode(itemID, on: server, series: series, season: season, number: number,
+          allowed: { self.bound(target) == target }) else {
+        throw APIError.requestRejected("该条目可能包含多集，无法单独标记这一集")
+      }
+      guard bound(target) == target else { throw CancellationError() }
+    }
     if verifying {
       binding = try await account(item, api: api)
       guard bound(target) == target else { throw CancellationError() }
     }
-    return WatchMarkPreview(target: target, detail: detail, account: binding)
+    return WatchMarkPreview(target: target, itemID: itemID, detail: detail, account: binding)
   }
 
   /// 一次明确的操作只发一次 POST。服务器回执中的 false 表示成功取消已看。
@@ -327,7 +365,7 @@ final class ManualWatchMarks {
     try await api.withVerifiedMutation(requiring: requirement) {
       let fresh = try await self.read(target, verifying: true)
       guard fresh == preview else { throw APIError.requestRejected("账号、条目或观看状态已变化，请重新确认") }
-      let body = try JSONEncoder().encode(MediaPlayedRequest(server: item.server, item_id: item.itemID, played: played))
+      let body = try JSONEncoder().encode(MediaPlayedRequest(server: item.server, item_id: preview.itemID, played: played))
       var write: UUID?
       defer { if let write { coordinator.finishWatchMark(write) } }
       let data = try await api.bearerRequest(

@@ -61,9 +61,10 @@ struct MoviePlaybackPanel {
 
   /// 默认或记忆版本可以有独立的条目编号。选择未就绪时不能先写主条目。
   func watchMarkTarget(for movie: MediaInfo) -> WatchMarkTarget? {
-    guard !isLoading, !needsReselection, current?.isReadingDetails == false,
-      let file = choice?.file, file.localWatchState?.localDisc == nil else { return nil }
-    return .file(file.id, destination: file.destination, versionItemID: selection?.source?.itemID, media: movie)
+    guard !isLoading, phase != .failed, !needsReselection, current?.isReadingDetails == false,
+      let file = choice?.file, file.localWatchState?.localDisc == nil, let selection,
+      selection.details.file == file.id, let id = selection.watchMarkItemID else { return nil }
+    return .file(file.id, destination: file.destination, versionItemID: id, media: movie)
   }
 
   var unreadMessage: String? {

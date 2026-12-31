@@ -200,8 +200,13 @@ final class MovieFilesTests: XCTestCase {
     XCTAssertEqual(panel.watchMarkTarget(for: movie)?.item.itemID, "other")
     panel.beginRefresh()
     XCTAssertNil(panel.watchMarkTarget(for: movie))
+    panel.load(nil)
+    XCTAssertNil(panel.watchMarkTarget(for: movie), "重新读取失败后不能沿用上次已核对的版本")
+    XCTAssertNotNil(panel.choice)
+    panel.beginRefresh()
     panel.load(list([.init(file: primary, details: nil)]))
-    XCTAssertEqual(panel.watchMarkTarget(for: movie)?.item.itemID, "primary")
+    XCTAssertNil(panel.watchMarkTarget(for: movie))
+    XCTAssertNotNil(panel.choice, "版本读取失败仍可播放")
   }
 
   func testMoviePanelFinishesPendingRowsAndConfirmsOnlyTheSameFile() throws {

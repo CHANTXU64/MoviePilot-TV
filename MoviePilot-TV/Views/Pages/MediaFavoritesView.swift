@@ -368,10 +368,9 @@ struct FavoriteEpisodeSheet: View {
         SheetFavoriteButton(
           favorites: favorites, itemID: favorite.target, target: "这一集", allowsRemovingMissing: true,
           focus: $focusesFavorite)
-        if let watchMarks, let detail, favorites.status(of: favorite.target) != .missing {
-          WatchMarkButton(marks: watchMarks, target: WatchMarkTarget(item: favorite.target, kind: .episode,
-            parent: detail.series_id, season: detail.season_number, episode: detail.episode_number,
-            tmdbID: detail.tmdb_id.flatMap(Int.init), requiresEpisodeID: detail.tmdb_id != nil))
+        if let watchMarks, let detail, favorites.status(of: favorite.target) != .missing,
+          let target = WatchMarkTarget.favoriteEpisode(favorite.target, detail: detail) {
+          WatchMarkButton(marks: watchMarks, target: target)
         }
       }
     }

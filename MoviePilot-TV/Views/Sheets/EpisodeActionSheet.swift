@@ -104,11 +104,11 @@ struct EpisodePanelSelection {
   let active: EpisodeFileSelection?
   let choice: EpisodePlaybackChoice
   let offersPlayback: Bool
-  private let readingVersion: Bool
 
   func watchMarkTarget(rechecking: Bool, saving: Bool) -> WatchMarkTarget? {
-    guard !rechecking, !saving, !readingVersion, let selected = choice.file else { return nil }
-    return .episode(selected, versionItemID: active?.source?.itemID)
+    guard !rechecking, !saving, let selected = choice.file, let active,
+      active.details.file == selected.id, let id = active.watchMarkItemID else { return nil }
+    return .episode(selected, versionItemID: id)
   }
 
   var playTitle: String {
@@ -130,7 +130,6 @@ struct EpisodePanelSelection {
       request = nil
     }
     active = file?.request == request ? file?.selection : nil
-    readingVersion = request != nil && active == nil && !(file?.request == request && file?.failed == true)
     let preview = active?.details.candidate
     let dateWarning = current?.match?.requiredCardDate != nil && preview?.match?.acceptsCardPlayback == false
     let displayed = preview?.isManualOnly == true || dateWarning ? preview : current

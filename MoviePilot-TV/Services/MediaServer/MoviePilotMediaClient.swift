@@ -612,7 +612,7 @@ struct MoviePilotMediaClient: Sendable {
     // 映射每集只列一个版本。只有起始集指向本人这份文件，才能据此更新或撤销它的范围。
     let checked = numbers.filter { map.entries[$0.value] == $0.key }
     guard !checked.isEmpty else { return ranges }
-    let covered = Dictionary(grouping: map.entries.keys) { map.entries[$0] ?? "" }
+    let covered = map.numbersByItem
     for (id, first) in checked {
       guard let episodes = covered[id], episodes.count > 1, episodes.count <= EpisodeTransferRecord.maximumEpisodesPerFile,
         episodes.min() == first, let last = episodes.max(), last - first == episodes.count - 1, covers(first...last)
@@ -645,30 +645,10 @@ struct MoviePilotMediaClient: Sendable {
     return try await scope.items.episodeMaps.value(
       for: key, forceRefresh: forceRefresh, flightGroup: panelRead?.flightGroup, validate: validate
     ) {
-      let id = key.series.itemID
-      guard !id.isEmpty, id != ".", id != "..", let segment = encodeMediaIDPathSegment(id),
-        let number = season.number, number >= 0,
-        server.name.nilIfBlank == server.name else { throw invalidEpisodes }
-      let base = try relativeBackendEndpoint(path: "/mediaserver/episodes", params: ["server": server.name])
-      guard var parts = URLComponents(string: base) else { throw APIError.invalidURL }
-      parts.percentEncodedPath += "/\(segment)/\(number)"
-      guard let endpoint = parts.string else { throw APIError.invalidURL }
+      guard let number = season.number else { throw invalidEpisodes }
       return try await scope.withAPI { api in
-        let data = try await api.bearerRequest(semantics: .freshRead, timeoutInterval: panelRead?.requestTimeout ?? timeout) {
-          try validate()
-          return endpoint
-        }
-        try validate()
-        let raw = try await api.decodeOrUnwrap([String: String].self, from: data)
-        try validate()
-        var entries: [Int: String] = [:]
-        for (key, value) in raw {
-          guard let number = Int(key), number >= 0, String(number) == key, value.nilIfBlank == value else {
-            throw invalidEpisodes
-          }
-          entries[number] = server.playbackItemID(value)
-        }
-        return PlaybackItemCache.SeasonMap(entries)
+        try await api.libraryEpisodeMap(series: key.series.itemID, season: number, on: server,
+          timeout: panelRead?.requestTimeout ?? timeout, validate: validate)
       }
     }
   }
@@ -839,5 +819,35 @@ struct MoviePilotMediaClient: Sendable {
       }
     }
     return result
+  }
+}
+
+extension APIService {
+  /// 同一份按季映射用于补全播放清单和检查手动标记范围。空结果不证明文件只含一集。
+  func libraryEpisodeMap(
+    series id: String, season: Int, on server: PlaybackServer, timeout: TimeInterval?, validate: () throws -> Void
+  ) async throws -> PlaybackItemCache.SeasonMap {
+    let invalid = MediaServerError(server: server.name, operation: .readEpisodes, reason: .invalidResponse)
+    guard !id.isEmpty, id != ".", id != "..", let segment = encodeMediaIDPathSegment(id),
+      season >= 0, server.name.nilIfBlank == server.name else { throw invalid }
+    let base = try relativeBackendEndpoint(path: "/mediaserver/episodes", params: ["server": server.name])
+    guard var parts = URLComponents(string: base) else { throw APIError.invalidURL }
+    parts.percentEncodedPath += "/\(segment)/\(season)"
+    guard let endpoint = parts.string else { throw APIError.invalidURL }
+    let data = try await bearerRequest(semantics: .freshRead, timeoutInterval: timeout) {
+      try validate()
+      return endpoint
+    }
+    try validate()
+    let raw = try await decodeOrUnwrap([String: String].self, from: data)
+    try validate()
+    var entries: [Int: String] = [:]
+    for (key, value) in raw {
+      guard let number = Int(key), number >= 0, String(number) == key, value.nilIfBlank == value else {
+        throw invalid
+      }
+      entries[number] = server.playbackItemID(value)
+    }
+    return PlaybackItemCache.SeasonMap(entries)
   }
 }
