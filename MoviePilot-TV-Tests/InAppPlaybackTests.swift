@@ -2126,7 +2126,8 @@ final class InAppPlaybackModelTests: XCTestCase {
     XCTAssertNil(try id(fn, serverType: "ugreen", version: "v3.4.1"))
     XCTAssertEqual(try id(#"{"type":"电影","id":"fn-guid","item_id":"explicit"}"#,
       serverType: "trimemedia", version: "v3.4.1"), "explicit")
-    XCTAssertNil(try id(#"{"type":"电视剧","server_type":"trimemedia","id":"ep"}"#, version: "v3.4.1"))
+    XCTAssertEqual(try id(#"{"type":"电视剧","server_type":"trimemedia","id":"ep"}"#, version: "v3.4.1"), "ep")
+    XCTAssertNil(try id(#"{"type":"电视剧","server_type":"trimemedia","id":"ep"}"#, version: "v3.3.7"))
     XCTAssertNil(try id(#"{"type":"电影","server_type":"ugreen","id":"123"}"#, version: "v3.4.1"))
     XCTAssertEqual(try id(#"{"type":"电影","server_type":"ugreen","id":"123","item_id":"123"}"#), "123")
     let sparse = #"{"type":"电影","id":"/library/metadata/99"}"#
@@ -21311,7 +21312,7 @@ extension PlaybackCoordinatorTests {
 
   // MARK: 「最近添加」卡片带去详情页的跳转快照
 
-  func testLatestUnrecognizedSeriesCardPlaysTheUnfinishedEpisode() async throws {
+  func testLatestUnrecognizedSeriesDetailPlaysTheUnfinishedEpisode() async throws {
     enableInAppPlaybackPreferenceForTest()
     PlaybackURLProtocol.stub.configure {
       $0.mediaServers = "[\(Self.embyServer(name: "emby", host: Self.lan))]"
@@ -21321,9 +21322,10 @@ extension PlaybackCoordinatorTests {
       $0.mediaDetails["/api/v1/media/search"] = "[]"
       $0.mediaDetails["/api/v1/media/recognize"] = #"{"media_info":null}"#
       $0.items["\(Self.lan)|s1"] = #"{"Id":"s1","Name":"未刮削剧集","Type":"Series"}"#
+      let resume = #"{"Id":"e2","Type":"Episode","SeriesId":"s1","ParentIndexNumber":1,"IndexNumber":2,"RunTimeTicks":72000000000,"UserData":{"PlaybackPositionTicks":18000000000}}"#
+      $0.items["\(Self.lan)|e2"] = resume
       $0.episodes["\(Self.lan)|s1"] = Self.embyEpisodes(
-        #"{"Id":"e1","Type":"Episode","ParentIndexNumber":1,"IndexNumber":1,"UserData":{"Played":true}}"#,
-        #"{"Id":"e2","Type":"Episode","ParentIndexNumber":1,"IndexNumber":2,"RunTimeTicks":72000000000,"UserData":{"PlaybackPositionTicks":18000000000}}"#)
+        #"{"Id":"e1","Type":"Episode","ParentIndexNumber":1,"IndexNumber":1,"UserData":{"Played":true}}"#, resume)
       $0.playbackInfo = Self.playbackInfo()
     }
     let service = makeSessionOwnedPlaybackService()
@@ -21331,13 +21333,14 @@ extension PlaybackCoordinatorTests {
     await home.refreshData(includeContinueWatching: false)
     let card = try XCTUnwrap(home.latestMedia.first)
     XCTAssertEqual(card.playbackKind, .series)
-    XCTAssertFalse(home.opensMediaServerApp(card, server: "emby"))
     await home.focusCard(card, server: "emby", origin: nil)
-    XCTAssertTrue(home.playsDirectly(card, server: "emby"))
     let destination = await home.cardDestination(
       for: card, server: "emby", origin: home.mediaServerDestination(named: "emby"),
       using: MediaActionHandler(apiService: service), source: nil)
-    guard case .play(let target) = destination else { return XCTFail("未识别的整剧应从卡片起播") }
+    let model = LibraryMovieDetailModel(api: service, movie: try libraryMovie(destination))
+    await model.load()
+    XCTAssertNil(service.sessionScope.playbackCoordinator.session)
+    let target = try XCTUnwrap(model.playbackTarget)
     let coordinator = service.sessionScope.playbackCoordinator
     await run(coordinator, target)
     defer { coordinator.endCurrentSession() }
@@ -21780,7 +21783,6 @@ extension PlaybackCoordinatorTests {
     XCTAssertNil(matched?.libraryMovie)
     PlaybackPreferences.setInAppPlaybackEnabled(false)
     XCTAssertEqual(home.continueWatchingAction(for: guessed, server: "a"), .detail)
-    XCTAssertFalse(home.opensMediaServerApp(guessed, server: "a"))
     XCTAssertNil(model.playbackTarget)
   }
 
@@ -21849,14 +21851,38 @@ extension PlaybackCoordinatorTests {
     let api = try XCTUnwrap(services.last)
     let folder = try movieFolder(home)
     let movie = LibraryMovie(server: folder.server, itemID: "800", card: card, library: folder)
-    let entry = ImageNavigationEntry(route: .libraryMovie(movie))
-    let navigation = ImageNavigationCoordinator(apiService: api, initialEntry: entry, startsInitialMediaLoad: true)
-    navigation.setStackForeground(true)
     let gate = DispatchSemaphore(value: 0)
     PlaybackURLProtocol.stub.configure {
       $0.browse["a|detail|800"] = #"{"item_id":"800","title":"未刮削电影","people":[{"name":"演员甲","type":"Actor"}],"media_sources":[{"id":"main","name":"原片"}]}"#
       $0.browseGates["a|detail|800"] = gate
     }
+    try await checkLibraryHero(api: api, movie: movie, gate: gate)
+  }
+
+  func testLibrarySeriesKeepsFocusWhileEpisodesArriveWithoutTMDB() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let (coordinator, api, _) = mpPlayback()
+    _ = try await mpConnection(coordinator)
+    let server = try XCTUnwrap(coordinator.favoriteCatalog?.server(named: "mp"))
+    let origin = MediaLibraryServer(name: "mp", destination: server.destination)
+    let card = try JSONDecoder().decode(MediaServerPlayItem.self, from: Data(
+      #"{"item_id":"s1","type":"电视剧","title":"片段","item_type":"Series","server_type":"jellyfin"}"#.utf8))
+    let gate = DispatchSemaphore(value: 0)
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|s1"] = #"{"item_id":"s1","title":"片段","item_type":"Series"}"#
+      $0.browse["mp|seasons|s1"] = "[\(Self.mpSeason)]"
+      $0.browse["mp|season-episodes|s1|season1"] = "[\(Self.mpEpisode)]"
+      $0.browseGates["mp|season-episodes|s1|season1"] = gate
+    }
+    try await checkLibraryHero(api: api, movie: .init(server: origin, itemID: "s1", card: card, library: nil), gate: gate)
+    XCTAssertTrue(mpReads.contains { $0.url.lastPathComponent == "season-episodes" })
+    XCTAssertNil(coordinator.session)
+  }
+
+  private func checkLibraryHero(api: APIService, movie: LibraryMovie, gate: DispatchSemaphore) async throws {
+    let entry = ImageNavigationEntry(route: .libraryMovie(movie))
+    let navigation = ImageNavigationCoordinator(apiService: api, initialEntry: entry, startsInitialMediaLoad: true)
+    navigation.setStackForeground(true)
     let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
     let previous = scene.windows.first(where: \.isKeyWindow)
     let window = UIWindow(windowScene: scene)
@@ -22028,9 +22054,7 @@ extension PlaybackCoordinatorTests {
     await focus.value
     XCTAssertEqual(titleSearchCount(), 0)
     XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path == "/api/v1/media/recognize" })
-    XCTAssertFalse(home.playsDirectly(first, server: "a"))
     await home.focusCard(first, server: "a", origin: origin)
-    XCTAssertFalse(home.playsDirectly(first, server: "a"))
     XCTAssertEqual(titleSearchCount(), 1)
     XCTAssertEqual(embyItemReadCount(), reads + 1)
   }
@@ -22128,21 +22152,21 @@ extension PlaybackCoordinatorTests {
       $0.mediaDetails["/api/v1/media/search"] = "[]"
       $0.mediaDetails["/api/v1/media/recognize"] = #"{"media_info":null}"#
     }
-    func assertPlayback() async {
-      guard case .play(let target) = await home.cardDestination(
+    func assertDetail() async {
+      guard case .libraryMovie(let target) = await home.cardDestination(
         for: episode, server: "a", origin: origin, using: handler, source: nil)
-      else { return XCTFail("未识别的单集应直接播放") }
-      XCTAssertEqual(target, .serverEpisode(serverName: "a", itemID: "e1", destination: origin))
+      else { return XCTFail("未识别的单集应打开媒体库详情") }
+      XCTAssertEqual(target.itemID, "e1")
+      XCTAssertEqual(target.server.destination, origin)
       XCTAssertFalse(handler.showTMDBNotFoundAlert)
     }
     settings.autoRecognizeLibraryItems = false
-    await assertPlayback()
+    await assertDetail()
     XCTAssertEqual(titleSearchCount(), 0, "有单集可播时按下不能强制搜索")
     XCTAssertNil(home.libraryLink(for: episode, server: "a"))
     settings.autoRecognizeLibraryItems = true
     await home.focusCard(episode, server: "a", origin: origin)
-    XCTAssertTrue(home.playsDirectly(episode, server: "a"))
-    await assertPlayback()
+    await assertDetail()
     XCTAssertEqual(titleSearchCount(), 1)
     PlaybackURLProtocol.stub.configure { $0.items["lan.playback-tests.local|s1"] = Self.series() }
     let target = try detailTarget(await home.cardDestination(
@@ -22152,10 +22176,9 @@ extension PlaybackCoordinatorTests {
     XCTAssertNil(target.libraryJumpSnapshot)
     XCTAssertEqual(target.libraryCardServer, "a")
     XCTAssertNil(target.nameRecognitionCheck)
-    XCTAssertFalse(home.playsDirectly(episode, server: "a"))
   }
 
-  func testLatestRefreshKeepsEpisodeShowLinkAndDirectPlayBadge() async throws {
+  func testLatestRefreshKeepsEpisodeShowLink() async throws {
     let (home, movie, _) = try await makeLatestCardHome(listsLatestItems: false)
     let origin = try XCTUnwrap(home.mediaServerDestination(named: "a"))
     let known = #"{"id":"e1","item_id":"e1","title":"长风渡","type":"电视剧","item_type":"Episode","server_type":"emby"}"#
@@ -22175,14 +22198,12 @@ extension PlaybackCoordinatorTests {
     await home.focusCard(show, server: "a", origin: origin)
     await home.focusCard(video, server: "a", origin: origin)
     XCTAssertTrue(home.hasConfirmedLink(for: show, server: "a"))
-    XCTAssertTrue(home.playsDirectly(video, server: "a"))
     XCTAssertNil(home.libraryLink(for: movie, server: "a"))
 
     await home.refreshData(includeContinueWatching: false)
     try await waitUntil { home.libraryLink(for: movie, server: "a")?.tmdbID == 222 }
     XCTAssertEqual(home.libraryLink(for: show, server: "a")?.tmdbID, 100)
     XCTAssertTrue(home.hasConfirmedLink(for: show, server: "a"))
-    XCTAssertTrue(home.playsDirectly(video, server: "a"))
     let batch = try XCTUnwrap(PlaybackURLProtocol.stub.requests().last { $0.url.path.hasSuffix("/Items") })
     let ids = URLComponents(url: batch.url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "Ids" }
     XCTAssertEqual(ids?.value, "731", "预读跳过单集，仍读取同批电影")
@@ -22401,7 +22422,6 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(titleSearchCount(), 0)
     XCTAssertNil(home.libraryLink(for: guessed, server: "a"))
     settings.autoRecognizeLibraryItems = true
-    XCTAssertFalse(home.playsDirectly(guessed, server: "a"), "跳过识别不能留下未匹配图标")
     settings.autoRecognizeLibraryItems = false
     let hit = try await home.recognizeManually(guessed, server: "a", origin: nil)
     XCTAssertTrue(hit)
@@ -22453,7 +22473,6 @@ extension PlaybackCoordinatorTests {
     history.now = { date.addingTimeInterval(301) }
     _ = await home.cardDestination(for: guessed, server: "a", using: handler, source: nil)
     XCTAssertEqual(titleSearchCount(), 2, "网络错误不能当成最后一次无匹配")
-    XCTAssertFalse(home.playsDirectly(guessed, server: "a"))
     history.now = { date.addingTimeInterval(31 * 86400) }
     _ = await home.cardDestination(for: guessed, server: "a", using: handler, source: nil)
     XCTAssertEqual(titleSearchCount(), 2)
@@ -34399,6 +34418,14 @@ extension PlaybackCoordinatorTests {
   }
 
   func testLibraryMovieTrimemediaHomeGUIDOpensDetailAndResumesThroughMP() async throws {
+    try await checkTrimemediaHomeGUID(episode: false)
+  }
+
+  func testLibrarySeriesStandaloneFileDoesNotGuessParentOrUseEpisodeTMDB() async throws {
+    try await checkTrimemediaHomeGUID(episode: true)
+  }
+
+  private func checkTrimemediaHomeGUID(episode: Bool) async throws {
     enableInAppPlaybackPreferenceForTest()
     let settings = LibraryMoviePreferences.shared
     let old = settings.opensLibraryDetail
@@ -34407,12 +34434,18 @@ extension PlaybackCoordinatorTests {
     let (coordinator, api, _) = mpPlayback(
       servers: [#"{"name":"mp","type":"trimemedia","enabled":true}"#], admin: false, version: "v3.4.0", canExplore: true)
     coordinator.serverPoolForTesting.moviePilotConnector = MoviePilotConnector()
-    let cards = #"[{"id":"fn-guid","title":"电影","subtitle":"电影","type":"电影","server_type":"trimemedia"}]"#
+    let cards = episode
+      ? #"[{"id":"fn-guid","title":"剧名","subtitle":"S1:1","type":"电视剧","server_type":"trimemedia"}]"#
+      : #"[{"id":"fn-guid","title":"电影","subtitle":"电影","type":"电影","server_type":"trimemedia"}]"#
     PlaybackURLProtocol.stub.configure {
       $0.bindings = #"[{"server":"mp","server_type":"trimemedia","status":"builtin"}]"#
       $0.mediaDetails["/api/v1/mediaserver/latest"] = cards
       $0.browse["mp|playing"] = cards
-      $0.browse["mp|detail|fn-guid"] = """
+      $0.browse["mp|detail|fn-guid"] = episode ? """
+        {"item_id":"fn-guid","server_type":"trimemedia","item_type":"Episode","title":"单集","series_name":"剧名",
+         "season_number":1,"episode_number":1,"tmdb_id":"987","parent_id":"folder-guid",
+         "can_play":true,"duration_ms":7200000,"resume_position_ms":61000,"media_sources":[]}
+        """ : """
         {"item_id":"fn-guid","server_type":"trimemedia","item_type":"Movie","title":"电影",
          "can_play":true,"duration_ms":7200000,"resume_position_ms":61000,"media_sources":[]}
         """
@@ -34428,15 +34461,28 @@ extension PlaybackCoordinatorTests {
     let recent = try XCTUnwrap(home.latestMedia.first)
     let resume = try XCTUnwrap(home.continueWatching.first)
     let movie = try libraryMovie(await home.cardDestination(
-      for: recent, server: "mp", using: MediaActionHandler(apiService: api), source: nil))
+      for: episode ? resume : recent, server: "mp", using: MediaActionHandler(apiService: api), source: nil, resume: episode))
     let model = LibraryMovieDetailModel(api: api, movie: movie)
     await model.load()
     XCTAssertEqual(model.detail?.item_id, "fn-guid")
     let target = try XCTUnwrap(model.playbackTarget)
-    XCTAssertEqual(home.continueWatchingAction(for: resume, server: "mp"), .play(target))
+    if episode {
+      XCTAssertEqual(model.standalone?.id, "fn-guid")
+      XCTAssertNil(model.serverTMDBID)
+      XCTAssertNil(model.similarSource)
+      XCTAssertNil(model.directory)
+    } else {
+      XCTAssertEqual(home.continueWatchingAction(for: resume, server: "mp"), .play(target))
+    }
     await run(coordinator, target)
     defer { coordinator.endCurrentSession() }
     XCTAssertNil(coordinator.failure)
+    if episode {
+      XCTAssertNil(coordinator.session?.playback.queueContext)
+      XCTAssertNil(coordinator.session?.episodeContextLoad)
+      XCTAssertEqual(titleSearchCount(), 0)
+      XCTAssertFalse(mpReads.contains { $0.url.lastPathComponent == "seasons" })
+    }
     XCTAssertEqual(coordinator.session?.item.id, "fn-guid")
     XCTAssertEqual(coordinator.session?.startSeconds, 61)
     XCTAssertEqual(PlaybackURLProtocol.stub.requests().filter { $0.url.lastPathComponent == "stream-info" }.map(mpQuery),
@@ -34460,7 +34506,6 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(home.inAppPlayableServers, ["mp"])
     let recent = try XCTUnwrap(home.latestMedia.first)
     let resume = try XCTUnwrap(home.continueWatching.first)
-    XCTAssertFalse(home.playsDirectly(recent, server: "mp"))
     let destination = await home.cardDestination(
       for: recent, server: "mp", using: MediaActionHandler(apiService: api), source: nil)
     guard case .libraryMovie(let movie) = destination else { return XCTFail("无探索权限仍可查看自己的媒体库条目") }
@@ -35197,7 +35242,6 @@ extension PlaybackCoordinatorTests {
     let resume = try XCTUnwrap(home.continueWatching.first)
     for enabled in [true, false] {
       PlaybackPreferences.setInAppPlaybackEnabled(enabled)
-      XCTAssertFalse(home.opensMediaServerApp(poster, server: name))
       XCTAssertFalse(home.canOpenMediaLibrary(poster))
       XCTAssertFalse(home.canOpenMediaLibrary(resume))
       if enabled {
@@ -35205,7 +35249,6 @@ extension PlaybackCoordinatorTests {
           return XCTFail("本地库可以应用内续播")
         }
       } else {
-        XCTAssertFalse(home.playsDirectly(poster, server: name))
         XCTAssertEqual(home.continueWatchingAction(for: resume, server: name), .detail)
       }
     }
@@ -35233,8 +35276,6 @@ extension PlaybackCoordinatorTests {
     let recent = try XCTUnwrap(home.latestMedia.first)
     let resume = try XCTUnwrap(home.continueWatching.first)
     XCTAssertTrue(home.canOpenMediaLibrary(recent))
-    XCTAssertFalse(home.opensMediaServerApp(recent, server: "mp"))
-    XCTAssertFalse(home.playsDirectly(recent, server: "mp"))
     XCTAssertEqual(home.continueWatchingAction(for: resume, server: "mp"), .detail)
     await home.focusCard(resume, server: "mp", origin: nil, resume: true)
     XCTAssertFalse(coordinator.hasPendingPrewarmFocusForTesting)
@@ -35634,6 +35675,109 @@ extension PlaybackCoordinatorTests {
     assertNoAdministrativePlaybackRequests()
   }
 
+  func testLibrarySeriesEpisodeAndSeasonAnchorToParentWithoutRecognition() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let (coordinator, api, streams) = mpPlayback()
+    let home = HomeViewModel(apiService: api)
+    let handler = MediaActionHandler(apiService: api)
+    let second = #"{"item_id":"e2","item_type":"Episode","series_id":"s1","season_number":2,"episode_number":1,"title":"自制片段"}"#
+    let season = #"{"item_id":"season2","item_type":"Season","series_id":"s1","season_number":2,"title":"下篇"}"#
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|s1"] = Self.mpSeries
+      $0.browse["mp|detail|e2"] = String(second.dropLast()) + #","tmdb_id":"999","media_sources":[{"id":"selected"}]}"#
+      $0.browse["mp|detail|season2"] = season
+      $0.browse["mp|seasons|s1"] = "[\(Self.mpSeason),\(season)]"
+      $0.browse["mp|season-episodes|s1|season1"] = "[\(Self.mpEpisode)]"
+      $0.browse["mp|season-episodes|s1|season2"] = "[\(second)]"
+    }
+    await home.refreshData(includeContinueWatching: false)
+    let folder = try movieFolder(home, server: "mp")
+    let favorites = MediaLibrary(server: folder.server, info: .favorites)
+    let preferences = LibraryMoviePreferences.shared
+    let old = preferences.opensLibraryDetail
+    defer { preferences.opensLibraryDetail = old }
+    preferences.opensLibraryDetail = false
+    for (library, key, kind) in [(folder, "season2", "Season"), (favorites, "e2", "Episode")] {
+      let card = try JSONDecoder().decode(MediaServerPlayItem.self, from: Data(
+        #"{"item_id":"\#(key)","type":"电视剧","title":"片段","item_type":"\#(kind)","server_type":"jellyfin"}"#.utf8))
+      let enabled = preferences.recognizes(library, baseURL: api.baseURL)
+      defer { preferences.setRecognition(enabled, for: library, baseURL: api.baseURL) }
+      preferences.setRecognition(false, for: library, baseURL: api.baseURL)
+      await home.focusCard(card, server: "mp", origin: folder.server.destination, library: library)
+      let entry = try libraryMovie(await home.cardDestination(for: card, server: "mp", using: handler,
+        source: nil, library: library))
+      let model = LibraryMovieDetailModel(api: api, movie: entry)
+      await model.load()
+      XCTAssertEqual(model.title, "长风渡")
+      XCTAssertEqual(model.headerCard?.playbackItemID, "s1")
+      XCTAssertEqual(model.watchMarkTarget?.item.itemID, "s1")
+      XCTAssertEqual(model.serverTMDBID, 100)
+      XCTAssertEqual(model.presentation.type, "电视剧")
+      XCTAssertNil(model.similarSource)
+      XCTAssertEqual(model.initialSeason?.number, 2)
+      XCTAssertEqual(model.heroEpisode?.id, "e2")
+      XCTAssertEqual(model.directory?.continuation?.id, "e1")
+      XCTAssertEqual(model.directory?.rows.map(\.id), ["e1", "e2"])
+      XCTAssertEqual(model.directory?.titles[try XCTUnwrap(model.initialSeason)], "下篇")
+      guard case .libraryEpisode(let queued, _) = model.playbackTarget else {
+        return XCTFail("指定的分集应当可播放")
+      }
+      XCTAssertEqual(queued.id, "e2")
+      XCTAssertEqual(queued.series.server, folder.server)
+      XCTAssertEqual(titleSearchCount(), 0)
+      XCTAssertNil(coordinator.session)
+      XCTAssertTrue(streams.selected.isEmpty)
+      preferences.setRecognition(true, for: library, baseURL: api.baseURL)
+      XCTAssertEqual(model.similarSource?.tmdb_id, 100)
+      XCTAssertEqual(model.similarSource?.type, "电视剧")
+      let manual = await model.openTMDB(using: handler, source: nil)
+      XCTAssertEqual(manual?.tmdb_id, 100)
+    }
+    let resume = try JSONDecoder().decode(MediaServerPlayItem.self, from: Data(
+      #"{"item_id":"e2","type":"电视剧","title":"长风渡","server_type":"jellyfin"}"#.utf8))
+    preferences.opensLibraryDetail = true
+    XCTAssertEqual(home.continueWatchingAction(for: resume, server: "mp"), .play(
+      .serverEpisode(serverName: "mp", itemID: "e2", destination: folder.server.destination)))
+    let longPress = try libraryMovie(await home.cardDestination(for: resume, server: "mp", using: handler,
+      source: nil, resume: true))
+    XCTAssertEqual(longPress.card.playbackKind, .episode)
+    let model = LibraryMovieDetailModel(api: api, movie: longPress)
+    await model.load()
+    XCTAssertEqual(model.heroEpisode?.id, "e2")
+    PlaybackPreferences.setInAppPlaybackEnabled(false)
+    XCTAssertNil(model.playbackTarget)
+    XCTAssertEqual(home.continueWatchingAction(for: resume, server: "mp"), .detail)
+  }
+
+  func testLibrarySeriesRefreshKeepsOnlyConfirmedOwnersAndPlayableEpisodes() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let (coordinator, api, _) = mpPlayback()
+    _ = try await mpConnection(coordinator)
+    let server = try XCTUnwrap(coordinator.favoriteCatalog?.server(named: "mp"))
+    let origin = MediaLibraryServer(name: "mp", destination: server.destination)
+    let card = try JSONDecoder().decode(MediaServerPlayItem.self, from: Data(
+      #"{"item_id":"s1","type":"电视剧","title":"片段","item_type":"Series","server_type":"jellyfin"}"#.utf8))
+    let model = LibraryMovieDetailModel(api: api, movie: .init(server: origin, itemID: "s1", card: card, library: nil))
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|s1"] = #"{"item_id":"s1","title":"片段","item_type":"Series"}"#
+      $0.browse["mp|seasons|s1"] = "[\(Self.mpSeason)]"
+      $0.browse["mp|season-episodes|s1|season1"] = "[\(Self.mpEpisode)]"
+    }
+    await model.load()
+    XCTAssertEqual(model.heroEpisode?.id, "e1")
+    XCTAssertNil(model.serverTMDBID)
+    XCTAssertNil(model.similarSource)
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|season-episodes|s1|season1"] =
+        #"[{"item_id":"e2","item_type":"Episode","series_id":"s1","season_number":1,"episode_number":2,"title":"新一集"}]"#
+    }
+    await model.load(refresh: true)
+    XCTAssertNil(model.episodeTarget("e1"))
+    XCTAssertEqual(model.heroEpisode?.id, "e2")
+    XCTAssertEqual(titleSearchCount(), 0)
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.contains("/tmdb/") })
+  }
+
   func testMPLatestWithExplorePlaysUnrecognizedSeriesOnlyAfterSelection() async throws {
     enableInAppPlaybackPreferenceForTest()
     let (coordinator, api, streams) = mpPlayback(admin: false, canExplore: true)
@@ -35654,9 +35798,13 @@ extension PlaybackCoordinatorTests {
     XCTAssertTrue(mpReads.isEmpty, "列表加载不预读整剧详情")
     let handler = MediaActionHandler(apiService: api)
     let destination = await home.cardDestination(for: card, server: "mp", using: handler, source: nil)
-    guard case .play(let target) = destination else { return XCTFail("已核对的整剧识别无结果时应从原卡起播") }
-    XCTAssertEqual(target, .serverItem(
-      serverName: "mp", itemID: "s1", destination: try XCTUnwrap(home.mediaServerDestination(named: "mp")), fileOnly: false))
+    let model = LibraryMovieDetailModel(api: api, movie: try libraryMovie(destination))
+    await model.load()
+    XCTAssertEqual(model.title, "自制剧")
+    XCTAssertEqual(model.directory?.rows.map(\.id), ["e1"])
+    let target = try XCTUnwrap(model.playbackTarget)
+    guard case .libraryEpisode(let entry, _) = target else { return XCTFail("应从媒体库详情起播") }
+    XCTAssertEqual(entry.id, "e1")
     XCTAssertFalse(handler.showTMDBNotFoundAlert)
     XCTAssertTrue(streams.selected.isEmpty)
     await run(coordinator, target)

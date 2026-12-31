@@ -1,24 +1,15 @@
 import SwiftUI
 
 /// 「我的收藏」：和媒体库浏览页一样的海报墙，没有排序和筛选。
-/// 电影、整剧和单季打开详情页，单集弹出小面板，长按可以取消收藏。
+/// 电影和剧集共用媒体库的详情分流，长按可以取消收藏。
 struct MediaFavoritesView: View {
   @ObservedObject private var apiService: APIService
   @ObservedObject private var imageLifecycle: PageImageLifecycle
   @EnvironmentObject private var homeViewModel: HomeViewModel
-  @EnvironmentObject private var mediaActionHandler: MediaActionHandler
   @EnvironmentObject private var notificationManager: NotificationManager
-  @EnvironmentObject private var navigationCoordinator: ImageNavigationCoordinator
-  @Environment(\.playbackFocusHandoff) private var playbackFocusHandoff
   @Environment(\.scenePhase) private var scenePhase
   @StateObject private var viewModel: MediaFavoritesViewModel
 
-  @State private var focusOwnerID = UUID()
-  /// 播放结束后等着写回起播那张卡的焦点。
-  @State private var focusRestore = PlaybackFocusRestore<String>()
-  @State private var episode: MediaFavorite?
-  /// 单集面板关掉后再起播，播放界面不能盖在还没关掉的面板上。
-  @State private var afterEpisodeDismiss: (() -> Void)?
   /// 本页 body 不读这个焦点值，焦点移动时不会让整面墙重新求值。
   @FocusState private var focusedItemID: String?
 
@@ -55,12 +46,8 @@ struct MediaFavoritesView: View {
           .focused($focusedItemID, equals: item.id)
       }
     )
-    .background(GridPlaybackFocusReturn(
-      restore: $focusRestore, focusedItemID: $focusedItemID, ownerID: focusOwnerID, itemIDs: itemIDs))
     .background {
-      if episode == nil {
-        GridCardFocusRequest(target: $viewModel.focusAfterRemoval, focusedItemID: $focusedItemID)
-      }
+      GridCardFocusRequest(target: $viewModel.focusAfterRemoval, focusedItemID: $focusedItemID)
     }
     .task(id: LinkLoad(servers: servers, itemIDs: itemIDs)) {
       let grouped = Dictionary(grouping: paginator.items.filter { $0.kind == .movie || $0.kind == .series }) { $0.target.server }
@@ -77,37 +64,6 @@ struct MediaFavoritesView: View {
     .onDisappear { viewModel.setPageActive(false) }
     .onChange(of: scenePhase) { _, phase in
       if phase == .active, imageLifecycle.phase == .active { viewModel.refresh() }
-    }
-    .onReceive(apiService.navigationResets) { _ in
-      afterEpisodeDismiss = nil
-      episode = nil
-    }
-    .onChange(of: homeViewModel.mediaLibraryServers) { _, _ in
-      if let episode, source(of: episode) == nil {
-        afterEpisodeDismiss = nil
-        self.episode = nil
-      }
-    }
-    .onChange(of: paginator.isRetired) { _, retired in
-      guard retired else { return }
-      afterEpisodeDismiss = nil
-      episode = nil
-    }
-    .sheet(item: $episode, onDismiss: {
-      let action = afterEpisodeDismiss
-      afterEpisodeDismiss = nil
-      action?()
-    }) { item in
-      let target = playbackTarget(of: item)
-      FavoriteEpisodeSheet(
-        viewModel: viewModel, favorites: apiService.sessionScope.favorites, favorite: item,
-        watchMarks: apiService.sessionScope.watchMarks,
-        onPlay: target.map { target in
-          {
-            afterEpisodeDismiss = { play(target, returningTo: item.id) }
-            episode = nil
-          }
-        })
     }
   }
 
@@ -130,24 +86,19 @@ struct MediaFavoritesView: View {
         itemCount: viewModel.paginator.items.count,
         imageConfigurationIdentity: apiService.imageConfigurationIdentity,
         pagePhase: imageLifecycle.phase,
-        onPlay: { play($0, returningTo: item.id) },
         onRemoveFavorite: { removeFavorite(item) },
         onFocus: onFocus
       )
       .equatable()
     } else {
       FavoriteItemCard(
-        viewModel: viewModel, item: item, showsServer: homeViewModel.mediaLibraryServers.count > 1,
+        viewModel: viewModel, item: item, server: source(of: item), active: imageLifecycle.phase == .active,
         action: {
           guard source(of: item) != nil else {
             notificationManager.show(message: "媒体服务器「\(item.target.server)」不可用", type: .info)
             return
           }
-          switch item.kind {
-          case .season: openSeason(item)
-          case .episode: episode = item
-          default: notificationManager.show(message: "暂不支持在电视上打开这类内容", type: .info)
-          }
+          notificationManager.show(message: "暂不支持在电视上打开这类内容", type: .info)
         },
         onRemoveFavorite: { removeFavorite(item) },
         onFocus: onFocus)
@@ -158,68 +109,6 @@ struct MediaFavoritesView: View {
     Task {
       guard let problem = await viewModel.removeFavorite(item) else { return }
       notificationManager.show(message: problem, type: .error)
-    }
-  }
-
-  /// 打开整剧的详情页，剧集一行直接选到这一季。
-  private func openSeason(_ item: MediaFavorite) {
-    guard let server = source(of: item) else { return }
-    let navigationSource = navigationCoordinator.sourceToken()
-    let actionSource = MediaActionSource(coordinator: navigationCoordinator, token: navigationSource)
-    Task {
-      let season: MoviePilotMediaItem
-      do {
-        season = try await viewModel.detail(of: item.target, forNavigation: true)
-      } catch is CancellationError {
-        return
-      } catch {
-        guard navigationCoordinator.isCurrent(navigationSource) else { return }
-        notificationManager.show(
-          message: APIError.readFailureText(error, fallback: "读取这一季的信息失败，请稍后重试"), type: .error)
-        return
-      }
-      guard source(of: item) == server, !viewModel.paginator.isRetired, navigationCoordinator.isCurrent(navigationSource) else { return }
-      guard let series = MediaServerPlayItem(seriesOf: season) else {
-        notificationManager.show(message: "没有找到这一季所属的剧集", type: .error)
-        return
-      }
-      switch await homeViewModel.cardDestination(
-        for: series, server: server.name, origin: server.destination,
-        using: mediaActionHandler, source: actionSource)
-      {
-      case .detail(var target):
-        guard !viewModel.paginator.isRetired, source(of: item) == server else { return }
-        target.tmdbSeasonHint = season.season_number
-        let poster = item.image.map {
-          MediaDetailEntryPosterSource.mediaServer(
-            image: $0, useCookies: item.useCookies, cardPosterPixelWidth: MediaServerPosterCard.posterPixelWidth)
-        }
-        navigationCoordinator.push(
-          target, loadingPosterURL: poster?.resolveURLs(using: apiService).first,
-          sourcePosterSources: [poster].compactMap { $0 }, ifCurrent: navigationSource)
-      case .play, .libraryMovie:
-        guard navigationCoordinator.isCurrent(navigationSource) else { return }
-        // 整剧起播可能跳到别的季，不能代替用户点选的单季。
-        notificationManager.show(message: "无法打开这一季的剧集详情", type: .info)
-      case nil:
-        break
-      }
-    }
-  }
-
-  // MARK: - 播放
-
-  private func playbackTarget(of episode: MediaFavorite) -> PlaybackTarget? {
-    guard let server = source(of: episode) else { return nil }
-    return homeViewModel.libraryPlaybackTarget(
-      for: MediaServerPlayItem(episode), server: server.name, destination: server.destination)
-  }
-
-  private func play(_ target: PlaybackTarget, returningTo itemID: String) {
-    let coordinator = apiService.sessionScope.playbackCoordinator
-    guard !viewModel.paginator.isRetired, (try? coordinator.checkLibraryTarget(target)) != nil else { return }
-    playbackFocusHandoff.play(returningTo: .homeMedia(ownerID: focusOwnerID, itemID: itemID), on: coordinator) {
-      coordinator.play(target)
     }
   }
 }
@@ -250,7 +139,9 @@ private struct FavoriteItemCard: View {
   @EnvironmentObject private var apiService: APIService
   let viewModel: MediaFavoritesViewModel
   let item: MediaFavorite
-  let showsServer: Bool
+  @EnvironmentObject private var home: HomeViewModel
+  let server: MediaLibraryServer?
+  let active: Bool
   let action: () -> Void
   let onRemoveFavorite: () -> Void
   let onFocus: (Bool) -> Void
@@ -267,24 +158,31 @@ private struct FavoriteItemCard: View {
   }
 
   var body: some View {
-    MediaCard(
-      title: title,
-      posterUrl: apiService.getMediaServerPosterImageURL(
-        image: item.image, useCookies: item.useCookies, cardPosterPixelWidth: MediaServerPosterCard.posterPixelWidth),
-      typeText: item.mediaType,
-      bottomLeftText: item.watchText,
-      bottomLeftSecondaryText: showsServer ? item.target.server : nil,
-      action: action,
-      onFocus: onFocus
-    )
-    .task(id: item.target.requestID) {
-      guard item.kind == .season else { return }
-      let name = try? await viewModel.detail(of: item.target).series_name?.nilIfBlank
-      if !Task.isCancelled { seriesName = name }
+    if let server, item.kind == .season || item.kind == .episode {
+      MediaServerPosterCard(
+        viewModel: home, item: MediaServerPlayItem(item), server: server.name, origin: server.destination,
+        loadsImage: true, library: .init(server: server, info: .favorites), displayTitle: title,
+        onRemoveFavorite: onRemoveFavorite, onFocus: onFocus, isPageActive: active)
+        .task(id: active ? item.target.requestID : nil) {
+          guard active, item.kind == .season else { return }
+          let name = try? await viewModel.detail(of: item.target).series_name?.nilIfBlank
+          if !Task.isCancelled { seriesName = name }
+        }
+    } else {
+      MediaCard(
+        title: title,
+        posterUrl: apiService.getMediaServerPosterImageURL(
+          image: item.image, useCookies: item.useCookies, cardPosterPixelWidth: MediaServerPosterCard.posterPixelWidth),
+        typeText: item.mediaType,
+        bottomLeftText: item.watchText,
+        bottomLeftSecondaryText: home.mediaLibraryServers.count > 1 ? item.target.server : nil,
+        action: action,
+        onFocus: onFocus
+      )
+      .accessibilityValue(item.watchText ?? "")
+      .compositingGroup()
+      .contextMenu { RemoveFavoriteButton(action: onRemoveFavorite) }
     }
-    .accessibilityValue(item.watchText ?? "")
-    .compositingGroup()
-    .contextMenu { RemoveFavoriteButton(action: onRemoveFavorite) }
   }
 }
 

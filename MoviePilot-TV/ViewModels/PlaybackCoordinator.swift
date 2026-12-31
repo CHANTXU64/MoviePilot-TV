@@ -54,9 +54,11 @@ indirect enum PlaybackTarget: Equatable {
   /// 用户在面板里指定的文件或轨道没有它，起不来时说明原因，不换成别的文件。
   case movieFile(MovieFileTarget, fallback: PlaybackTarget?)
   /// 媒体服务器上的一个单集（首页「继续观看」）：严格按用户点的这份文件播，续播点就在它上面。按它所属的整剧
-  /// 查 MoviePilot，认出这一集就把队列上下文附加上去（选集、上一集/下一集可用）；认不出或超时就没有上下文，
-  /// 仍然播这份文件。不转成按集播放：那道身份门是给「指定了哪一集、没指定文件」的详情页入口用的。
+  /// 查 MoviePilot，认出这一集就把队列上下文附加上去（选集、上一集/下一集可用）；认不出时先播原文件，后台查服务器目录。
+  /// 不转成按集播放：那道身份门是给「指定了哪一集、没指定文件」的详情页入口用的。
   case serverEpisode(serverName: String, itemID: String, destination: PlaybackServer.Destination? = nil)
+  /// 已核对单集，但 MP 没有返回所属剧编号。只播放原文件，不查整剧或建立队列。
+  case standaloneEpisode(MediaLibraryServer, ServerMediaItem)
   case libraryEpisode(LibraryQueuedEpisode, pick: EpisodeFilePick? = nil)
   /// 详情页（TMDB 来源）的「继续播放」判断按服务器上的这份播（没有反证）。`judgement` 是判断时读到的这份和当成哪一集：
   /// 起播时现读的条目过不了和按集起播同一处复核（`ServerEpisodeIndex.admit`：编号、季号集号、路径变了，或播出日期
@@ -73,7 +75,7 @@ indirect enum PlaybackTarget: Equatable {
     switch self {
     case .serverEpisode(let server, let id, _), .serverItem(let server, let id, _, _):
       return ServerFileRef(server: server, itemID: id)
-    case .libraryItem, .movieFile, .seriesFile, .episode, .localDisc, .libraryEpisode:
+    case .libraryItem, .movieFile, .seriesFile, .episode, .localDisc, .libraryEpisode, .standaloneEpisode:
       return nil
     }
   }
@@ -107,6 +109,7 @@ indirect enum PlaybackTarget: Equatable {
   var destination: PlaybackServer.Destination? {
     switch self {
     case .serverEpisode(_, _, let destination), .serverItem(_, _, let destination, _): destination
+    case .standaloneEpisode(let server, _): server.destination
     case .libraryEpisode(let entry, _): entry.series.server.destination
     case .seriesFile(_, _, _, let destination, _): destination
     case .episode(let queued, _): queued.intent.candidate?.destination ?? queued.continuationDestination
@@ -120,6 +123,7 @@ indirect enum PlaybackTarget: Equatable {
     switch self {
     case .libraryItem(_, _, _, let origin): origin
     case .movieFile(let movie, _): .server(movie.destination)
+    case .standaloneEpisode(let server, _): .server(server.destination)
     case .libraryEpisode(let entry, _): .server(entry.series.server.destination)
     case .serverItem, .serverEpisode, .seriesFile, .episode, .localDisc: .current
     }
@@ -133,7 +137,7 @@ indirect enum PlaybackTarget: Equatable {
   var requiresFile: Bool {
     switch self {
     case .serverItem(_, _, _, let fileOnly): fileOnly
-    case .serverEpisode, .seriesFile, .libraryEpisode: true
+    case .serverEpisode, .seriesFile, .libraryEpisode, .standaloneEpisode: true
     case .libraryItem, .movieFile, .episode, .localDisc: false
     }
   }
@@ -149,6 +153,7 @@ indirect enum PlaybackTarget: Equatable {
     case .libraryItem(let id, _, _, _), .serverItem(_, let id, _, _), .serverEpisode(_, let id, _): id
     case .seriesFile(_, let judgement, _, _, _): judgement.file?.id
     case .movieFile(let movie, _): movie.file.itemID
+    case .standaloneEpisode(_, let file): file.id
     case .libraryEpisode(let entry, _): entry.id
     case .episode, .localDisc: nil
     }
@@ -899,9 +904,9 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   }
 
   /// 通过 MP 读展示资料，和中转播放共用当前账号的详情缓存。直连的进度另从实际播放连接读取。
-  func libraryMovieDetail(_ movie: LibraryMovie, refresh: Bool = false) async throws -> MoviePilotMediaItem {
+  func libraryMovieDetail(_ movie: LibraryMovie, itemID: String? = nil, refresh: Bool = false) async throws -> MoviePilotMediaItem {
     guard let api = scope.apiService, let server = libraryMovieServer(movie),
-      api.canBrowseLibrary(on: movie.server), let id = movie.itemID else { throw PlaybackError.notFound }
+      api.canBrowseLibrary(on: movie.server), let id = itemID ?? movie.itemID else { throw PlaybackError.notFound }
     let detail: MoviePilotMediaItem?
     if api.backendVersion.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) {
       let client = MoviePilotMediaClient(server: server, scope: scope) { [weak self] in
@@ -913,7 +918,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       detail = try await api.fetchLibraryMovie(on: movie.server, itemID: id, refresh: refresh).normalized(for: server)
     }
     try scope.check()
-    guard let detail, detail.belongs(to: server), detail.item_id == id, detail.item()?.kind == .movie,
+    guard let detail, detail.belongs(to: server), detail.item_id == id,
+      movie.isSeries ? ["episode", "series", "season"].contains(detail.item_type.lowercased()) : detail.item()?.kind == .movie,
       libraryMovieServer(movie)?.identity == server.identity else { throw PlaybackError.notFound }
     return detail
   }
@@ -2086,7 +2092,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         guard let file = judgement.file else { return nil }
         (itemID, expected, owner) = (file.id, nil, nil)
         servers = [try catalog.serverForDirectItem(named: serverName, destination: target.destination)]
-      case .movieFile, .episode, .localDisc, .libraryEpisode:
+      case .movieFile, .episode, .localDisc, .libraryEpisode, .standaloneEpisode:
         return nil
       }
       origin = target.libraryOrigin
@@ -2331,6 +2337,17 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       candidates = [try catalog.serverForDirectItem(named: serverName, destination: target.destination)]
     case .localDisc(let inventory, let episode):
       return (try await prepareLocal(inventory, episode: episode, media: media, read: read), nil)
+    case .standaloneEpisode(let source, let listed):
+      let server = try catalog.serverForDirectItem(named: source.name, destination: source.destination)
+      let playback = try await serverPool.withConnection(to: server) { connection in
+        guard let current = try await connection.item(id: listed.id, timeout: nil),
+          ServerEpisodeIndex.matchesDirectFile(listed, current, matchedEpisode: false) else { throw PlaybackError.notFound }
+        let plan = try await PlaybackPreparation.prepare(current, on: connection, read: read)
+        var result = try await plan.prepareStream(using: read)
+        result.playbackDestination = source.destination
+        return result
+      }
+      return (playback, nil)
     case .libraryEpisode(let entry, let pick):
       let server = try catalog.serverForDirectItem(named: entry.series.server.name, destination: entry.series.server.destination)
       let playback = try await serverPool.withConnection(to: server) { connection in

@@ -90,6 +90,11 @@ nonisolated struct WatchMarkTarget: Equatable {
     return Self.episode(resolved.target, parent: parent, recorded: recorded, expectedID: id)
   }
 
+  static func libraryEpisode(_ item: FavoriteTarget, file: ServerMediaItem) -> Self? {
+    guard file.id == item.itemID, file.kind == .episode else { return nil }
+    return episode(item, parent: file.seriesID, recorded: file, expectedID: file.tmdbEpisodeID)
+  }
+
   static func favoriteEpisode(_ item: FavoriteTarget, detail: MoviePilotMediaItem) -> Self? {
     guard let recorded = detail.item(), recorded.kind == .episode, recorded.id == item.itemID else { return nil }
     return episode(item, parent: recorded.seriesID, recorded: recorded, expectedID: recorded.tmdbEpisodeID)

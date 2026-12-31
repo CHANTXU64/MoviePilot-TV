@@ -1734,7 +1734,7 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
     case .plex: return MediaServerType.plexRatingKey(explicit) ?? MediaServerType.plexRatingKey(raw_id?.value)
     case .jellyfin, .zspace: return explicit ?? raw_id?.value.nilIfBlank
     // 飞牛的最近添加和继续观看只在 id 里返回条目 GUID。
-    case .trimemedia where playbackKind == .movie: return explicit ?? raw_id?.value.nilIfBlank
+    case .trimemedia: return explicit ?? raw_id?.value.nilIfBlank
     default: return explicit
     }
   }

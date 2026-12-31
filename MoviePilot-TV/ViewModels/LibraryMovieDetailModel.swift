@@ -11,6 +11,22 @@ final class LibraryMovieDetailModel: ObservableObject {
   private let coordinator: PlaybackCoordinator
   @Published private(set) var detail: MoviePilotMediaItem?
   @Published private(set) var failed = false
+  @Published private(set) var standalone: ServerMediaItem?
+  @Published private(set) var directory: LibraryEpisodeDirectory?
+  @Published private(set) var loadingEpisodes = false
+  @Published private(set) var episodeError: String?
+  private(set) var requestedSeason: LibraryEpisodeDirectory.Season?
+  private(set) var requestedEpisode: String?
+  private var seriesTitle: String?
+  private var mediaType: String { movie.isSeries ? "电视剧" : "电影" }
+  var seriesID: String? { standalone == nil ? directory?.series.id ?? detail?.item_id : nil }
+  var headerCard: MediaServerPlayItem? {
+    guard movie.isSeries, standalone == nil else { return movie.card }
+    guard let id = seriesID else { return nil }
+    if id == movie.itemID, movie.card.playbackKind == .series { return movie.card }
+    return MediaServerPlayItem(id: id, title: title, type: mediaType, server_type: movie.card.serverType,
+      item_id: FlexibleString(id), item_type: "Series", server: movie.server.name)
+  }
   @Published private(set) var progress: PlaybackWatchState?
   @Published private(set) var hasReadProgress = false
   @Published private(set) var cast: [Person] = []
@@ -32,20 +48,24 @@ final class LibraryMovieDetailModel: ObservableObject {
     api.isValid && api.playbackAvailability.canReadMediaRows && coordinator.libraryMovieServer(movie) != nil
   }
 
-  var title: String { detail?.title.nilIfBlank ?? movie.card.title }
+  var title: String {
+    if standalone != nil { return seriesTitle ?? movie.card.title }
+    return detail?.title.nilIfBlank ?? seriesTitle ?? movie.card.title
+  }
   var year: String? { detail?.discMetadata.year?.nilIfBlank ?? movie.card.favoriteYear }
   var serverTMDBID: Int? {
-    MediaIdentifier.validNumericIdentifier(detail?.tmdb_id?.nilIfBlank.flatMap(Int.init))
+    guard standalone == nil else { return nil }
+    return MediaIdentifier.validNumericIdentifier(detail?.tmdb_id?.nilIfBlank.flatMap(Int.init))
   }
 
   var presentation: MediaInfo {
-    MediaInfo(tmdb_id: serverTMDBID, title: title, type: "电影", year: year, overview: detail?.overview)
+    MediaInfo(tmdb_id: serverTMDBID, title: title, type: mediaType, year: year, overview: detail?.overview)
   }
 
   var similarSource: MediaInfo? {
     guard isCurrent, api.accessPolicy.canViewDetails, let id = serverTMDBID else { return nil }
     if let library = movie.library, !LibraryMoviePreferences.shared.recognizes(library, baseURL: api.baseURL) { return nil }
-    return MediaInfo(tmdb_id: id, source: "themoviedb", type: "电影")
+    return MediaInfo(tmdb_id: id, source: "themoviedb", type: mediaType)
   }
 
   func openTMDB(using handler: MediaActionHandler, source: MediaActionSource?) async -> MediaInfo? {
@@ -55,6 +75,10 @@ final class LibraryMovieDetailModel: ObservableObject {
   }
 
   func load(refresh: Bool = false) async {
+    if movie.isSeries {
+      await loadSeries(refresh: refresh)
+      return
+    }
     guard isCurrent, detail == nil || refresh else { return }
     guard movie.itemID != nil, api.canBrowseLibrary(on: movie.server) else { return }
     do {
@@ -69,7 +93,150 @@ final class LibraryMovieDetailModel: ObservableObject {
     }
   }
 
+  /// 季、集入口只认服务器给出的所属剧。单集的 TMDB ID 不能用来查整剧。
+  private func loadSeries(refresh: Bool) async {
+    guard isCurrent, directory == nil || directory?.partial == true || refresh else { return }
+    guard let id = movie.itemID, let server = coordinator.libraryMovieServer(movie) else {
+      episodeError = "服务器没有提供可用的剧集编号"
+      return
+    }
+    loadingEpisodes = true
+    episodeError = nil
+    defer { if !Task.isCancelled { loadingEpisodes = false } }
+    let kind = movie.card.playbackKind
+    let canBrowse = api.canBrowseLibrary(on: movie.server)
+    var series = kind == .series ? id : movie.card.browseSeriesID?.nilIfBlank
+    var number = movie.card.browseSeason
+    var seasonID = kind == .season ? id : nil
+    var episodeID = kind == .episode ? id : nil
+    var parent: MoviePilotMediaItem?
+    if series == nil {
+      if canBrowse, let actual = try? await coordinator.libraryMovieDetail(movie, refresh: refresh) {
+        guard !Task.isCancelled, isCurrent else { return }
+        let type = actual.item_type.lowercased()
+        guard kind == .unspecifiedTV || (type == "season" && kind == .season) || (type == "episode" && kind == .episode)
+        else { episodeError = "媒体条目已变化，请重新打开"; return }
+        if type == "series" {
+          series = id
+          parent = actual
+        } else {
+          series = actual.series_id?.nilIfBlank
+          seriesTitle = actual.series_name?.nilIfBlank
+          if type == "episode", series == nil, let file = actual.item() {
+            directory = nil
+            standalone = file
+            detail = actual
+            return
+          }
+          seasonID = type == "season" ? id : actual.season_id
+          number = actual.season_number
+          episodeID = type == "episode" ? id : nil
+        }
+      } else if let file = await coordinator.libraryCardItem(server: server, itemID: id) {
+        guard !Task.isCancelled, isCurrent else { return }
+        if file.kind == .series, kind == .unspecifiedTV { series = id }
+        if file.kind == .episode, kind != .season {
+          series = file.seriesID
+          seriesTitle = file.seriesName
+          if series == nil {
+            directory = nil
+            standalone = file
+            detail = nil
+            return
+          }
+          number = file.seasonNumber
+          episodeID = id
+        }
+      }
+    }
+    guard !Task.isCancelled, isCurrent else { return }
+    guard let series else { episodeError = "无法确定所属剧集，请重试"; return }
+    let ref = LibrarySeries(server: movie.server, id: series)
+    if standalone != nil || (seriesID != nil && seriesID != series) {
+      standalone = nil
+      detail = nil
+      directory = nil
+      setCredits([])
+    }
+    // 整剧的展示资料和集目录独立加载。获取简介失败时仍能选集。
+    async let metadata: Void = loadSeriesInfo(series, known: parent, canBrowse: canBrowse, refresh: refresh)
+    let anchor = LibraryEpisodeDirectory.Season(id: seasonID, number: number)
+    requestedEpisode = episodeID
+    requestedSeason = seasonID == nil && number == nil ? nil : anchor
+    do {
+      let result = try await coordinator.libraryDirectory(ref, preferredSeason: number, refresh: refresh) { [weak self] preview in
+        guard let self, directory == nil, isCurrent else { return }
+        directory = preview
+      }
+      guard !Task.isCancelled, isCurrent else { return }
+      directory = result
+      if requestedEpisode != nil, result.file(id) == nil { episodeError = "所选分集已不在当前目录中" }
+      else if kind == .season, anchoredSeason == nil { episodeError = "所选季已不在当前目录中" }
+      else if !result.gaps.isEmpty { episodeError = "部分剧集读取失败，请重试" }
+    } catch {
+      guard !Task.isCancelled, isCurrent else { return }
+      episodeError = "剧集读取失败，请重试"
+    }
+    await metadata
+  }
+
+  private func loadSeriesInfo(_ id: String, known: MoviePilotMediaItem?, canBrowse: Bool, refresh: Bool) async {
+    guard canBrowse else { return }
+    var result = known
+    if result == nil { result = try? await coordinator.libraryMovieDetail(movie, itemID: id, refresh: refresh) }
+    guard !Task.isCancelled, isCurrent else { return }
+    guard let result, result.item()?.kind == .series else { failed = true; return }
+    failed = false
+    detail = result
+    setCredits(result.people)
+  }
+
+  var initialSeason: LibraryEpisodeDirectory.Season? {
+    guard let directory else { return nil }
+    if let requestedEpisode, let row = directory.row(containing: requestedEpisode) { return row.season }
+    if let anchoredSeason { return anchoredSeason }
+    return directory.continuation.flatMap { directory.row(containing: $0.id)?.season } ?? directory.rows.first?.season ?? directory.seasons.first
+  }
+
+  private var anchoredSeason: LibraryEpisodeDirectory.Season? {
+    guard let directory, let requestedSeason else { return nil }
+    if let id = requestedSeason.id, directory.seasons.contains(where: { $0.id != nil }) {
+      return directory.seasons.first { $0.id == id }
+    }
+    guard let number = requestedSeason.number else { return nil }
+    let matches = directory.seasons.filter { $0.number == number }
+    return matches.count == 1 ? matches.first : nil
+  }
+
+  var heroEpisode: ServerMediaItem? {
+    if let standalone { return standalone }
+    guard let directory else { return nil }
+    if let requestedEpisode { return directory.file(requestedEpisode) }
+    guard !directory.partial else { return nil }
+    guard movie.card.playbackKind == .season else { return directory.continuation }
+    guard let season = anchoredSeason else { return nil }
+    let items = directory.rows.filter { $0.season == season }.flatMap(\.copies)
+    return PlaybackEpisodeProgress.upNext(in: items)?.episode ?? PlaybackEpisodeOrder.firstEpisode(in: items)
+  }
+
+  var canPlayEpisodes: Bool {
+    guard isCurrent, let server = coordinator.libraryMovieServer(movie), server.isPlayable,
+      api.playbackAvailability.offers(mediaType: mediaType) else { return false }
+    return server.type.lowercased() != MediaServerType.trimemedia.rawValue ||
+      api.backendVersion.supportsReading(InAppPlaybackAvailability.trimemediaStreamMinimumVersion)
+  }
+
+  func episodeTarget(_ id: String, pick: EpisodeFilePick? = nil) -> PlaybackTarget? {
+    guard canPlayEpisodes, let directory, directory.file(id)?.hasFile == true else { return nil }
+    return .libraryEpisode(.init(directory: directory, id: id), pick: pick)
+  }
+
   var playbackTarget: PlaybackTarget? {
+    if let standalone {
+      guard canPlayEpisodes, standalone.hasFile else { return nil }
+      return .standaloneEpisode(movie.server, standalone)
+    }
+    if movie.isSeries { return heroEpisode.flatMap { episodeTarget($0.id) } }
     guard isCurrent, let server = coordinator.libraryMovieServer(movie), server.isPlayable,
       HomeViewModel.inAppPlaybackItemID(
         movie.card, server: server.name, playableServers: [server.name], serverType: server.type,
@@ -80,12 +247,14 @@ final class LibraryMovieDetailModel: ObservableObject {
 
   /// 详情按钮会一直留在屏幕上，需要读取真实状态并接收播放结束、手动标记的更新。
   var watchMarkTarget: WatchMarkTarget? {
-    guard isCurrent, let item = FavoriteTarget(server: movie.server.name, itemID: movie.itemID,
+    guard isCurrent, let item = FavoriteTarget(server: movie.server.name, itemID: movie.isSeries && standalone == nil ? seriesID : movie.itemID,
       serverType: movie.card.serverType, destination: movie.server.destination) else { return nil }
-    return .detail(item, kind: .movie, media: presentation)
+    if let standalone { return .libraryEpisode(item, file: standalone) }
+    return .detail(item, kind: movie.isSeries ? .series : .movie, media: presentation)
   }
 
   func readProgress() async {
+    guard !movie.isSeries else { return }
     guard let target = playbackTarget else { return }
     let decision = await coordinator.movieSelection(for: target)
     guard !Task.isCancelled, playbackTarget == target else { return }
@@ -163,7 +332,8 @@ final class LibraryMovieDetailModel: ObservableObject {
   var source: [String] { [movie.server.name, movie.library?.name].compactMap { $0 } }
 
   var fileSummary: [String] {
-    (detail?.media_sources ?? []).enumerated().map { index, source in
+    guard !movie.isSeries || standalone != nil else { return [] }
+    return (detail?.media_sources ?? []).enumerated().map { index, source in
       let streams = source.streams.compactMap { $0 }
       var lines = [source.name?.nilIfBlank ?? "版本 \(index + 1)"]
       var info = [source.container?.uppercased()].compactMap { $0 }

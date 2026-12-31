@@ -14,8 +14,10 @@ struct LibraryMovie: Hashable {
     hasher.combine(library?.id)
   }
 
+  var isSeries: Bool { card.type == "电视剧" }
+
   var playbackTarget: PlaybackTarget? {
-    guard let itemID else { return nil }
+    guard !isSeries, let itemID else { return nil }
     return .serverItem(serverName: server.name, itemID: itemID, destination: server.destination, fileOnly: true)
   }
 }

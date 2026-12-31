@@ -6,13 +6,9 @@ struct MediaLibraryBrowseView: View {
   @ObservedObject private var imageLifecycle: PageImageLifecycle
   @EnvironmentObject private var homeViewModel: HomeViewModel
   @EnvironmentObject private var navigationCoordinator: ImageNavigationCoordinator
-  @Environment(\.playbackFocusHandoff) private var playbackFocusHandoff
   @StateObject private var viewModel: MediaLibraryBrowseViewModel
 
   @State private var searchText = ""
-  @State private var focusOwnerID = UUID()
-  /// 播放结束后等着写回起播那张卡的焦点。
-  @State private var focusRestore = PlaybackFocusRestore<String>()
   /// 本页 body 不读这两个焦点值，焦点移动时不会让整面墙重新求值。
   @FocusState private var focusedItemID: String?
   @FocusState private var focusedControl: MediaLibraryBrowseControls.Control?
@@ -53,7 +49,6 @@ struct MediaLibraryBrowseView: View {
           itemCount: paginator.items.count,
           imageConfigurationIdentity: apiService.imageConfigurationIdentity,
           pagePhase: imageLifecycle.phase,
-          onPlay: { play($0, from: item) },
           onOpenCollection: {
             navigationCoordinator.push(MediaLibraryBrowseRequest(library: library, collection: item))
           },
@@ -63,8 +58,6 @@ struct MediaLibraryBrowseView: View {
         .focused($focusedItemID, equals: item.id)
       }
     )
-    .background(GridPlaybackFocusReturn(
-      restore: $focusRestore, focusedItemID: $focusedItemID, ownerID: focusOwnerID, itemIDs: itemIDs))
     .task { await viewModel.loadInitialData() }
     .task(id: LinkLoad(server: server, itemIDs: itemIDs)) {
       await viewModel.loadLibraryLinks(using: homeViewModel, on: server)
@@ -87,38 +80,6 @@ struct MediaLibraryBrowseView: View {
         onEnterGrid: { focusedItemID = $0 })
     }
   }
-
-  // MARK: - 焦点
-
-  /// 不经过详情页直接起播：播放器盖上之后退出时，焦点要回到这张卡。
-  private func play(_ target: PlaybackTarget, from item: MediaServerPlayItem) {
-    let coordinator = apiService.sessionScope.playbackCoordinator
-    playbackFocusHandoff.play(
-      returningTo: .homeMedia(ownerID: focusOwnerID, itemID: item.id), on: coordinator
-    ) {
-      coordinator.play(target)
-    }
-  }
-}
-
-/// 起播后的焦点交接。单独成一个视图，焦点每移动一次只重新求值这里。
-struct GridPlaybackFocusReturn: View {
-  @Binding var restore: PlaybackFocusRestore<String>
-  @FocusState.Binding var focusedItemID: String?
-  let ownerID: UUID
-  let itemIDs: [String]
-
-  var body: some View {
-    Color.clear
-      .playbackFocusReturn(
-        $restore, focused: focusedItemID, focus: $focusedItemID,
-        canRestore: { itemIDs.contains($0) },
-        match: { target in
-          guard case .homeMedia(let owner, let itemID) = target, owner == ownerID else { return nil }
-          return itemID
-        }
-      )
-  }
 }
 
 /// 网格重新求值时，内容和位置没变的卡片直接跳过。
@@ -131,7 +92,6 @@ struct MediaLibraryGridCard: View, Equatable {
   let itemCount: Int
   let imageConfigurationIdentity: String
   let pagePhase: PageImagePhase
-  let onPlay: (PlaybackTarget) -> Void
   var onOpenCollection: (() -> Void)? = nil
   /// 收藏页的卡片才有「取消收藏」。
   var onRemoveFavorite: (() -> Void)? = nil
@@ -154,7 +114,6 @@ struct MediaLibraryGridCard: View, Equatable {
       server: library.server.name,
       origin: library.server.destination,
       loadsImage: true,
-      onPlay: onPlay,
       library: library,
       onOpenCollection: onOpenCollection,
       onRemoveFavorite: onRemoveFavorite,

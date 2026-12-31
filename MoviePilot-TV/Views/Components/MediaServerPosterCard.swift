@@ -19,10 +19,10 @@ struct MediaServerPosterCard: View {
   let server: String
   let origin: PlaybackServer.Destination?
   let loadsImage: Bool
-  /// 不经过详情页直接起播，由所在的行或页面登记退出后焦点交回哪张卡。
-  let onPlay: (PlaybackTarget) -> Void
   var library: MediaLibrary? = nil
-  private var recognizes: Bool { viewModel.allowsMovieRecognition(item, in: library) }
+  /// 收藏可以把剧名和季集号拼在一起展示，识别只使用原始卡片。
+  var displayTitle: String? = nil
+  private var recognizes: Bool { viewModel.allowsLibraryRecognition(item, in: library) }
   /// 打开这个合集；不会出现合集的地方不传。
   var onOpenCollection: (() -> Void)? = nil
   /// 收藏页的卡片才有「取消收藏」。
@@ -33,13 +33,11 @@ struct MediaServerPosterCard: View {
   private var opensCollection: Bool { item.isCollection && onOpenCollection != nil }
 
   var body: some View {
-    let opensApp = !opensCollection && viewModel.opensMediaServerApp(item, server: server)
-    let playsDirectly = !opensCollection && !opensApp && viewModel.playsDirectly(item, server: server)
     let sources = posterSources
     let focus = isFocused && isPageActive && scenePhase == .active && navigationCoordinator.isStackInteractive
       ? LibraryCardFocus(item: item, server: server, origin: origin) : nil
     MediaCard(
-      title: item.title,
+      title: displayTitle ?? item.title,
       posterUrl: sources.primary?.resolveURLs(using: apiService).first,
       posterFallbackUrl: sources.fallback?.resolveURLs(using: apiService).first,
       typeText: item.type,
@@ -47,13 +45,11 @@ struct MediaServerPosterCard: View {
       bottomLeftText: item.watchText,
       bottomLeftSecondaryText: onRemoveFavorite != nil && viewModel.mediaLibraryServers.count > 1 ? server : nil,
       source: nil,
-      bottomLeftIcon: opensApp ? AppSymbol.openInLibrary : playsDirectly ? AppSymbol.play : nil,
+      bottomLeftIcon: nil,
       loadsImage: loadsImage,
       action: {
         if opensCollection {
           onOpenCollection?()
-        } else if opensApp {
-          openInServerApp()
         } else {
           openDetail()
         }
@@ -64,7 +60,7 @@ struct MediaServerPosterCard: View {
       },
       // 媒体服务器上没有封面或读不到时，改用 TMDB 海报。合集不是影片，按名称找只会找错。
       onPosterUnavailable: {
-        guard recognizes, !item.isCollection else { return }
+        guard recognizes, !item.isCollection, item.playbackKind != .season else { return }
         viewModel.loadPosterFallback(for: item, server: server)
       }
     )
@@ -74,9 +70,7 @@ struct MediaServerPosterCard: View {
       await viewModel.focusCard(focus.item, server: focus.server, origin: focus.origin, library: library)
     }
     .accessibilityValue(item.watchText ?? "")
-    .accessibilityHint(
-      opensCollection
-        ? "打开合集" : opensApp ? "在媒体服务器 App 中打开" : playsDirectly ? "播放" : "打开详情")
+    .accessibilityHint(opensCollection ? "打开合集" : "打开详情")
     .compositingGroup()
     .watchMarkMenu(LibraryCardFocus(item: item, server: server, origin: origin), api: apiService,
       active: isPageActive && navigationCoordinator.isStackInteractive) {
@@ -85,19 +79,13 @@ struct MediaServerPosterCard: View {
       } else if !item.isCollection {
         MediaFavoriteMenuButton(card: LibraryCardFocus(item: item, server: server, origin: origin))
       }
-      // 按下打开的那一种不再重复列出；有详情页的不在这里直接播放，播放从详情页开始。
-      // 跳转媒体服务器 App 只在不能应用内播放时发生，这时没有「直接播放」可选，只给详情。
-      if opensApp && navigationCoordinator.canViewDetails {
-        Button(action: openDetail) {
-          Label("详情", systemImage: AppSymbol.details)
-        }
-      } else if !opensApp && viewModel.canOpenMediaLibrary(item) {
+      if viewModel.canOpenMediaLibrary(item) {
         Button(action: openInServerApp) {
           Label("跳转媒体库", systemImage: AppSymbol.openInLibrary)
         }
       }
       if !item.isCollection {
-        if recognizes && navigationCoordinator.canViewDetails {
+        if recognizes && item.playbackKind != .season && navigationCoordinator.canViewDetails {
           LibraryRecognitionButton(viewModel: viewModel, item: item, server: server, origin: origin)
         }
         MediaServerSearchMenuItems(viewModel: viewModel, item: item, server: server, origin: origin)
@@ -138,9 +126,6 @@ struct MediaServerPosterCard: View {
       case .libraryMovie(let movie):
         guard navigationCoordinator.isCurrent(navigationSource) else { return }
         navigationCoordinator.push(movie)
-      case .play(let target):
-        guard navigationCoordinator.isCurrent(navigationSource) else { return }
-        onPlay(target)
       case nil:
         break
       }

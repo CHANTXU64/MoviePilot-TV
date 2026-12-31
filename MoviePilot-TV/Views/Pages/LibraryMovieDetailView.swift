@@ -20,7 +20,15 @@ struct LibraryMovieDetailView: View {
   @State private var selection = MediaDetailCreditKind.cast
   @State private var showsOptions = false
   @State private var pendingPlayback: PlaybackTarget?
+  @State private var episodeSheet: EpisodeSheet?
+  @State private var pendingReturn: PlaybackFocusTarget?
   @State private var reading: Reading?
+
+  private struct EpisodeSheet: Identifiable {
+    let id: String
+    let focus: PlaybackFocusTarget
+  }
+
   @State private var retry = 0
   @State private var progressRevision = 0
   @State private var tmdbTask: Task<Void, Never>?
@@ -44,8 +52,8 @@ struct LibraryMovieDetailView: View {
     allowsRequests && phase == .active && imageLifecycle.phase == .active && model.isCurrent
   }
 
-  private var card: LibraryCardFocus {
-    LibraryCardFocus(item: model.movie.card, server: model.movie.server.name, origin: model.movie.server.destination)
+  private var card: LibraryCardFocus? {
+    model.headerCard.map { LibraryCardFocus(item: $0, server: model.movie.server.name, origin: model.movie.server.destination) }
   }
 
   private var creditKind: MediaDetailCreditKind? {
@@ -54,8 +62,10 @@ struct LibraryMovieDetailView: View {
 
   private var showsSimilar: Bool { model.similarSource != nil && DetailMediaShelf.shows(model.similar) }
 
+  private var showsEpisodes: Bool { model.movie.isSeries && model.standalone == nil }
+
   private var layout: DetailContentLayout {
-    var rows: [String] = []
+    var rows: [String] = showsEpisodes ? ["episodes"] : []
     if creditKind != nil { rows.append("credits") }
     if !model.fileSummary.isEmpty { rows.append("files") }
     if showsSimilar { rows.append("similar") }
@@ -65,9 +75,10 @@ struct LibraryMovieDetailView: View {
   var body: some View {
     DetailPageShell(
       routeID: routeID, imageLifecycle: imageLifecycle, background: model.background(allowsRequests: allowsRequests),
-      allowsRequests: allowsRequests, isHeaderLoading: false, isContentLoading: false, title: model.title,
+      allowsRequests: allowsRequests, isHeaderLoading: showsEpisodes && model.directory == nil && model.episodeError == nil,
+      isContentLoading: false, title: model.title,
       showsContentPage: $contentPage, focusedButton: $button, focusedAccessory: $accessory, focusedRow: $focusedRow,
-      preferredButton: { model.playbackTarget == nil ? .otherInfo : .play },
+      preferredButton: { model.playbackTarget == nil && !waitingForEpisode ? .otherInfo : .play },
       canReturnToPlay: { model.playbackTarget != nil },
       contentLayout: { layout }
     ) {
@@ -75,8 +86,8 @@ struct LibraryMovieDetailView: View {
     } rows: { page in
       rows(page)
     }
-    .task(id: active ? retry : nil) {
-      if active { await model.load(refresh: retry > 0) }
+    .task(id: active ? retry + (model.movie.isSeries ? progressRevision : 0) : nil) {
+      if active { await model.load(refresh: retry > 0 || (model.movie.isSeries && progressRevision > 0)) }
     }
     .task(id: active ? progressRevision : nil) {
       if active { await model.readProgress() }
@@ -85,8 +96,8 @@ struct LibraryMovieDetailView: View {
       guard active, model.similarSource != nil, model.similar.items.isEmpty else { return }
       await model.similar.refresh()
     }
-    .task(id: active ? card.favoriteTarget(using: api)?.requestID : nil) {
-      if active { await card.prepareFavorite(using: api) }
+    .task(id: active ? card?.favoriteTarget(using: api)?.requestID : nil) {
+      if active { await card?.prepareFavorite(using: api) }
     }
     .onReceive(coordinator.watchStateUpdates) { change in
       guard change.serverName == nil || change.serverName == model.movie.server.name else { return }
@@ -100,6 +111,20 @@ struct LibraryMovieDetailView: View {
       if !active { cancelRequests() }
     }
     .onDisappear { cancelRequests() }
+    .sheet(item: $episodeSheet, onDismiss: {
+      defer { pendingPlayback = nil; pendingReturn = nil }
+      if let pendingPlayback, let pendingReturn { play(pendingPlayback, returningTo: pendingReturn) }
+    }) { sheet in
+      if let row = model.directory?.row(containing: sheet.id) {
+        LibraryEpisodeOptions(model: model, api: api, row: row, play: { target in
+          pendingPlayback = target
+          pendingReturn = sheet.focus
+          episodeSheet = nil
+        }, fileID: sheet.id)
+      } else {
+        ReadingSheet(title: model.title, blocks: [ReadingBlock("这一集已不在当前目录中")])
+      }
+    }
     .sheet(item: $reading) { content in
       ReadingSheet(title: content.title, blocks: content.blocks)
     }
@@ -124,21 +149,33 @@ struct LibraryMovieDetailView: View {
     model.similar.cancel()
   }
 
+  private var waitingForEpisode: Bool {
+    showsEpisodes && model.canPlayEpisodes && model.episodeError == nil &&
+      (model.directory == nil || model.directory?.partial == true) && model.playbackTarget == nil
+  }
+
   private var hero: some View {
     DetailHero(
       title: model.title, primaryFacts: model.facts, overview: model.detail?.overview, secondaryFacts: model.source,
-      credits: model.credits, isLoading: false, isFailed: model.failed, statusMessage: nil, isVerifyingSignIn: false
+      credits: model.credits, isLoading: false, isFailed: model.failed, statusMessage: model.episodeError, isVerifyingSignIn: false
     ) {
       HStack(spacing: 20) {
-        if let target = model.playbackTarget {
-          Button { play(target) } label: {
-            HeroPlayButtonLabel(label: MediaDetailView.heroPlayLabel(
-              isReady: model.hasReadProgress, seriesAction: nil, movieProgress: model.progress?.fraction,
-              resumesMovie: model.progress?.resumes == true))
+        if waitingForEpisode || model.playbackTarget != nil {
+          Button {
+            if let target = model.playbackTarget { play(target) }
+            else { coordinator.inform("正在读取剧集") }
+          } label: {
+            HeroPlayButtonLabel(label: playLabel, checkingLibrary: waitingForEpisode)
           }
-          .accessibilityLabel(model.progress?.resumes == true ? "继续播放" : "播放")
+          .accessibilityLabel(waitingForEpisode ? "正在读取剧集" : playLabel?.accessibilityLabel ?? "播放")
           .focused($button, equals: .play)
-          Button { showsOptions = true } label: {
+        }
+        if model.standalone == nil, let target = model.playbackTarget {
+          Button {
+            if case .libraryEpisode(let entry, _) = target {
+              episodeSheet = EpisodeSheet(id: entry.id, focus: .detailHeader(routeID: routeID))
+            } else { showsOptions = true }
+          } label: {
             Image(systemName: AppSymbol.playbackOptions)
           }
           .buttonBorderShape(.circle)
@@ -161,7 +198,7 @@ struct LibraryMovieDetailView: View {
           .accessibilityHint("手动识别并打开 TMDB 详情")
           .focused($accessory, equals: .tmdb)
         }
-        if model.failed {
+        if model.failed || model.episodeError != nil {
           Button { retry += 1 } label: { Image(systemName: AppSymbol.retry) }
             .buttonBorderShape(.circle)
             .accessibilityLabel("重新读取媒体库详情")
@@ -172,15 +209,27 @@ struct LibraryMovieDetailView: View {
     }
   }
 
+  private var playLabel: HeroPlayLabel? {
+    guard let file = model.heroEpisode else {
+      return MediaDetailView.heroPlayLabel(isReady: model.hasReadProgress, seriesAction: nil,
+        movieProgress: model.progress?.fraction, resumesMovie: model.progress?.resumes == true)
+    }
+    let action = file.watchState.resumes ? "继续播放" : "播放"
+    let season = file.seasonNumber.map { $0 == 0 ? "特别篇" : "第 \($0) 季" }
+    let episode = file.episodeNumber.map { "第 \($0) 集" } ?? file.name?.nilIfBlank
+    let title = [action, season, episode].compactMap { $0 }.joined(separator: " ")
+    return HeroPlayLabel(title: title, progress: file.watchState.fraction, accessibilityLabel: title)
+  }
+
   @ViewBuilder
   private var favorite: some View {
-    if let target = card.favoriteTarget(using: api),
-      let action = api.sessionScope.favorites.presentation(of: target, listed: model.movie.card.favorite) {
+    if let target = card?.favoriteTarget(using: api),
+      let action = api.sessionScope.favorites.presentation(of: target, listed: model.headerCard?.favorite) {
       Button {
         let favorites = api.sessionScope.favorites
         Task {
-          guard active, card.favoriteTarget(using: api)?.requestID == target.requestID else { return }
-          if let problem = await favorites.perform(action, on: target, card: model.movie.card), active {
+          guard active, card?.favoriteTarget(using: api)?.requestID == target.requestID else { return }
+          if let problem = await favorites.perform(action, on: target, card: model.headerCard), active {
             notifications.show(message: problem, type: .error)
           }
         }
@@ -195,6 +244,13 @@ struct LibraryMovieDetailView: View {
 
   @ViewBuilder
   private func rows(_ page: DetailPageRows) -> some View {
+    if showsEpisodes {
+      page.row("episodes") { header in
+        LibraryEpisodeShelf(model: model, ownerID: routeID, showsHeader: header, active: active,
+          retry: { retry += 1 }, play: { play($0, returningTo: $1) },
+          options: { episodeSheet = EpisodeSheet(id: $0, focus: $1) })
+      }
+    }
     if let creditKind {
       page.row("credits") { header in
         DetailCreditsRow(
@@ -252,10 +308,16 @@ struct LibraryMovieDetailView: View {
     reading = Reading(title: model.title, blocks: blocks)
   }
 
-  private func play(_ target: PlaybackTarget) {
-    guard active, navigation.topEntryID == routeID, model.playbackTarget != nil else { return }
-    handoff.play(returningTo: .detailHeader(routeID: routeID), on: coordinator) {
-      coordinator.play(target, media: model.presentation)
+  private func play(_ target: PlaybackTarget, returningTo focus: PlaybackFocusTarget? = nil) {
+    guard active, navigation.topEntryID == routeID else { return }
+    if case .libraryEpisode(let entry, _) = target {
+      guard model.canPlayEpisodes, entry.directory === model.directory else {
+        coordinator.inform("剧集已变化，请重新选择")
+        return
+      }
+    } else if model.playbackTarget == nil { return }
+    handoff.play(returningTo: focus ?? .detailHeader(routeID: routeID), on: coordinator) {
+      coordinator.play(target, media: model.movie.isSeries ? nil : model.presentation)
     }
   }
 

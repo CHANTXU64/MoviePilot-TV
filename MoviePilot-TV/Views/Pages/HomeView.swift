@@ -899,7 +899,6 @@ private struct MediaSectionView: View {
       server: selectedServer,
       origin: library?.server.destination ?? viewModel.mediaServerDestination(named: selectedServer),
       loadsImage: loadsImage,
-      onPlay: { play($0, from: item) },
       library: library,
       onOpenCollection: library.map { library in
         { navigationCoordinator.push(MediaLibraryBrowseRequest(library: library, collection: item)) }
@@ -969,8 +968,6 @@ private struct MediaSectionView: View {
         switch action {
         case .play(let target):
           play(target, from: item, prewarm: true)
-        case .openInServerApp:
-          openMediaItem(item)
         case .detail:
           openDetail(item, server: server, origin: origin)
         }
@@ -990,7 +987,7 @@ private struct MediaSectionView: View {
       active: isPageActive && navigationCoordinator.isStackInteractive, continuing: true) {
       MediaFavoriteMenuButton(card: LibraryCardFocus(item: item, server: server, origin: origin), continuing: true)
       // 按下做的那一种不再重复列出。
-      if action != .detail && (navigationCoordinator.canViewDetails || item.playbackKind == .movie) {
+      if action != .detail && viewModel.canReadMediaRows {
         Button {
           openDetail(item, server: server, origin: origin)
         } label: {
@@ -1060,7 +1057,7 @@ private struct MediaSectionView: View {
         navigationCoordinator.push(
           target, loadingPosterURL: loadingPosterURL, sourcePosterSources: sourcePosterSources,
           ifCurrent: navigationSource)
-      case .play, nil: break
+      case nil: break
       }
     }
   }

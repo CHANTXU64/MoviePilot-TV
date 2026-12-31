@@ -887,7 +887,7 @@ final class MediaLibraryBrowsingTests: XCTestCase {
       MediaLibraryGridCard(
         viewModel: home, item: item, library: library, listIdentity: list, itemIndex: 0, itemCount: 1,
         imageConfigurationIdentity: api.imageConfigurationIdentity, pagePhase: lifecycle.phase,
-        onPlay: { _ in }, onOpenCollection: {}, onFocus: { _ in })
+        onOpenCollection: {}, onFocus: { _ in })
     }
     let visible = card()
     XCTAssertTrue(visible.body.isPageActive)

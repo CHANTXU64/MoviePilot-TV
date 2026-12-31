@@ -1503,7 +1503,7 @@ struct SystemView: View {
           .focused($focusedItem, equals: .libraryFolder(library.id))
         }
       }
-      Toggle("剧集、最近添加与继续观看", isOn: $viewModel.autoRecognizeLibraryItems)
+      Toggle("最近添加与继续观看", isOn: $viewModel.autoRecognizeLibraryItems)
         .font(.body.bold())
         .focused($focusedItem, equals: .legacyRecognition)
     }
@@ -2401,11 +2401,11 @@ struct SystemView: View {
     case .memoryOptimization:
       return pageDescription(for: .memoryOptimization)
     case .autoRecognizeLibraryItems, .libraryFolder:
-      return "按文件夹设置电影识别。关闭后，该库的电影直接进入媒体库详情，不自动匹配或补图。最近添加和继续观看不受文件夹设置影响。"
+      return "按文件夹设置影视信息识别。关闭后，该库的电影和剧集直接进入媒体库详情，不自动匹配或补图。最近添加和继续观看不受文件夹设置影响。"
     case .defaultLibraryDetail:
-      return "媒体库的电影默认打开媒体库详情。继续观看仍然点按续播，长按可打开详情。"
+      return "媒体库的电影和剧集默认打开媒体库详情。继续观看仍然点按续播，长按可打开详情。"
     case .legacyRecognition:
-      return "控制剧集、最近添加和继续观看中未刮削条目的自动片名识别。已知编号和手动识别仍可用。"
+      return "控制最近添加和继续观看中未刮削条目的自动片名识别。已知编号和手动识别仍可用。"
     case .focusEmphasis:
       return "给选中的卡片加一圈白边。"
     case .preloadTMDBDetails:

@@ -68,7 +68,7 @@ nonisolated struct MoviePilotEpisode: Equatable, Sendable, Identifiable {
   let seasonNumber: Int
   /// 显示用的集号；剧集组下是组内序号。
   let episodeNumber: Int?
-  /// TMDB 单集 ID。缺失时无法在媒体服务器上确认是哪一集，不提供单集播放。
+  /// 普通详情凭 TMDB 单集 ID 匹配文件。服务器目录只用条目编号定位。
   let tmdbEpisodeID: Int?
   let name: String?
   let overview: String?
@@ -81,7 +81,27 @@ nonisolated struct MoviePilotEpisode: Equatable, Sendable, Identifiable {
   /// 在本季列表里的位置
   let index: Int
 
-  var id: String { "\(seasonNumber)-\(index)" }
+  private var libraryID: String?
+  var id: String { libraryID ?? "\(seasonNumber)-\(index)" }
+
+  /// 仅用于共享卡片展示，不参与 TMDB 匹配。
+  init(library row: LibraryEpisodeDirectory.Row, index: Int) {
+    let file = row.item
+    libraryID = row.id
+    seasonNumber = file.seasonNumber ?? 0
+    episodeNumber = file.episodeNumber
+    tmdbEpisodeID = nil
+    name = file.name?.nilIfBlank ?? (file.episodeNumber == nil ? file.id : nil)
+    overview = file.overview
+    stillPath = nil
+    airDate = file.premiereDate
+    runtimeMinutes = file.runtimeSeconds.flatMap { (30...1e9).contains($0) ? Int(($0 / 60).rounded()) : nil }
+    voteAverage = file.communityRating
+    self.index = index
+    if let first = file.episodeNumber, let end = file.episodeNumberEnd, end > first {
+      combinedLabel = "第 \(first)–\(end) 集"
+    }
+  }
 
   /// `season` 是请求集列表时用的季号（剧集组下是组内季号）。
   init(_ episode: TmdbEpisode, season: Int, index: Int) {

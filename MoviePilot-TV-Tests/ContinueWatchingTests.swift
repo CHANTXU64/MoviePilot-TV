@@ -520,7 +520,6 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     ] {
       let item = try JSONDecoder().decode(MediaServerPlayItem.self, from: Data(entry.utf8))
       XCTAssertEqual(viewModel.continueWatchingAction(for: item, server: "emby"), .detail)
-      XCTAssertFalse(viewModel.opensMediaServerApp(item, server: "emby"))
     }
   }
 
@@ -740,8 +739,6 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     XCTAssertEqual(
       HomeViewModel.ContinueWatchingAction.play(.serverItem(serverName: "emby", itemID: "x")).badgeIcon,
       AppSymbol.play)
-    XCTAssertEqual(
-      HomeViewModel.ContinueWatchingAction.openInServerApp.badgeIcon, AppSymbol.openInLibrary)
     XCTAssertNil(HomeViewModel.ContinueWatchingAction.detail.badgeIcon, "打开详情页不带图标，同 MediaCard")
   }
 
@@ -778,17 +775,17 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     HomeContinueWatchingURLProtocol.stub.requestQueries().filter { $0.path == path }.count
   }
 
-  func testPressFallsBackToServerAppWhenInAppPlaybackUnavailable() async throws {
-    // v3.2.6 以前没有应用内播放：Emby 支持深链，按下跳它自己的 App（同 Web）。
+  func testPressFallsBackToDetailWhenInAppPlaybackUnavailable() async throws {
+    // v3.2.6 以前没有应用内播放，详情仍可打开。
     let service = makeService(backendVersion: "v3.2.5")
     let viewModel = HomeViewModel(apiService: service)
     await viewModel.refreshData()
 
     let item = try XCTUnwrap(viewModel.continueWatching.first)
-    XCTAssertEqual(viewModel.continueWatchingAction(for: item, server: "emby"), .openInServerApp)
+    XCTAssertEqual(viewModel.continueWatchingAction(for: item, server: "emby"), .detail)
   }
 
-  func testSeriesUsesServerAppWhenInAppPlaybackIsDisabledOrUnsupported() async throws {
+  func testSeriesUsesDetailWhenInAppPlaybackIsDisabledOrUnsupported() async throws {
     let service = makeService()
     let viewModel = HomeViewModel(apiService: service)
     await viewModel.refreshData()
@@ -796,11 +793,10 @@ final class HomeContinueWatchingRowTests: XCTestCase {
       #"{"server_type":"Plex","type":"电视剧","item_type":"Show","item_id":"1"}"#.utf8))
     let emby = try JSONDecoder().decode(MediaServerPlayItem.self, from: Data(
       #"{"server_type":"Emby","type":"电视剧","item_type":"Series","item_id":"s1"}"#.utf8))
-    XCTAssertEqual(viewModel.continueWatchingAction(for: plex, server: "plex"), .openInServerApp)
+    XCTAssertEqual(viewModel.continueWatchingAction(for: plex, server: "plex"), .detail)
     XCTAssertEqual(viewModel.continueWatchingAction(for: emby, server: "emby"), .detail)
     PlaybackPreferences.setInAppPlaybackEnabled(false)
-    XCTAssertEqual(viewModel.continueWatchingAction(for: emby, server: "emby"), .openInServerApp)
-    XCTAssertTrue(viewModel.opensMediaServerApp(emby, server: "emby"))
+    XCTAssertEqual(viewModel.continueWatchingAction(for: emby, server: "emby"), .detail)
   }
 
   func testPressOpensDetailWhenServerHasNoDeepLink() async throws {
@@ -858,11 +854,9 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     XCTAssertEqual(
       viewModel.continueWatchingAction(for: item, server: "emby"),
       .play(.serverEpisode(serverName: "emby", itemID: "e1", destination: try embyDestination(service))))
-    XCTAssertFalse(viewModel.opensMediaServerApp(item, server: "emby"), "能在应用内播放时「最近添加」打开详情页")
 
     PlaybackPreferences.setInAppPlaybackEnabled(false)
-    XCTAssertEqual(viewModel.continueWatchingAction(for: item, server: "emby"), .openInServerApp)
-    XCTAssertTrue(viewModel.opensMediaServerApp(item, server: "emby"), "关掉应用内播放后「最近添加」跳到媒体服务器 App")
+    XCTAssertEqual(viewModel.continueWatchingAction(for: item, server: "emby"), .detail)
   }
 
   func testSelectionPersistsAcrossViewModels() async throws {
