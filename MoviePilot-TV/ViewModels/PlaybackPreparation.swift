@@ -536,14 +536,15 @@ struct PlaybackTransition {
 }
 
 enum PlaybackSwitch {
-  case item(String, sourceID: String?, position: Double, episode: QueuedEpisode?, skippingCredits: Bool = false)
+  case item(String, sourceID: String?, position: Double, episode: QueuedEpisode?,
+            skippingCredits: Bool = false, libraryEpisode: LibraryQueuedEpisode? = nil)
   case part(String, PartStart)
   case recovery(Recovery, reason: String)
   /// 中断后由用户发起。nil 重取当前文件，指定版本时按手动选版处理。
   case restart(versionID: String?)
 
   var skipsCredits: Bool {
-    if case .item(_, _, _, _, true) = self { return true }
+    if case .item(_, _, _, _, true, _) = self { return true }
     return false
   }
 
@@ -654,7 +655,7 @@ enum PlaybackSwitch {
 
   private func continues(_ original: PreparedPlayback) -> Bool {
     switch self {
-    case .item(let id, let sourceID, _, _, _): sourceID != nil && id == original.item.id
+    case .item(let id, let sourceID, _, _, _, _): sourceID != nil && id == original.item.id
     case .recovery(.previous(let target), _): target.item.id == original.item.id
     case .part, .restart, .recovery: true
     }
@@ -733,7 +734,13 @@ enum PlaybackSwitch {
       return try await PlaybackPreparation.prepare(origin, recovering: action, reason: reason, read: read)
     case .part(let id, let start):
       return try await original.switchingPart(to: id, start: start, using: read)
-    case .item(let id, let sourceID, let position, let episode, _):
+    case .item(let id, let sourceID, let position, let episode, _, let library):
+      if let library, sourceID == nil {
+        guard library.id == id, original.libraryEpisode?.series == library.series else { throw PlaybackError.notFound }
+        try resolver.serverPool.checkDestination(library.series.server.destination)
+        return try await library.prepare(on: connection, read: read,
+          transition: library.file?.hasMultipleParts == true ? .resume : .item(position))
+      }
       var queued = episode.flatMap { requested in
         original.episode.map {
           QueuedEpisode(context: $0.context, episode: requested.episode, seasonEpisodes: requested.seasonEpisodes,

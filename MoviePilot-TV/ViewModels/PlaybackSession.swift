@@ -98,7 +98,7 @@ final class PlaybackSession: Identifiable {
   var onEpisodeContextResolved: (() -> Void)?
 
   /// 已知文件可直接起播。队列和展示信息只交给发起查询的这一集。
-  func loadEpisodeContext(includingQueue: Bool) {
+  func loadEpisodeContext(includingQueue: Bool, lookupMetadata: Bool = true) {
     episodeContextLoad = Task { [weak self, item, connection, scope] in
       defer {
         if !Task.isCancelled, let self {
@@ -107,15 +107,24 @@ final class PlaybackSession: Identifiable {
           if scope.isActive, !isStopped { onEpisodeContextResolved?() }
         }
       }
-      guard scope.canContinue, (try? connection.validateForReading()) != nil,
-        let result = await PlaybackMetadataLookup.metadata(
-          for: item, media: nil, on: connection, scope: scope, includingQueue: includingQueue),
-        let self, scope.canContinue, !isStopped, (try? connection.validateForReading()) != nil
-      else { return }
-      prepared.setEpisodeContext(result.episode)
-      prepared.moviePilot = result.metadata
-      prepared.workTMDBID = result.workTMDBID
-      recordMainPlaybackIfReady()
+      guard scope.canContinue, (try? connection.validateForReading()) != nil else { return }
+      if lookupMetadata, let result = await PlaybackMetadataLookup.metadata(
+        for: item, media: nil, on: connection, scope: scope, includingQueue: includingQueue) {
+        guard let self, scope.canContinue, !isStopped, (try? connection.validateForReading()) != nil else { return }
+        prepared.setEpisodeContext(result.episode)
+        prepared.moviePilot = result.metadata
+        prepared.workTMDBID = result.workTMDBID
+        recordMainPlaybackIfReady()
+      }
+      // 继续观看先播原文件，服务器目录读取失败不打断正在播的这一集。
+      guard includingQueue, let self, scope.canContinue, !isStopped, prepared.queueContext == nil,
+        let seriesID = item.seriesID?.nilIfBlank, let destination = prepared.playbackDestination,
+        let provider = episodeQueue else { return }
+      let server = MediaLibraryServer(name: connection.serverName, destination: destination)
+      guard let directory = try? await provider.queueDirectory(.init(server: server, id: seriesID), refresh: false),
+        scope.canContinue, !isStopped, (try? connection.validateForReading()) != nil else { return }
+      let entry = LibraryQueuedEpisode(directory: directory, id: item.id)
+      if entry.matches(self.item) { prepared.queueContext = .library(entry) }
     }
   }
 
@@ -139,7 +148,10 @@ final class PlaybackSession: Identifiable {
       cancelEpisodeContextLoad()
       return
     }
-    if next.episode == nil { next.setEpisodeContext(prepared.episode) }
+    if let entry = prepared.libraryEpisode {
+      next.queueContext = .library(entry)
+      next.playbackDestination = prepared.playbackDestination
+    } else if next.episode == nil { next.setEpisodeContext(prepared.episode) }
     next.discExpectation = prepared.discExpectation
     if next.moviePilot == nil {
       next.moviePilot = prepared.moviePilot

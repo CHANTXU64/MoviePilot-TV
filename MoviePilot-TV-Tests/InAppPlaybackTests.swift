@@ -26128,8 +26128,7 @@ extension PlaybackCoordinatorTests {
     coordinator.endCurrentSession()
   }
 
-  /// 整剧认不出（没有 TMDB 编号）时退回直接播这份文件：仍能播，但没有队列上下文，
-  /// 播放器据此不挂空的选集面板。
+  /// 未识别整剧时先播原文件，后台补服务器目录，不伪造 TMDB 队列。
   func testServerEpisodeFallsBackToDirectPlayWhenSeriesUnrecognized() async throws {
     configureResumableEpisode(seriesProviderIDs: #"{}"#)
     let coordinator = makeCoordinator(makeService())
@@ -26138,9 +26137,70 @@ extension PlaybackCoordinatorTests {
     XCTAssertNil(coordinator.failure)
     let session = try XCTUnwrap(coordinator.session)
     XCTAssertEqual(session.item.id, "e1")
-    XCTAssertNil(session.episode, "认不出整剧就不带上下文")
+    await session.episodeContextLoad?.value
+    XCTAssertNil(session.episode)
+    XCTAssertEqual(session.playback.libraryEpisode?.id, "e1")
     XCTAssertEqual(session.trackKey, .server(name: "emby", type: "tv", id: "s1"))
     coordinator.endCurrentSession()
+  }
+
+  func testLibraryQueueWithoutTMDBLoadsAndSwitchesTheSelectedServerFile() async throws {
+    configureResumableEpisode(seriesProviderIDs: #"{}"#)
+    let first = #"{"Id":"e1","Type":"Episode","SeriesId":"s1","ParentIndexNumber":1,"IndexNumber":1,"Name":"一"}"#
+    let second = #"{"Id":"e2","Type":"Episode","SeriesId":"s1","ParentIndexNumber":1,"IndexNumber":2,"Name":"二"}"#
+    PlaybackURLProtocol.stub.configure {
+      $0.items["\(Self.lan)|e1"] = first
+      $0.items["\(Self.lan)|e2"] = second
+      $0.episodes["\(Self.lan)|s1"] = Self.embyEpisodes(first, second)
+    }
+    let coordinator = makeCoordinator(makeService())
+    await run(coordinator, .serverEpisode(serverName: "emby", itemID: "e1"))
+    defer { coordinator.endCurrentSession() }
+    let session = try XCTUnwrap(coordinator.session)
+    await session.episodeContextLoad?.value
+    let dto = BaseItemDto.playback(session.playback)
+    let user = UserSession(session: session)
+    let items = try await user.seasonEpisodes(seriesID: XCTUnwrap(dto.seriesID), seasonID: XCTUnwrap(dto.seasonID))
+    XCTAssertEqual(items.compactMap(\.id), ["e1", "e2"])
+    guard case .episode(let next, false) = try await user.adjacentEpisode(.next, itemID: "e1") else {
+      return XCTFail("没有找到下一集")
+    }
+    coordinator.switchItem(.item("e2", sourceID: nil, position: 0, episode: nil,
+      libraryEpisode: next.libraryEpisode), in: session) { _ in }
+    await session.switchTask?.value
+    XCTAssertEqual(session.item.id, "e2")
+    XCTAssertEqual(session.playback.libraryEpisode?.id, "e2")
+    guard case .episode(let previous, _) = try await user.adjacentEpisode(.previous, itemID: "e2", refresh: true)
+    else { return XCTFail("刷新后应能返回上一集") }
+    XCTAssertEqual(previous.id, "e1")
+    XCTAssertNil(session.episode)
+  }
+
+  func testLibraryQueueMPPlaysWithoutTMDBAndRejectsMovedFile() async throws {
+    let (coordinator, _, _) = mpPlayback()
+    _ = try await mpConnection(coordinator)
+    let server = try XCTUnwrap(coordinator.favoriteCatalog?.server(named: "mp"))
+    let series = LibrarySeries(server: .init(name: "mp", destination: server.destination), id: "s1")
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|seasons|s1"] = "[\(Self.mpSeason)]"
+      $0.browse["mp|season-episodes|s1|season1"] = "[\(Self.mpEpisode)]"
+      $0.browse["mp|detail|e1"] = String(Self.mpEpisode.dropLast()) + #","media_sources":[{"id":"source1"}]}"#
+    }
+    let directory = try await coordinator.libraryDirectory(series)
+    let entry = LibraryQueuedEpisode(directory: directory, id: "e1")
+    let options = try await coordinator.libraryEpisodeOptions(entry)
+    XCTAssertEqual(options.file.itemID, entry.id)
+    await run(coordinator, .libraryEpisode(entry))
+    defer { coordinator.endCurrentSession() }
+    let session = try XCTUnwrap(coordinator.session, "\(String(describing: coordinator.failure))")
+    XCTAssertEqual(session.playback.libraryEpisode, entry)
+    XCTAssertNil(session.episode)
+    XCTAssertNil(session.episodeContextLoad)
+    XCTAssertEqual(session.startSeconds, 60)
+    let moved = LibraryEpisodeDirectory(series: .init(server: series.server, id: "another"),
+      read: .init(items: [session.item]))
+    XCTAssertFalse(LibraryQueuedEpisode(directory: moved, id: "e1").matches(session.item))
+    XCTAssertFalse(mpReads.contains { mpQuery($0)["itemid"] == "s1" && $0.url.lastPathComponent == "detail" })
   }
 
   /// 集索引读不到（服务器报错）时仍然播用户点的那份文件：续播点就在它上面，不能因为读不到索引就报错。
@@ -49892,7 +49952,7 @@ extension PlaybackCoordinatorTests {
     await run(coordinator, .episode(queued, accepting: .confirmedOnly))
     var switched: [String] = []
     let (screen, container) = try await skipScreen(coordinator, XCTUnwrap(coordinator.session), credits: .afterFirst) { request, completion in
-      guard case .item(let id, _, _, _, true) = request else { return XCTFail("片尾只能切集") }
+      guard case .item(let id, _, _, _, true, _) = request else { return XCTFail("片尾只能切集") }
       switched.append(id)
       completion(.discarded)
     }
@@ -51072,7 +51132,7 @@ extension PlaybackCoordinatorTests {
     let session = try XCTUnwrap(coordinator.session)
     var switched: [String] = []
     let (screen, _) = try await skipScreen(coordinator, session, credits: .afterFirst) { request, completion in
-      guard case .item(let id, _, _, _, true) = request else { return XCTFail("片尾只能切集") }
+      guard case .item(let id, _, _, _, true, _) = request else { return XCTFail("片尾只能切集") }
       switched.append(id)
       completion(.discarded)
     }
@@ -51126,7 +51186,7 @@ extension PlaybackCoordinatorTests {
     let session = try XCTUnwrap(coordinator.session)
     var switched: [String] = []
     let (screen, container) = try await skipScreen(coordinator, session, intro: .afterFirst) { request, completion in
-      guard case .item(let id, _, _, _, true) = request else { return XCTFail("片尾只能切集") }
+      guard case .item(let id, _, _, _, true, _) = request else { return XCTFail("片尾只能切集") }
       switched.append(id)
       completion(.discarded)
     }

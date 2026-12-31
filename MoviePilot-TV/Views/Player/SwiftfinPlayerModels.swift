@@ -80,6 +80,7 @@ nonisolated struct BaseItemDto: Identifiable {
   var landscapeImageURL: URL?
   /// 从详情页按集播放时，MoviePilot 集列表里的这一集和它所在那一季的列表；换集时随条目交给协调器。
   var queuedEpisode: QueuedEpisode?
+  var libraryEpisode: LibraryQueuedEpisode?
   var playbackItemID: String? { queuedEpisode?.discProgram?.itemID ?? id }
 
   // 直播、节目、附加内容相关，直连播放不出现。
@@ -133,7 +134,20 @@ nonisolated struct BaseItemDto: Identifiable {
   @MainActor
   static func playback(_ prepared: PreparedPlayback) -> BaseItemDto {
     var dto = BaseItemDto(item: prepared.item, metadata: prepared.metadata, episode: prepared.isManualOnly ? nil : prepared.episode)
+    if let entry = prepared.libraryEpisode { dto.attachLibrary(entry) }
     dto.runTimeTicks = prepared.durationSeconds(playerSeconds: nil).map(Self.ticks(seconds:))
+    return dto
+  }
+
+  private mutating func attachLibrary(_ entry: LibraryQueuedEpisode) {
+    libraryEpisode = entry
+    seriesID = "library-" + entry.series.id
+    seasonID = "library-" + (entry.file?.episodeSeasonID ?? entry.file?.seasonNumber.map(String.init) ?? "unsorted")
+  }
+
+  static func library(_ item: ServerMediaItem, in directory: LibraryEpisodeDirectory) -> BaseItemDto {
+    var dto = BaseItemDto(item: item, metadata: item.metadata)
+    dto.attachLibrary(.init(directory: directory, id: item.id))
     return dto
   }
 
@@ -544,6 +558,16 @@ final class UserSession {
 
   /// 同一季里能在当前服务器上播的集（队列面板）。
   func seasonEpisodes(seriesID: String, seasonID: String) async throws -> [BaseItemDto] {
+    if let session, let entry = session.playback.libraryEpisode,
+      let current = entry.directory.row(containing: entry.id) {
+      let dto = BaseItemDto.playback(session.playback)
+      guard dto.seriesID == seriesID, dto.seasonID == seasonID else { return [] }
+      return entry.directory.rows.compactMap { row in
+        guard row.season == current.season, row.item.hasFile else { return nil }
+        let item = row.id == current.id ? entry.file ?? row.item : row.item
+        return .library(item, in: entry.directory)
+      }
+    }
     guard let session, let queue = session.episodeQueue, let context = session.episode?.context,
       let season = Self.season(fromQueueSeasonID: seasonID)
     else { return [] }
@@ -560,9 +584,17 @@ final class UserSession {
   func adjacentEpisode(
     _ direction: EpisodeNavigator.Direction, itemID: String, refresh: Bool = false
   ) async throws -> AdjacentEpisode {
-    guard let session, session.playback.queueItemID == itemID, let queue = session.episodeQueue,
-      let context = session.episode?.context
-    else { return .none }
+    guard let session, session.playback.queueItemID == itemID, let queue = session.episodeQueue else { return .none }
+    if let entry = session.playback.libraryEpisode {
+      let directory = refresh ? try await queue.queueDirectory(entry.series, refresh: true) : entry.directory
+      guard !Task.isCancelled, session.playback.libraryEpisode == entry else { return .none }
+      guard LibraryQueuedEpisode(directory: directory, id: itemID).matches(session.item) else {
+        return .unavailable("当前分集已变化，请重新选择")
+      }
+      guard let next = try directory.neighbor(direction, of: itemID) else { return .none }
+      return .episode(.library(next.item, in: directory), skippedMissing: next.recheck)
+    }
+    guard let context = session.episode?.context else { return .none }
     switch try await queue.adjacentEpisode(direction, from: session.playback, refresh: refresh) {
     case .play(let entry, let skippedMissing):
       return try await session.scope.withAPI { api in
