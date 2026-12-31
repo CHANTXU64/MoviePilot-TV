@@ -39,6 +39,40 @@ final class EpisodeFileSelectionTests: XCTestCase {
       settings: settings, memory: memory))
   }
 
+  func testDiscChineseTrackTitlesDistinguishOriginalAudioBeforeAndAfterLoad() throws {
+    let disc = try source(#"""
+      {"Id":"iso","Container":"iso","MediaStreams":[
+        {"Type":"Video","Index":0,"Codec":"h264"},
+        {"Type":"Audio","Index":1,"Codec":"aac","Language":"chi","Title":"国语"},
+        {"Type":"Audio","Index":2,"Codec":"aac","Language":"chi","Title":"粵語"}]}
+      """#)
+    let tracks = [
+      PlayerTrack(id: 1, title: "国语", language: "chi", codec: "aac"),
+      PlayerTrack(id: 2, title: "粵語", language: "chi", codec: "aac"),
+    ]
+    let map = PlaybackTrackIndexMap(source: disc, external: [], audio: tracks, subtitles: [])
+    for (language, expected) in [("cn", 2), ("zh", 1)] {
+      let panel = EpisodeFileSelection(EpisodeFileDetails(
+        file: .init(server: "emby", itemID: "e1"), sources: [disc],
+        defaultChoice: .init(index: 0, role: .regular, reason: .serverOrder),
+        settings: .init(), memory: .init(), originalLanguage: language))
+      XCTAssertEqual(panel.audio?.serverStreamIndex, expected)
+      XCTAssertNil(panel.pick)
+      let policy = TrackSelectionPolicy(source: disc, originalLanguage: language)
+      XCTAssertEqual(policy.loadPreferences().audioSourceStreamIndex, Int32(expected))
+      XCTAssertEqual(policy.audioDecision(tracks: tracks, map: map, selected: 3 - expected), expected)
+      let local = TrackSelectionPolicy(originalLanguage: language)
+      XCTAssertEqual(local.audioDecision(tracks: tracks, map: .init(), selected: 3 - expected), expected)
+    }
+    var preferred = TrackSelectionPolicy(source: disc, settings: .init(audio: .mandarin), originalLanguage: "cn")
+    XCTAssertNil(preferred.loadPreferences().audioSourceStreamIndex)
+    XCTAssertEqual(preferred.audioDecision(tracks: tracks, map: map, selected: 2), 1)
+    preferred.settings.audio = .automatic
+    preferred.requested.audio = disc.tracks.first
+    XCTAssertEqual(preferred.loadPreferences().audioSourceStreamIndex, 1)
+    XCTAssertEqual(preferred.audioDecision(tracks: tracks, map: map, selected: 2), 1)
+  }
+
   func testDiscDefaultFlagWithoutUserIndexWinsOverOriginalLanguage() throws {
     let disc = try source(#"""
       {"Id":"iso","Container":"iso","MediaStreams":[

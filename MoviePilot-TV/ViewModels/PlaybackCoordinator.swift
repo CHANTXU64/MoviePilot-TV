@@ -272,6 +272,11 @@ struct PreparedPlayback {
       let local = DiscWatchProgress.make(for: stream, on: connection, scope: read.scope,
         episode: original?.episode ?? episode, originalLanguage: self.moviePilot?.originalLanguage)
       stream.discAttempt?.local = local
+      if let language = local?.bookmarkLanguage {
+        var metadata = self.moviePilot ?? PlaybackMetadata()
+        metadata.originalLanguage = language
+        self.moviePilot = metadata
+      }
     }
     let discOnly = stream.discAttempt?.independent == true
     self.stream = discOnly ? PreparedStream(

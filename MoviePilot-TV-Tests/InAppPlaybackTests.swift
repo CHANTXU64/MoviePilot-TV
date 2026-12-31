@@ -37488,15 +37488,29 @@ extension PlaybackCoordinatorTests {
     let old = try XCTUnwrap(prior.playback.stream.discAttempt?.local)
     old.save(720, duration: 7200, on: prior.connection, scope: scope)
     app.endCurrentSession()
+    // 同盘重新从详情页打开，未经过首页书签恢复入口。
+    for language in ["und", nil] {
+      let sparse = MediaInfo(tmdb_id: 42, title: "电影", type: "电影", original_language: language)
+      app.play(try XCTUnwrap(inventory.target()), media: sparse)
+      await app.resolveTaskForTesting?.value
+      let reopened = try XCTUnwrap(app.session, app.failure?.message ?? "")
+      XCTAssertEqual(reopened.playback.moviePilot?.originalLanguage, "ja")
+      let progress = try XCTUnwrap(reopened.playback.stream.discAttempt?.local)
+      progress.save(720, duration: 7200, on: reopened.connection, scope: scope)
+      app.endCurrentSession()
+      XCTAssertEqual(app.localDiscCards(limit: 20).first?.discHomeCard?.media.original_language, "ja")
+    }
     XCTAssertEqual(app.localDiscCards(limit: 20).count, 1)
     let savedCard = try XCTUnwrap(app.localDiscCards(limit: 20).first?.discHomeCard)
     let library = try DiscLibraryConnection(scope: scope, inventory: savedCard.inventory)
     let resumedPlan = try await library.plan(for: nil, media: savedCard.media)
     XCTAssertEqual(resumedPlan.moviePilot?.originalLanguage, "ja")
-    app.findDisc(for: target, media: media, inventory: inventory)
+    let linking = MediaInfo(tmdb_id: 42, title: "电影", type: "电影", original_language: "xx")
+    app.findDisc(for: target, media: linking, inventory: inventory)
     await app.resolveTaskForTesting?.value
     let session = try XCTUnwrap(app.session, app.failure?.message ?? "")
     XCTAssertEqual(session.connection.serverName, "mp")
+    XCTAssertEqual(session.playback.moviePilot?.originalLanguage, "ja", "关联服务器时沿用同盘节目已有的有效语言")
     let local = try XCTUnwrap(session.playback.stream.discAttempt?.local)
     XCTAssertNotNil(local.context.discBookmark)
     XCTAssertEqual(session.startSeconds, 720, "关联同一个节目后接着已有的本地位置播放")
@@ -37660,6 +37674,18 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(plan.moviePilot?.originalLanguage, "cn")
     XCTAssertNil(local.queue, "首页恢复时还需重新核盘才能连播")
     let manual = QueuedEpisode(context: context, episode: season[2], seasonEpisodes: season)
+    let resume = try XCTUnwrap(inventory.resume)
+    let entry = try XCTUnwrap(inventory.entries.first)
+    func restoredLanguage(for episode: QueuedEpisode, playlist: String, language: String? = nil) -> String? {
+      var bookmark = DiscHomeBookmark(work: inventory.work, entry: entry, playlist: playlist, timeline: resume.timeline,
+        source: nil, poster: nil, backdrop: nil, originalLanguage: language, queued: episode, verifiedRange: range)
+      bookmark.restoreLanguage(from: store.all[resume.key], key: resume.key, in: store)
+      return bookmark.originalLanguage
+    }
+    XCTAssertEqual(restoredLanguage(for: queued, playlist: resume.playlist, language: " UND "), "cn")
+    XCTAssertEqual(restoredLanguage(for: queued, playlist: resume.playlist, language: "ja"), "ja")
+    XCTAssertNil(restoredLanguage(for: manual, playlist: resume.playlist), "同一张盘的别集不能借用旧书签")
+    XCTAssertNil(restoredLanguage(for: queued, playlist: "00009.mpls"), "同一集的其他节目不能借用旧书签")
     try saveHomeDisc(store, media: series, root: "/library/Show/S04E16-E19", playlist: "00009.mpls",
       seconds: 480, at: now.addingTimeInterval(2), queued: manual, range: range, automatic: false)
     await home.refreshContinueWatching()

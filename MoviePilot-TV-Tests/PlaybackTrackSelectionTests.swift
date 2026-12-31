@@ -192,6 +192,24 @@ final class PlaybackTrackSelectionTests: XCTestCase {
     XCTAssertEqual(server.loadPreferences().audioSourceStreamIndex, 1)
   }
 
+  func testDiscOriginalAudioKeepsEngineQualityChoiceWithinLanguage() {
+    let disc = ServerMediaSource(id: "iso", container: "iso", tracks: [
+      ServerTrack(kind: .audio, serverStreamIndex: 1, position: 1, codec: "ac3", language: "chi", title: "国语"),
+      ServerTrack(kind: .audio, serverStreamIndex: 2, position: 2, codec: "ac3", language: "chi", title: "粤语"),
+      ServerTrack(kind: .audio, serverStreamIndex: 3, position: 3, codec: "truehd", language: "chi", title: "粤语"),
+    ])
+    let policy = TrackSelectionPolicy(source: disc, originalLanguage: "cn")
+    let tracks = disc.tracks.enumerated().map { PlayerTrack($0.element, id: $0.offset + 1) }
+    XCTAssertNil(policy.loadPreferences().audioSourceStreamIndex, "同语言多轨时由引擎选音质")
+    XCTAssertEqual(policy.audioDecision(tracks: tracks, map: .init(), selected: 3), 3)
+    XCTAssertEqual(policy.audioDecision(tracks: tracks, map: .init(), selected: 1), 2)
+    let marked = PlayerTrack(id: 4, language: "eng", codec: "ac3", isDefault: true)
+    XCTAssertEqual(policy.audioDecision(tracks: tracks + [marked], map: .init(), selected: 3), 4)
+    let mandarin = TrackSelectionPolicy(source: disc, originalLanguage: "zh")
+    let regional = PlayerTrack(id: 5, language: "zh-CN", codec: "truehd")
+    XCTAssertEqual(mandarin.audioDecision(tracks: tracks + [regional], map: .init(), selected: 5), 5)
+  }
+
   func testDiscPreviewMatchesTwoLetterOriginalToThreeLetterTrack() {
     let source = ServerMediaSource(id: "v", container: "iso")
     let tracks = [

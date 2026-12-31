@@ -97,7 +97,7 @@ enum PlaybackPreparation {
       localDisc = await DiscWatchProgress.latest(requested, on: connection, scope: scope)?.context
     }
     let current: ServerMediaItem
-    var savedMovie: DiscHomeBookmark.MovieResume?
+    var savedInventory: DiscInventory?
     if let localDisc {
       await DiscWatchProgress.checkBinding(on: connection, scope: scope)
       try scope.check()
@@ -113,7 +113,7 @@ enum PlaybackPreparation {
       if localDisc.discBookmark != nil, target.movieFile?.pick == nil {
         guard let saved = DiscHomeBookmark.movie(for: localDisc, in: store, positions: store.all)
         else { throw DiscError.changed }
-        savedMovie = saved
+        savedInventory = saved.inventory
       }
     } else { current = requested }
     let type = requested.kind == .movie ? "电影" : "电视剧"
@@ -131,24 +131,18 @@ enum PlaybackPreparation {
     let canTryDirectory = item.kind == .movie && target.movieFile?.pick == nil && scope.apiService?.canOfferDiscSearch == true
     let checkDirectory = (localDisc != nil && localDisc?.sourceID == nil || canTryDirectory)
       && (!item.hasFile || connection is EmbyServerConnection)
-    if savedMovie != nil || checkDirectory {
+    if savedInventory != nil || checkDirectory {
       let available: PlaybackVersions?
-      if savedMovie == nil, item.hasFile, let emby = connection as? EmbyServerConnection {
+      if savedInventory == nil, item.hasFile, let emby = connection as? EmbyServerConnection {
         available = try await emby.versionsAllowingDisc(for: item, discRequested: localDisc != nil)
       } else { available = nil }
       guard let available else {
         let details = await lookup
         try scope.check()
         var plan = PlaybackPlan.discOnly(item, on: connection)
-        plan.movieInventory = savedMovie?.inventory
+        plan.movieInventory = savedInventory
         plan.discExpectation = target.discExpectation(media: media)
         plan.moviePilot = details.resolution?.metadata
-        if TrackSelectionPolicy.originalAudioLanguage(plan.moviePilot?.originalLanguage) == nil,
-          let language = TrackSelectionPolicy.originalAudioLanguage(savedMovie?.originalLanguage) {
-          var metadata = plan.moviePilot ?? PlaybackMetadata()
-          metadata.originalLanguage = language
-          plan.moviePilot = metadata
-        }
         plan.workTMDBID = knownWork ?? details.resolution?.workTMDBID
         return (plan, details.prewarm)
       }

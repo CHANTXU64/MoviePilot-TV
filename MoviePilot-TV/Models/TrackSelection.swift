@@ -67,7 +67,8 @@ nonisolated struct TrackSelectionPolicy: Sendable {
   func loadPreferences() -> LoadPreferences {
     let requestedLanguage = requested.audio.flatMap { TrackFeatures($0).language }
     let languages = [requestedLanguage ?? memory.audio?.language, settings.audio.language].compactMap { $0 }
-    var options = LoadPreferences(audioLanguages: languages + originalAudioLanguages)
+    let originals = originalAudioLanguages
+    var options = LoadPreferences(audioLanguages: languages + originals)
     // 强制音轨压过记忆、语言和服务器默认：这次载入就是为换到它而重建的。
     // 光盘副标题没有片源轨道表（`source` 为空），这道判断必须在它之前。
     if let forcedAudioStreamIndex {
@@ -94,7 +95,17 @@ nonisolated struct TrackSelectionPolicy: Sendable {
         })
     // 显式编号压过语言。只在记忆明确、没有语言要求，或服务器音轨都标了语言且均不命中首选时传给引擎。
     let defaultIndex = source.defaultAudioStreamIndex ?? discDefaultAudio?.serverStreamIndex
-    let index = remembered?.serverStreamIndex ?? (canFallBackToServerDefault ? defaultIndex : nil)
+    var index = remembered?.serverStreamIndex ?? (canFallBackToServerDefault ? defaultIndex : nil)
+    // 引擎起播只看语言码。标题能把同标中文的国粤语分开时，只有唯一命中的内嵌流可以预选。
+    if index == nil, languages.isEmpty, let wanted = originals.first, tracks.count > 1 {
+      let matches = tracks.indices.filter { Self.sameAudioLanguage(serverLanguages[$0], as: wanted) }
+      let tagged = tracks.indices.filter { Self.sameAudioLanguage(TrackFeatures.language(tracks[$0].language), as: wanted) }
+      if matches.count == 1, matches != tagged, let match = matches.first,
+        let stream = tracks[match].serverStreamIndex,
+        source.tracks.filter({ $0.serverStreamIndex == stream }).count == 1 {
+        index = stream
+      }
+    }
     options.audioSourceStreamIndex = PlaybackTrackIndexMap.candidate(index, in: source, kind: .audio)
       .flatMap(Int32.init(exactly:))
     return options
@@ -134,11 +145,14 @@ nonisolated struct TrackSelectionPolicy: Sendable {
       if let id = acceptedServerDefaultAudio(index, in: choices, selected: selected) { return id }
     } else if let fallback, let id = playerID(of: fallback, in: tracks, map: map) { return id }
     if let fileDefault { return fileDefault.id }
-    // 面板尚无引擎选中的轨道，按起播语言顺序预估。载入后保留引擎在同语言内选定的音轨。
-    if selected == nil {
-      for language in originalAudioLanguages {
-        if let id = Self.preferred(language, in: choices) { return id }
+    // 面板和载入后都按原始语言顺序核对。已命中同语言正片音轨时，保留引擎选的编码和音质。
+    let current = choices.first { $0.track.id == selected }
+    for language in originalAudioLanguages {
+      if let current, Self.sameAudioLanguage(current.feature.language, as: language),
+        !current.feature.commentary, !current.feature.visualImpaired, !current.feature.forced {
+        return current.track.id
       }
+      if let id = Self.preferred(language, in: choices, selected: selected) { return id }
     }
     // 错误的显式编号也可能指向有效音轨。未能核实时不能把该候选当成引擎的自主选择。
     if loadPreferences().audioSourceStreamIndex != nil { return tracks.first?.id }
