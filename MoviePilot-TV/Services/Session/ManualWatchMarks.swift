@@ -32,7 +32,6 @@ nonisolated struct WatchMarkTarget: Equatable {
   var tmdbID: Int?
   var expectedWork: LibraryItemExpectation?
   var followsMoviePlayback = false
-  var grouped = false
   var requiresEpisodeID = false
   var continuing = false
   var cardTitle: String?
@@ -43,7 +42,7 @@ nonisolated struct WatchMarkTarget: Equatable {
     lhs.item.requestID == rhs.item.requestID && lhs.kind == rhs.kind && lhs.parent == rhs.parent
       && lhs.followsMoviePlayback == rhs.followsMoviePlayback
       && lhs.primaryItem == rhs.primaryItem && lhs.expectedWork == rhs.expectedWork
-      && lhs.season == rhs.season && lhs.episode == rhs.episode && lhs.tmdbID == rhs.tmdbID && lhs.grouped == rhs.grouped
+      && lhs.season == rhs.season && lhs.episode == rhs.episode && lhs.tmdbID == rhs.tmdbID
       && lhs.requiresEpisodeID == rhs.requiresEpisodeID && lhs.continuing == rhs.continuing
       && lhs.fromCard == rhs.fromCard && lhs.cardTitle == rhs.cardTitle && lhs.cardYear == rhs.cardYear
   }
@@ -75,7 +74,7 @@ nonisolated struct WatchMarkTarget: Equatable {
     guard let episode = child.episode else {
       if child.groupSeason != nil && resolved.librarySeason == nil { return nil }
       return Self(item: resolved.target, kind: .season, parent: child.series.itemID,
-        season: resolved.librarySeason ?? child.season, grouped: child.groupSeason != nil)
+        season: resolved.librarySeason ?? child.season)
     }
     guard case .episode(let parent, let judgement) = resolved.target.childCheck,
       let recorded = judgement.file, let id = judgement.tmdbEpisodeID, judgement.coverage.ids.count <= 1,
@@ -124,7 +123,7 @@ nonisolated struct WatchMarkTarget: Equatable {
         target.episode = Int(match.3)
       }
     }
-    // 首页没有结构化集号。只认 MP 明确给出的 S02E03、S2:3 或 S2:E3，其他格式交给确认框。
+    // 首页没有结构化集号。只认 MP 明确给出的 S02E03、S2:3 或 S2:E3，其他格式不推断季集号。
     if kind == .episode, target.season == nil, target.episode == nil,
       let numbers = row.subtitle?.firstMatch(of: /(?:^| · )S([0-9]+)(?:E|:E?)([0-9]+)(?:$| - )/) {
       target.season = Int(numbers.1)
@@ -134,11 +133,11 @@ nonisolated struct WatchMarkTarget: Equatable {
   }
 }
 
-/// MP 返回的真实条目和成员绑定一起构成确认时的快照。未知观看状态不能当成未看。
+/// 写入前复核同一条目、观看状态和成员绑定。
 nonisolated struct WatchMarkPreview: Equatable {
   struct Detail: Decodable, Equatable {
     let item_id, item_type, title: String
-    let played: Bool
+    let played: Bool?
     let server, server_type, series_id, season_id, series_name: String?
     let tmdb_id, imdb_id, douban_id, tvdb_id: String?
     let season_number, episode_number, episode_count, unplayed_count: Int?
@@ -146,11 +145,11 @@ nonisolated struct WatchMarkPreview: Equatable {
     let year: FlexibleString?
 
     /// 同播放入口一样优先核对作品主身份。缺少主身份时仍须排除其他来源的反证。
-    func matchesWork(_ expected: LibraryItemExpectation, strict: Bool) -> Bool {
+    func matchesWork(_ expected: LibraryItemExpectation) -> Bool {
       let ids = ["tmdb": tmdb_id, "imdb": imdb_id, "douban": douban_id, "tvdb": tvdb_id]
       let item = ServerMediaItem(id: item_id, kind: kind == .movie ? .movie : .series,
         externalIDs: ExternalMediaID.normalizedTable(ids.compactMapValues { $0 }))
-      return expected.accepts(item, strict: strict)
+      return expected.accepts(item, strict: false)
     }
 
     func matchesCard(_ target: WatchMarkTarget) -> Bool {
@@ -158,7 +157,7 @@ nonisolated struct WatchMarkPreview: Equatable {
       if let expected = target.cardYear, let actual = year?.value.nilIfBlank, expected != actual { return false }
       guard let listed = target.cardTitle, listed != "None", let name = title.nilIfBlank else { return true }
       if kind == .movie || kind == .series { return name == listed }
-      // 卡片可能显示剧名或单集名。缺少可比剧名时由用户核对最新标题与季集。
+      // 卡片可能显示剧名或单集名，缺少可比剧名时只核对结构化编号。
       guard let series = series_name?.nilIfBlank else { return true }
       return listed == name || listed == series
     }
@@ -180,16 +179,6 @@ nonisolated struct WatchMarkPreview: Equatable {
   let detail: Detail
   let account: EmbyAccountBinding?
 
-  var isBatch: Bool { detail.kind == .series || detail.kind == .season }
-  /// 部分服务器不返回未看集数，仍应允许直接重置整季或整剧。
-  var offersReset: Bool { !detail.played && (isBatch || target.continuing || (detail.resume_position_ms ?? 0) > 0) }
-  var requiresConfirmation: Bool {
-    if isBatch || offersReset { return true }
-    if let work = target.expectedWork, work.externalIDs.isEmpty || !detail.matchesWork(work, strict: true) { return true }
-    // 卡片没有稳定的外部编号，单集和无法核对标题、年份的电影都先展示最新详情。
-    return target.fromCard && (detail.kind != .movie || target.cardTitle == nil || detail.title.nilIfBlank == nil
-      || target.cardYear == nil || detail.year?.value.nilIfBlank == nil)
-  }
   var change: WatchStateChange {
     let ids = [itemID, target.item.itemID, target.primaryItem, detail.series_id, detail.season_id, target.parent].compactMap { $0 }
     let workID = detail.kind == .movie || detail.kind == .series ? target.tmdbID : nil
@@ -204,7 +193,7 @@ extension APIService {
   }
 }
 
-/// 手动操作始终走 MP 的成员接口。确认期间服务器、账号或条目有变化时只能重新选择。
+/// 手动操作始终走 MP 的成员接口。服务器、账号或条目有变化时只能重新选择。
 @MainActor @Observable
 final class ManualWatchMarks {
   nonisolated deinit {}
@@ -305,7 +294,7 @@ final class ManualWatchMarks {
     await coordinator.waitForReports(beforeMarking: destination)
     try Task.checkCancellation()
     guard bound(target) == target else { throw CancellationError() }
-    // 打开面板时先核对账号；确认写入时先读条目，最后再核对绑定，避免等待详情期间发生换绑。
+    // 打开面板时先核对账号；写入前先读条目，最后再核对绑定，避免等待详情期间发生换绑。
     var binding = verifying ? nil : try await account(item, api: api)
     guard let server = coordinator.favoriteCatalog?.server(named: item.server), bound(target) == target
     else { throw CancellationError() }
@@ -331,7 +320,7 @@ final class ManualWatchMarks {
       detail.server_type == nil || detail.server_type?.lowercased() == type.rawValue,
       let kind = detail.kind, kind == target.kind || (target.kind == .unspecifiedTV && kind != .movie),
       detail.matchesCard(target),
-      target.expectedWork.map({ detail.matchesWork($0, strict: false) }) ?? true,
+      target.expectedWork.map({ detail.matchesWork($0) }) ?? true,
       target.expectedWork != nil || target.tmdbID == nil || (!target.requiresEpisodeID && detail.tmdb_id?.nilIfBlank == nil)
         || detail.tmdb_id.flatMap(Int.init) == target.tmdbID,
       target.parent == nil || detail.series_id.map(type.playbackItemID) == target.parent,
@@ -369,7 +358,7 @@ final class ManualWatchMarks {
     let requirement = MutationRequirement.watchMark(local: item.isLocal)
     try await api.withVerifiedMutation(requiring: requirement) {
       let fresh = try await self.read(target, verifying: true)
-      guard fresh == preview else { throw APIError.requestRejected("账号、条目或观看状态已变化，请重新确认") }
+      guard fresh == preview else { throw APIError.requestRejected("账号、条目或观看状态已变化，请重新操作") }
       let body = try JSONEncoder().encode(MediaPlayedRequest(server: item.server, item_id: preview.itemID, played: played))
       var write: UUID?
       defer { if let write { coordinator.finishWatchMark(write) } }

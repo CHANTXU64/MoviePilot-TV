@@ -762,9 +762,16 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   func finishWatchMark(_ id: UUID) {
     guard let change = manualWatchMarks.removeValue(forKey: id) else { return }
     // 即使回执丢失，服务器也可能已成功。先通知筛选列表核对成员，再放行等待中的请求。
+    refreshWatchMark(change)
+    if manualWatchMarks.isEmpty { finishManualWatchSettle() }
+  }
+
+  /// 列表落后于服务器时，已达到目标的条目只需刷新，不重复写入或反向切换。
+  func refreshWatchMark(_ original: WatchStateChange) {
+    var change = original
+    change.isManualMark = true
     invalidateItemDetails()
     publishWatchStateChanges([change])
-    if manualWatchMarks.isEmpty { finishManualWatchSettle() }
   }
 
   private func finishManualWatchSettle() {

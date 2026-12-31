@@ -186,7 +186,7 @@ private struct EpisodeBrowser: View {
   let groupMenu: EpisodeGroupMenu?
   let catalog: EpisodeGroupCatalog
   let allowsRequests: Bool
-  /// 翻回首屏仍保留剧集行和预载结果，但不能让上一页的核对弹出确认框。
+  /// 翻回首屏时保留剧集行和预载结果，取消尚未发出的观看标记。
   let seasonMarkActive: Bool
   /// 按集播放和试看；nil 时按下单集只看简介。
   let playback: EpisodePlaybackSource?

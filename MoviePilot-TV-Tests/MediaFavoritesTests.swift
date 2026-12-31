@@ -63,13 +63,24 @@ final class MediaFavoritesTests: XCTestCase {
 
   // MARK: - 手动观看状态
 
-  func testWatchButtonObservesCatalogArrivalAndLiteRevokesOpenConfirmation() async throws {
+  /// 等按钮实际更新后再触发当前配置，避免把请求发出当成已完成加载。
+  @MainActor private final class WatchButtonProbe {
+    var label: String?
+    let presses = PassthroughSubject<Void, Never>()
+
+    func observe(_ button: some View) -> some View {
+      button.buttonStyle(SheetPress(presses: presses))
+        .onPreferenceChange(WatchMarkLabelKey.self) { self.label = $0 }
+    }
+  }
+
+  func testWatchButtonObservesCatalogArrivalAndLiteCancelsPendingWrite() async throws {
     let api = makeService()
     let marks = api.sessionScope.watchMarks
     let target = WatchMarkTarget(item: local("s1"), kind: .series)
     backend.detailOverride = #"{"item_id":"s1","item_type":"Series","title":"剧名","played":false}"#
-    let presses = PassthroughSubject<Void, Never>()
-    let button = WatchMarkButton(marks: marks, target: target, compact: true).buttonStyle(SheetPress(presses: presses))
+    let probe = WatchButtonProbe()
+    let button = probe.observe(WatchMarkButton(marks: marks, target: target, compact: true))
       .environment(\.scenePhase, .active)
     let host = UIHostingController(rootView: button)
     let window = try show(host)
@@ -78,22 +89,27 @@ final class MediaFavoritesTests: XCTestCase {
     XCTAssertNil(marks.bound(target))
     XCTAssertTrue(backend.requests("/detail").isEmpty)
     _ = try await api.sessionScope.playbackCoordinator.playbackServerCatalog(waitForConnections: false)
-    try await waitUntil { !self.backend.requests("/detail").isEmpty }
+    try await waitUntil { probe.label == "整剧，标为已看" }
+    let bound = try XCTUnwrap(marks.bound(target))
     // 这个测试窗口起初没有任何控件，目录返回后显式请求焦点，验证新按钮可达。
     window.focus.requestFocusUpdate(to: host)
     window.focus.updateFocusIfNeeded()
     try await waitUntil { window.focus.focusedItem != nil }
-    presses.send()
-    try await waitUntil { host.presentedViewController != nil }
+    let gate = backend.holdNext("/detail")
+    probe.presses.send()
+    try await waitUntil { marks.isSaving(bound) && self.backend.requests("/detail").count == 2 }
+    XCTAssertNil(host.presentedViewController)
     api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0", APP_EDITION: "lite")
-    try await waitUntil { host.presentedViewController == nil && window.focus.focusedItem == nil }
-    presses.send()
+    try await waitUntil { window.focus.focusedItem == nil }
+    gate.signal()
+    try await waitUntil { !marks.isSaving(bound) }
+    probe.presses.send()
     XCTAssertNil(marks.bound(target))
     XCTAssertTrue(backend.requests("/played").isEmpty)
     XCTAssertNil(host.presentedViewController)
   }
 
-  func testWatchButtonObservesConfirmationAndSkipsDisabledOrUnrelatedReads() async throws {
+  func testWatchButtonObservesVersionConfirmationAndSkipsDisabledOrUnrelatedReads() async throws {
     let api = makeService()
     var state = api.session
     state.backendVersion = state.backendVersion.pending
@@ -105,35 +121,42 @@ final class MediaFavoritesTests: XCTestCase {
     backend.markBindings = #"[{"server":"家里","server_type":"emby","status":"bound","remote_username":"viewer"}]"#
     backend.detailOverride = #"{"item_id":"m1","item_type":"Movie","title":"电影","played":false}"#
     // 独立 UIHostingController 不继承应用窗口的 scenePhase，在此实际切换前后台。
+    let probe = WatchButtonProbe()
     func button(_ disabled: Bool, phase: ScenePhase = .active) -> some View {
-      WatchMarkButton(marks: marks, target: target, compact: true, disabled: disabled)
+      probe.observe(WatchMarkButton(marks: marks, target: target, compact: true, disabled: disabled))
         .environment(\.scenePhase, phase)
     }
-    let host = UIHostingController(rootView: button(false))
+    let host = UIHostingController(rootView: button(true))
     let window = try show(host)
     defer { window.close() }
     try await Task.sleep(for: .milliseconds(80))
     XCTAssertNil(marks.bound(target))
     XCTAssertTrue(backend.requests("/detail").isEmpty)
     api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0")
-    try await waitUntil { !self.backend.requests("/detail").isEmpty }
+    try await waitUntil { probe.label == "观看状态" }
+    XCTAssertTrue(backend.requests("/detail").isEmpty)
+    host.rootView = button(false)
+    try await waitUntil { probe.label == "标为已看" }
     let updates = api.sessionScope.playbackCoordinator.watchStateUpdates
     updates.send(.init(tmdbID: nil, itemIDs: ["unrelated"], serverName: "家里"))
     updates.send(.init(tmdbID: nil, itemIDs: ["m1"], serverName: "别处"))
     try await Task.sleep(for: .milliseconds(80))
     XCTAssertEqual(backend.requests("/detail").count, 1)
+    backend.detailOverride = #"{"item_id":"m1","item_type":"Movie","title":"电影","played":true}"#
     updates.send(.init(tmdbID: nil, itemIDs: ["m1"], serverName: "家里"))
-    try await waitUntil { self.backend.requests("/detail").count == 2 }
+    try await waitUntil { probe.label == "标为未看" }
     host.rootView = button(true)
     try await Task.sleep(for: .milliseconds(80))
     updates.send(.unknown)
     try await Task.sleep(for: .milliseconds(80))
     XCTAssertEqual(backend.requests("/detail").count, 2)
+    XCTAssertEqual(probe.label, "标为未看")
     host.rootView = button(false, phase: .background)
     try await Task.sleep(for: .milliseconds(80))
     updates.send(.unknown)
     try await Task.sleep(for: .milliseconds(80))
     XCTAssertEqual(backend.requests("/detail").count, 2)
+    XCTAssertEqual(probe.label, "标为未看")
     host.rootView = button(false)
     try await waitUntil { self.backend.requests("/detail").count == 3 }
     api.invalidate()
@@ -145,31 +168,29 @@ final class MediaFavoritesTests: XCTestCase {
     let api = makeService()
     _ = try await makeModel(api)
     let marks = api.sessionScope.watchMarks
-    let a = try XCTUnwrap(marks.bound(.init(item: local("m1"), kind: .movie)))
-    let b = try XCTUnwrap(marks.bound(.init(item: local("m2"), kind: .movie)))
+    let a = try XCTUnwrap(marks.bound(.init(item: local("m1"), kind: .movie, fromCard: true)))
+    let b = try XCTUnwrap(marks.bound(.init(item: local("m2"), kind: .movie, fromCard: true)))
     let state = WatchMarkInteraction()
     backend.detailOverride = #"{"item_id":"m1","item_type":"Movie","title":"电影","played":false}"#
     state.select(a)
     let first = backend.holdNext("/detail")
-    state.activate(a, displayed: nil, played: false, using: marks) { XCTFail("旧操作不能关掉新面板") }
+    state.action(for: a, using: marks) { XCTFail("旧操作不能关掉新面板") }.perform()
     try await waitUntil { self.backend.requests("/detail").count == 1 }
     state.select(b)
     state.select(a)
     let second = backend.holdNext("/detail")
-    state.activate(a, displayed: nil, played: nil, using: marks) { XCTFail("尚未确认") }
+    state.action(for: a, using: marks) { XCTFail("已切换选择") }.perform()
     try await waitUntil { self.backend.requests("/detail").count == 2 }
     first.signal()
     try await Task.sleep(for: .milliseconds(80))
     XCTAssertTrue(state.busy)
-    XCTAssertNil(state.pending)
     XCTAssertNil(state.problem)
-    second.signal()
-    try await waitUntil { state.pending?.target == a && !state.busy }
     state.select(nil)
-    XCTAssertNil(state.pending)
+    second.signal()
+    XCTAssertFalse(state.busy)
     state.select(a)
     let leaving = backend.holdNext("/detail")
-    state.activate(a, displayed: nil, played: false, using: marks) { XCTFail("已离页") }
+    state.action(for: a, using: marks) { XCTFail("已离页") }.perform()
     try await waitUntil { self.backend.requests("/detail").count == 3 }
     state.select(nil)
     leaving.signal()
@@ -179,17 +200,51 @@ final class MediaFavoritesTests: XCTestCase {
     XCTAssertTrue(backend.requests("/played").isEmpty)
   }
 
+  func testWatchMarkRefreshDuringVerificationCancelsOnlyTheUnsentWrite() async throws {
+    let api = makeService()
+    _ = try await makeModel(api)
+    let marks = api.sessionScope.watchMarks
+    let target = try XCTUnwrap(marks.bound(.init(item: local("m1"), kind: .movie)))
+    let state = WatchMarkInteraction()
+    let updates = api.sessionScope.playbackCoordinator.watchStateUpdates
+    let token = updates.sink { state.changed($0) }
+    defer { token.cancel() }
+    backend.detailOverride = #"{"item_id":"m1","item_type":"Movie","title":"电影","played":false}"#
+    state.select(target)
+    await state.load(target, using: marks, revision: state.refresh)
+    let check = backend.holdNext("/detail")
+    state.action(for: target, using: marks) { XCTFail("过期操作不能关闭面板") }.perform()
+    try await waitUntil { marks.isSaving(target) && self.backend.requests("/detail").count == 2 }
+
+    // 外部刷新先完成，写入前的核对后返回。两次详情完全相同也要撤销旧操作。
+    updates.send(.init(tmdbID: nil, itemIDs: ["m1"], serverName: target.item.server))
+    XCTAssertNil(state.loaded)
+    await state.load(target, using: marks, revision: state.refresh)
+    check.signal()
+    try await waitUntil { !marks.isSaving(target) && !state.busy }
+    XCTAssertTrue(backend.requests("/played").isEmpty)
+    XCTAssertNil(state.problem)
+    var saved = false
+    let fresh = state.action(for: target, using: marks) { saved = true }
+    XCTAssertEqual(fresh.title, "标为已看")
+    fresh.perform()
+    try await waitUntil { saved }
+    XCTAssertEqual(backend.requests("/played").count, 1)
+    XCTAssertEqual(backend.requests("/played").first?.body?["played"] as? Bool, true)
+    XCTAssertNil(state.problem)
+  }
+
   func testWatchDismissCancelsVerificationButKeepsSubmittedWriteAndIgnoresItsUI() async throws {
     let api = makeService()
     _ = try await makeModel(api)
     let marks = api.sessionScope.watchMarks
     let target = try XCTUnwrap(marks.bound(.init(item: local("m1"), kind: .movie)))
     backend.detailOverride = #"{"item_id":"m1","item_type":"Movie","title":"电影","played":false}"#
-    let preview = try await marks.read(target)
     let state = WatchMarkInteraction()
     state.select(target)
+    await state.load(target, using: marks, revision: state.refresh)
     let check = backend.holdNext("/detail")
-    state.save(preview, played: true, using: marks) { XCTFail("核对期间已离页") }
+    state.action(for: target, using: marks) { XCTFail("核对期间已离页") }.perform()
     try await waitUntil { self.backend.requests("/detail").count == 2 }
     state.select(nil)
     check.signal()
@@ -200,18 +255,123 @@ final class MediaFavoritesTests: XCTestCase {
     defer { token.cancel() }
     let post = backend.holdNext("/played")
     state.select(target)
-    state.save(preview, played: true, using: marks) { XCTFail("旧回执不能关闭重开的面板") }
+    await state.load(target, using: marks, revision: state.refresh)
+    state.action(for: target, using: marks) { XCTFail("旧回执不能关闭重开的面板") }.perform()
     try await waitUntil { self.backend.requests("/played").count == 1 }
     state.select(nil)
     state.select(target)
-    try await Task.sleep(for: .milliseconds(50))
+    let reopening = state.action(for: target, using: marks)
+    XCTAssertTrue(reopening.busy)
+    XCTAssertEqual(reopening.title, "正在保存观看状态")
+    reopening.perform()
+    await state.load(target, using: marks, revision: state.refresh)
     XCTAssertTrue(marks.isSaving(target))
+    XCTAssertEqual(state.action(for: target, using: marks).title, "正在保存观看状态")
     post.signal()
     try await waitUntil { !marks.isSaving(target) }
     XCTAssertEqual(changes.count, 1)
+    XCTAssertEqual(backend.requests("/played").count, 1)
     XCTAssertTrue(try XCTUnwrap(changes.first).isManualMark)
     XCTAssertNil(state.problem)
     XCTAssertFalse(state.busy)
+  }
+
+  func testInitialWatchMarkReadIgnoresPressEvenWhenTheResultJustArrived() async throws {
+    let api = makeService()
+    _ = try await makeModel(api)
+    let marks = api.sessionScope.watchMarks
+    let target = try XCTUnwrap(marks.bound(.init(item: local("s1"), kind: .series)))
+    let state = WatchMarkInteraction()
+    for (index, played) in ["true", "false", "null"].enumerated() {
+      let initial = state.action(for: target, using: marks)
+      XCTAssertTrue(initial.busy)
+      state.select(target)
+      backend.detailOverride = """
+        {"item_id":"s1","item_type":"Series","title":"剧名","played":\(played)}
+        """
+      let gate = backend.holdNext("/detail")
+      let read = Task { await state.load(target, using: marks, revision: state.refresh) }
+      try await waitUntil { self.backend.requests("/detail").count == index + 1 }
+      let loading = state.action(for: target, using: marks)
+      XCTAssertTrue(loading.busy)
+      XCTAssertEqual(loading.title, "正在读取观看状态")
+      loading.perform()
+      gate.signal()
+      await read.value
+      initial.perform()
+      loading.perform()
+      let ready = state.action(for: target, using: marks)
+      XCTAssertFalse(ready.busy)
+      XCTAssertEqual(ready.title, played == "true" ? "标为未看" : "标为已看")
+      XCTAssertNil(state.problem)
+      XCTAssertEqual(backend.requests("/detail").count, index + 1)
+      XCTAssertTrue(backend.requests("/played").isEmpty)
+      if played == "null" {
+        ready.perform()
+        try await waitUntil { !state.busy }
+        XCTAssertEqual(backend.requests("/played").first?.body?["played"] as? Bool, true)
+      }
+      state.select(nil)
+    }
+  }
+
+  func testWatchMarkSheetRetryReadsOnceWithoutWritingOrBroadcasting() async throws {
+    let api = makeService()
+    _ = try await makeModel(api)
+    let marks = api.sessionScope.watchMarks
+    let target = WatchMarkTarget(item: local("s1"), kind: .series)
+    var changes = [WatchStateChange]()
+    let token = api.sessionScope.playbackCoordinator.watchStateUpdates.sink { changes.append($0) }
+    defer { token.cancel() }
+    for (index, played) in [true, false].enumerated() {
+      backend.failingPaths = ["/detail"]
+      let probe = WatchButtonProbe()
+      let button = probe.observe(WatchMarkButton(marks: marks, target: target))
+        .environment(\.scenePhase, .active)
+      let host = UIHostingController(rootView: button)
+      let window = try show(host)
+      defer { window.close() }
+      try await waitUntil { window.focus.focusedItem != nil && probe.label == "整剧，重新读取观看状态" }
+      let focused = try XCTUnwrap(window.focus.focusedItem)
+      XCTAssertNil(host.presentedViewController)
+      backend.failingPaths = []
+      backend.detailOverride = """
+        {"item_id":"s1","item_type":"Series","title":"剧名","played":\(played)}
+        """
+      let gate = backend.holdNext("/detail")
+      probe.presses.send()
+      try await waitUntil { probe.label == "整剧，正在读取观看状态" }
+      probe.presses.send()
+      gate.signal()
+      try await waitUntil { probe.label == (played ? "整剧，标为未看" : "整剧，标为已看") }
+      XCTAssertTrue(window.focus.focusedItem === focused)
+      XCTAssertEqual(backend.requests("/detail").count, 2 * (index + 1))
+      XCTAssertTrue(backend.requests("/played").isEmpty)
+      XCTAssertTrue(changes.isEmpty)
+      XCTAssertNil(host.presentedViewController)
+    }
+  }
+
+  func testWatchMarkUnboundAccountOffersRetryAndExplainsOnPress() async throws {
+    let api = makeService()
+    _ = try await makeModel(api)
+    let marks = api.sessionScope.watchMarks
+    let item = try XCTUnwrap(FavoriteTarget(server: "家里", itemID: "m1"))
+    let target = try XCTUnwrap(marks.bound(.init(item: item, kind: .movie)))
+    backend.markBindings = "[]"
+    let state = WatchMarkInteraction()
+    state.select(target)
+    await state.load(target, using: marks, revision: state.refresh)
+    XCTAssertNil(state.problem)
+    let retry = state.action(for: target, using: marks)
+    XCTAssertFalse(retry.busy)
+    XCTAssertEqual(retry.title, "重新读取观看状态")
+    retry.perform()
+    try await waitUntil { !state.busy }
+    XCTAssertTrue(try XCTUnwrap(state.problem).contains("绑定"))
+    XCTAssertEqual(backend.requests("/account-bindings").count, 2)
+    XCTAssertTrue(backend.requests("/detail").isEmpty)
+    XCTAssertTrue(backend.requests("/played").isEmpty)
   }
 
   func testWatchCompactButtonDoesNotReuseTheOldPreviewWhileRefreshing() async throws {
@@ -225,9 +385,9 @@ final class MediaFavoritesTests: XCTestCase {
     defer { token.cancel() }
     backend.detailOverride = #"{"item_id":"m1","item_type":"Movie","title":"电影","played":false}"#
     await state.load(target, using: marks, revision: state.refresh)
-    let old = try XCTUnwrap(state.loaded)
     var saves = 0
-    state.activate(target, displayed: old, played: false, using: marks) { saves += 1 }
+    let old = state.action(for: target, using: marks) { saves += 1 }
+    old.perform()
     try await waitUntil { saves == 1 }
     XCTAssertNil(state.loaded)
     XCTAssertTrue(state.busy)
@@ -235,15 +395,16 @@ final class MediaFavoritesTests: XCTestCase {
     let gate = backend.holdNext("/detail")
     let read = Task { await state.load(target, using: marks, revision: state.refresh) }
     try await waitUntil { self.backend.requests("/detail").count == 3 }
-    state.activate(target, displayed: old, played: false, using: marks) { XCTFail("重复提交") }
-    state.activate(target, displayed: nil, played: nil, using: marks) { XCTFail("等待刷新") }
+    old.perform()
+    state.action(for: target, using: marks) { XCTFail("等待刷新") }.perform()
     gate.signal()
     await read.value
-    XCTAssertTrue(try XCTUnwrap(state.loaded).detail.played)
+    XCTAssertEqual(try XCTUnwrap(state.loaded).detail.played, true)
     XCTAssertFalse(state.busy)
     XCTAssertEqual(backend.requests("/played").count, 1)
     XCTAssertNil(state.problem)
-    state.activate(target, displayed: state.loaded, played: true, using: marks) { saves += 1 }
+    old.perform()
+    state.action(for: target, using: marks) { saves += 1 }.perform()
     try await waitUntil { saves == 2 }
     XCTAssertEqual(backend.requests("/played").compactMap { $0.body?["played"] as? Bool }, [true, false])
   }
@@ -252,9 +413,9 @@ final class MediaFavoritesTests: XCTestCase {
     let bound = try XCTUnwrap(marks.bound(target))
     let state = WatchMarkInteraction()
     state.select(bound)
-    state.activate(bound, displayed: nil, played: nil, using: marks) { XCTFail("核对失败不能写入") }
+    if !bound.fromCard { await state.load(bound, using: marks, revision: state.refresh) }
+    state.action(for: bound, using: marks) { XCTFail("核对失败不能写入") }.perform()
     try await waitUntil { !state.busy }
-    XCTAssertNil(state.pending)
     return try XCTUnwrap(state.problem)
   }
 
@@ -266,7 +427,9 @@ final class MediaFavoritesTests: XCTestCase {
     let state = WatchMarkInteraction()
     state.select(target)
     backend.failingPaths = ["/detail"]
-    state.activate(target, displayed: nil, played: false, using: marks) { XCTFail("读取失败不能写入") }
+    await state.load(target, using: marks, revision: state.refresh)
+    XCTAssertNil(state.problem)
+    state.action(for: target, using: marks) { XCTFail("读取失败不能写入") }.perform()
     try await waitUntil { !state.busy }
     let text = try XCTUnwrap(state.problem)
     XCTAssertTrue(text.contains("服务器暂时不可用"), text)
@@ -585,7 +748,7 @@ final class MediaFavoritesTests: XCTestCase {
     }
     backend.detailOverride = #"{"item_id":"m1","item_type":"Movie","title":"旧片","played":false}"#
     let uncertain = try await marks.read(movie)
-    XCTAssertTrue(uncertain.requiresConfirmation)
+    XCTAssertEqual(uncertain.itemID, "m1")
     for subtitle in ["S2:3 - 集名", "S2:E3 - 集名", "剧名 · S02E03"] {
       let episode = try target(.init(id: "e1", title: "剧名", subtitle: subtitle, type: "电视剧",
         server_type: .local, item_id: "e1"), continuing: true)
@@ -600,7 +763,7 @@ final class MediaFavoritesTests: XCTestCase {
     XCTAssertTrue(backend.requests("/played").isEmpty)
   }
 
-  func testManualMovieVerifiesOtherIDsAndConfirmsUnknownIdentity() async throws {
+  func testManualMovieRejectsConflictingIDsAndMarksOriginalWhenIDsAreMissing() async throws {
     let api = makeService()
     _ = try await makeModel(api)
     let media = MediaInfo(tmdb_id: 31, douban_id: "1234", imdb_id: "tt1234567", source: "themoviedb", title: "原片", type: "电影")
@@ -616,11 +779,15 @@ final class MediaFavoritesTests: XCTestCase {
       do { _ = try await marks.read(target); XCTFail("不能忽略其他来源反证") } catch APIError.requestRejected {}
     }
     backend.detailOverride = #"{"item_id":"m1","item_type":"Movie","title":"无编号","year":2025,"played":false}"#
-    let unknown = try await marks.read(target)
-    XCTAssertTrue(unknown.requiresConfirmation)
-    XCTAssertTrue(unknown.confirmation.contains("无编号"))
-    XCTAssertTrue(unknown.confirmation.contains("2025"))
     XCTAssertTrue(backend.requests("/played").isEmpty)
+    let bound = try XCTUnwrap(marks.bound(target))
+    let state = WatchMarkInteraction()
+    state.select(bound)
+    await state.load(bound, using: marks, revision: state.refresh)
+    state.action(for: bound, using: marks).perform()
+    try await waitUntil { !state.busy }
+    XCTAssertNil(state.problem)
+    XCTAssertEqual(backend.requests("/played").first?.body?["item_id"] as? String, "m1")
   }
 
   func testManualPlexLatestDisplaySuffixIsCheckedAsSeasonAndEpisode() async throws {
@@ -643,32 +810,100 @@ final class MediaFavoritesTests: XCTestCase {
          "season_number":2,"episode_number":3,"played":false}
         """
       let preview = try await api.sessionScope.watchMarks.read(target)
-      XCTAssertTrue(preview.requiresConfirmation)
+      XCTAssertEqual(preview.itemID, "51")
     }
   }
 
-  func testManualResetForPartialMovieEpisodeAndShowWithoutCounts() async throws {
+  func testWatchMarkCardActionUsesListedDirectionForEveryScopeAndMissingFlags() async throws {
+    let api = makeService()
+    let catalog = try await api.sessionScope.playbackCoordinator.playbackServerCatalog()
+    let server = try XCTUnwrap(catalog.server(named: PlaybackServer.localName))
+    let marks = api.sessionScope.watchMarks
+    let cases: [(String, Bool, Bool?, String, Bool)] = [
+      ("Movie", false, false, "false", true),
+      ("Movie", true, true, "true", false),
+      ("Episode", true, nil, "false", true),
+      ("Episode", false, true, "true", false),
+      ("Season", false, true, "true", false),
+      ("Season", false, false, "false", true),
+      ("Series", false, nil, "null", true),
+      ("Series", false, true, "true", false)
+    ]
+    for (index, example) in cases.enumerated() {
+      let (kind, continuing, played, actual, desired) = example
+      let id = "item-\(index)"
+      var row = MediaServerPlayItem(id: "display", title: "测试", type: kind == "Movie" ? "电影" : "电视剧",
+        server_type: .local, item_id: FlexibleString(id), item_type: kind)
+      row.played = played
+      let card = LibraryCardFocus(item: row, server: server.name, origin: server.destination)
+      let target = try XCTUnwrap(marks.bound(.card(card, continuing: continuing)))
+      let state = WatchMarkInteraction()
+      state.select(target)
+      backend.detailOverride = """
+        {"item_id":"\(id)","item_type":"\(kind)","title":"测试","played":\(actual),"resume_position_ms":30000}
+        """
+      let action = state.action(for: target, listed: card.item.played, using: marks)
+      XCTAssertEqual(action.title, desired ? "标为已看" : "标为未看")
+      action.perform()
+      try await waitUntil { !state.busy }
+      XCTAssertNil(state.problem)
+      let writes = backend.requests("/played")
+      XCTAssertEqual(writes.count, index + 1)
+      XCTAssertEqual(writes.last?.body?["item_id"] as? String, id)
+      XCTAssertEqual(writes.last?.body?["played"] as? Bool, desired)
+    }
+  }
+
+  func testStaleWatchMarkMenuRefreshesWithoutInvertingOrRewritingTheAction() async throws {
     let api = makeService()
     _ = try await makeModel(api)
     let marks = api.sessionScope.watchMarks
-    for kind in [WatchMarkTarget.Kind.movie, .episode, .season, .series] {
-      let batch = kind == .series || kind == .season
-      let type = kind == .series ? "Series" : kind == .season ? "Season" : kind == .episode ? "Episode" : "Movie"
+    let target = try XCTUnwrap(marks.bound(.init(item: local("s1"), kind: .series, fromCard: true)))
+    let state = WatchMarkInteraction()
+    state.select(target)
+    var changes = [WatchStateChange]()
+    let token = api.sessionScope.playbackCoordinator.watchStateUpdates.sink { changes.append($0) }
+    defer { token.cancel() }
+    for listed in [true, false] {
+      let action = state.action(for: target, listed: listed, using: marks)
       backend.detailOverride = """
-        {"item_id":"item","item_type":"\(type)","title":"测试","played":false,"resume_position_ms":\(batch ? 0 : 30000)}
+        {"item_id":"s1","item_type":"Series","title":"测试","played":\(!listed)}
         """
-      let preview = try await marks.read(.init(item: local("item"), kind: kind))
-      XCTAssertTrue(preview.requiresConfirmation)
-      XCTAssertTrue(preview.offersReset)
-      try await marks.save(preview, played: false)
-      XCTAssertEqual(backend.requests("/played").last?.body?["played"] as? Bool, false)
+      action.perform()
+      try await waitUntil { !state.busy }
+      XCTAssertNil(state.problem)
     }
-    backend.detailOverride = #"{"item_id":"m1","item_type":"Movie","title":"继续观看","played":false}"#
-    let preview = try await marks.read(.init(item: local("m1"), kind: .movie, continuing: true))
-    XCTAssertTrue(preview.offersReset)
+    XCTAssertTrue(backend.requests("/played").isEmpty)
+    XCTAssertEqual(changes.count, 2)
+    XCTAssertTrue(changes.allSatisfy { $0.isManualMark && $0.itemIDs == ["s1"] && $0.serverName == PlaybackServer.localName })
   }
 
-  func testManualSeasonControlWithoutSubscriptionResolvesAndConfirms() async throws {
+  func testResumableMovieAndEpisodeSheetMarkWatchedOnFirstPress() async throws {
+    let api = makeService()
+    _ = try await makeModel(api)
+    let marks = api.sessionScope.watchMarks
+    for kind in [WatchMarkTarget.Kind.movie, .episode] {
+      let type = kind == .movie ? "Movie" : "Episode"
+      let target = WatchMarkTarget(item: local(type), kind: kind)
+      backend.detailOverride = """
+        {"item_id":"\(type)","item_type":"\(type)","title":"测试","played":false,"resume_position_ms":30000}
+        """
+      let probe = WatchButtonProbe()
+      let button = probe.observe(WatchMarkButton(marks: marks, target: target))
+        .environment(\.scenePhase, .active)
+      let host = UIHostingController(rootView: button)
+      let window = try show(host)
+      defer { window.close() }
+      try await waitUntil { window.focus.focusedItem != nil && probe.label == "标为已看" }
+      probe.presses.send()
+      try await waitUntil { self.backend.requests("/played").last?.body?["item_id"] as? String == type }
+      XCTAssertEqual(backend.requests("/played").last?.body?["played"] as? Bool, true)
+      XCTAssertNil(host.presentedViewController)
+    }
+    XCTAssertEqual(backend.requests("/played").count, 2)
+  }
+
+  func testManualSeasonControlWithoutSubscriptionMarksSeasonInOnePress() async throws {
     let api = makeService(playback: false, subscribe: false)
     _ = try await makeModel(api)
     XCTAssertFalse(api.accessPolicy.canSubscribe)
@@ -687,54 +922,60 @@ final class MediaFavoritesTests: XCTestCase {
     backend.detailOverride = """
       {"item_id":"s1-2","title":"第二季","series_id":"s1","item_type":"Season","season_number":2,"played":false}
       """
-    let presses = PassthroughSubject<Void, Never>()
-    let button = SeasonWatchMarkButton(marks: marks, target: target, active: true).buttonStyle(SheetPress(presses: presses))
+    let probe = WatchButtonProbe()
+    let button = probe.observe(SeasonWatchMarkButton(marks: marks, target: target, active: true))
       .environment(\.scenePhase, .active)
     let host = UIHostingController(rootView: button)
     let window = try show(host)
     defer { window.close() }
-    try await waitUntil { window.focus.focusedItem != nil }
-    presses.send()
-    try await waitUntil { host.presentedViewController != nil }
-    XCTAssertTrue(backend.requests("/played").isEmpty)
-    host.dismiss(animated: false)
+    try await waitUntil { window.focus.focusedItem != nil && probe.label == "本季，标为已看" }
+    probe.presses.send()
+    try await waitUntil { self.backend.requests("/played").count == 1 }
+    let body = try XCTUnwrap(backend.requests("/played").first?.body)
+    XCTAssertEqual(body["item_id"] as? String, "s1-2")
+    XCTAssertEqual(body["played"] as? Bool, true)
+    XCTAssertNil(host.presentedViewController)
   }
 
-  func testSeasonWatchMarkDropsLateConfirmationWhenReturningToHero() async throws {
+  func testSeasonWatchMarkCancelsVerificationWhenReturningToHero() async throws {
     let api = makeService()
     _ = try await makeModel(api)
     let target = WatchMarkTarget(item: local("s1-2"), kind: .season, parent: "s1", season: 2)
     backend.detailOverride = """
       {"item_id":"s1-2","title":"第二季","series_id":"s1","item_type":"Season","season_number":2,"played":false}
       """
-    let presses = PassthroughSubject<Void, Never>()
+    let probe = WatchButtonProbe()
     func button(visible: Bool) -> some View {
-      SeasonWatchMarkButton(marks: api.sessionScope.watchMarks, target: target, active: visible)
-        .buttonStyle(SheetPress(presses: presses))
+      probe.observe(SeasonWatchMarkButton(marks: api.sessionScope.watchMarks, target: target, active: visible))
         .environment(\.scenePhase, .active)
     }
     let host = UIHostingController(rootView: button(visible: true))
     let window = try show(host)
     defer { window.close() }
-    try await waitUntil { window.focus.focusedItem != nil }
+    try await waitUntil { window.focus.focusedItem != nil && probe.label == "本季，标为已看" }
     let held = backend.holdNext("/detail")
-    presses.send()
-    try await waitUntil { self.backend.requests("/detail").count == 1 }
+    probe.presses.send()
+    try await waitUntil { self.backend.requests("/detail").count == 2 && probe.label == "本季，正在保存观看状态" }
     // 按 Menu 翻回首屏，剧集行仍挂在视图树里。
     host.rootView = button(visible: false)
-    try await Task.sleep(for: .milliseconds(80))
+    try await waitUntil { probe.label == "本季，标为已看" }
     held.signal()
-    try await Task.sleep(for: .milliseconds(120))
+    let marks = api.sessionScope.watchMarks
+    let bound = try XCTUnwrap(marks.bound(target))
+    try await waitUntil { !marks.isSaving(bound) }
+    XCTAssertEqual(probe.label, "本季，标为已看")
     XCTAssertNil(host.presentedViewController)
     XCTAssertTrue(backend.requests("/played").isEmpty)
+    backend.detailOverride = """
+      {"item_id":"s1-2","title":"第二季","series_id":"s1","item_type":"Season","season_number":2,"played":true}
+      """
     host.rootView = button(visible: true)
-    try await Task.sleep(for: .milliseconds(80))
+    try await waitUntil { probe.label == "本季，标为未看" }
     XCTAssertNil(host.presentedViewController)
-    presses.send()
-    try await waitUntil { host.presentedViewController != nil }
-    XCTAssertEqual(backend.requests("/detail").count, 2)
-    XCTAssertTrue(backend.requests("/played").isEmpty)
-    host.dismiss(animated: false)
+    probe.presses.send()
+    try await waitUntil { self.backend.requests("/played").count == 1 }
+    XCTAssertEqual(backend.requests("/played").first?.body?["played"] as? Bool, false)
+    XCTAssertNil(host.presentedViewController)
   }
 
   func testCompactWatchMarkKeepsFocusButPausesDuringInactiveScene() async throws {
@@ -742,32 +983,38 @@ final class MediaFavoritesTests: XCTestCase {
     _ = try await makeModel(api)
     let target = WatchMarkTarget(item: local("m1"), kind: .movie)
     backend.detailOverride = #"{"item_id":"m1","item_type":"Movie","title":"电影","played":false}"#
-    let presses = PassthroughSubject<Void, Never>()
+    let probe = WatchButtonProbe()
     func button(_ phase: ScenePhase) -> some View {
-      WatchMarkButton(marks: api.sessionScope.watchMarks, target: target, compact: true)
-        .buttonStyle(SheetPress(presses: presses))
+      probe.observe(WatchMarkButton(marks: api.sessionScope.watchMarks, target: target, compact: true))
         .environment(\.scenePhase, phase)
     }
     let host = UIHostingController(rootView: button(.active))
     let window = try show(host)
     defer { window.close() }
-    try await waitUntil { window.focus.focusedItem != nil && self.backend.requests("/detail").count == 1 }
+    try await waitUntil { window.focus.focusedItem != nil && probe.label == "标为已看" }
     let focused = try XCTUnwrap(window.focus.focusedItem)
     host.rootView = button(.inactive)
     try await Task.sleep(for: .milliseconds(80))
-    presses.send()
+    probe.presses.send()
     api.sessionScope.playbackCoordinator.watchStateUpdates.send(.unknown)
     try await Task.sleep(for: .milliseconds(80))
     XCTAssertTrue(window.focus.focusedItem === focused)
+    XCTAssertEqual(probe.label, "标为已看")
     XCTAssertEqual(backend.requests("/detail").count, 1)
     XCTAssertTrue(backend.requests("/played").isEmpty)
+    backend.detailOverride = #"{"item_id":"m1","item_type":"Movie","title":"电影","played":true}"#
+    let read = backend.holdNext("/detail")
     host.rootView = button(.active)
-    try await waitUntil { self.backend.requests("/detail").count == 2 }
+    try await waitUntil { self.backend.requests("/detail").count == 2 && probe.label == "正在读取观看状态" }
+    probe.presses.send()
+    read.signal()
+    try await waitUntil { probe.label == "标为未看" }
+    XCTAssertTrue(backend.requests("/played").isEmpty)
     XCTAssertTrue(window.focus.focusedItem === focused)
     XCTAssertNil(host.presentedViewController)
   }
 
-  func testManualSeriesButtonShowsConfirmationBeforeAnyWrite() async throws {
+  func testPartialSeriesButtonMarksWatchedThenUnwatchedWithoutPresentingAnAlert() async throws {
     let api = makeService()
     _ = try await makeModel(api)
     backend.detailOverride = """
@@ -775,22 +1022,34 @@ final class MediaFavoritesTests: XCTestCase {
       """
     let item = WatchMarkTarget(item: local("s1"), kind: .series)
     let marks = api.sessionScope.watchMarks
-    let preview = try await marks.read(item)
-    XCTAssertTrue(preview.offersReset)
-    XCTAssertTrue(preview.confirmation.contains("12 集"))
-    XCTAssertTrue(preview.confirmation.contains("清除续播进度"))
-    let presses = PassthroughSubject<Void, Never>()
-    let button = WatchMarkButton(marks: marks, target: item, compact: true)
-      .buttonStyle(SheetPress(presses: presses))
+    let probe = WatchButtonProbe()
+    let button = probe.observe(WatchMarkButton(marks: marks, target: item, compact: true))
       .environment(\.scenePhase, .active)
     let host = UIHostingController(rootView: button)
     let window = try show(host)
     defer { window.close() }
-    try await waitUntil { window.focus.focusedItem != nil && self.backend.requests("/detail").count >= 2 }
-    presses.send()
-    try await waitUntil { host.presentedViewController != nil }
-    XCTAssertTrue(backend.requests("/played").isEmpty)
-    host.dismiss(animated: false)
+    try await waitUntil { window.focus.focusedItem != nil && probe.label == "整剧，标为已看" }
+    let hold = backend.holdNext("/played")
+    probe.presses.send()
+    probe.presses.send()
+    try await waitUntil { self.backend.requests("/played").count == 1 && probe.label == "整剧，正在保存观看状态" }
+    XCTAssertNil(host.presentedViewController)
+    XCTAssertEqual(backend.requests("/played").first?.body?["played"] as? Bool, true)
+    backend.detailOverride = """
+      {"item_id":"s1","item_type":"Series","title":"分季剧","played":true,"episode_count":12,"unplayed_count":0}
+      """
+    let refresh = backend.holdNext("/detail")
+    hold.signal()
+    try await waitUntil { self.backend.requests("/detail").count == 3 && probe.label == "整剧，正在读取观看状态" }
+    probe.presses.send()
+    refresh.signal()
+    try await waitUntil { probe.label == "整剧，标为未看" }
+    XCTAssertEqual(backend.requests("/played").count, 1)
+    probe.presses.send()
+    try await waitUntil { self.backend.requests("/played").count == 2 }
+    XCTAssertEqual(backend.requests("/played").compactMap { $0.body?["item_id"] as? String }, ["s1", "s1"])
+    XCTAssertEqual(backend.requests("/played").compactMap { $0.body?["played"] as? Bool }, [true, false])
+    XCTAssertNil(host.presentedViewController)
   }
 
   func testManualCardKindAndMovieHeaderUseLibraryIdentity() async throws {
@@ -810,17 +1069,15 @@ final class MediaFavoritesTests: XCTestCase {
     let target = try XCTUnwrap(model.watchMarkTarget)
     XCTAssertEqual(target.item.itemID, "m1")
     XCTAssertEqual(target.kind, .movie)
-    let presses = PassthroughSubject<Void, Never>()
+    let probe = WatchButtonProbe()
     backend.detailOverride = #"{"item_id":"m1","item_type":"Movie","title":"测试","played":true,"tmdb_id":"31"}"#
-    let button = WatchMarkButton(marks: api.sessionScope.watchMarks, target: target, compact: true)
-      .buttonStyle(SheetPress(presses: presses))
+    let button = probe.observe(WatchMarkButton(marks: api.sessionScope.watchMarks, target: target, compact: true))
       .environment(\.scenePhase, .active)
     let window = try show(UIHostingController(rootView: button))
     defer { window.close() }
-    try await waitUntil { window.focus.focusedItem != nil && !self.backend.requests("/detail").isEmpty }
-    try await Task.sleep(for: .milliseconds(100))
-    presses.send()
-    presses.send()
+    try await waitUntil { window.focus.focusedItem != nil && probe.label == "标为未看" }
+    probe.presses.send()
+    probe.presses.send()
     try await waitUntil { !self.backend.requests("/played").isEmpty }
     XCTAssertEqual(backend.requests("/played").count, 1)
     XCTAssertEqual(backend.requests("/played").first?.body?["played"] as? Bool, false)
@@ -841,7 +1098,6 @@ final class MediaFavoritesTests: XCTestCase {
         "season_number":2,"episode_count":12,"played":\(!value)}}
         """
       let preview = try await marks.read(target)
-      XCTAssertTrue(preview.requiresConfirmation)
       try await marks.save(preview, played: value)
       let body = try XCTUnwrap(backend.requests("/played").last?.body)
       XCTAssertEqual(Set(body.keys), ["server", "item_id", "played"])
@@ -891,7 +1147,6 @@ final class MediaFavoritesTests: XCTestCase {
     let binding = #"[{"server":"家里","server_type":"plex","status":"bound","remote_username":"viewer","updated_at":1}]"#
     backend.markBindings = binding
     let preview = try await marks.read(target)
-    XCTAssertFalse(preview.requiresConfirmation)
     for changed in ["[]", binding.replacingOccurrences(of: "viewer", with: "another"),
       binding.replacingOccurrences(of: "bound", with: "invalid"), binding.replacingOccurrences(of: ":1", with: ":2")] {
       backend.markBindings = changed
