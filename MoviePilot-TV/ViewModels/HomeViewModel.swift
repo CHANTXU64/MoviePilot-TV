@@ -70,7 +70,10 @@ class HomeViewModel: ObservableObject {
   var canReadMediaRows: Bool { apiService.playbackAvailability.canReadMediaRows }
   var mediaRowScope: InAppPlaybackAvailability.HomeMediaRowScope {
     var scope = apiService.playbackAvailability.homeMediaRowScope
-    scope.canReadLatest = apiService.accessPolicy.canReadLatestMedia
+    scope.canReadContinueWatching = apiService.accountData.bool(for: .showContinueWatching)
+    scope.canReadLatest = apiService.accessPolicy.canReadLatestMedia && apiService.accountData.bool(for: .showLatestMedia)
+    scope.loadsCatalogOnly = !scope.canReadContinueWatching && !scope.canReadLatest
+      && apiService.playbackAvailability.canBrowseLibraries
     scope.supportsLocalMediaServer = apiService.supportsLocalMediaServer
     return scope
   }
@@ -116,6 +119,14 @@ class HomeViewModel: ObservableObject {
     cardResolver.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }.store(in: &cancellables)
     cardResolver.linksChanged.sink { [weak self] server in self?.refreshPosterFallbacks(on: server) }.store(in: &cancellables)
 
+    service.accountData.changes(for: [.showContinueWatching, .showLatestMedia])
+      .sink { [weak self] _ in
+        guard let self else { return }
+        self.clearHiddenRows()
+        self.objectWillChange.send()
+      }
+      .store(in: &cancellables)
+
     service.accountData.changes(for: [.homeLatestMediaServer, .homeContinueWatchingServer])
       .sink { [weak self] ids in
         guard let self else { return }
@@ -146,10 +157,7 @@ class HomeViewModel: ObservableObject {
         guard let self else { return }
         guard self.canReadMediaRows else { return self.clearMediaRows() }
         self.refreshLocalDiscs(keepingOrder: true)
-        if !self.mediaRowScope.canReadLatest {
-          self.rowLoads.removeValue(forKey: .latest)?.task?.cancel()
-          self.clearLatestMedia()
-        }
+        self.clearHiddenRows()
         self.objectWillChange.send()
       }
       .store(in: &cancellables)
@@ -260,6 +268,21 @@ class HomeViewModel: ObservableObject {
     }
   }
 
+  private func clearHiddenRows() {
+    let scope = mediaRowScope
+    if !scope.canReadLatest && !scope.canReadContinueWatching && !scope.loadsCatalogOnly {
+      catalogFailureReason = nil
+    }
+    if !scope.canReadLatest {
+      rowLoads.removeValue(forKey: .latest)?.task?.cancel()
+      clearLatestMedia()
+    }
+    if !scope.canReadContinueWatching {
+      rowLoads.removeValue(forKey: .continueWatching)?.task?.cancel()
+      clearContinueWatching()
+    }
+  }
+
   private func cancelRowLoads() {
     for load in rowLoads.values { load.task?.cancel() }
     rowLoads.removeAll()
@@ -276,7 +299,9 @@ class HomeViewModel: ObservableObject {
     if mediaRowScope.canReadLatest {
       applyLatestMedia(ServerItemsRead(), catalog: remaining, session: apiService.sessionSnapshot())
     }
-    applyContinueWatching(ServerItemsRead(), catalog: remaining, keepsShownOrder: false)
+    if mediaRowScope.canReadContinueWatching {
+      applyContinueWatching(ServerItemsRead(), catalog: remaining, keepsShownOrder: false)
+    }
   }
 
   private func clearMediaRows() {
@@ -301,12 +326,18 @@ class HomeViewModel: ObservableObject {
     let request = UUID()
     let previous = rowLoads.mapValues(\.request)
     func claim(_ row: MediaServerItemRow) {
-      guard row != .latest || mediaRowScope.canReadLatest else { return }
+      let scope = mediaRowScope
+      guard row == .latest ? scope.canReadLatest : scope.canReadContinueWatching else { return }
       rowLoads[row]?.task?.cancel()
       rowLoads[row] = RowLoad(request: request)
     }
     for row in refresh.rows { claim(row) }
-    guard rowLoads.values.contains(where: { $0.request == request }) else { return }
+    // 两个汇总行都关闭时，整页刷新仍需读取目录，供下方的媒体库使用。
+    func needsCatalog() -> Bool {
+      if rowLoads.values.contains(where: { $0.request == request }) { return true }
+      return refresh == .both && mediaRowScope.loadsCatalogOnly
+    }
+    guard needsCatalog() else { return }
     let catalog: PlaybackServerCatalog?
     var failureReason: String?
     do {
@@ -316,11 +347,11 @@ class HomeViewModel: ObservableObject {
     } catch {
       guard !Task.isCancelled, apiService.isSessionUnchanged(from: session) else { return }
       Logger.error("加载媒体服务器配置失败: \(error)")
-      failureReason = APIError.readFailureReason(error)
+      failureReason = APIError.listFailureReason(error, content: "媒体服务器列表") ?? "媒体服务器列表加载失败，请重试"
       catalog = nil
     }
     guard !Task.isCancelled, apiService.isSessionUnchanged(from: session) else { return }
-    guard canReadMediaRows, rowLoads.values.contains(where: { $0.request == request }) else { return }
+    guard canReadMediaRows, needsCatalog() else { return }
     catalogFailureReason = failureReason
     if let catalog {
       // 原请求没点名的另一行，只有在等待期间没有更新的请求认领它时，才可以随目录变化补读。
@@ -643,7 +674,8 @@ class HomeViewModel: ObservableObject {
 
   /// 纯 MP 原盘没有服务器归属。只在展示时追加，服务器的选择、排序、失败快照都保持独立。
   private func refreshLocalDiscs(keepingOrder: Bool) {
-    let cards = apiService.isValid && apiService.playbackAvailability.isEnabled() && apiService.canReadLocalDisc
+    let cards = mediaRowScope.canReadContinueWatching && apiService.isValid
+      && apiService.playbackAvailability.isEnabled() && apiService.canReadLocalDisc
       ? apiService.sessionScope.playbackCoordinator.localDiscCards(limit: Self.continueWatchingCount) : []
     let next = keepingOrder ? Self.keepingShownOrder(cards, shown: localDiscCards) : cards
     guard localDiscCards != next else { return }

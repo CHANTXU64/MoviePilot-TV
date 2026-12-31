@@ -41,10 +41,10 @@ struct HomeView: View {
             if viewModel.showsLoadingPlaceholder {
               // 整页加载的转圈由 ScrollView 外层的 pageLoadingOverlay 居中显示。
               EmptyView()
-            } else if !showsContinueWatchingRow && !showsLatestMediaRow {
+            } else if !showsContinueWatchingRow && !showsLatestMediaRow && !showsLibraries {
               // 全页失败或空态不放进行容器：重试成功或轮询拿到第一行时直接挂载行容器，
               // 不走延迟淡入（避免整屏先闪空、焦点落到透明行），也不让「暂无内容」下移淡出。
-              if viewModel.latestLoadFailed || viewModel.continueWatchingLoadFailed {
+              if viewModel.catalogFailureReason != nil || viewModel.latestLoadFailed || viewModel.continueWatchingLoadFailed {
                 VStack(spacing: 12) {
                   Text(viewModel.catalogFailureReason ?? "加载失败，请重试")
                     .font(.headline)
@@ -130,7 +130,7 @@ struct HomeView: View {
         .background {
           HomeRowScroller(
             focusedRow: $focusedRow, proxy: proxy, mode: .current,
-            firstRow: showsContinueWatchingRow ? .continueWatching : .latest,
+            firstRow: firstRow,
             libraries: viewModel.mediaLibraryServers.isEmpty ? [] : libraryList.visibleLibraries,
             libraryRows: libraryRows, isPageActive: isPageActive, rowScroll: rowScroll)
         }
@@ -198,6 +198,17 @@ struct HomeView: View {
   }
 
   // MARK: - 行的存在性
+
+  private var showsLibraries: Bool {
+    !viewModel.mediaLibraryServers.isEmpty &&
+      (libraryList.isLoading || !libraryList.failures.isEmpty || !libraryList.visibleLibraries.isEmpty)
+  }
+
+  private var firstRow: HomeRow {
+    if showsContinueWatchingRow { return .continueWatching }
+    if showsLatestMediaRow { return .latest }
+    return libraryList.visibleLibraries.first.map { .libraryCard($0.id) } ?? .libraryFailures
+  }
 
   /// 两行是否存在。行自己的 `if` 和插入动画的键共用这一份判断。
   private var showsContinueWatchingRow: Bool { !viewModel.continueWatching.isEmpty || !viewModel.continueWatchingServers.isEmpty }

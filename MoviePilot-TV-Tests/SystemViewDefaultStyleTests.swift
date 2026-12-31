@@ -339,13 +339,16 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     )
 
     XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .root, availability: full), .accounts)
-    XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .displayAndPages, availability: full), .mediaLibraries)
+    XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .librarySettings, availability: full), .showContinueWatching)
+    XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .displayAndPages, availability: full), .recommendation)
+    XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .librarySettings, to: .root, availability: full), .librarySettings)
     XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .libraryRecognition, availability: full), .legacyRecognition)
     XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .libraryRecognition, availability: full,
       firstLibraryID: "server|movies"), .libraryFolder("server|movies"))
-    XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .libraryRecognition, to: .displayAndPages,
+    XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .libraryRecognition, to: .librarySettings,
       availability: full), .autoRecognizeLibraryItems)
     for (row, shared) in [(SystemSettingsFocus.autoRecognizeLibraryItems, false), (.legacyRecognition, false),
+                          (.showContinueWatching, false), (.showLatestMedia, false),
       (.libraryFolder("movies"), true), (.defaultLibraryDetail, true)] {
       XCTAssertEqual(row.showsSharedIndicator(accountCount: 2, tmdbDetailSupported: true,
         playbackSupported: true, upscaleSupported: true), shared)
@@ -365,7 +368,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     narrowed.canConfigureMediaLibraries = false
     XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .libraryRecognition, availability: narrowed,
       firstLibraryID: "server|movies"), .legacyRecognition)
-    XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .displayAndPages, availability: narrowed), .autoRecognizeLibraryItems)
+    XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .librarySettings, availability: narrowed), .showContinueWatching)
     narrowed.canConfigureLibraryRecognition = false
     XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .displayAndPages, availability: narrowed), .recommendation)
     narrowed.canConfigureRecommendations = false
@@ -420,7 +423,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .about, to: .root, availability: full), .about)
 
     // 三级页返回二级分类页，焦点回到进入它的那一行。
-    XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .mediaLibraries, to: .displayAndPages, availability: full), .mediaLibraries)
+    XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .mediaLibraries, to: .librarySettings, availability: full), .mediaLibraries)
     XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .recommendation, to: .displayAndPages, availability: full), .recommendation)
     XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .exploreContent, to: .displayAndPages, availability: full), .exploreContent)
     XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .mediaSourceSelection, to: .search, availability: full), .mediaSourceSelection)
@@ -438,8 +441,8 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     var revoked = full
     revoked.canConfigureMediaLibraries = false
     XCTAssertEqual(
-      SystemSettingsNavigation.focusAfterPop(from: .mediaLibraries, to: .displayAndPages, availability: revoked),
-      .autoRecognizeLibraryItems)
+      SystemSettingsNavigation.focusAfterPop(from: .mediaLibraries, to: .librarySettings, availability: revoked),
+      .showContinueWatching)
     revoked.hasPlaybackPreferences = false
     XCTAssertEqual(
       SystemSettingsNavigation.focusAfterPop(from: .playbackPreferences, to: .root, availability: revoked), .playbackSettings)
@@ -487,7 +490,9 @@ final class SystemViewDefaultStyleTests: XCTestCase {
 
     XCTAssertEqual(
       SystemSettingsNavigation.rootCategorySummary(for: .displayAndPages, availability: full),
-      "媒体库、推荐、探索和聚焦增强显示。")
+      "推荐、探索和聚焦增强显示。")
+    XCTAssertEqual(SystemSettingsNavigation.rootCategorySummary(for: .librarySettings, availability: full),
+      "页面内容、媒体库与顺序和详情与识别。")
     XCTAssertEqual(
       SystemSettingsNavigation.rootCategorySummary(for: .detailSettings, availability: full),
       "TMDB 详情、单季订阅、豆瓣短评和豆瓣推荐。")

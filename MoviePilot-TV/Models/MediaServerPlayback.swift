@@ -221,7 +221,9 @@ nonisolated struct InAppPlaybackAvailability {
     let canReadMediaRows: Bool
     let isSupported: Bool
     let supportsMoviePilotPlayback: Bool
+    var canReadContinueWatching = true
     var canReadLatest = true
+    var loadsCatalogOnly = false
     var supportsLocalMediaServer = false
   }
 

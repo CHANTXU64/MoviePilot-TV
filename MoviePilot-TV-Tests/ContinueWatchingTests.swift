@@ -756,6 +756,97 @@ final class HomeContinueWatchingRowTests: XCTestCase {
       .play(.serverEpisode(serverName: "emby", itemID: "e1", destination: try embyDestination(service))))
   }
 
+  func testHiddenRowsDistinguishUnreadableCatalogFromEmptyAndRecoverOnRetry() async throws {
+    let service = makeService(backendVersion: "v3.3.10")
+    let account = service.accountData
+    defer {
+      account.setData(nil, for: .showContinueWatching)
+      account.setData(nil, for: .showLatestMedia)
+    }
+    account.setBool(false, for: .showLatestMedia)
+    account.setBool(false, for: .showContinueWatching)
+    let model = HomeViewModel(apiService: service)
+    let stub = HomeContinueWatchingURLProtocol.stub
+    stub.setServersBody(#"{"unexpected":true}"#)
+    await model.loadData()
+    XCTAssertTrue(model.mediaLibraryServers.isEmpty)
+    XCTAssertNotNil(model.catalogFailureReason?.nilIfBlank)
+    XCTAssertFalse(model.showsLoadingPlaceholder)
+
+    stub.setServersBody(HomeContinueWatchingURLProtocol.serversBody(jellyfinEnabled: true))
+    await model.refreshData()
+    XCTAssertNil(model.catalogFailureReason)
+    XCTAssertFalse(model.mediaLibraryServers.isEmpty)
+
+    stub.setServersBody(#"{"value":[]}"#)
+    await model.refreshData()
+    XCTAssertNil(model.catalogFailureReason)
+    XCTAssertTrue(model.mediaLibraryServers.isEmpty)
+    XCTAssertEqual(requestCount(path: "/api/v1/mediaserver/playing"), 0)
+    XCTAssertEqual(requestCount(path: "/api/v1/mediaserver/latest"), 0)
+  }
+
+  func testHidingLastRowClearsCatalogFailureOnlyWhenBrowsingIsUnavailable() async throws {
+    let service = makeService(backendVersion: "v3.2.9")
+    let account = service.accountData
+    defer {
+      account.setData(nil, for: .showContinueWatching)
+      account.setData(nil, for: .showLatestMedia)
+    }
+    let model = HomeViewModel(apiService: service)
+    let endpoint = "/api/v1/system/setting/MediaServers"
+    HomeContinueWatchingURLProtocol.stub.setServersBody(#"{"unexpected":true}"#)
+    await model.loadData()
+    XCTAssertNotNil(model.catalogFailureReason)
+    account.setBool(false, for: .showLatestMedia)
+    XCTAssertNotNil(model.catalogFailureReason)
+    account.setBool(false, for: .showContinueWatching)
+    await model.loadData()
+    XCTAssertNil(model.catalogFailureReason)
+    XCTAssertFalse(model.latestLoadFailed)
+    XCTAssertFalse(model.continueWatchingLoadFailed)
+    XCTAssertEqual(requestCount(path: endpoint), 1)
+
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.10")
+    await model.loadData()
+    XCTAssertNotNil(model.catalogFailureReason)
+    XCTAssertEqual(requestCount(path: endpoint), 2)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.9")
+    XCTAssertNil(model.catalogFailureReason)
+  }
+
+  func testHiddenRowsSkipReadsWithoutLosingLibraryCatalog() async throws {
+    let service = makeService(backendVersion: "v3.3.10")
+    let account = service.accountData
+    defer {
+      account.setData(nil, for: .showContinueWatching)
+      account.setData(nil, for: .showLatestMedia)
+    }
+    account.setBool(false, for: .showLatestMedia)
+    account.setBool(false, for: .showContinueWatching)
+    let model = HomeViewModel(apiService: service)
+    await model.loadData()
+    await model.refreshContinueWatching()
+    await model.refreshData(includeContinueWatching: false)
+    XCTAssertFalse(model.mediaLibraryServers.isEmpty)
+    XCTAssertFalse(model.showsLoadingPlaceholder)
+    XCTAssertEqual(requestCount(path: "/api/v1/mediaserver/playing"), 0)
+    XCTAssertEqual(requestCount(path: "/api/v1/mediaserver/latest"), 0)
+
+    account.setBool(true, for: .showContinueWatching)
+    await model.loadData()
+    XCTAssertFalse(model.continueWatching.isEmpty)
+    XCTAssertEqual(requestCount(path: "/api/v1/mediaserver/latest"), 0)
+    let reads = requestCount(path: "/api/v1/mediaserver/playing")
+    account.setBool(false, for: .showContinueWatching)
+    account.setBool(true, for: .showLatestMedia)
+    await model.loadData()
+    XCTAssertTrue(model.continueWatching.isEmpty)
+    XCTAssertTrue(model.continueWatchingServers.isEmpty)
+    XCTAssertFalse(model.latestMediaServers.isEmpty)
+    XCTAssertEqual(requestCount(path: "/api/v1/mediaserver/playing"), reads)
+  }
+
   /// 定时轮询不重读「继续观看」：Jellyfin 后端会为每条续播条目向媒体服务器探测一次封面。
   func testPeriodicRefreshSkipsContinueWatching() async throws {
     let service = makeService()
