@@ -17,6 +17,10 @@ final class LibraryMovieDetailModel: ObservableObject {
   @Published private var directoryError: String?
   var episodeError: String? { seriesResolutionError ?? directoryError }
   private var completedRevision = 0
+  @Published var progressRevision = 0
+  @Published private var pendingProgressChange: WatchStateChange?
+  var waitingForReports: Bool { pendingProgressChange != nil }
+  private var directoryProgressRevision = 0
   private(set) var requestedSeason: LibraryEpisodeDirectory.Season?
   private(set) var requestedEpisode: String?
   private var seriesTitle: String?
@@ -34,7 +38,7 @@ final class LibraryMovieDetailModel: ObservableObject {
   @Published private(set) var cast: [Person] = []
   @Published private(set) var crew: [Person] = []
   private var portraits: [Person.ID: String] = [:]
-  private var observation: AnyCancellable?
+  private var observations = Set<AnyCancellable>()
   private(set) lazy var similar = Paginator<MediaInfo>.mediaSimilar(apiService: api) { [weak self] in
     self?.similarSource
   }
@@ -43,7 +47,21 @@ final class LibraryMovieDetailModel: ObservableObject {
     self.api = api
     self.movie = movie
     coordinator = api.sessionScope.playbackCoordinator
-    observation = similar.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }
+    similar.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }.store(in: &observations)
+    coordinator.watchStateChanging.sink { [weak self] change in
+      guard let self, automaticallySelectsEpisode, concerns(change) else { return }
+      pendingProgressChange = change
+    }.store(in: &observations)
+    coordinator.watchStateUpdates.sink { [weak self] change in
+      guard let self, change == pendingProgressChange || concerns(change) else { return }
+      progressRevision += 1
+      if change == pendingProgressChange { pendingProgressChange = nil }
+    }.store(in: &observations)
+  }
+
+  private func concerns(_ change: WatchStateChange) -> Bool {
+    guard change.serverName == nil || change.serverName == movie.server.name else { return false }
+    return change.concerns(tmdbID: serverTMDBID, itemID: seriesID ?? movie.itemID)
   }
 
   var isCurrent: Bool {
@@ -113,7 +131,8 @@ final class LibraryMovieDetailModel: ObservableObject {
 
   /// 季、集入口只认服务器给出的所属剧。单集的 TMDB ID 不能用来查整剧。
   private func loadSeries(refresh: Bool) async {
-    guard isCurrent else { return }
+    guard isCurrent, !waitingForReports else { return }
+    let progressAtStart = progressRevision
     let canBrowse = api.canBrowseLibrary(on: movie.server)
     if !refresh {
       if standalone != nil { return }
@@ -198,17 +217,20 @@ final class LibraryMovieDetailModel: ObservableObject {
     requestedEpisode = episodeID
     requestedSeason = seasonID == nil && number == nil ? nil : anchor
     do {
-      let result = try await coordinator.libraryDirectory(ref, preferredSeason: number, refresh: refresh) { [weak self] preview in
+      let result = try await coordinator.libraryDirectory(
+        ref, preferredSeason: number, anchor: kind == .season ? anchor : nil, refresh: refresh
+      ) { [weak self] preview in
         guard let self, directory == nil, isCurrent else { return }
         directory = preview
       }
-      guard !Task.isCancelled, isCurrent else { return }
+      guard !Task.isCancelled, isCurrent, !waitingForReports, progressAtStart == progressRevision else { return }
+      directoryProgressRevision = progressAtStart
       directory = result
       if requestedEpisode != nil, result.file(id) == nil { directoryError = "所选分集已不在当前目录中" }
       else if kind == .season, anchoredSeason == nil { directoryError = "所选季已不在当前目录中" }
       else if !result.gaps.isEmpty { directoryError = "部分剧集读取失败，请重试" }
     } catch {
-      guard !Task.isCancelled, isCurrent else { return }
+      guard !Task.isCancelled, isCurrent, !waitingForReports, progressAtStart == progressRevision else { return }
       directoryError = "剧集读取失败，请重试"
     }
     await metadata
@@ -233,24 +255,31 @@ final class LibraryMovieDetailModel: ObservableObject {
   }
 
   private var anchoredSeason: LibraryEpisodeDirectory.Season? {
-    guard let directory, let requestedSeason else { return nil }
-    if let id = requestedSeason.id, directory.seasons.contains(where: { $0.id != nil }) {
-      return directory.seasons.first { $0.id == id }
-    }
-    guard let number = requestedSeason.number else { return nil }
-    let matches = directory.seasons.filter { $0.number == number }
-    return matches.count == 1 ? matches.first : nil
+    guard let requestedSeason else { return nil }
+    return directory?.matchingSeason(requestedSeason)
+  }
+
+  private var automaticallySelectsEpisode: Bool {
+    movie.isSeries && standalone == nil && requestedEpisode == nil && movie.card.playbackKind != .episode
+  }
+
+  /// 旧目录仍可手动选集。只有写回后的新目录才能重新决定整剧或单季的播放目标。
+  var needsEpisodeProgress: Bool {
+    automaticallySelectsEpisode && (waitingForReports || directoryProgressRevision != progressRevision)
   }
 
   var heroEpisode: ServerMediaItem? {
+    needsEpisodeProgress ? nil : episodeHint
+  }
+
+  var episodeHint: ServerMediaItem? {
     if let standalone { return standalone }
     guard let directory else { return nil }
     if let requestedEpisode { return directory.file(requestedEpisode) }
     guard !directory.partial else { return nil }
     guard movie.card.playbackKind == .season else { return directory.continuation }
     guard let season = anchoredSeason else { return nil }
-    let items = directory.rows.filter { $0.season == season }.flatMap(\.copies)
-    return PlaybackEpisodeProgress.upNext(in: items)?.episode ?? PlaybackEpisodeOrder.firstEpisode(in: items)
+    return directory.continuation(in: season)
   }
 
   var canPlayEpisodes: Bool {

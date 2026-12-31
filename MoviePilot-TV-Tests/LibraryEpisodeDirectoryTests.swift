@@ -51,6 +51,28 @@ final class LibraryEpisodeDirectoryTests: XCTestCase {
     XCTAssertThrowsError(try list.neighbor(.previous, of: "c"))
   }
 
+  func testContinuationUsesNativeSeasonAndListingOrderWithoutChangingPlaybackIdentity() throws {
+    let a = LibraryEpisodeDirectory.Season(id: "a", number: 1)
+    let b = LibraryEpisodeDirectory.Season(id: "b", number: 1)
+    var first = file("a1", 1, 1, played: true)
+    first.episodeSeasonID = "a"
+    var other = file("b1", 1, 1)
+    other.episodeSeasonID = "b"
+    let second = file("a2", nil, 2)
+    let read = ServerEpisodeRead(items: [first, second, other], seasonOrder: [a, b], seasonOverrides: ["a2": a])
+    let list = LibraryEpisodeDirectory(series: series, read: read)
+    XCTAssertEqual(list.continuation?.id, "a2")
+    XCTAssertNil(list.continuation?.seasonNumber)
+    XCTAssertEqual(try list.neighbor(.next, of: first.id)?.item.id, list.continuation?.id)
+
+    let sameNumber = LibraryEpisodeDirectory(series: series, read: .init(items: [first, other]))
+    XCTAssertEqual(sameNumber.continuation?.id, "b1")
+    let unnumbered = LibraryEpisodeDirectory(series: series, read: .init(items: [
+      file("one", 1, 1, played: true), file("middle", 1, nil), file("three", 1, 3)
+    ]))
+    XCTAssertEqual(unnumbered.continuation?.id, "middle")
+  }
+
   @MainActor
   func testSeasonIdentityAndPagingAcrossTwoSeasonsWithTheSameNumber() async throws {
     var first = file("first", 1, 1)

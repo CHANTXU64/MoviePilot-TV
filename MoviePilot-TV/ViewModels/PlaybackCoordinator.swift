@@ -885,7 +885,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   /// 整剧目录只沿用这个目标。播放关闭时也允许读取本人可浏览的季集。
   func libraryDirectory(
-    _ series: LibrarySeries, preferredSeason: Int? = nil, refresh: Bool = false,
+    _ series: LibrarySeries, preferredSeason: Int? = nil, anchor: LibraryEpisodeDirectory.Season? = nil,
+    refresh: Bool = false,
     preview: (@MainActor (LibraryEpisodeDirectory) -> Void)? = nil
   ) async throws -> LibraryEpisodeDirectory {
     guard let server = libraryServer(series.server), let api = apiService, api.playbackAvailability.canReadMediaRows,
@@ -910,7 +911,11 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
           result = try await connection.episodes(seriesID: series.id)
         }
         result.items = try await progress.includingParts(result.items, on: connection,
-          forceRefresh: refresh, checkingContinuation: true)
+          forceRefresh: refresh, checkingContinuation: true) { files in
+          var read = result
+          read.items = files
+          return LibraryEpisodeDirectory(series: series, read: read).lastWatchedCopies(in: files, anchor: anchor)
+        }
         return result
       }
     } else {

@@ -40,7 +40,6 @@ struct LibraryMovieDetailView: View {
 
   @State private var retry = 0
   @State private var retrying = false
-  @State private var progressRevision = 0
   @State private var tmdbTask: Task<Void, Never>?
 
   private struct Reading: Identifiable {
@@ -90,7 +89,7 @@ struct LibraryMovieDetailView: View {
 
   private var progressRead: ProgressRead? {
     guard active, !model.movie.isSeries, let target = model.playbackTarget else { return nil }
-    return ProgressRead(target: target, revision: progressRevision)
+    return ProgressRead(target: target, revision: model.progressRevision)
   }
 
   private func retryLoading() {
@@ -101,22 +100,22 @@ struct LibraryMovieDetailView: View {
   }
 
   var body: some View {
-    let revision = retry + (model.movie.isSeries ? progressRevision : 0)
+    let revision = retry + (model.movie.isSeries ? model.progressRevision : 0)
     DetailPageShell(
       routeID: routeID, imageLifecycle: imageLifecycle, background: model.background(allowsRequests: allowsRequests),
       allowsRequests: allowsRequests, isHeaderLoading: showsEpisodes && model.directory == nil && model.episodeError == nil,
       isContentLoading: false, title: model.title,
       showsContentPage: $contentPage, focusedButton: $button, focusedAccessory: $accessory, focusedRow: $focusedRow,
       preferredButton: { showsPlayButton ? .play : .otherInfo },
-      canReturnToPlay: { model.playbackTarget != nil },
+      canReturnToPlay: { showsPlayButton },
       contentLayout: { layout }
     ) {
       hero
     } rows: { page in
       rows(page)
     }
-    .task(id: active ? revision : nil) {
-      guard active else { return }
+    .task(id: active && !model.waitingForReports ? revision : nil) {
+      guard active, !model.waitingForReports else { return }
       await model.load(revision: revision)
       if !Task.isCancelled { retrying = false }
     }
@@ -132,13 +131,9 @@ struct LibraryMovieDetailView: View {
         await api.sessionScope.favorites.refresh(target)
       }
     }
-    .onReceive(coordinator.watchStateUpdates) { change in
-      guard change.serverName == nil || change.serverName == model.movie.server.name else { return }
-      if change.concerns(tmdbID: model.serverTMDBID, itemID: model.movie.itemID) { progressRevision += 1 }
-    }
     .onReceive(coordinator.libraryCatalogChanges) { _ in model.objectWillChange.send() }
     .onReceive(NotificationCenter.default.publisher(for: PlaybackPreferences.inAppPlaybackDidChangeNotification)) { _ in
-      progressRevision += 1
+      model.progressRevision += 1
     }
     .onChange(of: active) { _, active in
       if !active { cancelRequests() }
@@ -195,8 +190,8 @@ struct LibraryMovieDetailView: View {
   }
 
   private var waitingForEpisode: Bool {
-    showsEpisodes && model.canPlayEpisodes && model.episodeError == nil &&
-      (model.directory == nil || model.directory?.partial == true) && model.playbackTarget == nil
+    showsEpisodes && model.canPlayEpisodes && (model.episodeError == nil || model.waitingForReports) &&
+      (model.needsEpisodeProgress || model.directory == nil || model.directory?.partial == true) && model.playbackTarget == nil
   }
 
   private var showsPlayButton: Bool { waitingForEpisode || model.playbackTarget != nil }
@@ -211,11 +206,11 @@ struct LibraryMovieDetailView: View {
         if showsPlayButton {
           Button {
             if let target = model.playbackTarget { play(target) }
-            else { coordinator.inform("正在读取剧集") }
+            else { coordinator.inform(model.needsEpisodeProgress ? "正在读取进度" : "正在读取剧集") }
           } label: {
             HeroPlayButtonLabel(label: playLabel, checkingLibrary: waitingForEpisode)
           }
-          .accessibilityLabel(waitingForEpisode ? "正在读取剧集" : playLabel?.accessibilityLabel ?? "播放")
+          .accessibilityLabel(playLabel?.accessibilityLabel ?? (waitingForEpisode ? "正在读取剧集" : "播放"))
           .focused($button, equals: .play)
         }
         if model.standalone == nil, let target = model.playbackTarget {
@@ -259,12 +254,16 @@ struct LibraryMovieDetailView: View {
   }
 
   private var playLabel: HeroPlayLabel? {
+    if model.needsEpisodeProgress {
+      return HeroPlayLabel(title: "正在读取进度", accessibilityLabel: "正在读取进度")
+    }
     guard let file = model.heroEpisode else {
       return MediaDetailView.heroPlayLabel(isReady: model.hasReadProgress, seriesAction: nil,
         movieProgress: model.progress?.fraction, resumesMovie: model.progress?.resumes == true)
     }
     let action = file.watchState.resumes ? "继续播放" : "播放"
-    let season = file.seasonNumber.map { $0 == 0 ? "特别篇" : "第 \($0) 季" }
+    let number = model.directory?.row(containing: file.id)?.season.number ?? file.seasonNumber
+    let season = number.map { $0 == 0 ? "特别篇" : "第 \($0) 季" }
     let episode = file.episodeNumber.map { "第 \($0) 集" } ?? file.name?.nilIfBlank
     let title = [action, season, episode].compactMap { $0 }.joined(separator: " ")
     return HeroPlayLabel(title: title, progress: file.watchState.fraction, accessibilityLabel: title)

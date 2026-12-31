@@ -16,9 +16,11 @@ nonisolated final class LibraryEpisodeDirectory: Equatable, Sendable {
   }
 
   struct Row: Identifiable, Sendable {
+    enum Progress: Sendable { case unwatched, completed, resumable }
     let season: Season
     let copies: [ServerMediaItem]
     let item: ServerMediaItem
+    let progress: Progress
     var id: String { copies[0].id }
   }
 
@@ -88,34 +90,85 @@ nonisolated final class LibraryEpisodeDirectory: Equatable, Sendable {
       if numbered.count == groups.count {
         groups.sort { ($0[0].episodeNumber ?? 0) < ($1[0].episodeNumber ?? 0) }
       }
+      // 合并集只覆盖同一个原生季里的集号。保留日期，让新近重看的单集优先于已看完的合集。
+      let completed = items.filter { $0.hasFile && $0.episodeNumberEnd != nil && $0.watchState.completed }
       for copies in groups {
         let playable = copies.filter(\.hasFile)
-        let selected = PlaybackEpisodeProgress.reachedCopy(in: playable, coveringDates: [])?.file
-          ?? playable.first ?? copies[0]
+        var dates: [Date?] = []
+        if let number = copies[0].episodeNumber {
+          for file in completed {
+            if let start = file.episodeNumber, let end = file.episodeNumberEnd, start < number, number <= end {
+              dates.append(file.watchState.lastPlayedAt)
+            }
+          }
+        }
+        let reached = PlaybackEpisodeProgress.reachedCopy(in: playable, coveringDates: dates)
+        let selected = reached?.file ?? playable.first ?? copies[0]
+        let progress: Row.Progress = if let reached { reached.resumes ? .resumable : .completed }
+          else { dates.isEmpty ? .unwatched : .completed }
         for file in copies { lookup[file.id] = entries.count }
-        entries.append(Row(season: season, copies: copies, item: selected))
+        entries.append(Row(season: season, copies: copies, item: selected, progress: progress))
       }
     }
     rows = entries
     positions = lookup
-    let next = PlaybackEpisodeProgress.upNext(in: files)
-    let start = next?.episode ?? PlaybackEpisodeOrder.firstEpisode(in: files)
-    let last = PlaybackEpisodeProgress.lastWatched(in: files)
-    // 未读全时只采用能从这份清单确定的续播点，不能从失败的季跳到后面或误回第一集。
-    if partial || issues.contains(where: { $0.kind == .conflictingIDs }) {
-      continuation = nil
-    } else if next?.resumes == true || issues.isEmpty {
-      continuation = start
-    } else if let end = start?.seasonNumber, (last == nil || next != nil),
-      !issues.contains(where: { gap in
-        guard let number = gap.season else { return true }
-        if number == 0 && end > 0 { return false }
-        return number >= (last?.seasonNumber ?? 0) && number <= end
-      }) {
-      continuation = start
-    } else {
-      continuation = nil
+    continuation = partial ? nil : Self.resume(in: Self.playable(entries), gaps: issues)
+  }
+
+  private static func playable(_ rows: [Row], season: Season? = nil) -> [Row] {
+    if let season { return rows.filter { $0.season == season && $0.item.hasFile } }
+    let regular = rows.filter { $0.season.number != 0 && $0.item.hasFile }
+    return regular.isEmpty ? rows.filter { $0.item.hasFile } : regular
+  }
+
+  func matchingSeason(_ anchor: Season) -> Season? {
+    if let id = anchor.id, seasons.contains(where: { $0.id != nil }) {
+      return seasons.first { $0.id == id }
     }
+    guard let number = anchor.number else { return nil }
+    let matches = seasons.filter { $0.number == number }
+    return matches.count == 1 ? matches.first : nil
+  }
+
+  /// 跳到下一集前，只核对最后看完的那一行和覆盖它的合并文件，避免把分卷首段当成整集。
+  func lastWatchedCopies(in files: [ServerMediaItem], anchor: Season?) -> [Int] {
+    let ordered = Self.playable(rows, season: anchor.flatMap(matchingSeason))
+    guard let last = ordered.last(where: { $0.progress != .unwatched }), last.progress == .completed else { return [] }
+    return files.indices.filter { i in
+      let file = files[i]
+      guard let row = row(containing: file.id), row.season == last.season, file.hasFile, file.watchState.completed
+      else { return false }
+      if row.id == last.id { return true }
+      guard let number = last.item.episodeNumber, let start = file.episodeNumber, let end = file.episodeNumberEnd
+      else { return false }
+      return start < number && number <= end
+    }
+  }
+
+  func continuation(in season: Season) -> ServerMediaItem? {
+    guard !partial else { return nil }
+    let relevant = gaps.filter { $0.kind == .conflictingIDs || $0.season == nil || $0.season == season.number }
+    return Self.resume(in: Self.playable(rows, season: season), gaps: relevant)
+  }
+
+  /// 整剧和单季都按选集行的顺序推进。缺少原始季号的文件仍按所属季参与，起播时保留原始身份。
+  private static func resume(in rows: [Row], gaps: [ServerEpisodeRead.Gap]) -> ServerMediaItem? {
+    guard !gaps.contains(where: { $0.kind == .conflictingIDs }) else { return nil }
+    let last = rows.lastIndex { $0.progress != .unwatched }
+    if let last, rows[last].progress == .resumable { return rows[last].item }
+    let start = last.map { rows.index(after: $0) } ?? rows.startIndex
+    guard rows.indices.contains(start) else { return gaps.isEmpty ? rows.first?.item : nil }
+    let next = rows[start]
+    // 目录未读全时，不能跨过失败的季，也不能回到第一集。
+    if !gaps.isEmpty {
+      guard let end = next.season.number else { return nil }
+      let from = last.flatMap { rows[$0].season.number } ?? 0
+      if gaps.contains(where: { gap in
+        guard let number = gap.season else { return true }
+        return !(number == 0 && end > 0) && number >= from && number <= end
+      }) { return nil }
+    }
+    return next.item
   }
 
   func row(containing itemID: String) -> Row? { positions[itemID].map { rows[$0] } }

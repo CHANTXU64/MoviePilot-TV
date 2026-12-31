@@ -21951,7 +21951,8 @@ extension PlaybackCoordinatorTests {
       $0.browse["mp|season-episodes|s1|season1"] = "[\(Self.mpEpisode)]"
       $0.browseGates["mp|season-episodes|s1|season1"] = gate
     }
-    try await checkLibraryHero(api: api, movie: .init(server: origin, itemID: "s1", card: card, library: nil), gate: gate)
+    try await checkLibraryHero(api: api, movie: .init(server: origin, itemID: "s1", card: card, library: nil),
+      gate: gate, checkProgressRefresh: true)
     XCTAssertTrue(mpReads.contains { $0.url.lastPathComponent == "season-episodes" })
     XCTAssertNil(coordinator.session)
   }
@@ -21975,7 +21976,8 @@ extension PlaybackCoordinatorTests {
   }
 
   private func checkLibraryHero(
-    api: APIService, movie: LibraryMovie, gate: DispatchSemaphore, expected: DetailHeaderButton = .play
+    api: APIService, movie: LibraryMovie, gate: DispatchSemaphore, expected: DetailHeaderButton = .play,
+    checkProgressRefresh: Bool = false
   ) async throws {
     final class FocusProbe { var button: DetailHeaderButton? }
     let focus = FocusProbe()
@@ -22011,6 +22013,22 @@ extension PlaybackCoordinatorTests {
     XCTAssertNotNil(system.focusedItem)
     XCTAssertEqual(focus.button, expected)
     XCTAssertEqual(system.focusedItem === first, expected == .play)
+    if checkProgressRefresh {
+      let coordinator = api.sessionScope.playbackCoordinator
+      let change = WatchStateChange(tmdbID: nil, itemIDs: ["s1", "e2"], serverName: movie.server.name)
+      let reads = mpReads.filter { $0.url.lastPathComponent == "season-episodes" }.count
+      coordinator.watchStateChanging.send(change)
+      try await waitUntilStubRequestsSettle()
+      XCTAssertEqual(mpReads.filter { $0.url.lastPathComponent == "season-episodes" }.count, reads)
+      XCTAssertTrue(system.focusedItem === first)
+      coordinator.watchStateUpdates.send(change)
+      try await waitUntil { self.mpReads.filter { $0.url.lastPathComponent == "season-episodes" }.count > reads }
+      XCTAssertTrue(system.focusedItem === first)
+      gate.signal()
+      try await waitUntilStubRequestsSettle()
+      XCTAssertTrue(system.focusedItem === first)
+      XCTAssertEqual(focus.button, .play)
+    }
     XCTAssertTrue(navigation.topEntryID == entry.id)
     XCTAssertNil(navigation.preloadTask(for: entry))
     let paths = PlaybackURLProtocol.stub.requests().map(\.url.path)
@@ -26495,7 +26513,7 @@ extension PlaybackCoordinatorTests {
          {"item_id":"empty","item_type":"Season","title":"待播"}]
         """
       $0.browse["mp|season-episodes|s1|a"] = """
-        [{"item_id":"a1","item_type":"Episode","title":"第一集","season_number":1,"episode_number":1},
+        [{"item_id":"a1","item_type":"Episode","title":"第一集","season_number":1,"episode_number":1,"played":true,"part_count":1},
          {"item_id":"a2","item_type":"Episode","title":"第二集","episode_number":2}]
         """
       $0.browse["mp|season-episodes|s1|b"] =
@@ -26514,6 +26532,26 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(full.rows.map(\.id), ["a1", "a2", "b1", "c1"])
     XCTAssertEqual(full.row(containing: "a2")?.season, first)
     XCTAssertNil(full.file("a2")?.seasonNumber, "分组时补齐的季号不能替代原始播放数据")
+    XCTAssertEqual(full.continuation?.id, "a2")
+    XCTAssertEqual(full.continuation(in: first)?.id, "a2")
+
+    // 第一段已看完，但缺季号的这一集还有下一段，不能越过它去播另一季。
+    PlaybackURLProtocol.stub.configure {
+      let second = #"{"item_id":"a2","item_type":"Episode","title":"第二集","episode_number":2,"played":true}"#
+      $0.browse["mp|season-episodes|s1|a"] = """
+        [{"item_id":"a1","item_type":"Episode","title":"第一集","season_number":1,"episode_number":1,"played":true,"part_count":1},\(second)]
+        """
+      $0.browse["mp|detail|a2"] = String(second.dropLast()) + """
+        ,"series_id":"s1","media_sources":[{"id":"first"}],"part_count":2,"parts":[{"index":1,"item_id":"a2"},{"index":2,"item_id":"cd2"}]}
+        """
+      $0.browse["mp|detail|cd2"] = #"{"item_id":"cd2","item_type":"Video","title":"下","resume_position_ms":80000,"media_sources":[{"id":"last"}]}"#
+    }
+    let refreshed = try await coordinator.libraryDirectory(series, refresh: true)
+    XCTAssertTrue(refreshed.gaps.isEmpty)
+    XCTAssertEqual(refreshed.rows.map(\.id), ["a1", "a2", "b1", "c1"])
+    XCTAssertEqual(refreshed.continuation?.id, "a2")
+    XCTAssertTrue(refreshed.continuation?.watchState.resumes == true)
+    XCTAssertEqual(refreshed.file("a2")?.parts.last?.id, "cd2")
   }
 
   func testLibraryQueueEmbyRefreshAcceptsNewIDAndRejectsSplitCombinedFile() async throws {
@@ -36483,6 +36521,13 @@ extension PlaybackCoordinatorTests {
       XCTAssertEqual(model.similarSource?.type, "电视剧")
       let manual = await model.openTMDB(using: handler, source: nil)
       XCTAssertEqual(manual?.tmdb_id, 100)
+      let change = WatchStateChange(tmdbID: nil, itemIDs: ["s1", "e2"], serverName: "mp")
+      coordinator.watchStateChanging.send(change)
+      XCTAssertEqual(model.playbackTarget?.itemID, kind == "Episode" ? "e2" : nil)
+      XCTAssertEqual(model.episodeTarget("e2")?.itemID, "e2")
+      coordinator.watchStateUpdates.send(change)
+      await model.load(revision: model.progressRevision)
+      XCTAssertEqual(model.playbackTarget?.itemID, "e2")
     }
     let resume = try JSONDecoder().decode(MediaServerPlayItem.self, from: Data(
       #"{"item_id":"e2","type":"电视剧","title":"长风渡","server_type":"jellyfin"}"#.utf8))
@@ -36582,6 +36627,45 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(mpReads.filter { $0.url.lastPathComponent == "seasons" }.count, 3, "取消的重试应在回页后补读")
     await model.load(revision: 1)
     XCTAssertEqual(mpReads.filter { $0.url.lastPathComponent == "seasons" }.count, 3, "补读成功后不再强刷")
+  }
+
+  func testLibrarySeriesWithholdsOldResumeDuringReportsAndAfterFailedRefresh() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let (coordinator, api, _) = mpPlayback()
+    _ = try await mpConnection(coordinator)
+    let server = try XCTUnwrap(coordinator.favoriteCatalog?.server(named: "mp"))
+    let origin = MediaLibraryServer(name: "mp", destination: server.destination)
+    let card = MediaServerPlayItem(id: "s1", title: "片段", type: "电视剧", server_type: .jellyfin,
+      item_id: FlexibleString("s1"), item_type: "Series")
+    _ = try mpSeriesFixture()
+    let model = LibraryMovieDetailModel(api: api, movie: .init(server: origin, itemID: "s1", card: card, library: nil))
+    await model.load()
+    XCTAssertEqual(model.playbackTarget?.itemID, "e1")
+    coordinator.watchStateChanging.send(.init(tmdbID: nil, itemIDs: ["s1"], serverName: "other"))
+    XCTAssertEqual(model.playbackTarget?.itemID, "e1")
+    let change = WatchStateChange(tmdbID: nil, itemIDs: ["s1", "e2"], serverName: "mp")
+    coordinator.watchStateChanging.send(change)
+    XCTAssertNil(model.playbackTarget)
+    XCTAssertEqual(model.episodeHint?.id, "e1")
+    XCTAssertTrue(model.waitingForReports)
+    XCTAssertEqual(model.episodeTarget("e1")?.itemID, "e1")
+    coordinator.watchStateUpdates.send(.unknown)
+    XCTAssertTrue(model.waitingForReports)
+    coordinator.watchStateUpdates.send(change)
+    XCTAssertFalse(model.waitingForReports)
+    PlaybackURLProtocol.stub.configure { $0.browseStatus["mp|seasons|s1"] = 400 }
+    await model.load(revision: model.progressRevision)
+    XCTAssertNotNil(model.episodeError)
+    XCTAssertNil(model.playbackTarget)
+    XCTAssertEqual(model.episodeTarget("e1")?.itemID, "e1")
+    PlaybackURLProtocol.stub.configure {
+      $0.browseStatus["mp|seasons|s1"] = nil
+      let resumed = #"{"item_id":"e2","item_type":"Episode","series_id":"s1","season_number":1,"episode_number":2,"title":"第二集","duration_ms":3600000,"resume_position_ms":150000}"#
+      $0.browse["mp|season-episodes|s1|season1"] = "[\(Self.mpEpisode),\(resumed)]"
+    }
+    await model.load(refresh: true)
+    XCTAssertNil(model.episodeError)
+    XCTAssertEqual(model.playbackTarget?.itemID, "e2")
   }
 
   func testLibrarySeriesRefreshKeepsOnlyConfirmedOwnersAndPlayableEpisodes() async throws {

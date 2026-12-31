@@ -23,7 +23,7 @@ struct LibraryEpisodeShelf: View {
     let season = selected.flatMap { seasons.contains($0) ? $0 : nil } ?? model.initialSeason
     let rows = directory?.rows.filter { $0.season == season } ?? []
     let episodes = rows.enumerated().map { MoviePilotEpisode(library: $0.element, index: $0.offset) }
-    let hint = model.heroEpisode.flatMap { directory?.row(containing: $0.id)?.id }
+    let hint = model.episodeHint.flatMap { directory?.row(containing: $0.id)?.id }
     let index = hint.flatMap { id in episodes.firstIndex { $0.id == id } } ?? 0
     let start = min(pageStart ?? (index / pageSize * pageSize), max(0, (episodes.count - 1) / pageSize * pageSize))
     let page = episodes[start..<min(episodes.count, start + pageSize)]
