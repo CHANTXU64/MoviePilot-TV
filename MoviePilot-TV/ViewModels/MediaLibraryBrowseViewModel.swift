@@ -30,8 +30,8 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
   private var pendingWatchIDs = Set<String>()
   private var watchStateTask: Task<Void, Never>?
   private var watchStateSettle: SharedResult<Void>?
-  /// 跳转位置独立于当前翻页游标。尚未加载的影片移出「未看」也可能改变目标页的边界。
-  private var unplayedRevision = 0
+  /// 跳转位置独立于当前翻页游标。尚未加载的影片移出当前筛选也可能改变目标页的边界。
+  private var watchFilterRevision = 0
   /// 已经提前读过编号的卡片，和读的时候服务器怎么连；连接方式变了全部重读。
   private var linkedCards: (server: PlaybackServer, ids: Set<String>)?
   private var cancellables = Set<AnyCancellable>()
@@ -176,7 +176,7 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
     for attempt in 0...1 {
       await waitForWatchState()
       try checkCurrent()
-      let revision = unplayedRevision
+      let revision = watchFilterRevision
       var pageQuery = query
       let offset = target.offset
       pageQuery.startIndex = request.library.readsWholePages ? offset - offset % query.limit : offset
@@ -185,7 +185,7 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
       await waitForWatchState()
       try checkCurrent()
       // 即使旧回包仍以目标影片开头，写回后的下一页也可能已经前移。
-      if revision == unplayedRevision, let match = page.items.firstIndex(where: {
+      if revision == watchFilterRevision, let match = page.items.firstIndex(where: {
         $0.itemID == target.itemID && ($0.server == nil || $0.server == query.server.name)
       }),
         match == 0 || (request.library.readsWholePages && match < pageQuery.limit),
@@ -251,9 +251,9 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
     lastFocusedItemID = nil
   }
 
-  /// 筛选「未看」时，等正在写回或核对的观看状态完成，避免翻页在移位前用旧偏移跳过边界条目。
+  /// 按观看状态筛选时，等正在写回或核对的观看状态完成，避免翻页在移位前用旧偏移跳过边界条目。
   private func waitForWatchState() async {
-    guard options.watchState == .unplayed else { return }
+    guard options.watchState != nil else { return }
     let coordinator = apiService.sessionScope.playbackCoordinator
     while !Task.isCancelled {
       await coordinator.waitForPendingWatchState()
@@ -266,7 +266,7 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
   /// 写回可能晚于焦点移动，连续播放还可能在同一轮收到多个条目的通知。
   private func queueWatchStateRefresh(_ change: WatchStateChange) {
     guard !paginator.isRetired, change.serverName == nil || change.serverName == request.library.server.name else { return }
-    if options.watchState == .unplayed { unplayedRevision += 1 }
+    if options.watchState != nil { watchFilterRevision += 1 }
     if change == .unknown {
       if let lastFocusedItemID { pendingWatchIDs.insert(lastFocusedItemID) }
     } else {
@@ -296,18 +296,20 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
         !Task.isCancelled, paginator.listIdentity == list
       else { return }
       let fresh = Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-      // 只看「未看」时，看完的那部已经不在服务器的列表里。标上已看，留在原位，下次打开再消失。
-      let finished = options.watchState == .unplayed && fresh[id] == nil
-      if finished { reader.itemRemoved(id) }
+      // 条目移出当前筛选时保留原来的焦点位置，下次打开再消失。
+      let removed = options.watchState != nil && fresh[id] == nil
+      reader.reconcileMembership(of: id, removed: removed)
       paginator.reviseItems { item in
-        guard finished, item.id == id else { return fresh[item.id] ?? item }
+        guard removed, item.id == id else { return fresh[item.id] ?? item }
         var item = item
-        item.watchText = MediaServerBrowseItem.playedText
+        item.played = self.options.watchState == .unplayed
+        item.watchText = item.played == true ? MediaServerBrowseItem.playedText : nil
         return item
       }
-    } catch is CancellationError {
-      return
     } catch {
+      guard !Task.isCancelled, paginator.listIdentity == list else { return }
+      if options.watchState != nil { reader.allowForMissingItem(id) }
+      guard !(error is CancellationError) else { return }
       Logger.warning("刷新媒体库 \(request.library.name) 的观看状态失败: \(error)")
     }
   }
@@ -406,6 +408,8 @@ private final class PageReader {
   private var seenIDs = Set<String>()
   /// 每个条目所在的那一页从哪里开始。
   private var pageStarts: [String: Int] = [:]
+  /// 筛选后仍保留在界面上的卡片可以原地撤销标记，第二次变更时必须能找回原页。
+  private var excluded = Set<String>()
 
   init(query: MediaServerBrowseQuery, library: MediaLibrary) {
     self.query = query
@@ -415,6 +419,7 @@ private final class PageReader {
   func restart() {
     query.startIndex = 0
     pageStarts = [:]
+    excluded.removeAll()
     seenIDs.removeAll()
   }
 
@@ -425,7 +430,7 @@ private final class PageReader {
   func accept(
     _ items: [MediaServerPlayItem], on page: MediaServerBrowsePage, startingAt start: Int, skipping prefixCount: Int = 0
   ) {
-    // 「未看」列表缩短时会按整页重读，跳转时略过的卡片也参与本轮去重。
+    // 筛选列表缩短时会按整页重读，跳转时略过的卡片也参与本轮去重。
     seenIDs.formUnion(page.items.prefix(prefixCount).compactMap { MediaServerPlayItem($0, in: library.info)?.id })
     if page.hasMore {
       let minimumNext = library.readsWholePages ? start + query.limit : start + 1
@@ -450,7 +455,7 @@ private final class PageReader {
     guard let start = pageStarts[id] else { return nil }
     var query = query
     query.startIndex = start
-    if query.options.watchState == .unplayed {
+    if query.options.watchState != nil {
       // 找不到就算看完。服务器增减过别的条目时它会挪到邻页，前后都多读一些。
       if library.readsWholePages {
         query.limit = wholePageLimit(covering: start)
@@ -499,11 +504,19 @@ private final class PageReader {
     return (query.limit...Self.maxLimit).max { margin($0) < margin($1) } ?? query.limit
   }
 
-  /// 服务器的列表里少了一个条目，后面的整体前移一位；不跟着退，下一页会漏掉一个。
-  func itemRemoved(_ id: String) {
-    guard let start = pageStarts.removeValue(forKey: id) else { return }
-    query.startIndex = max(0, query.startIndex - 1)
-    pageStarts = pageStarts.mapValues { $0 > start ? $0 - 1 : $0 }
+  /// 核对页失败时无法确定条目是否移出筛选。最多多读一项，由 seenIDs 去重，不能跳过边界项。
+  func allowForMissingItem(_ id: String) {
+    guard pageStarts[id] != nil else { return }
+    if excluded.remove(id) == nil { query.startIndex = max(0, query.startIndex - 1) }
+  }
+
+  /// 移出筛选时后面的条目前移，撤销时还原。连续收到同一条目的更新只调整一次。
+  func reconcileMembership(of id: String, removed: Bool) {
+    guard let start = pageStarts[id], removed != excluded.contains(id) else { return }
+    if removed { excluded.insert(id) } else { excluded.remove(id) }
+    let offset = removed ? -1 : 1
+    query.startIndex = max(0, query.startIndex + offset)
+    pageStarts = pageStarts.mapValues { $0 > start ? $0 + offset : $0 }
   }
 
   /// `loadedCount` 是此前各批返回的条数，用来告诉分页器这一批之后已经到底。

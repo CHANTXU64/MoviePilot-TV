@@ -36,9 +36,12 @@ def validate_resignable_app(app):
             "embeddedExtensionCount": len(bundles) - 1}
 
 
-def package_app(source, output):
+def package_app(source, output, *, expect_youtube_in_app=None):
     source, output = source.resolve(), output.resolve()
-    identifier = read_info(source).get("CFBundleIdentifier")
+    info = read_info(source)
+    if expect_youtube_in_app is not None and info.get("MPTVYouTubeInApp") != expect_youtube_in_app:
+        raise ValueError(f"Rebuild the app with MPTV_YOUTUBE_IN_APP={expect_youtube_in_app} before packaging")
+    identifier = info.get("CFBundleIdentifier")
     bundle_identifiers(source, identifier, require_top_shelf=True)
     group = configured_group(source)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -72,8 +75,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--app", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--expect-youtube-in-app", choices=("YES", "NO"),
+                        help="Require the input app to match this MPTV_YOUTUBE_IN_APP build setting")
     args = parser.parse_args()
-    print(json.dumps(package_app(args.app, args.output)))
+    print(json.dumps(package_app(args.app, args.output, expect_youtube_in_app=args.expect_youtube_in_app)))
 
 
 if __name__ == "__main__":

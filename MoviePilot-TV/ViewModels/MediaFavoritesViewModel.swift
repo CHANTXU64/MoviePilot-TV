@@ -272,6 +272,7 @@ extension MediaServerPlayItem {
       type: type, image: favorite.image, link: favorite.link, use_cookies: favorite.useCookies.map { FlexibleBool($0) },
       server_type: favorite.serverType, item_id: FlexibleString(favorite.target.itemID), item_type: favorite.itemType,
       watchText: favorite.watchText, favorite: true, year: favorite.year, server: favorite.target.server)
+    played = favorite.playedFlag
   }
 
   /// 收藏的单季所属的整剧。

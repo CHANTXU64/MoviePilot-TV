@@ -1710,7 +1710,7 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
     return snapshot
   }
 
-  enum PlaybackKind { case movie, series, season, episode, unspecifiedTV }
+  nonisolated enum PlaybackKind: Equatable, Sendable { case movie, series, season, episode, unspecifiedTV }
 
   var playbackKind: PlaybackKind? {
     switch (type, item_type?.nilIfBlank?.lowercased()) {
@@ -1763,6 +1763,12 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
   var percent: Double?
   /// 「已看」或「N 集未看」，只有浏览媒体库的条目给。
   var watchText: String?
+  /// 缺失时不显示已看角标，长按仍可选择标为已看。
+  var played: Bool?
+  /// 浏览接口的原始归属，只在当前列表复核单季和单集，不进入首页协议。
+  var browseSeriesID: String?
+  var browseSeason: Int?
+  var browseEpisode: Int?
   /// 本地投影只存在于继续观看行，不进入媒体服务器协议。
   var localDisc: LocalWatchPositions.Context?
   var discHomeCard: DiscHomeCard?
@@ -1779,7 +1785,7 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
 
   enum CodingKeys: String, CodingKey {
     case raw_id = "id"
-    case item_id, item_type, server_id, title, subtitle, type, image, link, use_cookies, server_type, percent, server, favorite, year
+    case item_id, item_type, server_id, title, subtitle, type, image, link, use_cookies, server_type, percent, server, favorite, year, played
   }
 
   private static func stableID(
@@ -1829,6 +1835,7 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
     // 进度只用来画角标：个别条目给不出数字时这一项不画，不拖垮整批条目。
     percent = try? container.decodeIfPresent(Double.self, forKey: .percent)
     watchText = nil
+    played = try? container.decodeIfPresent(Bool.self, forKey: .played)
 
     self.id = Self.stableID(
       rawID: raw_id?.value,

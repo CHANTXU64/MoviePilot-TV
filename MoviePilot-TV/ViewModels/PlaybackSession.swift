@@ -421,6 +421,10 @@ final class PlaybackSession: Identifiable {
       source: forMainTitle && prepared.stream.discAttempt?.independent != true ? mediaSource : nil,
       settings: trackStore.settings,
       memory: trackStore.memory(for: identity?.key, serverKey: identity?.serverKey),
+      originalLanguage: prepared.moviePilot?.originalLanguage,
+      hasDiscImageRoute: prepared.stream.allRoutes.contains {
+        ServerMediaSource.discImageFormat($0.payload.url?.pathExtension) != nil
+      },
       requested: forMainTitle ? requestedTracks : .init())
   }
 

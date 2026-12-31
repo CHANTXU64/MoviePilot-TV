@@ -12,6 +12,7 @@ nonisolated struct WatchStateChange: Equatable, Sendable {
   let itemIDs: Set<String>
   /// 条目编号只在所属服务器上有效。回到前台时没有确定的服务器。
   let serverName: String?
+  var isManualMark = false
 
   init(tmdbID: Int?, itemIDs: Set<String>, serverName: String? = nil) {
     self.tmdbID = tmdbID
@@ -119,6 +120,11 @@ indirect enum PlaybackTarget: Equatable {
     case .movieFile(let movie, _): .server(movie.destination)
     case .serverItem, .serverEpisode, .seriesFile, .episode, .localDisc: .current
     }
+  }
+
+  var libraryItemRef: MediaServerItemRef? {
+    guard case .libraryItem(let id, _, let owner, let origin) = self else { return nil }
+    return MediaServerItemRef(itemID: id, server: owner, origin: origin)
   }
 
   var requiresFile: Bool {
@@ -255,6 +261,7 @@ struct PreparedPlayback {
     read: PlaybackProgressRead? = nil
   ) {
     self.connection = connection
+    self.moviePilot = original?.moviePilot ?? moviePilot
     // 首次播放、原通道重开、故障回切在这里汇合，始终按本次实际播放的版本重建本地时钟。
     var stream = stream
     if stream.discAttempt == nil, stream.version.source.isBluRayFolder, stream.version.isSeparateDisc,
@@ -262,8 +269,14 @@ struct PreparedPlayback {
       stream.discAttempt = DiscAttempt(independent: true, triedDirectory: false)
     }
     if stream.discAttempt != nil, let read {
-      let local = DiscWatchProgress.make(for: stream, on: connection, scope: read.scope, episode: original?.episode ?? episode)
+      let local = DiscWatchProgress.make(for: stream, on: connection, scope: read.scope,
+        episode: original?.episode ?? episode, originalLanguage: self.moviePilot?.originalLanguage)
       stream.discAttempt?.local = local
+      if let language = local?.bookmarkLanguage {
+        var metadata = self.moviePilot ?? PlaybackMetadata()
+        metadata.originalLanguage = language
+        self.moviePilot = metadata
+      }
     }
     let discOnly = stream.discAttempt?.independent == true
     self.stream = discOnly ? PreparedStream(
@@ -297,7 +310,6 @@ struct PreparedPlayback {
     workTMDBID = original?.workTMDBID
     pick = original?.pick
     discExpectation = original?.discExpectation
-    self.moviePilot = original?.moviePilot ?? moviePilot
     setEpisodeContext(original?.episode ?? episode)
     pendingUpdate = read?.pendingUpdate(for: self)
   }
@@ -507,14 +519,17 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   }
 
   /// 浏览时只查询本片的整理记录。整剧各季复用同一批记录，目录访问留到用户查找或播放时。
+  /// 分集的盘只在本人能读盘时直接播放，借用管理员登录时从服务器条目查找，不需要提前读记录。
   func loadDiscHints(for media: MediaInfo, season: Int? = nil, group: String? = nil) async {
-    guard offersDiscSearch, discSearch.hasMoviePilotLibrary, let api = scope.apiService, api.canReadLocalDisc, api.accessPolicy.canViewHistory,
+    guard offersDiscSearch, discSearch.hasMoviePilotLibrary, let api = scope.apiService, season == nil || api.canReadLocalDisc,
       let work = DiscWork(media, season: season, group: group), !work.ids.isEmpty else { return }
     for title in work.titles.prefix(2) {
-      guard !Task.isCancelled, offersDiscSearch, discSearch.hasMoviePilotLibrary, api.accessPolicy.canViewHistory else { return }
+      guard !Task.isCancelled, offersDiscSearch, discSearch.hasMoviePilotLibrary else { return }
       _ = try? await scope.discHints.value(for: title, validate: { try self.scope.check() }) {
         let requestedAt = self.scope.now()
-        let page = try await api.transferHistoryPage(DiscHistory.Page.self, page: 1, count: 100, title: title, status: true)
+        let page = try await api.readingTransferHistory {
+          try await $0.transferHistoryPage(DiscHistory.Page.self, page: 1, count: 100, title: title, status: true)
+        }
         if page.list.isEmpty, let total = page.total, total != 0 { throw DiscError.incompleteSearch }
         let partial = page.total.map { $0 != page.list.count } ?? (page.list.count >= 100)
         return (requestedAt, page.list.compactMap(DiscSearchStore.Record.init), partial)
@@ -523,7 +538,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   }
 
   func cachedDiscs(for media: MediaInfo, season: Int? = nil, group: String? = nil) -> DiscInventory? {
-    guard allowsPlayback, let api = scope.apiService, api.canReadLocalDisc, PlaybackPreferences.discSearchMode != .hide,
+    guard allowsPlayback, let api = scope.apiService, api.canOfferDiscSearch, PlaybackPreferences.discSearchMode != .hide,
       let work = DiscWork(media, season: season, group: group) else { return nil }
     // 只用比最近一次完整查找更新的线索。早发晚到的记录不能恢复已排除的盘，也不影响其他季。
     let checkedAt = scope.discInventories.cachedValue(for: work, allowExpired: true)?.checkedAt
@@ -563,6 +578,9 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   private var watchStateRefreshTask: Task<Void, Never>?
   /// 当前这轮进度写回尚未发完 `watchStateUpdates` 时，供浏览分页等调用方等待。
   private var watchStateSettle: SharedResult<Void>?
+  /// 手动写入可能与播放器退出后的刷新重叠。两个等待条件独立，不能提前放行起播或分页。
+  private var manualWatchMarks: [UUID: WatchStateChange] = [:]
+  private var manualWatchSettle: SharedResult<Void>?
   /// 结束了、还没发出 `watchStateUpdates` 的播放（见 `refreshWatchStateAfterReports`）。
   private var pendingWatchStateChanges: [WatchStateChange] = []
   /// App 进过后台、还没重读观看进度（见 `refreshWatchStateAfterReturningToForeground`）。
@@ -673,7 +691,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   func searchDiscs(for media: MediaInfo, season: Int? = nil, group: String? = nil,
     forceRefresh: Bool = true) async throws -> DiscInventory {
-    guard allowsPlayback, let api = scope.apiService, api.canReadLocalDisc,
+    guard allowsPlayback, let api = scope.apiService, api.canOfferDiscSearch,
       let work = DiscWork(media, season: season, group: group) else { throw DiscError.unavailable }
     let result = try await scope.discInventories.value(for: work, forceRefresh: forceRefresh,
       validate: { try self.scope.check() }) {
@@ -681,7 +699,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       return (self.scope.now(), inventory)
     }.result
     try scope.check()
-    guard allowsPlayback, api.canReadLocalDisc else { throw DiscError.unavailable }
+    guard allowsPlayback, api.canReadDiscs else { throw DiscError.unavailable }
     scope.discSearch.remember(result, api: api)
     guard !result.entries.isEmpty else { throw result.partial ? DiscError.incompleteSearch : DiscError.missing }
     return result
@@ -722,6 +740,46 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     }
   }
 
+  /// 刚退出播放器时，迟到的 Stop 和自动完播不能覆盖用户手动选择的状态。
+  func waitForReports(beforeMarking destination: PlaybackServer.Destination) async {
+    if reporter.hasReports(for: destination) { await reporter.waitForQueued() }
+  }
+
+  /// 在发出 POST 的同一轮主线程操作里登记。MP 本地库写入时会清除已有的续播会话。
+  func beginWatchMark(_ original: WatchStateChange, on destination: PlaybackServer.Destination) throws -> UUID {
+    guard case .idle = phase, !reporter.hasReports(for: destination) else {
+      throw APIError.requestRejected("正在播放或保存播放进度，请稍后再操作")
+    }
+    let id = UUID()
+    var change = original
+    change.isManualMark = true
+    manualWatchMarks[id] = change
+    if manualWatchSettle == nil { manualWatchSettle = SharedResult<Void>() }
+    watchStateChanging.send(change)
+    return id
+  }
+
+  func finishWatchMark(_ id: UUID) {
+    guard let change = manualWatchMarks.removeValue(forKey: id) else { return }
+    // 即使回执丢失，服务器也可能已成功。先通知筛选列表核对成员，再放行等待中的请求。
+    refreshWatchMark(change)
+    if manualWatchMarks.isEmpty { finishManualWatchSettle() }
+  }
+
+  /// 列表落后于服务器时，已达到目标的条目只需刷新，不重复写入或反向切换。
+  func refreshWatchMark(_ original: WatchStateChange) {
+    var change = original
+    change.isManualMark = true
+    invalidateItemDetails()
+    publishWatchStateChanges([change])
+  }
+
+  private func finishManualWatchSettle() {
+    let settle = manualWatchSettle
+    manualWatchSettle = nil
+    settle?.complete(with: .success(()))
+  }
+
   func invalidateItemDetails() {
     scope.items.invalidateDetails()
   }
@@ -754,9 +812,78 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   var favoriteCatalog: PlaybackServerCatalog? { scope.catalog }
 
+  /// 收藏自己读详情，合并文件的范围和播放共用一份。
+  func coveringCombined(_ detail: MoviePilotMediaItem, on server: PlaybackServer) -> MoviePilotMediaItem {
+    scope.items.covering(detail, on: server)
+  }
+
+  /// MP 只返回共用的主条目。直连 Emby 可以给版本分配独立编号，沿用播放面板的默认选择和记忆。
+  func movieWatchMarkID(
+    _ id: String, on server: PlaybackServer, expected: LibraryItemExpectation, tmdbID: Int?
+  ) async throws -> String {
+    guard allowsPlayback, server.access == .embyDirect else { return id }
+    return try await withPlaybackAccess {
+      try await serverPool.withNamedConnection(to: server) { connection in
+        guard let emby = connection as? EmbyServerConnection else { throw PlaybackError.notFound }
+        switch try await emby.movieMarkSource(id: id, expected: expected) {
+        case .solePrimary(let sourceID):
+          let file = ServerFileRef(server: server.name, itemID: id)
+          if case .remembered(let preferred) = scope.versionStore.preference(for: file), preferred != sourceID {
+            throw APIError.requestRejected("记忆的电影版本与当前条目不符，请重新选择")
+          }
+          return id
+        case .selectable(let item, let versions):
+          let selection = try await PlaybackPreparation.selectForPlayback(
+            from: versions, item: item, on: connection, scope: scope, workTMDBID: tmdbID)
+          guard let selected = selection.version.source.watchMarkItemID(primary: id, sources: versions.sources) else {
+            throw APIError.requestRejected("无法核对当前电影版本，请重新选择")
+          }
+          return selected
+        }
+      }
+    }
+  }
+
+  func directEpisode(_ id: String, on server: PlaybackServer) async throws -> ServerMediaItem? {
+    guard let items = await libraryCardItems(server: server, itemIDs: [id])
+    else { throw APIError.requestRejected("暂时无法核对文件的集号范围，请稍后重试") }
+    guard let file = items[id], file.kind == .episode, file.hasFile else { return nil }
+    return file
+  }
+
+  /// 只核对本人详情中的条目。MP 的季映射用服务器配置账号读取，不能用它替换选中的文件。
+  func verifySingleEpisode(
+    _ id: String, on server: PlaybackServer, series: String, season: Int, number: Int,
+    allowed: () -> Bool
+  ) async throws {
+    let combined = APIError.requestRejected("该文件包含多集，无法单独标记这一集")
+    let unknown = APIError.requestRejected("暂时无法核实该文件的单集范围，无法单独标记")
+    if allowsPlayback, server.access == .embyDirect {
+      guard let file = try await directEpisode(id, on: server) else {
+        throw APIError.requestRejected("该单集已移除或当前账号不可见，请刷新媒体库")
+      }
+      guard file.seriesID == series, file.seasonNumber == season, file.episodeNumber == number else {
+        throw APIError.requestRejected("媒体库中的剧集或季集编号已变化，请重新选择")
+      }
+      if let end = file.episodeNumberEnd, end != number { throw end > number ? combined : unknown }
+      return
+    }
+    guard let api = scope.apiService else { throw CancellationError() }
+    if scope.items.isCombined(id, first: number, on: server) { throw combined }
+    let map = try await api.libraryEpisodeMap(series: series, season: season, on: server,
+      timeout: MediaServerHTTP.quickTimeout) {
+        guard allowed() else { throw CancellationError() }
+      }
+    if scope.items.isCombined(id, first: number, on: server) { throw combined }
+    guard let numbers = map.numbersByItem[id], numbers.contains(number) else { throw unknown }
+    guard numbers.count == 1 else { throw combined }
+  }
+
   var favoriteServers: [MediaLibraryServer] {
     scope.catalog?.browsableServers ?? []
   }
+
+  var libraryCatalogChanges: AnyPublisher<Void, Never> { scope.catalogChanges.eraseToAnyPublisher() }
 
   var libraryDestinationsRemoved: AnyPublisher<[MediaLibraryServer], Never> {
     scope.removedDestinations.eraseToAnyPublisher()
@@ -844,9 +971,16 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       return
     }
     // 等待媒体服务器时，同账号换票仍能沿用准备结果。换账号或权限变化后作用域失效，旧结果不能接管播放器。
+    let pendingMark = manualWatchSettle
     let task = Task { [weak self] in
       let decided: Result<PlaybackTarget?, Error>
-      do { decided = .success(try await decide()) } catch { decided = .failure(error) }
+      do {
+        if let pendingMark {
+          _ = try await pendingMark.wait()
+          guard self?.scope.canContinue == true else { throw CancellationError() }
+        }
+        decided = .success(try await decide())
+      } catch { decided = .failure(error) }
       guard case .success(let target?) = decided else {
         guard let self, !Task.isCancelled else { return }
         if case .failure(let error) = decided, !(error is CancellationError), self.scope.isActive {
@@ -860,7 +994,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       do {
         guard let self else { return }
         outcome = .success(try await self.withPlaybackAccess {
-          let request = prewarmRequest ?? self.prewarm.request(for: target, requested: requested, enabled: false)
+          let request = (pendingMark == nil ? prewarmRequest : nil)
+            ?? self.prewarm.request(for: target, requested: requested, enabled: false)
           return try await self.prepare(target, media: media, prewarm: request, discRequest: discRequest, localDisc: localDisc)
         })
       } catch {
@@ -972,8 +1107,9 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   /// 等当前正在排队的进度写回发出 `watchStateUpdates`；调用方被取消时立刻返回，不影响写回任务本身。
   func waitForPendingWatchState() async {
-    guard let settle = watchStateSettle, !Task.isCancelled else { return }
-    _ = try? await settle.wait()
+    while let settle = manualWatchSettle ?? watchStateSettle, !Task.isCancelled {
+      _ = try? await settle.wait()
+    }
   }
 
   private func finishWatchStateSettle(_ settle: SharedResult<Void>) {
@@ -1086,6 +1222,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     watchStateRefreshTask?.cancel()
     watchStateRefreshTask = nil
     if let settle = watchStateSettle { finishWatchStateSettle(settle) }
+    manualWatchMarks.removeAll()
+    finishManualWatchSettle()
     pendingWatchStateChanges = []
     switch phase {
     case .resolving(let task), .resolvingFailureLink(_, let task): task.cancel()
@@ -1114,47 +1252,175 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   /// 同 `locateLibraryItem(_:expected:preferredServer:)`，目录由调用方传入（同一次判断里已经读过，不重复读配置）。
   func locateLibraryItem(
-    _ ref: MediaServerItemRef, expected: LibraryItemExpectation, catalog: PlaybackServerCatalog
+    _ ref: MediaServerItemRef, expected: LibraryItemExpectation, catalog: PlaybackServerCatalog,
+    onRejected: () -> Void = {}
   ) async throws -> PlaybackTarget? {
     guard scope.canContinue, allowsPlayback else { throw CancellationError() }
     // 首次定位沿用传入线索的规则。换目录重算或保留待确认的入口时，编号仍属于首次定位时的目标。
     let original = ref.bound(in: catalog)
-    return try await serverPool.withCatalog(startingAt: catalog) { current in
+    let result = try await serverPool.withCatalog(startingAt: catalog) { current in
       try await self.locateLibraryItem(
         original, expected: expected, in: current, lookupOrigin: current == catalog ? ref.origin : original.origin)
     }
+    if result.rejected { onRejected() }
+    return result.target
   }
 
   private func locateLibraryItem(
     _ ref: MediaServerItemRef, expected: LibraryItemExpectation, in catalog: PlaybackServerCatalog,
     lookupOrigin: LibraryItemOrigin
-  ) async throws -> PlaybackTarget? {
+  ) async throws -> (target: PlaybackTarget?, rejected: Bool) {
     let playable = catalog.playable(preferring: ref.server)
-    guard !playable.isEmpty else { return nil }
+    guard !playable.isEmpty else { return (nil, false) }
     let libraryItem = PlaybackTarget.libraryItem(
       itemID: ref.itemID, expected: expected, owner: ref.server, origin: ref.origin)
     // 单台服务器只保留入口，不在这里读取旧编号。读进度和起播时仍按原目标核对。
     if playable.count == 1, let only = playable.first, ref.server == nil || ref.server == only.name,
       catalog.itemIDPolicy(on: only.name, owner: ref.server) == .single
     {
-      return libraryItem
+      return (libraryItem, false)
     }
     var isUncertain = false
+    var rejectedBy = Set<PlaybackServer.Destination>()
     for server in playable {
       do {
         let found = try await serverPool.withConnection(to: server) {
-          try await self.findLibraryItem(
+          try await self.libraryItems(
             ref.itemID, expected: expected, owner: ref.server, catalog: catalog, origin: lookupOrigin, on: $0)
         }
-        if let found {
-          return .libraryItem(itemID: found.id, expected: expected, owner: server.name, origin: .server(server.destination))
+        if let item = found.items.first {
+          return (.libraryItem(itemID: item.id, expected: expected, owner: server.name, origin: .server(server.destination)), false)
+        }
+        if found.rejectedOriginalID, !found.incomplete, found.discOnlyID == nil {
+          rejectedBy.insert(server.destination)
         }
       } catch {
         try PlaybackServerPool.rethrowIfInterrupted(error)
         isUncertain = true
       }
     }
-    return isUncertain ? libraryItem : nil
+    if isUncertain { return (libraryItem, false) }
+    return (nil, catalog.rejectsLibraryItem(owner: ref.server, origin: ref.origin, rejectedBy: rejectedBy))
+  }
+
+  /// 首次查到本地预告就显示按钮。起播失败后，只补查当时还没读过的副本和服务器的远端链接。
+  func trailerInfo(for target: PlaybackTarget, after local: LibraryTrailer? = nil) async -> LibraryTrailer? {
+    guard case .libraryItem = target, scope.canContinue, allowsPlayback else { return nil }
+    return try? await serverPool.withCatalog { catalog in
+      guard let lookup = try LibraryLookup(target, in: catalog) else { return nil }
+      var online: LibraryTrailer?
+      var extra: LibraryTrailer?
+      let servers = lookup.servers.filter { server in
+        if let local {
+          return server.destination == local.server.destination
+            ? !local.remainingCopies.isEmpty : local.remainingServers.contains(server.destination)
+        }
+        let type = MediaServerType(rawValue: server.type.lowercased())
+        return server.access == .embyDirect || type == .jellyfin || type == .plex
+      }
+      for (index, server) in servers.enumerated() {
+        do {
+          guard var match = try await self.trailerInfo(on: server, lookup: lookup, catalog: catalog, after: local)
+          else { continue }
+          if local != nil, match.video != nil { return match }
+          if match.file?.isExtra == true {
+            if extra == nil { extra = match }
+          } else if match.hasLocal {
+            match.video = match.video ?? online?.video
+            match.tmdbID = match.tmdbID ?? online?.tmdbID ?? extra?.tmdbID
+            if match.video == nil { match.remainingServers = servers.dropFirst(index + 1).map(\.destination) }
+            return match
+          } else if online == nil || (online?.video == nil && match.video != nil) {
+            online = match
+          }
+        } catch {
+          try PlaybackServerPool.rethrowIfInterrupted(error)
+          Logger.warning("[Trailer] 未能读取媒体库预告片信息")
+        }
+      }
+      if var extra, online?.video == nil {
+        extra.tmdbID = extra.tmdbID ?? online?.tmdbID
+        return extra
+      }
+      return online
+    }
+  }
+
+  private func trailerInfo(
+    on server: PlaybackServer, lookup: LibraryLookup, catalog: PlaybackServerCatalog, after local: LibraryTrailer?
+  ) async throws -> LibraryTrailer? {
+    guard let expected = lookup.expected else { return nil }
+    return try await serverPool.withConnection(to: server) { connection in
+      if let mp = connection as? MoviePilotServerConnection {
+        guard self.apiService?.canRequestSuperUserEndpoints == true,
+          let item = try await self.libraryItems(lookup, catalog: catalog, on: mp).items.first else { return nil }
+        var match: ServerTrailerAdapter.Match?
+        if let adapter = try self.serverPool.trailerAdapter(for: mp.client) {
+          let result = try await self.serverPool.recovering {
+            try await adapter.lookup(item: item, expected: expected, remoteOnly: local != nil)
+          }
+          match = try? result.get()
+        }
+        let copy = LibraryTrailer.Copy(item, expected: expected)
+        guard match?.file != nil || match?.video != nil || copy.tmdbID != nil else { return nil }
+        return LibraryTrailer(
+          server: server, itemID: copy.id, expected: expected, strict: copy.strict,
+          file: match?.file, video: match?.video, tmdbID: copy.tmdbID)
+      }
+      guard let emby = connection as? EmbyServerConnection else { return nil }
+      let copies: [LibraryTrailer.Copy]
+      if let local, server.destination == local.server.destination {
+        copies = local.remainingCopies
+      } else {
+        let found = try await self.libraryItems(lookup, catalog: catalog, on: emby)
+        copies = found.items.map { LibraryTrailer.Copy($0, expected: expected) }
+      }
+      var remote: LibraryTrailer?
+      for (offset, item) in copies.enumerated() {
+        let result = try await self.serverPool.recovering {
+          try await emby.trailerInfo(for: item.id, expected: expected, strict: item.strict)
+        }
+        guard case .success(let detail?) = result else { continue }
+        let verified = LibraryTrailer.Copy(detail.serverItem(), expected: expected)
+        var entry = LibraryTrailer(
+          server: server, itemID: item.id, expected: expected, strict: verified.strict,
+          file: local == nil && (detail.localTrailerCount ?? 0) > 0 ? .emby : nil,
+          video: detail.remoteTrailer, tmdbID: verified.tmdbID ?? item.tmdbID)
+        if entry.hasLocal {
+          entry.video = entry.video ?? remote?.video
+          entry.tmdbID = entry.tmdbID ?? remote?.tmdbID
+          if entry.video == nil { entry.remainingCopies = Array(copies.dropFirst(offset + 1)) }
+          return entry
+        }
+        if local != nil, entry.video != nil { return entry }
+        if remote?.video == nil, entry.video != nil || (remote == nil && entry.tmdbID != nil) { remote = entry }
+      }
+      return remote
+    }
+  }
+
+  /// 按下播放时按原服务器和条目编号复核，不能改用同一作品的另一份副本。
+  func localTrailer(_ source: LibraryTrailer) async -> [PlaybackRoute]? {
+    guard source.hasLocal, scope.canContinue, allowsPlayback else { return nil }
+    return try? await serverPool.withNamedConnection(to: source.server) { connection in
+      if let mp = connection as? MoviePilotServerConnection {
+        guard let adapter = try self.serverPool.trailerAdapter(for: mp.client),
+          let item = try await mp.client.detail(source.itemID, timeout: MediaServerHTTP.quickTimeout, forceRefresh: true)?.item(),
+          source.expected.accepts(item, strict: source.strict),
+          let match = try await adapter.lookup(item: item, expected: source.expected),
+          match.file == source.file, let route = match.route, self.allowsPlayback else { return nil }
+        return [route]
+      }
+      guard source.file == .emby, let emby = connection as? EmbyServerConnection,
+        let item = try await emby.trailerInfo(for: source.itemID, expected: source.expected, strict: source.strict)
+      else { return nil }
+      try self.scope.check()
+      let routes = try await emby.localTrailer(for: item.id)
+      try self.scope.check()
+      try emby.validateForReading()
+      guard self.isCurrentDestination(source.server.destination), self.allowsPlayback else { return nil }
+      return routes
+    }
   }
 
   /// 读详情页这部剧（`target` 是入库查询找到的整剧条目）在可播放服务器上的集和观看记录，第一台找到这部剧的为准。
@@ -1310,8 +1576,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         await DiscWatchProgress.checkBinding(on: connection, scope: self.scope)
         try self.scope.check()
         guard let store = DiscWatchProgress.positions(on: connection, scope: self.scope) else { return remote }
-        let canReadLocal = self.scope.apiService?.canReadLocalDisc == true
-        let records = store.all.values.filter { canReadLocal || $0.context?.discBookmark == nil }
+        let canFindDiscs = self.scope.apiService?.canOfferDiscSearch == true
+        let records = store.all.values.filter { canFindDiscs || $0.context?.discBookmark == nil }
           .sorted { ($0.updatedAt ?? .distantPast) > ($1.updatedAt ?? .distantPast) }
         var seen = Set<String>()
         let ids = records.compactMap { $0.context?.itemID }.filter { seen.insert($0).inserted }
@@ -1341,7 +1607,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
           guard let context = card.localDisc, context.partition == store.server, pending.contains(context.itemID) else { continue }
           let position: LocalWatchPositions.Position?
           if context.discBookmark != nil {
-            guard self.scope.apiService?.canReadLocalDisc == true else { continue }
+            guard self.scope.apiService?.canOfferDiscSearch == true else { continue }
             position = DiscHomeBookmark.movie(for: context, in: store, positions: positions)?.position
           } else {
             position = positions.values.first { $0.context == context }
@@ -1366,14 +1632,16 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   func movieSelection(
     for target: PlaybackTarget, resuming: MovieFileTarget? = nil,
     onDiscOnly: ((MediaServerItemRef?) -> Void)? = nil,
+    onRejected: () -> Void = {},
     onAvailability: (@MainActor (HeaderAvailability) -> Void)? = nil,
     onReplacement: (@MainActor (MediaServerItemRef) -> Void)? = nil,
     onDecision: MovieDecisionHandler? = nil
   ) async -> MoviePlayDecision? {
-    guard let (list, resumed) = await readMovieFiles(
+    guard let (list, resumed, rejected) = await readMovieFiles(
       target, resuming: resuming, onAvailability: onAvailability, onDecision: onDecision) else { return nil }
     onDiscOnly?(list.discOnly)
     guard let file = resumed ?? list.automatic(in: list.options)?.file else {
+      if rejected, list.unreadServers.isEmpty, list.discOnly == nil { onRejected() }
       // 确认所有服务器都没有才收起入口。未读到时仍可按入库线索重试。
       onAvailability?(list.unreadServers.isEmpty ? .unavailable : .available(nil))
       return nil
@@ -1401,17 +1669,18 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   }
 
   func movieFileOptions(
-    for target: PlaybackTarget, workTMDBID: Int?, header: MovieFileTarget? = nil,
+    for target: PlaybackTarget, workTMDBID: Int?, originalLanguage: String? = nil, header: MovieFileTarget? = nil,
     onUpdate: (@MainActor (MovieFileList) -> Void)? = nil
   ) async -> MovieFileList? {
     let panel = MoviePanelRead(
-      read: beginPanelRead(), workTMDBID: workTMDBID, header: header, onUpdate: onUpdate)
+      read: beginPanelRead(), workTMDBID: workTMDBID, originalLanguage: originalLanguage, header: header, onUpdate: onUpdate)
     return await readMovieFiles(target, panel: panel)?.list
   }
 
   private struct MoviePanelRead {
     let read: PlaybackPanelRead
     let workTMDBID: Int?
+    let originalLanguage: String?
     let header: MovieFileTarget?
     let onUpdate: (@MainActor (MovieFileList) -> Void)?
   }
@@ -1428,7 +1697,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     _ target: PlaybackTarget, panel: MoviePanelRead? = nil, resuming: MovieFileTarget? = nil,
     onAvailability: (@MainActor (HeaderAvailability) -> Void)? = nil,
     onDecision: MovieDecisionHandler? = nil
-  ) async -> (list: MovieFileList, resumed: MovieFile?)? {
+  ) async -> (list: MovieFileList, resumed: MovieFile?, rejected: Bool)? {
     guard scope.canContinue, allowsPlayback else { return nil }
     await reporter.waitForQueued(atMost: min(Self.pendingReportWait, panel?.read.remaining ?? Self.pendingReportWait))
     let read = reporter.progressRead
@@ -1439,7 +1708,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       opened = false
       onAvailability?(.rechecking)
     }
-    let result = try? await serverPool.withCatalog(panel: panel?.read) { catalog -> (MovieFileList, MovieFile?)? in
+    let result = try? await serverPool.withCatalog(panel: panel?.read) { catalog -> (MovieFileList, MovieFile?, Bool)? in
       retract()
       guard let lookup = try LibraryLookup(target, in: catalog), !lookup.servers.isEmpty,
         let api = self.apiService else { return nil }
@@ -1451,6 +1720,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         servers: lookup.servers.map { .init(name: $0.name, destination: $0.destination, options: [], incomplete: true) },
         preferred: preferred, lastPlayed: last, searching: Set(lookup.servers.map(\.destination)))
       let firstFiles = SharedResult<Void>()
+      var rejectedBy = Set<PlaybackServer.Destination>()
       @MainActor func checkRead() throws {
         try self.scope.check()
         guard lookup.servers.allSatisfy({ self.serverPool.isCurrent($0) }) else {
@@ -1483,6 +1753,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
             let found = try await self.libraryItems(lookup, catalog: catalog, includingMediaSources: true, on: connection)
             return (found, connection)
           }
+          if found.rejectedOriginalID { rejectedBy.insert(server.destination) }
           if let id = found.discOnlyID, list.discOnly == nil || lookup.owner == server.name {
             list.discOnly = MediaServerItemRef(itemID: id, server: server.name, origin: .server(server.destination))
           }
@@ -1556,7 +1827,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
                 do {
                   return .details(file.id.itemID, try await PlaybackPreparation.fileDetails(
                     of: file.item, on: connection, scope: scope, workTMDBID: panel.workTMDBID,
-                    localDisc: file.watchState.localDisc))
+                    originalLanguage: panel.originalLanguage, localDisc: file.watchState.localDisc))
                 } catch {
                   try await PlaybackServerPool.rethrowIfInterrupted(error)
                   Logger.warning("[Playback] 播放选项没能读取文件信息（\(server.name)）：\(PlaybackError.message(for: error))")
@@ -1682,7 +1953,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         let known = Set(finishedFiles.map(\.id))
         resumed = first.improvedResume(in: finishedFiles + completed.filter { !known.contains($0.id) }) ?? first
       }
-      return (list, resumed)
+      let rejected = catalog.rejectsLibraryItem(owner: lookup.owner, origin: lookup.origin, rejectedBy: rejectedBy)
+      return (list, resumed, rejected)
     }
     if result == nil { retract() }
     return result
@@ -1832,14 +2104,6 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     return (identity, verified.title, verified.type, verified.itemID)
   }
 
-  private func findLibraryItem(
-    _ itemID: String, expected: LibraryItemExpectation?, owner: String?, catalog: PlaybackServerCatalog,
-    origin: LibraryItemOrigin = .current, on connection: any MediaServerConnection
-  ) async throws -> ServerMediaItem? {
-    try await libraryItems(
-      itemID, expected: expected, owner: owner, catalog: catalog, origin: origin, on: connection).items.first
-  }
-
   private func libraryItems(
     _ lookup: LibraryLookup, catalog: PlaybackServerCatalog, includingMediaSources: Bool = false,
     on connection: any MediaServerConnection
@@ -1895,8 +2159,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
           discRequest: discRequest, localDisc: localDisc)
       }
     } catch {
-      // 已有本人可读的 MP 候选时，服务器没有对应条目仍可按原入口独立播放。
-      guard let inventory = discRequest?.inventory,
+      // 已有本人可读的 MP 候选时，服务器没有对应条目仍可按原入口独立播放。借用管理员登录时只播本人看得到的条目。
+      guard let inventory = discRequest?.inventory, scope.apiService?.canReadLocalDisc == true,
         (error as? PlaybackError) == .notFound || (error as? PlaybackError) == .noPlayableServer
           || MoviePilotDiscLocator.temporaryCheckFailure(error) else { throw error }
       try scope.check()
@@ -1999,7 +2263,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
               media: media, read: read, prewarm: request, deferredDisc: &deferredDisc)
             return result.map { (.movie($0.playback), $0.prewarm) }
           }
-          let found = items.first
+          let found = items.first.map { connection.playbackDetail($0, matching: judged?.judgement.file) }
           if let judged {
             guard let item = found, item.id == itemID, item.kind == .episode,
               ServerEpisodeIndex.admit(item, as: judged.judgement) == .same

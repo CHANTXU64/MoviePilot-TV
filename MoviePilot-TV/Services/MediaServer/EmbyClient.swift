@@ -213,6 +213,14 @@ struct EmbyClient {
     }
   }
 
+  func localTrailers(itemID: String, userID: String) async throws -> [EmbyItem] {
+    let data = try await send(url(["Users", userID, "Items", itemID, "LocalTrailers"]), timeout: Self.quickTimeout)
+    let trailers = try await Self.decode([LossyDecodable<EmbyItem>].self, from: data)
+    return try LossyDecodable.validValues(trailers).filter {
+      $0.type == "Trailer" && $0.id.nilIfBlank != nil && $0.id != itemID && $0.locationType?.lowercased() != "virtual"
+    }
+  }
+
   /// 分段列表必须完整，跳过无法解码的项会改变后续段的位置。
   func additionalParts(itemID: String, userID: String) async throws -> [EmbyAdditionalPart] {
     let data = try await send(

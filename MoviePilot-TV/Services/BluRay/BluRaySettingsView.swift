@@ -153,24 +153,21 @@ struct DiscSearch {
   let group: String?
   let available: DiscInventory?
   let viaServer: Bool
-  /// 本人可直接使用查找结果。代读只提交当前服务器条目，目录核对留在播放准备中。
+  /// 电影可以直接使用查找结果。单集只在本人能读盘时直接播放找到的盘，其他情况提交当前服务器条目去查找。
   let play: (DiscInventory?) -> Void
 
   init?(_ api: APIService, media: MediaInfo, episode: MoviePilotEpisode? = nil, group: String? = nil,
     available: DiscInventory?, hasServerItem: Bool = false, play: @escaping (DiscInventory?) -> Void) {
     coordinator = api.sessionScope.playbackCoordinator
     let local = api.canReadLocalDisc
-    viaServer = !local || (episode != nil && hasServerItem)
-    if !local {
-      guard hasServerItem, coordinator.offersDiscSearch else { return nil }
-    } else {
-      guard available != nil || coordinator.offersDiscSearch,
-        viaServer || DiscWork(media, season: episode?.seasonNumber, group: group) != nil else { return nil }
-    }
+    viaServer = episode != nil && hasServerItem
+    // 借用管理员登录时，只查找本人媒体库里看得到的条目。
+    guard local || hasServerItem, available != nil || coordinator.offersDiscSearch,
+      viaServer || DiscWork(media, season: episode?.seasonNumber, group: group) != nil else { return nil }
     self.media = media
     self.episode = episode
     self.group = group
-    self.available = local ? available : nil
+    self.available = local || episode == nil ? available : nil
     self.play = play
   }
 

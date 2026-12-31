@@ -106,8 +106,10 @@ final class PlaybackScope {
   let localStreams = LocalStreamRequests()
   let strmReachability = STRMReachability()
   let removedDestinations = PassthroughSubject<[MediaLibraryServer], Never>()
+  let catalogChanges = PassthroughSubject<Void, Never>()
   fileprivate(set) var catalog: PlaybackServerCatalog? {
     didSet {
+      if oldValue != catalog { catalogChanges.send() }
       if let catalog { discSearch.updateServers(catalog.servers) }
       let current = Set(catalog?.servers.map(\.destination) ?? [])
       bindings = bindings.filter { current.contains($0.key) }
@@ -134,6 +136,7 @@ final class PlaybackScope {
       loss == nil && (account == nil || account?.status == .unsupported || account?.status == .builtin || account?.status == .unbound)
     }
     var hasPersonalBinding: Bool { account?.status == .bound && account?.isReadable == true && loss == nil }
+    var hasKnownUser: Bool { account?.status.hasKnownUser == true && account?.isReadable == true && loss == nil }
 
     func checked(since cutoff: ContinuousClock.Instant?) -> Bool {
       guard let accountReadAt else { return false }
@@ -522,7 +525,7 @@ final class PlaybackServerPool {
   }
 
   func memoryUser(on connection: any MediaServerConnection) -> String? {
-    guard connection.delegatedAuthorization == nil, connection.usesUserData else { return nil }
+    guard connection.usesUserData else { return nil }
     return connection.userID.nilIfBlank
   }
 
@@ -547,7 +550,7 @@ final class PlaybackServerPool {
       identity.append("mp")
       if mp.client.requiresPersonalBinding {
         guard let binding = scope.latestBinding(for: server.name),
-          binding.status == .bound || binding.status == .unbound
+          binding.status.hasKnownUser
         else { return nil }
         identity += [binding.status.rawValue, binding.remote_username ?? "", String(binding.updated_at ?? 0)]
       }
@@ -567,7 +570,7 @@ final class PlaybackServerPool {
   ) async throws -> FileMemoryOwner? {
     guard memoryUser(on: connection) != nil else { return nil }
     if let mp = connection as? MoviePilotServerConnection, mp.client.requiresPersonalBinding {
-      guard let status = await scope.personalBindingStatus(for: server), status == .bound || status == .unbound else { return nil }
+      guard let status = await scope.personalBindingStatus(for: server), status.hasKnownUser else { return nil }
     }
     try scope.check()
     try checkDestination(server.destination)
@@ -770,6 +773,10 @@ final class PlaybackServerPool {
       let moved = connection?.serverID != nil && target.serverID != nil && connection?.serverID != target.serverID
       let rebound = previous.map { old in
         guard let binding, binding.isReadable else { return false }
+        // 没绑定时用户由名单选出，只有选出的人变了才算换人。
+        if !binding.isPersonal, old.binding?.isPersonal != true {
+          return connection?.account.map { $0.userID != old.userID } ?? false
+        }
         return !binding.isPersonal || binding.remote_username != old.confirmedName || binding.isNewBinding(after: old.binding)
       } ?? false
       let destination = moved || rebound || lostUser ? PlaybackServer.Destination() : server.destination
@@ -1019,6 +1026,14 @@ final class PlaybackServerPool {
     }
     guard target.preferredUserName == scope.apiService?.currentUserName else { throw CancellationError() }
     return target
+  }
+
+  /// 普通账号拿到的客户端清单没有密钥。直连补查只使用本次目录内当前账号自己的配置。
+  func trailerAdapter(for client: MoviePilotMediaClient) throws -> ServerTrailerAdapter? {
+    guard !PlaybackPreferences.moviePilotOnly, scope.apiService?.canRequestSuperUserEndpoints == true,
+      let config = try target(for: client.server).configuration.config, config.apiKey != nil,
+      !config.candidateBaseURLs.isEmpty else { return nil }
+    return ServerTrailerAdapter(client: client, config: config, session: mediaServerSession)
   }
 
   /// 按 MoviePilot 给的条目 ID 在一台服务器上兜底时，找到的条目要不要外部编号对上；nil 表示不在这台上按 ID 找。
@@ -1403,6 +1418,15 @@ nonisolated struct PlaybackServerCatalog: Equatable, Sendable {
   nonisolated var playable: [PlaybackServer] { servers.filter(\.isPlayable) }
 
   nonisolated var hasPlayableServer: Bool { !playableNames.isEmpty }
+
+  /// 只认实际按原编号核对过的服务器。无归属的旧记录需要排除每个可能的来源。
+  func rejectsLibraryItem(owner: String?, origin: LibraryItemOrigin, rejectedBy: Set<PlaybackServer.Destination>) -> Bool {
+    guard !rejectedBy.isEmpty else { return false }
+    guard let owner else { return servers.allSatisfy { !$0.isEnabled || rejectedBy.contains($0.destination) } }
+    guard let server = server(named: owner), rejectedBy.contains(server.destination) else { return false }
+    if case .server(let destination) = origin { return server.destination == destination }
+    return true
+  }
 
   /// 本轮用过的目录中只要有一份启用了多台服务器，无归属的条目 ID 就可能撞号。
   /// 由此得出的每台服务器的核对规则也是集索引缓存键的一部分。

@@ -414,12 +414,10 @@ extension BluRayPlaybackTests {
     XCTAssertNil(decoded.root(secret: secret, profile: "other", edition: "disc2", mapped: nil))
     XCTAssertNil(decoded.root(secret: Data(repeating: 1, count: 32), profile: "member", edition: "disc2", mapped: nil))
     record.nfo = .history
-    record.historyTitle = "补输片名"
     try record.seal(root, secret: secret, profile: "member", edition: "disc2")
     var saved = try JSONDecoder().decode(DiscMemory.self, from: JSONEncoder().encode(record))
-    XCTAssertEqual(saved.historyTitle, "补输片名")
     XCTAssertEqual(saved.root(secret: secret, profile: "member", edition: "disc2", mapped: nil), root)
-    saved.historyTitle = "其他片名"
+    saved.nfo = .mount
     XCTAssertNil(saved.root(secret: secret, profile: "member", edition: "disc2", mapped: nil))
     let original = DiscPath("/emby/电影/DISC2")
     try record.seal(root, secret: secret, profile: "member", edition: "disc2", mapped: original)

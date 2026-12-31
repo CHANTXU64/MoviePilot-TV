@@ -47,6 +47,8 @@ nonisolated enum AppSymbol {
   static let unsubscribe = "minus.circle"
   static let removeFromContinueWatching = "minus.circle"
   static let removeDiscMapping = "minus.circle"
+  /// 洗版：已经有一份，再换成更好的版本，用向上的箭头表示「升级」。
+  static let bestVersion = "arrow.up.circle"
   /// 已订阅就是「已加进来」：和操作成功同一个对勾。
   static let subscribed = success
   static let forkSubscription = "document.on.document"
@@ -59,12 +61,15 @@ nonisolated enum AppSymbol {
   static let scanLogin = "qrcode"
   static let delete = "trash"
   static let retry = "arrow.clockwise"
+  static let watched = "checkmark.circle.fill"
+  static let unwatched = "checkmark.circle"
   static let save = "checkmark"
   static let searchSubtitles = "captions.bubble"
   static let reorganize = "folder.badge.gearshape"
   static let aiReorganize = "wand.and.stars"
   /// 应用内播放影片；订阅的“恢复”用 `resume`，两者不混用。
   static let play = "play.fill"
+  static let trailer = "movieclapper"
   /// 遥控器上的播放/暂停键。
   static let playPauseButton = "playpause.fill"
   static let openInLibrary = "arrow.up.right.square"
@@ -107,8 +112,8 @@ nonisolated enum AppSymbol {
   static let popularity = "flame"
   static let downloader = "square.and.arrow.down"
   static let resolution = "4k.tv"
-  /// 订阅方式（洗版）。
-  static let subscribeMode = "arrow.triangle.2.circlepath"
+  /// 订阅方式只在不是普通订阅时标出来，就是洗版。
+  static let subscribeMode = bestVersion
   static let progress = "checklist"
   static let transferMode = "arrow.right.doc.on.clipboard"
   static let account = "person.crop.circle"

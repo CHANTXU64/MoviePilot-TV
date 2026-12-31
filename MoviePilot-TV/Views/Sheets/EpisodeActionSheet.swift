@@ -104,6 +104,13 @@ struct EpisodePanelSelection {
   let active: EpisodeFileSelection?
   let choice: EpisodePlaybackChoice
   let offersPlayback: Bool
+
+  func watchMarkTarget(rechecking: Bool, saving: Bool) -> WatchMarkTarget? {
+    guard !rechecking, !saving, let selected = choice.file, let active,
+      active.details.file == selected.id, let id = active.watchMarkItemID else { return nil }
+    return .episode(selected, versionItemID: id)
+  }
+
   var playTitle: String {
     panel.proceedsDespiteWarning && choice.file?.usesCardPermission != true ? "仍要播放" : "播放"
   }
@@ -190,6 +197,7 @@ struct EpisodeActionSheet: View {
   let onRemember: (EpisodeFileCandidate) async throws -> Void
   let onAction: (EpisodeEntry.PanelButton, EpisodePlaybackChoice) -> Void
   var favorites: MediaFavorites?
+  var watchMarks: ManualWatchMarks?
   /// 这一集在对应媒体库里的条目，nil 时没有收藏按钮。
   var favoriteChild: FavoriteChild?
 
@@ -445,8 +453,15 @@ struct EpisodeActionSheet: View {
               .fixedSize(horizontal: false, vertical: true)
           }
         }
-        if let favorites, let favoriteChild, !pendingFiles.catalogUnavailable {
-          ChildFavoriteButton(favorites: favorites, child: favoriteChild.selecting(presentation.choice.file))
+        if !pendingFiles.catalogUnavailable {
+          let selected = presentation.choice.file
+          if let favorites, let favoriteChild {
+            ChildFavoriteButton(favorites: favorites, child: favoriteChild.selecting(selected),
+              watchMarks: selected == nil && chosen == nil && !isRechecking && saving == nil ? watchMarks : nil)
+          }
+          if let watchMarks, let target = presentation.watchMarkTarget(rechecking: isRechecking, saving: saving != nil) {
+            WatchMarkButton(marks: watchMarks, target: target)
+          }
         }
       }
     }

@@ -304,7 +304,7 @@ class SystemViewModel: ObservableObject {
   var inAppPlaybackDescription: String {
     let description = "直接在 App 里播放媒体库的影片。"
     guard apiService.backendVersion.confirmedSupports(EmbyAccountBinding.minimumVersion) else { return description }
-    return description + "要保存观看进度，请在 MoviePilot 网页的“个人信息”里绑定媒体服务器账号。"
+    return description + "想和家人分开记录观看进度，请在 MoviePilot 网页的“个人信息”里绑定媒体服务器账号。"
   }
 
   /// 「播放」设置页的行。
@@ -322,6 +322,9 @@ class SystemViewModel: ObservableObject {
     case clearMemory
     /// 强制经 MoviePilot 中转。只在后端支持经 MoviePilot 播放时列出，所有账号都能看到。
     case moviePilotOnly
+    #if MPTV_YOUTUBE_IN_APP
+    case forceYouTubeApp
+    #endif
     #if DEBUG || TESTING
     case discScanDiagnostics, nativeVideoFrameDiagnostics
     #endif
@@ -388,6 +391,9 @@ class SystemViewModel: ObservableObject {
     if availability.backendVersion.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) {
       rows.append(.moviePilotOnly)
     }
+    #if MPTV_YOUTUBE_IN_APP
+    rows.append(.forceYouTubeApp)
+    #endif
     #if DEBUG || TESTING
     rows += [.discScanDiagnostics, .nativeVideoFrameDiagnostics]
     #endif

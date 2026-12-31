@@ -64,7 +64,13 @@ nonisolated struct EmbyAccountBinding: Decodable, Equatable, Sendable {
     return version.confirmedSupports(minimumVersion) ? .supported : .legacy
   }
 
-  enum Status: String, Decodable, Sendable { case bound, invalid, unbound, builtin, unsupported, unreadable }
+  enum Status: String, Decodable, Sendable {
+    case bound, invalid, unbound, builtin, unsupported, unreadable
+
+    /// MP 用哪个媒体服务器用户已经确定：绑定的账号，或者没绑定时按 MP 用户名、配置用户名、管理员选出的用户。
+    /// 绑定失效时 MP 拒绝读取，不能当成没绑定。
+    var hasKnownUser: Bool { self == .bound || self == .unbound }
+  }
   /// 已经匹配到服务器，但无法解释这条绑定。不能按未绑定用户读写。
   static let unreadable = Self(status: .unreadable, remote_username: nil, updated_at: nil)
 
@@ -155,10 +161,18 @@ nonisolated struct EmbyItem: Decodable, Sendable {
   let type: String?
   let partCount: Int?
   let runTimeTicks: Int64?
+  let localTrailerCount: Int?
+  let remoteTrailer: TrailerVideoID?
+  private struct RemoteTrailer: Decodable {
+    let url: String
+    enum CodingKeys: String, CodingKey { case url = "Url" }
+  }
   /// 正片时长。明确属于花絮的条目时长不能用来计算续播点，即使正片尚未探测。
   private let playbackRuntimeTicks: Int64?
   /// 版本列表里属于别的条目的版本，记那些条目的 ID。
   private let linkedItemIDs: Set<String>
+  /// 仅当电影清单明确列出一个属于主条目的片源时，才可独立核对不可直放的版本。
+  let solePrimarySourceID: String?
   private let movieResolution: PlaybackVersionPolicy.Resolution?
   /// 原样保留的用户数据（续播位置等）。剧集列表里的 `PlayCount` 恒为 0，写回观看进度以重新读取的单条条目为准
   /// （见 `EmbyServerConnection.writeProgress`）。
@@ -191,8 +205,11 @@ nonisolated struct EmbyItem: Decodable, Sendable {
     case id = "Id"
     case name = "Name"
     case type = "Type"
+    case localTrailerCount = "LocalTrailerCount"
+    case remoteTrailers = "RemoteTrailers"
     case runTimeTicks = "RunTimeTicks"
     case mediaSources = "MediaSources"
+    case mediaSourceCount = "MediaSourceCount"
     case partCount = "PartCount"
     case userData = "UserData"
     case indexNumber = "IndexNumber"
@@ -229,13 +246,19 @@ nonisolated struct EmbyItem: Decodable, Sendable {
       originalTitle: try? container.decode(String.self, forKey: .originalTitle),
       year: (try? container.decode(FlexibleString.self, forKey: .productionYear))?.value,
       denied: access.map { $0.lowercased() != "full" } ?? false)
+    localTrailerCount = try? container.decode(Int.self, forKey: .localTrailerCount)
+    let remote = try? LossyDecodable<RemoteTrailer>.decodeArray(in: container, forKey: .remoteTrailers)
+    remoteTrailer = remote?.lazy.compactMap { TrailerVideoID(link: $0.url) }.first
     runTimeTicks = try? container.decodeIfPresent(Int64.self, forKey: .runTimeTicks)
     let sources = try? LossyDecodable<EmbyMediaSource>.decodeArray(in: container, forKey: .mediaSources)
     linkedItemIDs = Set((sources ?? []).compactMap { $0.itemID?.nilIfBlank }).subtracting([id])
     if type == "Movie", (try? container.nestedUnkeyedContainer(forKey: .mediaSources).count) == 1,
       let source = sources?.first, source.itemID == nil || source.itemID == id {
       movieResolution = .init(width: source.mediaStreams.first(where: { $0.streamType == "video" })?.width)
+      let countAgrees = !container.contains(.mediaSourceCount) || (try? container.decode(Int.self, forKey: .mediaSourceCount)) == 1
+      solePrimarySourceID = source.itemID == id && countAgrees ? source.id.nilIfBlank : nil
     } else {
+      solePrimarySourceID = nil
       movieResolution = nil
     }
     if let ticks = runTimeTicks, ticks > 0, let sources {
@@ -878,6 +901,7 @@ nonisolated struct EmbyPlaybackInfo: Decodable, Sendable {
   let mediaSources: [EmbyMediaSource]
   /// 解码时丢弃损坏的版本后，剩下一项也不能认定它属于主条目。
   let hasSingleSource: Bool
+  let explicitlyEmptySources: Bool
   let playSessionID: String?
   let errorCode: String?
 
@@ -892,7 +916,9 @@ nonisolated struct EmbyPlaybackInfo: Decodable, Sendable {
     let container = try decoder.container(keyedBy: CodingKeys.self)
     playSessionID = try? container.decodeIfPresent(String.self, forKey: .playSessionID)
     errorCode = try? container.decodeIfPresent(String.self, forKey: .errorCode)
-    hasSingleSource = (try? container.nestedUnkeyedContainer(forKey: .mediaSources).count) == 1
+    let count = try? container.nestedUnkeyedContainer(forKey: .mediaSources).count
+    hasSingleSource = count == 1
+    explicitlyEmptySources = count == 0
     do {
       mediaSources = try LossyDecodable<EmbyMediaSource>.decodeArray(in: container, forKey: .mediaSources)
     } catch where errorCode?.isEmpty == false {

@@ -39,6 +39,70 @@ final class EpisodeFileSelectionTests: XCTestCase {
       settings: settings, memory: memory))
   }
 
+  func testDiscChineseTrackTitlesDistinguishOriginalAudioBeforeAndAfterLoad() throws {
+    let disc = try source(#"""
+      {"Id":"iso","Container":"iso","MediaStreams":[
+        {"Type":"Video","Index":0,"Codec":"h264"},
+        {"Type":"Audio","Index":1,"Codec":"aac","Language":"chi","Title":"国语"},
+        {"Type":"Audio","Index":2,"Codec":"aac","Language":"chi","Title":"粵語"}]}
+      """#)
+    let tracks = [
+      PlayerTrack(id: 1, title: "国语", language: "chi", codec: "aac"),
+      PlayerTrack(id: 2, title: "粵語", language: "chi", codec: "aac"),
+    ]
+    let map = PlaybackTrackIndexMap(source: disc, external: [], audio: tracks, subtitles: [])
+    for (language, expected) in [("cn", 2), ("zh", 1)] {
+      let panel = EpisodeFileSelection(EpisodeFileDetails(
+        file: .init(server: "emby", itemID: "e1"), sources: [disc],
+        defaultChoice: .init(index: 0, role: .regular, reason: .serverOrder),
+        settings: .init(), memory: .init(), originalLanguage: language))
+      XCTAssertEqual(panel.audio?.serverStreamIndex, expected)
+      XCTAssertNil(panel.pick)
+      let policy = TrackSelectionPolicy(source: disc, originalLanguage: language)
+      XCTAssertEqual(policy.loadPreferences().audioSourceStreamIndex, Int32(expected))
+      XCTAssertEqual(policy.audioDecision(tracks: tracks, map: map, selected: 3 - expected), expected)
+      let local = TrackSelectionPolicy(originalLanguage: language)
+      XCTAssertEqual(local.audioDecision(tracks: tracks, map: .init(), selected: 3 - expected), expected)
+    }
+    var preferred = TrackSelectionPolicy(source: disc, settings: .init(audio: .mandarin), originalLanguage: "cn")
+    XCTAssertNil(preferred.loadPreferences().audioSourceStreamIndex)
+    XCTAssertEqual(preferred.audioDecision(tracks: tracks, map: map, selected: 2), 1)
+    preferred.settings.audio = .automatic
+    preferred.requested.audio = disc.tracks.first
+    XCTAssertEqual(preferred.loadPreferences().audioSourceStreamIndex, 1)
+    XCTAssertEqual(preferred.audioDecision(tracks: tracks, map: map, selected: 2), 1)
+  }
+
+  func testDiscDefaultFlagWithoutUserIndexWinsOverOriginalLanguage() throws {
+    let disc = try source(#"""
+      {"Id":"iso","Container":"iso","MediaStreams":[
+        {"Type":"Video","Index":0,"Codec":"h264"},
+        {"Type":"Audio","Index":1,"Codec":"aac","Language":"chi"},
+        {"Type":"Audio","Index":2,"Codec":"aac","Language":"ger","IsDefault":true}]}
+      """#)
+    let panel = EpisodeFileSelection(EpisodeFileDetails(
+      file: .init(server: "emby", itemID: "e1"), sources: [disc],
+      defaultChoice: .init(index: 0, role: .regular, reason: .serverOrder),
+      settings: .init(), memory: .init(), originalLanguage: "zh"))
+    XCTAssertNil(disc.defaultAudioStreamIndex)
+    XCTAssertEqual(panel.audio?.serverStreamIndex, 2)
+    var policy = TrackSelectionPolicy(source: disc, originalLanguage: "zh")
+    XCTAssertEqual(policy.loadPreferences().audioLanguages, [])
+    XCTAssertEqual(policy.loadPreferences().audioSourceStreamIndex, 2)
+    for hasFlag in [true, false] {
+      let tracks = [
+        PlayerTrack(id: 1, language: "zh", codec: "aac"),
+        PlayerTrack(id: 2, language: "de", codec: "aac", isDefault: hasFlag),
+      ]
+      let map = PlaybackTrackIndexMap(source: disc, external: [], audio: tracks, subtitles: [])
+      XCTAssertEqual(policy.audioDecision(tracks: tracks, map: map, selected: 2), 2)
+      XCTAssertEqual(policy.audioDecision(tracks: tracks, map: map, selected: 1), 2)
+    }
+    policy.settings.audio = .mandarin
+    XCTAssertEqual(policy.loadPreferences().audioLanguages, ["zh"])
+    XCTAssertNil(policy.loadPreferences().audioSourceStreamIndex)
+  }
+
   // MARK: 文字
 
   func testInvalidFrameRateAndBitDepthAndDuplicateTracks() throws {
@@ -462,6 +526,39 @@ final class EpisodeFileSelectionTests: XCTestCase {
     XCTAssertEqual(lost.headline, "选中的文件已不可用")
     XCTAssertEqual(lost.buttons, [.recheck])
     XCTAssertEqual(EpisodePanelSelection.panel(for: entry, chosen: nil, current: nil), entry.panel)
+  }
+
+  func testSharedVersionUsesPrimaryItemButAmbiguousVersionCannotBeMarked() {
+    let shared = selection([ServerMediaSource(id: "source1"), ServerMediaSource(id: "source2", itemID: "e1")])
+    XCTAssertEqual(shared.watchMarkItemID, "e1")
+    let ambiguous = selection([ServerMediaSource(id: "source1"), ServerMediaSource(id: "source2", itemID: "e2")])
+    XCTAssertNil(ambiguous.watchMarkItemID)
+  }
+
+  func testEpisodeWatchMarkRequiresReadyVersionAndStableFile() async throws {
+    let details = selection([ServerMediaSource(id: "source", itemID: "other")]).details
+    let candidate = EpisodeFileCandidate(id: details.file, destination: .init(), series: 100, episode: 101,
+      item: ServerMediaItem(id: "e1", kind: .episode, seasonNumber: 1, episodeNumber: 1, seriesID: "s1"),
+      coverage: [101], match: nil, remembered: false)
+    let entry = EpisodeEntry(availability: .playable(server: "emby"))
+    func presentation(_ file: EpisodePanelFile?) -> EpisodePanelSelection {
+      EpisodePanelSelection(entry: entry, episode: 101, current: candidate, pin: nil, file: file, pending: .init(),
+        retry: 0, searching: false)
+    }
+    let first = presentation(nil)
+    XCTAssertNotNil(first.choice.file)
+    XCTAssertNil(first.watchMarkTarget(rechecking: false, saving: false))
+    let file = EpisodePanelFile(try XCTUnwrap(first.request))
+    XCTAssertNil(presentation(file).watchMarkTarget(rechecking: false, saving: false))
+    await file.load { _ in details }
+    let ready = presentation(file)
+    XCTAssertEqual(ready.watchMarkTarget(rechecking: false, saving: false)?.item.itemID, "other")
+    XCTAssertNil(ready.watchMarkTarget(rechecking: true, saving: false))
+    XCTAssertNil(ready.watchMarkTarget(rechecking: false, saving: true))
+    let failed = EpisodePanelFile(file.request)
+    await failed.load { _ in nil }
+    XCTAssertNil(presentation(failed).watchMarkTarget(rechecking: false, saving: false))
+    XCTAssertNotNil(presentation(failed).choice.file, "版本读取失败仍可播放")
   }
 
   func testRecheckingKeepsChosenFileAndItsTracksWhileOnlyOtherServerHasReturned() async throws {

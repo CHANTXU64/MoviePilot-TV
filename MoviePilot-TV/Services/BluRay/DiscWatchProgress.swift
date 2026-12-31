@@ -21,6 +21,7 @@ nonisolated struct DiscWatchProgress: Sendable {
   let server: String
   let key: String
   let context: LocalWatchPositions.Context
+  let bookmarkLanguage: String?
   let resume: Double?
   let updatedAt: Date?
   private var previous: (server: String, key: String)?
@@ -51,7 +52,7 @@ nonisolated struct DiscWatchProgress: Sendable {
         let state = scope.binding(for: mp.client.server)
         guard state.checked(since: scope.returnedToForegroundAt), state.loss == nil,
           let binding = scope.latestBinding(for: connection.serverName), binding.isReadable,
-          binding.status == .bound || binding.status == .unbound else { return nil }
+          binding.status.hasKnownUser else { return nil }
         fields += [binding.status.rawValue, binding.remote_username ?? "", String(binding.updated_at ?? 0)]
       }
     }
@@ -79,7 +80,7 @@ nonisolated struct DiscWatchProgress: Sendable {
     await checkBinding(on: connection, scope: scope)
     guard scope.canContinue, (try? connection.validateForReading()) != nil else { return nil }
     guard let position = positions(on: connection, scope: scope)?.latest(for: item.id, identity: identity),
-      position.context?.discBookmark == nil || scope.apiService?.canReadLocalDisc == true,
+      position.context?.discBookmark == nil || scope.apiService?.canOfferDiscSearch == true,
       shouldDisplay(position, for: item) else { return nil }
     return position
   }
@@ -130,7 +131,7 @@ nonisolated struct DiscWatchProgress: Sendable {
   }
 
   @MainActor static func make(for stream: PreparedStream, on connection: any MediaServerConnection,
-    scope: PlaybackScope, episode: QueuedEpisode? = nil) -> Self? {
+    scope: PlaybackScope, episode: QueuedEpisode?, originalLanguage: String?) -> Self? {
     guard let attempt = stream.discAttempt, !stream.isExtra, let identity = identity(of: stream.item),
       let store = positions(on: connection, scope: scope) else { return nil }
     let key: String
@@ -150,31 +151,41 @@ nonisolated struct DiscWatchProgress: Sendable {
     var context = LocalWatchPositions.Context(itemID: stream.item.id, identity: identity,
       sourceID: source, label: label ?? stream.source.discEdition.label, title: stream.item.name,
       partition: store.server, independent: attempt.independent, readsDirectory: attempt.readsDirectory)
-    var previous: (server: String, key: String)?
     var position = store.all[key]
+    var bookmark: DiscHomeBookmark?
+    var migration: (store: LocalWatchPositions, key: String, position: LocalWatchPositions.Position)?
     if let local = connection as? DiscLibraryConnection, let disc = stream.primary.payload.disc,
       let work = local.inventory?.work, let entry = local.selected, let playlist = disc.main.playlist?.nilIfBlank {
-      let bookmark = DiscHomeBookmark(work: work, entry: entry, playlist: playlist, timeline: disc.timeline,
-        source: local.source, poster: local.poster, backdrop: local.backdrop, queued: episode,
-        verifiedRange: disc.episodeRange)
-      context.discBookmark = try? bookmark.sealed(in: store, key: key)
+      bookmark = DiscHomeBookmark(work: work, entry: entry, playlist: playlist, timeline: disc.timeline,
+        source: local.source, poster: local.poster, backdrop: local.backdrop, originalLanguage: originalLanguage,
+        queued: episode, verifiedRange: disc.episodeRange)
     } else if let disc = stream.primary.payload.disc, let (work, entry) = disc.selectedMovie,
       let playlist = disc.main.playlist?.nilIfBlank {
-      let bookmark = DiscHomeBookmark(work: work, entry: entry, playlist: playlist, timeline: disc.timeline,
-        source: nil, poster: nil, backdrop: nil, queued: nil, verifiedRange: nil)
-      context.discBookmark = try? bookmark.sealed(in: store, key: key)
+      bookmark = DiscHomeBookmark(work: work, entry: entry, playlist: playlist, timeline: disc.timeline,
+        source: nil, poster: nil, backdrop: nil, originalLanguage: originalLanguage, queued: nil, verifiedRange: nil)
       // 旧版本按纯本地原盘保存。仅认同一作品、同一盘指纹及播放列表，首次成功写入时一并迁移。
-      if context.discBookmark != nil, let local = try? DiscLibraryConnection(scope: scope),
+      if let local = try? DiscLibraryConnection(scope: scope),
         let prior = positions(on: local, scope: scope), let identity = Self.identity(of: work.item(for: nil)) {
         let oldKey = LibraryRecognitionHistory.digest([identity, "playlist", disc.timeline])
         if let old = prior.all[oldKey], old.context?.identity == identity {
-          previous = (prior.server, oldKey)
-          if position == nil || (old.updatedAt ?? .distantPast) > (position?.updatedAt ?? .distantPast) { position = old }
+          migration = (prior, oldKey, old)
         }
       }
     }
-    return Self(server: store.server, key: key, context: context, resume: position?.seconds, updatedAt: position?.updatedAt,
-      previous: previous)
+    bookmark?.restoreLanguage(from: position, key: key, in: store)
+    if let migration {
+      bookmark?.restoreLanguage(from: migration.position, key: migration.key, in: migration.store)
+    }
+    context.discBookmark = try? bookmark?.sealed(in: store, key: key)
+    var previous: (server: String, key: String)?
+    if context.discBookmark != nil, let migration {
+      previous = (migration.store.server, migration.key)
+      if position == nil || (migration.position.updatedAt ?? .distantPast) > (position?.updatedAt ?? .distantPast) {
+        position = migration.position
+      }
+    }
+    return Self(server: store.server, key: key, context: context, bookmarkLanguage: bookmark?.originalLanguage,
+      resume: position?.seconds, updatedAt: position?.updatedAt, previous: previous)
   }
 
   @MainActor func save(_ position: Double, duration: Double?, on connection: any MediaServerConnection, scope: PlaybackScope) {

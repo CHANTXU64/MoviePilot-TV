@@ -163,9 +163,12 @@ nonisolated struct MediaServerBrowseItem: Decodable, Equatable, Sendable {
   let serverType: MediaServerType?
   let title: String
   let seriesName: String?
+  let seriesID: String?
+  let seasonNumber, episodeNumber: Int?
   let year: String?
   let poster: String?
-  let played: Bool
+  let playedFlag: Bool?
+  var played: Bool { playedFlag == true }
   let unplayedCount: Int?
   let favorite: Bool?
   let server: String?
@@ -173,7 +176,7 @@ nonisolated struct MediaServerBrowseItem: Decodable, Equatable, Sendable {
 
   private enum CodingKeys: String, CodingKey {
     case server, favorite, item_id, item_type, media_type, server_type, title, series_name, year, poster, played, unplayed_count,
-      use_cookies
+      use_cookies, series_id, season_number, episode_number
   }
 
   init(from decoder: Decoder) throws {
@@ -190,10 +193,13 @@ nonisolated struct MediaServerBrowseItem: Decodable, Equatable, Sendable {
       .map { MediaServerType(rawValue: $0.rawValue.lowercased()) }
     title = try container.decodeIfPresent(String.self, forKey: .title) ?? ""
     seriesName = try? container.decodeIfPresent(String.self, forKey: .series_name)
+    seriesID = try? container.decodeIfPresent(FlexibleString.self, forKey: .series_id)?.value.nilIfBlank
+    seasonNumber = try? container.decodeIfPresent(Int.self, forKey: .season_number)
+    episodeNumber = try? container.decodeIfPresent(Int.self, forKey: .episode_number)
     year = try container.decodeIfPresent(FlexibleString.self, forKey: .year)?.value.nilIfBlank
     poster = try container.decodeIfPresent(String.self, forKey: .poster)
     // 观看状态只用来画角标，给不出时不画。
-    played = (try? container.decodeIfPresent(FlexibleBool.self, forKey: .played))?.value ?? false
+    playedFlag = (try? container.decodeIfPresent(FlexibleBool.self, forKey: .played))?.value
     unplayedCount = try? container.decodeIfPresent(Int.self, forKey: .unplayed_count)
     useCookies = (try? container.decodeIfPresent(FlexibleBool.self, forKey: .use_cookies))?.value ?? false
   }
@@ -401,6 +407,12 @@ extension MediaServerPlayItem {
       item_id: FlexibleString(item.itemID), item_type: itemType,
       server_id: library.serverID.map { FlexibleString($0) }, watchText: item.watchText,
       favorite: item.favorite, year: year, server: item.server)
+    played = item.playedFlag
+    if playbackKind == .season || playbackKind == .episode {
+      browseSeriesID = item.seriesID
+      browseSeason = item.seasonNumber
+      if playbackKind == .episode { browseEpisode = item.episodeNumber }
+    }
   }
 
   var isCollection: Bool { item_type?.lowercased() == "boxset" }

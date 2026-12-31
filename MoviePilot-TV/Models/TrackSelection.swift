@@ -29,12 +29,32 @@ nonisolated struct TrackSelectionPolicy: Sendable {
   var source: ServerMediaSource?
   var settings = TrackSettings()
   var memory = TrackMemory()
+  /// 影片的原始语言，沿用 TMDB 的写法。只在光盘没有默认音轨时用，见 `originalAudioLanguages`。
+  var originalLanguage: String?
+  /// 同一文件的直链可能带镜像后缀，服务器备用地址只写 stream。
+  var hasDiscImageRoute = false
+
   /// 本次载入强制使用的音轨：文件里的流编号，和引擎给播放器的轨道编号是同一个数
   /// （`PlaybackTrackIndexMap.candidate` 换算出的就是它）。音频桥没有输出时引擎在出错状态下拒绝换轨，
   /// 只能整条重载并在载入时指定音轨。只对这一次载入有效，不是用户的选择，不写选轨记忆。
   var forcedAudioStreamIndex: Int32?
   /// 排在记忆和设置前面。轨道表里找不到指定的那条时照常往下选。
   var requested = RequestedTracks()
+
+  var probesDiscImage: Bool {
+    hasDiscImageRoute || source?.discHint.image == true || ServerMediaSource.discImageFormat(source?.container) != nil
+  }
+
+  private var isDisc: Bool {
+    guard let source else { return true } // 独立原盘和光盘副标题没有服务器轨道表。
+    return probesDiscImage || source.isOpticalDisc || source.isBluRayFolder
+  }
+
+  /// 有些服务器只在流上标记默认音轨，没有用户级的默认编号。
+  private var discDefaultAudio: ServerTrack? {
+    guard let source, isDisc, source.defaultAudioStreamIndex == nil else { return nil }
+    return source.tracks.first { $0.kind == .audio && !$0.isExternal && $0.isDefault }
+  }
 
   struct SubtitleDecision: Equatable {
     let id: Int?
@@ -47,7 +67,8 @@ nonisolated struct TrackSelectionPolicy: Sendable {
   func loadPreferences() -> LoadPreferences {
     let requestedLanguage = requested.audio.flatMap { TrackFeatures($0).language }
     let languages = [requestedLanguage ?? memory.audio?.language, settings.audio.language].compactMap { $0 }
-    var options = LoadPreferences(audioLanguages: languages)
+    let originals = originalAudioLanguages
+    var options = LoadPreferences(audioLanguages: languages + originals)
     // 强制音轨压过记忆、语言和服务器默认：这次载入就是为换到它而重建的。
     // 光盘副标题没有片源轨道表（`source` 为空），这道判断必须在它之前。
     if let forcedAudioStreamIndex {
@@ -73,10 +94,40 @@ nonisolated struct TrackSelectionPolicy: Sendable {
           serverLanguages.contains { Self.languageMatchRank($0, for: wanted) != nil }
         })
     // 显式编号压过语言。只在记忆明确、没有语言要求，或服务器音轨都标了语言且均不命中首选时传给引擎。
-    let index = remembered?.serverStreamIndex ?? (canFallBackToServerDefault ? source.defaultAudioStreamIndex : nil)
+    let defaultIndex = source.defaultAudioStreamIndex ?? discDefaultAudio?.serverStreamIndex
+    var index = remembered?.serverStreamIndex ?? (canFallBackToServerDefault ? defaultIndex : nil)
+    // 引擎起播只看语言码。标题能把同标中文的国粤语分开时，只有唯一命中的内嵌流可以预选。
+    if index == nil, languages.isEmpty, let wanted = originals.first, tracks.count > 1 {
+      let matches = tracks.indices.filter { Self.sameAudioLanguage(serverLanguages[$0], as: wanted) }
+      let tagged = tracks.indices.filter { Self.sameAudioLanguage(TrackFeatures.language(tracks[$0].language), as: wanted) }
+      if matches.count == 1, matches != tagged, let match = matches.first,
+        let stream = tracks[match].serverStreamIndex,
+        source.tracks.filter({ $0.serverStreamIndex == stream }).count == 1 {
+        index = stream
+      }
+    }
     options.audioSourceStreamIndex = PlaybackTrackIndexMap.candidate(index, in: source, kind: .audio)
       .flatMap(Int32.init(exactly:))
     return options
+  }
+
+  static func originalAudioLanguage(_ raw: String?) -> String? {
+    guard let language = raw?.nilIfBlank?.lowercased(), language != "und", language != "xx" else { return nil }
+    return language
+  }
+
+  /// 光盘里没有默认音轨标记，服务器也没给时，引擎不看语言，常选中码率更高的配音。
+  /// 记忆和首选语言都没命中时改按原始语言选。其他片源的文件可能自带默认标记，不参与，免得载入后又换回默认轨。
+  private var originalAudioLanguages: [String] {
+    guard isDisc, source?.defaultAudioStreamIndex == nil, discDefaultAudio == nil,
+      let language = Self.originalAudioLanguage(originalLanguage)
+    else { return [] }
+    // TMDB 用 cn 表示粤语、zh 表示国语。蓝光常把两种都只标成中文，也可能只有其中一种，所以互相兜底。
+    return switch language {
+    case "cn": ["yue", "zh"]
+    case "zh": ["zh", "yue"]
+    case let code: [code]
+    }
   }
 
   func audioDecision(tracks: [PlayerTrack], map: PlaybackTrackIndexMap, selected: Int?) -> Int? {
@@ -86,9 +137,23 @@ nonisolated struct TrackSelectionPolicy: Sendable {
     let choices = tracks.map(Choice.init)
     if let id = Self.remembered(memory.audio, ordinal: memory.audioOrdinal, in: choices, selected: selected) { return id }
     if let language = settings.audio.language, let id = Self.preferred(language, in: choices, selected: selected) { return id }
-    if let id = map.playerID(source?.defaultAudioStreamIndex, kind: .audio) { return id }
-    if let id = acceptedServerDefaultAudio(in: choices, selected: selected) { return id }
-    if let track = tracks.first(where: \.isDefault) { return track.id }
+    let fileDefault = tracks.first { !$0.isExternal && $0.isDefault }
+    // 盘内未读到默认标记时才用服务器解析的标记。编号和用户级默认轨一样需要核对。
+    let fallback = fileDefault == nil ? discDefaultAudio : nil
+    if let index = source?.defaultAudioStreamIndex ?? fallback?.serverStreamIndex {
+      if let id = map.playerID(index, kind: .audio) { return id }
+      if let id = acceptedServerDefaultAudio(index, in: choices, selected: selected) { return id }
+    } else if let fallback, let id = playerID(of: fallback, in: tracks, map: map) { return id }
+    if let fileDefault { return fileDefault.id }
+    // 面板和载入后都按原始语言顺序核对。已命中同语言正片音轨时，保留引擎选的编码和音质。
+    let current = choices.first { $0.track.id == selected }
+    for language in originalAudioLanguages {
+      if let current, Self.sameAudioLanguage(current.feature.language, as: language),
+        !current.feature.commentary, !current.feature.visualImpaired, !current.feature.forced {
+        return current.track.id
+      }
+      if let id = Self.preferred(language, in: choices, selected: selected) { return id }
+    }
     // 错误的显式编号也可能指向有效音轨。未能核实时不能把该候选当成引擎的自主选择。
     if loadPreferences().audioSourceStreamIndex != nil { return tracks.first?.id }
     return selected ?? tracks.first?.id
@@ -96,8 +161,8 @@ nonisolated struct TrackSelectionPolicy: Sendable {
 
   /// 多条音轨元数据完全相同而无法建立唯一上报映射时，只要本次起播确实预选了服务器默认轨的候选编号、
   /// 该轨特征与服务器默认轨兼容且不是误撞到的解说 / 口述影像轨，就保留当前音轨，不撤回文件默认并触发多余重建。
-  private func acceptedServerDefaultAudio(in choices: [Choice], selected: Int?) -> Int? {
-    guard let source, let index = source.defaultAudioStreamIndex, let selected,
+  private func acceptedServerDefaultAudio(_ index: Int, in choices: [Choice], selected: Int?) -> Int? {
+    guard let source, let selected,
       let candidate = PlaybackTrackIndexMap.candidate(index, in: source, kind: .audio),
       selected == candidate,
       loadPreferences().audioSourceStreamIndex == Int32(exactly: selected)
@@ -234,7 +299,7 @@ nonisolated struct TrackSelectionPolicy: Sendable {
     _ tag: String?, for preferred: String, includesCantoneseInChinese: Bool = false
   ) -> Int? {
     guard let tag else { return nil }
-    if tag == preferred { return 0 }
+    if TrackFeatures.sameLanguageCode(tag, preferred) { return 0 }
     if tag.hasPrefix("zh"), preferred.hasPrefix("zh") {
       return tag == "zh" || preferred == "zh" ? 1 : 2
     }

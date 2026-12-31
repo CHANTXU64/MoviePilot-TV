@@ -1,6 +1,27 @@
 import Combine
 import Foundation
 
+extension PlaybackScope {
+  func transferRecords(
+    queries: [String], tmdbID: Int, previous: [String: TransferRecordQuery],
+    pageSize: Int, budget: TransferRecordQuery.Budget, targets: Set<TransferRecordQuery.Target> = [],
+    checkedCoverage: Set<String> = [], valid: @MainActor () -> Bool = { true }
+  ) async throws -> TransferRecordQuery.Batch {
+    guard tmdbID > 0 else { throw CancellationError() }
+    return try await TransferRecordQuery.readBatch(
+      queries: queries, tmdbID: tmdbID, previous: previous, pageSize: pageSize, budget: budget,
+      targets: targets, checkedCoverage: checkedCoverage
+    ) { query, page in
+      try await self.withAPI { service in
+        guard valid() else { throw CancellationError() }
+        return try await service.readingTransferHistory {
+          try await $0.fetchEpisodeMatchTransferRecords(title: query, page: page, count: pageSize)
+        }
+      }
+    }
+  }
+}
+
 /// 单集对应：详情页每一集能不能播、点「播放」时试哪份文件、播完接着看哪一集，以及后台补查单集身份。
 /// 自己持有集索引、整理记录和补查轮次；只通过 `PlaybackServerPool` 取连接，不直接依赖某类媒体服务器。
 /// 随会话作用域拆除：换账号或登出时在途任务取消、缓存和补查记录一并清掉。
@@ -218,6 +239,14 @@ final class EpisodeResolver {
       series.episodes = try await progressRead.includingParts(
         series.episodes, on: connection, workTMDBID: context.tmdbID, forceRefresh: forceRefresh,
         checkingContinuation: true)
+      // 看完的可能是合并文件。不先确认它包含到哪一集，就会把同一个文件当成下一集从头再放。
+      if let mp = connection as? MoviePilotServerConnection,
+        let last = PlaybackEpisodeProgress.lastWatched(in: series.episodes), let number = last.episodeNumber {
+        let season = last.seasonNumber
+        series.episodes = try await mp.client.combining(series.episodes, forceRefresh: forceRefresh) {
+          $0 == season && $1.contains(number + 1)
+        }
+      }
       try ServerEpisodeRead.checkContinuation(series.episodes, gaps: series.gaps)
       let progress = Self.seriesProgress(server: server, episodes: series.episodes, connection: connection)
       var snapshot = SeriesSnapshot(server: server, series: series, read: progressRead, progress: progress)
@@ -408,13 +437,15 @@ final class EpisodeResolver {
       return record.episode
     })
     // 集卡片和提交试看前的强制复查使用同一判断。已有播放候选不受其他文件核对失败的影响。
-    let trialStatus = lookups.lazy.compactMap { lookup -> EpisodeAvailability? in
-      guard case .loaded(let index) = lookup else { return nil }
-      return index.unresolvedTrialStatus
-    }.first
+    func trialStatus(for episode: MoviePilotEpisode) -> EpisodeAvailability? {
+      for case .loaded(let index) in lookups {
+        if let status = index.unresolvedTrialStatus(for: episode) { return status }
+      }
+      return nil
+    }
     var availability = episodes.map { episode in
       let live = EpisodeAvailability.resolve(episode, lookups: lookups)
-      let checked = live.allowsTrial ? (trialStatus ?? live) : live
+      let checked = live.allowsTrial ? (trialStatus(for: episode) ?? live) : live
       guard forDisplay, let id = episode.tmdbEpisodeID else { return checked }
       if let searching, !live.isPlayable || waiting.contains(id) {
         return .checking(server: searching.name, files: 0)
@@ -452,7 +483,7 @@ final class EpisodeResolver {
       // 复用详情页已确认的分卷。摘要没有分段数时只补核影响续播的最后一集，不逐集请求详情。
       for i in items.indices where items[i].isEpisodeSummary {
         let key = PlaybackItemCache.Key(server: server, itemID: items[i].id)
-        if let detail = self.scope.items.moviePilotDetails.cachedValue(for: key)?.item(), detail.hasMultipleParts {
+        if let detail = self.scope.items.cachedDetail(for: key), detail.hasMultipleParts {
           items[i].supplementEpisode(from: detail)
         }
       }
@@ -503,7 +534,7 @@ final class EpisodeResolver {
       instances[server.destination] = self.serverPool.presentedInstance(for: server)
     }
     var candidates: [Int: [EpisodeFileCandidate]] = [:]
-    let canCheckNFO = scope.apiService?.canReadLocalDisc == true
+    let canCheckNFO = scope.apiService?.canReadDiscs == true
     for (offset, episode) in episodes.enumerated() {
       guard let id = episode.tmdbEpisodeID, pending.isEmpty || availability[offset].isPlayable else { continue }
       var options: [EpisodeFileCandidate] = []
@@ -632,6 +663,7 @@ final class EpisodeResolver {
         return try await self.serverPool.withConnection(to: server, panel: panel) { connection in
           var details = try await PlaybackPreparation.fileDetails(
             of: item, on: connection, scope: self.scope, workTMDBID: context.tmdbID,
+            originalLanguage: context.originalLanguage(for: preview),
             useMemory: candidate?.isManualOnly != true, candidate: preview)
           details.supportsFileMemory = self.serverPool.memoryUser(on: connection) != nil
           return details
@@ -666,10 +698,10 @@ final class EpisodeResolver {
   /// MP 的季清单可能不含编号。先核实面板曾用过的详情，再让新清单补齐同一条目的编号。
   private func refreshPanelDetail(
     _ candidate: EpisodeFileCandidate?, on connection: any MediaServerConnection
-  ) async throws -> ServerMediaItem? {
-    guard let candidate, connection is MoviePilotServerConnection, !candidate.item.externalIDs.isEmpty else { return nil }
-    guard let item = try await serverPool.currentItem(candidate.id.itemID, on: connection) else { throw PlaybackError.notFound }
-    return item
+  ) async throws -> MoviePilotMediaItem? {
+    guard let candidate, let mp = connection as? MoviePilotServerConnection, !candidate.item.externalIDs.isEmpty else { return nil }
+    guard let detail = try await mp.client.detail(candidate.id.itemID, forceRefresh: true) else { throw PlaybackError.notFound }
+    return detail
   }
 
   /// 分页未读全时，Emby 的页外副本可能仅靠旧编号补入。Vyo 的库编号也可能在换库后复用。
@@ -685,7 +717,7 @@ final class EpisodeResolver {
       guard let owner = file.ownerID else { throw PlaybackError.notFound }
       copy = owner
       let key = PlaybackItemCache.Key(server: mp.client.server, itemID: copy)
-      let known = mp.client.scope.items.moviePilotDetails.cachedValue(for: key)?.item()
+      let known = mp.client.scope.items.cachedDetail(for: key)
       do {
         guard let series = try await serverPool.currentItem(copy, on: connection), series.kind == .series,
           series.id == copy else { throw PlaybackError.notFound }
@@ -717,15 +749,20 @@ final class EpisodeResolver {
 
   private func verifiedFile(
     _ candidate: EpisodeFileCandidate, in index: ServerEpisodeIndex, on connection: any MediaServerConnection,
-    saved: EpisodeFileMemory.Record? = nil, detail: ServerMediaItem? = nil, forCard: Bool = false
+    saved: EpisodeFileMemory.Record? = nil, detail: MoviePilotMediaItem? = nil, forCard: Bool = false
   ) async throws -> ServerMediaItem {
     let item: ServerMediaItem?
-    if let detail { item = detail } else { item = try await serverPool.currentItem(candidate.id.itemID, on: connection) }
-    guard let fresh = item,
-      fresh.kind == .episode, fresh.hasFile, fresh.id == candidate.id.itemID else { throw PlaybackError.notFound }
+    if let detail, let mp = connection as? MoviePilotServerConnection {
+      // 详情先于索引读取，按索引重建后这份文件的最新映射复核。
+      item = scope.items.covering(detail, on: mp.client.server).item()
+    } else {
+      item = try await serverPool.currentItem(candidate.id.itemID, on: connection)
+    }
+    guard let item, item.kind == .episode, item.hasFile, item.id == candidate.id.itemID else { throw PlaybackError.notFound }
     try scope.check()
     try serverPool.checkDestination(candidate.destination)
     let listed = candidate.item
+    let fresh = connection.playbackDetail(item, matching: listed)
     if let owner = fresh.seriesID, let expected = candidate.ownerID, owner != expected {
       if let saved { fileMemory?.remove(saved, policy: .maintenance) }
       throw PlaybackError.notFound
@@ -820,7 +857,7 @@ final class EpisodeResolver {
       guard result.evidence?.verified != false else { continue }
       memory.strengthen(result.saved, with: result.current)
       index.recoveryEvidence[result.item.id] = result.evidence
-      index.preferVerified(result.item, for: episode, order: result.order)
+      index.preferVerified(result.item, for: episode, order: result.order, recovered: recovered)
     }
     return index
   }
@@ -970,9 +1007,15 @@ final class EpisodeResolver {
       if reliable { return .selectable }
       guard case .loaded(let index) = lookup, !index.blocksContinuation,
         !index.conflictingFileIDs.contains(watched.id),
-        let matches = index.numberMatches[watched.id], matches.count == 1,
-        let (id, match) = matches.first, !match.numberingConflict, !match.requiresManualConfirmation
+        let matches = index.numberMatches[watched.id], let (id, match) = matches.first
       else { return .none }
+      if matches.count > 1 {
+        // 多个编号必须是同一份文件已核实的覆盖范围，且每一集都没有反证。
+        guard index.coverageByFile[watched.id] == Set(matches.keys),
+          matches.values.allSatisfy({ !$0.numberingConflict && $0.hasNoContraryEvidence }) else { return .none }
+        return .selectable
+      }
+      guard !match.numberingConflict, !match.requiresManualConfirmation else { return .none }
       return match.hasNoContraryEvidence ? .selectable : .sameEpisode(id)
     }
 
@@ -1576,9 +1619,11 @@ final class EpisodeResolver {
       }) else { return native }
     var byEpisode: [Int: [ServerEpisodeIndex.UncertainFile]] = [:]
     for file in files {
-      guard let target = recovered.recoveredJudgement(for: file), target.recovery?.verified == true,
-        let id = target.tmdbEpisodeID, let match = recovered.numberMatches[file.id]?[id] else { continue }
-      byEpisode[id, default: []].append(.init(item: file, match: match))
+      guard recovered.recoveredJudgement(for: file)?.recovery?.verified == true,
+        let matches = recovered.numberMatches[file.id] else { continue }
+      for (id, match) in matches {
+        byEpisode[id, default: []].append(.init(item: file, match: match))
+      }
     }
     var result = native
     for (id, candidates) in byEpisode {
@@ -1836,40 +1881,35 @@ final class EpisodeResolver {
       tmdbID: context.tmdbID, seasons: Set(index.unplacedFiles.compactMap(\.seasonNumber))).loaded
   }
 
-  /// 只用本人历史给候选排序。查询随会话结束，当前轮不等结果，后续轮次可复用。
-  private func startGroupHints(
-    _ context: EpisodePlaybackContext, key: String, round: RefreshRound?
-  ) {
+  /// 只用整理记录给候选排序。查询随会话结束，当前轮不等结果，后续轮次可复用。
+  private func startGroupHints(_ context: EpisodePlaybackContext, round: RefreshRound?) {
     let forced = round?.forced == true
-    guard !context.transferNames.isEmpty,
-      forced || (groupHintUpdates[key] == nil && groupHints.cachedValue(for: key) == nil)
+    let work = context.transferKey
+    guard !context.transferNames.isEmpty, let api = scope.apiService,
+      api.canReadTransferHistory || api.adminSessionProxy?.availability == .checking,
+      forced || (groupHintUpdates[work] == nil && groupHints.cachedValue(for: transferKey(context)) == nil)
     else { return }
     let names = context.transferNames
     let queries = names.map { $0 + "*" } + names.map(Self.containingQuery(for:))
-    let valid = { @MainActor [weak self] in
-      self?.scope.apiService?.accessPolicy.canViewHistory == true && self?.transferKey(context) == key
-    }
-    let prior = transferRecords.cachedValue(for: key)
-    let shared = (!forced || prior?.budget === round?.budget) ? prior?.verified : nil
-    groupHintUpdates[key]?.cancel()
-    groupHintUpdates[key] = Task { [weak self, groupHints, scope] in
-      defer { if !Task.isCancelled { self?.groupHintUpdates[key] = nil } }
+    groupHintUpdates[work]?.cancel()
+    groupHintUpdates[work] = Task { [weak self, groupHints, scope] in
+      defer { if !Task.isCancelled { self?.groupHintUpdates[work] = nil } }
+      guard await api.prepareTransferHistory(), !Task.isCancelled, scope.canContinue,
+        let key = self?.transferKey(context) else { return }
+      let valid = { @MainActor [weak self] in
+        self?.scope.apiService?.canReadTransferHistory == true && self?.transferKey(context) == key
+      }
+      let prior = self?.transferRecords.cachedValue(for: key)
+      let shared = (!forced || prior?.budget === round?.budget) ? prior?.verified : nil
       _ = try? await groupHints.value(
         for: key, forceRefresh: forced, validate: scope.check, shouldStore: valid
       ) {
         guard valid() else { throw CancellationError() }
         let reusable = queries.filter { shared?.queries[$0]?.complete == true }
         let missing = queries.filter { !reusable.contains($0) }
-        let batch = try await TransferRecordQuery.readBatch(
+        let batch = try await scope.transferRecords(
           queries: missing, tmdbID: context.tmdbID, previous: [:], pageSize: Self.transferRecordPageSize,
-          budget: round?.hintBudget ?? .init(Self.transferRecordPageLimit)
-        ) { query, page in
-          try await scope.withAPI { service in
-            guard valid(), service.accessPolicy.canViewHistory else { throw CancellationError() }
-            return try await service.fetchEpisodeMatchTransferRecords(
-              title: query, page: page, count: Self.transferRecordPageSize)
-          }
-        }
+          budget: round?.hintBudget ?? .init(Self.transferRecordPageLimit), valid: valid)
         let rows = reusable.flatMap { shared?.queries[$0]?.records ?? [] } + batch.records
         return EpisodeGroupRecovery.Hints(records: rows, complete: batch.searchedAll(missing))
       }
@@ -1888,7 +1928,6 @@ final class EpisodeResolver {
     guard !seasons.isEmpty else { return native }
     let forced = round?.forced == true
     let reads = reads ?? MoviePilotReads(scope: scope, context: context, forced: forced)
-    let key = transferKey(context)
     let manual = round?.manualGroup
     let destination = serverPool.currentServer(named: native.serverName)?.destination
     let groups: [EpisodeGroup]
@@ -1905,16 +1944,17 @@ final class EpisodeResolver {
       return EpisodeGroupRecovery.unavailable(unverified).applying(to: native, hints: .init())
     }
     // 直连已按路径查过整理记录，不再发起中转专用的无路径线索查询。
-    let needsHints = native.unplacedFiles.contains { $0.path?.nilIfBlank == nil }
-    func canUseHistory() -> Bool {
-      needsHints && manual == nil && scope.apiService?.accessPolicy.canViewHistory == true && key == transferKey(context)
+    let needsHints = manual == nil && native.unplacedFiles.contains { $0.path?.nilIfBlank == nil }
+    func currentHints() -> EpisodeGroupRecovery.Hints? {
+      guard needsHints, scope.apiService?.canReadTransferHistory == true else { return nil }
+      return groupHints.cachedValue(for: transferKey(context))
     }
-    if canUseHistory(), reads.claimHistory(for: key) {
-      startGroupHints(context, key: key, round: round)
+    if needsHints, reads.claimHistory(for: context.transferKey) {
+      startGroupHints(context, round: round)
     }
     func priority() -> Set<String> {
       var groups = Set([context.episodeGroup].compactMap { $0 })
-      if canUseHistory(), let hints = groupHints.cachedValue(for: key) {
+      if let hints = currentHints() {
         groups.formUnion(hints.groups)
       }
       return groups
@@ -1932,7 +1972,7 @@ final class EpisodeResolver {
       try scope.check()
       directory = .unavailable(seasons)
     }
-    let hints = canUseHistory() ? groupHints.cachedValue(for: key) : nil
+    let hints = currentHints()
     try scope.check()
     var evidence: [Int: EpisodeGroupRecovery.Evidence] = [:]
     for season in seasons {
@@ -1974,7 +2014,7 @@ final class EpisodeResolver {
   ) -> EpisodeMatchingSources {
     let key = transferKey(context)
     let profile = Self.profileKey(connection)
-    let canRead = scope.apiService.map { $0.accessPolicy.canViewHistory || $0.adminSessionProxy?.isReady == true } ?? false
+    let canRead = scope.apiService?.canReadTransferHistory == true
     // 共享 MP 查询结果，但其他服务器单独发起的查询不能改变本服已编号文件的覆盖范围。
     let cached: SeriesTransferRecords? = canRead ? transferRecords.cachedValue(for: key).flatMap { result in
       guard !result.fromDisk, result.snapshot.valid(at: now()),
@@ -2026,8 +2066,8 @@ final class EpisodeResolver {
       permitsNumberPlayback: !connection.capabilities.contains(.reliableEpisodeIdentity),
       transferRecords: { [weak self] _ in
         guard let self else { throw CancellationError() }
-        guard let api = self.scope.apiService,
-          api.accessPolicy.canViewHistory || api.adminSessionProxy?.isReady == true else { return EpisodeTransferEvidence() }
+        guard let api = self.scope.apiService, await api.prepareTransferHistory() else { return EpisodeTransferEvidence() }
+        try self.scope.check()
         return try await self.seriesTransferRecords(context, files: targets, round: refresh)
       },
       evidence: { [weak self] episodes, local in
@@ -2366,7 +2406,7 @@ final class EpisodeResolver {
     let validate = scope.check
     let personal = scope.apiService?.accessPolicy.canViewHistory == true
     let load: @MainActor () async throws -> SeriesTransferRecords = { [weak self] in
-      guard let self, let api = self.scope.apiService else { throw CancellationError() }
+      guard let self else { throw CancellationError() }
       try validate()
       let last = self.transferRecordHistory[key]?.last
       var prior = last?.snapshot
@@ -2386,21 +2426,10 @@ final class EpisodeResolver {
       let targets = forceRefresh || !incremental || prior?.batch.hasUnresolvedConflicts == true ? [] : requested
       var fresh: TransferRecordQuery.Batch
       do {
-        if api.accessPolicy.canViewHistory {
-          fresh = try await TransferRecordQuery.readBatch(
-            queries: queries, tmdbID: tmdbID, previous: previous,
-            pageSize: Self.transferRecordPageSize, budget: budget, targets: targets, checkedCoverage: checkedCoverage
-          ) { query, page in
-            try await self.scope.withAPI {
-              try await $0.fetchEpisodeMatchTransferRecords(title: query, page: page, count: Self.transferRecordPageSize)
-            }
-          }
-        } else {
-          guard let proxy = api.adminSessionProxy else { throw CancellationError() }
-          fresh = try await proxy.transferRecords(
-            queries: queries, tmdbID: tmdbID, previous: previous,
-            pageSize: Self.transferRecordPageSize, budget: budget, targets: targets, checkedCoverage: checkedCoverage)
-        }
+        fresh = try await self.scope.transferRecords(
+          queries: queries, tmdbID: tmdbID, previous: previous,
+          pageSize: Self.transferRecordPageSize, budget: budget, targets: targets, checkedCoverage: checkedCoverage,
+          valid: { personal || currentPartition() })
       } catch {
         try validate()
         // 读取失败只保留同分区内有效的反证，不重发请求，也不能据此恢复旧的正向归属。
@@ -2626,6 +2655,18 @@ final class EpisodeResolver {
     _ series: SeriesRead, on connection: any MediaServerConnection, reads: MoviePilotReads,
     sources: EpisodeMatchingSources, preview: Bool = false
   ) async throws -> ServerEpisodeIndex {
+    var series = series
+    // 默认表能定位的文件只查已播出的缺集。文件本身就在默认表之外时，保留服务器范围供剧集组核对。
+    if !preview, let mp = connection as? MoviePilotServerConnection {
+      series.episodes = try await mp.client.combining(series.episodes) { season, followers in
+        guard let list = try? await reads.seasonList(.init(episodeGroup: nil, season: season)) else { return false }
+        let numbers = Set(list.compactMap(\.episodeNumber))
+        if followers.contains(where: { !numbers.contains($0 - 1) && !numbers.contains($0) }) { return true }
+        return list.contains { episode in
+          episode.episodeNumber.map(followers.contains) == true && EpisodeEntry.notAiredDate(episode.airDate) == nil
+        }
+      }
+    }
     let incomplete = series.incompleteReason
     if !preview, let incomplete {
       Logger.warning("[Playback] “\(connection.serverName)”上这部剧没有读全: \(incomplete)")
@@ -3086,11 +3127,12 @@ final class EpisodeResolver {
     var attempt = EpisodeAttempt()
     for candidate in candidates {
       let result = try await serverPool.recovering { () -> EpisodeCandidate in
-        guard let fresh = try await connection.item(id: candidate.id, timeout: nil), fresh.kind == .episode
+        guard let detail = try await connection.item(id: candidate.id, timeout: nil), detail.kind == .episode
         else { return .stale(nil) }
         try scope.check()
         let judgement = index?.judgement(of: candidate, as: tmdbEpisodeID, forCard: forCard)
           ?? EpisodeFileJudgement(file: nil, tmdbEpisodeID: tmdbEpisodeID)
+        let fresh = connection.playbackDetail(detail, matching: judgement.file)
         if candidate.isEpisodeSummary, candidate.tmdbEpisodeID == nil, fresh.tmdbEpisodeID != nil,
           ServerEpisodeIndex.matchesSummary(candidate, fresh) {
           evidenceChanged(episode.context.tmdbID)

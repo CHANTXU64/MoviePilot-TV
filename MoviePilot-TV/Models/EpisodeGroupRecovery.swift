@@ -67,7 +67,8 @@ nonisolated struct EpisodeGroupRecovery: Sendable {
       targets = ids.isEmpty ? [] : ids.subtracting(index.episodeIDs)
       for input in index.recoveryInputs {
         let file = input.item, position = input.position
-        numbers[position.season, default: []].insert(position.number)
+        let end = max(position.number, file.episodeNumberEnd ?? position.number)
+        numbers[position.season, default: []].formUnion(position.number...end)
         let copy = Copy(file, listedSeriesIDs: index.listedSeriesIDs)
         guard let id = copy.seriesID, index.copyCoverage.covers(file, in: id) else { continue }
         copies.insert(copy)
@@ -112,7 +113,14 @@ nonisolated struct EpisodeGroupRecovery: Sendable {
         number = item.episodeNumber
       }
     }
-    private var ids: [File: Set<Int>] = [:]
+    /// 只有起始集的不同解释会相互冲突。判缺时还要保护同一文件曾覆盖的后续集。
+    struct IDs: Equatable, Sendable {
+      var first = Set<Int>()
+      var following = Set<Int>()
+
+      func contains(_ id: Int) -> Bool { first.contains(id) || following.contains(id) }
+    }
+    private var ids: [File: IDs] = [:]
 
     init(destination: PlaybackServer.Destination, series: Int) {
       self.destination = destination
@@ -133,7 +141,15 @@ nonisolated struct EpisodeGroupRecovery: Sendable {
         for candidate in candidates where candidate.match.recovery != nil {
           let file = File(candidate.item, in: index)
           guard verified.contains(file.copy) else { continue }
-          ids[file, default: []].insert(episode)
+          if candidate.match.episode == file.number {
+            ids[file, default: IDs()].first.insert(episode)
+          } else {
+            ids[file, default: IDs()].following.insert(episode)
+            // 详情补出首集编号后，首集可能已在 confirmed 中。
+            if let first = index.coverage(of: candidate.item).firstID {
+              ids[file, default: IDs()].first.insert(first)
+            }
+          }
         }
       }
     }
@@ -339,6 +355,20 @@ nonisolated struct EpisodeGroupRecovery: Sendable {
     }
   }
 
+  /// 文件首集相同的编排仍可能在后续集分叉。只有每个位置都得到相同的单集编号，才采用整段范围。
+  private func combinedFollowers(of input: Input, groups: Set<String>) -> [(id: Int, number: Int)] {
+    let position = input.position
+    guard input.item.isEpisodeSummary, let last = input.item.episodeNumberEnd,
+      last > position.number, !groups.isEmpty else { return [] }
+    var result: [(Int, Int)] = []
+    for number in (position.number + 1)...last {
+      guard let options = entries[Position(season: position.season, number: number)],
+        let id = options.first(where: { groups.isSubset(of: $0.value.map(\.group)) })?.key else { return [] }
+      result.append((id, number))
+    }
+    return result
+  }
+
   /// 先收齐同一个文件在各套编号中的解释，再过滤本服已有的集。否则已命中集会把二选一误变成唯一。
   func applying(
     to original: ServerEpisodeIndex, hints: Hints, manual: Bool = false, unverified: Set<Int> = [],
@@ -379,9 +409,21 @@ nonisolated struct EpisodeGroupRecovery: Sendable {
     }
     var candidates: [Int: [ServerEpisodeIndex.UncertainFile]] = [:]
     var proofs: [String: Evidence] = [:]
-    for input in original.recoveryInputs where !placed.contains(input.item.id) {
+    for input in original.recoveryInputs {
       let file = input.item, position = input.position
+      if result.recoveryFailures.contains(position.season), !superseded.contains(position.season),
+        let last = file.episodeNumberEnd, last > position.number {
+        let followers = (position.number + 1)...last
+        let options = followers.compactMap { entries[Position(season: position.season, number: $0)] }
+        if options.count == followers.count {
+          result.possibleFollowerIDs[file.id] = Set(options.flatMap(\.keys))
+        }
+      }
       guard !superseded.contains(position.season), var possible = entries[position] else { continue }
+      if let known = file.tmdbEpisodeID {
+        guard let sources = possible[known] else { continue }
+        possible = [known: sources]
+      } else if placed.contains(file.id) { continue }
       let copy = ServerEpisodeIndex.SeasonCopy(file, listedSeriesIDs: original.listedSeriesIDs)
       let rejected = contradicted[copy] ?? []
       let blocked = manual || unavailable.contains(position.season)
@@ -394,7 +436,7 @@ nonisolated struct EpisodeGroupRecovery: Sendable {
       if canResolve, possible.count > 1 || !failed.isEmpty, let date = file.premiereDate?.nilIfBlank {
         // 仅按本文件判断。未读到其他组的分集表时，仍保留上一次核实过的不同归属。
         if let winner = uniqueMatch(in: possible, excluding: rejected, failed: failed, date: date),
-          failed.isEmpty || (original.previousRecoveryIDs[file.id]?.isSubset(of: [winner.id]) ?? true) {
+          failed.isEmpty || (original.previousRecoveryIDs[file.id]?.first.isSubset(of: [winner.id]) ?? true) {
           possible = [winner.id: winner.sources]
           alternatives = winner.alternatives
         }
@@ -430,11 +472,21 @@ nonisolated struct EpisodeGroupRecovery: Sendable {
           serverHasNoMetadata: file.externalIDs.isEmpty && file.premiereDate == nil,
           numberingConflict: input.restriction == .records, pathConflict: input.restriction == .sharedPath,
           recovery: state, preferredByHistory: state != .conflict && sources.contains { hints.supports($0.group, at: position) })
+        let active = Set(sources.map(\.group)).subtracting(rejected).subtracting(failed)
+        let followers = !match.requiresManualConfirmation && failed.isEmpty
+          ? combinedFollowers(of: input, groups: active) : []
+        if file.tmdbEpisodeID != nil && followers.isEmpty { continue }
         if var proof = evidence[position.season] {
           // 只给自动落位的文件保留日期依据，转为本集首选后仍随同一份文件复核。
           if !match.requiresManualConfirmation {
             proof.dates = dates
-            proof.matchingGroups = Set(sources.map(\.group)).subtracting(rejected).subtracting(failed)
+            proof.matchingGroups = active
+            for next in followers {
+              let follower = UncertainEpisodeMatch(
+                season: position.season, episode: next.number, episodeGroup: entry.group, airDate: date,
+                serverHasNoMetadata: match.serverHasNoMetadata, recovery: state, preferredByHistory: match.preferredByHistory)
+              candidates[next.id, default: []].append(.init(item: file, match: follower))
+            }
           } else {
             proof.excludedGroups.removeAll()
           }

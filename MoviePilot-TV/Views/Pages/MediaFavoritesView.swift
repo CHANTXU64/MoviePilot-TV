@@ -99,6 +99,7 @@ struct MediaFavoritesView: View {
       let target = playbackTarget(of: item)
       FavoriteEpisodeSheet(
         viewModel: viewModel, favorites: apiService.sessionScope.favorites, favorite: item,
+        watchMarks: apiService.sessionScope.watchMarks,
         onPlay: target.map { target in
           {
             afterEpisodeDismiss = { play(target, returningTo: item.id) }
@@ -302,6 +303,7 @@ struct FavoriteEpisodeSheet: View {
   let viewModel: MediaFavoritesViewModel
   let favorites: MediaFavorites
   let favorite: MediaFavorite
+  var watchMarks: ManualWatchMarks?
   /// 不能在应用内播放时为 nil，没有播放按钮。
   let onPlay: (() -> Void)?
 
@@ -366,6 +368,10 @@ struct FavoriteEpisodeSheet: View {
         SheetFavoriteButton(
           favorites: favorites, itemID: favorite.target, target: "这一集", allowsRemovingMissing: true,
           focus: $focusesFavorite)
+        if let watchMarks, let detail, favorites.status(of: favorite.target) != .missing,
+          let target = WatchMarkTarget.favoriteEpisode(favorite.target, detail: detail) {
+          WatchMarkButton(marks: watchMarks, target: target)
+        }
       }
     }
   }

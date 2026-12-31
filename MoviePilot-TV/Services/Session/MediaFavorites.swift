@@ -199,27 +199,29 @@ final class MediaFavorites {
   struct ChildChanged: Error {}
 
   private func checkedEpisode(
-    _ target: FavoriteTarget, seriesID: String, tmdbID: Int, recorded: ServerMediaItem,
+    _ target: FavoriteTarget, seriesID: String, judgement: EpisodeFileJudgement,
     api: APIService, beforeSaving: Bool
   ) async throws -> ServerMediaItem? {
+    guard let recorded = judgement.file else { return nil }
     let fresh: ServerMediaItem?
     if recorded.episodeNumberEnd != nil {
-      // MP 详情不提供结束集号。直连文件的范围只能回原服务器核对，不能把旧范围补给新文件。
+      // MP 详情不提供结束集号。中转文件用已读到的按季映射，直连文件回原服务器核对范围。
       let coordinator = api.sessionScope.playbackCoordinator
       guard let server = coordinator.favoriteCatalog?.server(named: target.server),
         server.destination == target.destination, api.canFavorite(target) else { throw CancellationError() }
-      guard server.access == .embyDirect,
-        let items = await coordinator.libraryCardItems(server: server, itemIDs: [target.itemID])
-      else { throw APIError.serverMessage("暂时无法核对文件的集号范围，请稍后重试") }
-      guard let file = items[target.itemID], file.hasFile else { return nil }
-      fresh = file
+      if server.access == .moviePilot {
+        let detail = beforeSaving ? try await api.fetchFavoriteDetail(target) : try await checkDetail(target, api: api)
+        fresh = coordinator.coveringCombined(detail, on: server).item()
+      } else {
+        fresh = try await coordinator.directEpisode(target.itemID, on: server)
+      }
     } else if beforeSaving {
       fresh = try await api.fetchFavoriteDetail(target).item()
     } else {
       fresh = try await checkDetail(target, api: api).item()
     }
     guard let fresh, fresh.kind == .episode, fresh.seriesID == nil || fresh.seriesID == seriesID,
-      ServerEpisodeIndex.recheck(fresh.usingListing(recorded), recorded: recorded, tmdbEpisodeID: tmdbID) == .same
+      ServerEpisodeIndex.admit(fresh.usingListing(recorded), as: judgement) == .same
     else { return nil }
     return fresh
   }
@@ -233,9 +235,9 @@ final class MediaFavorites {
         guard let series = target.child(seriesID) else { throw ChildChanged() }
         let ids = try await api.fetchFavoriteSeasons(series)
         guard ids[number] == target.itemID else { throw ChildChanged() }
-      case .episode(let seriesID, let tmdbID, let recorded):
+      case .episode(let seriesID, let judgement):
         guard try await checkedEpisode(
-          target, seriesID: seriesID, tmdbID: tmdbID, recorded: recorded, api: api, beforeSaving: true
+          target, seriesID: seriesID, judgement: judgement, api: api, beforeSaving: true
         ) != nil else { throw ChildChanged() }
       }
     } catch let error as APIError where error.isNotFound {
@@ -444,14 +446,12 @@ final class MediaFavorites {
       return try await verify(selected, fromGroupPanel: episode.groupID != nil,
         series: series, server: server, api: api)?.target
     }
-    guard let list = episode.listing else { return nil }
+    guard let order = episode.order else { return nil }
     func match(_ number: Int, _ order: [TmdbEpisode]) async throws -> FileMatch? {
       try await browseMatch(in: number, order: order, episodeIDs: [episode.id], forSeason: false,
         seriesID: episode.seriesID, series: series, server: server, api: api)
     }
     guard let groupID = episode.groupID else {
-      let order = list.map { TmdbEpisode(id: $0.tmdbEpisodeID, episodeNumber: $0.episodeNumber,
-        seasonNumber: $0.seasonNumber, name: $0.name, airDate: $0.airDate) }
       return try await match(season, order)?.target
     }
 
@@ -491,9 +491,7 @@ final class MediaFavorites {
       if status(of: target) != .missing, let item = try await checkDetail(target, api: api).item(),
         store.episode(for: key) == id, item.kind == .episode, item.seriesID == series.itemID, item.seasonNumber == key.season,
         ServerEpisodeIndex.recheck(item, recorded: nil, tmdbEpisodeID: key.tmdbEpisode) == .same {
-        if !series.isLocal {
-          target.childCheck = .episode(series: series.itemID, tmdbID: key.tmdbEpisode, recorded: item)
-        }
+        target.childCheck = .episode(series: series.itemID, judgement: .init(file: item, tmdbEpisodeID: key.tmdbEpisode))
         return FileMatch(target: target, seasonID: item.episodeSeasonID, confirmed: true)
       }
     } catch let error as APIError where error.isNotFound {}
@@ -521,9 +519,8 @@ final class MediaFavorites {
         let match = try await cachedMatch(entry, series: series, store: store, api: api) { return match }
     }
     func candidates(in files: [ServerMediaItem]) -> [EpisodeFileCandidate]? {
-      let index = ServerEpisodeIndex(serverName: series.server, hasSeries: true, episodes: files,
-        lists: [.init(episodeGroup: nil, season: season): order], permitsNumberPlayback: true)
-      let all = episodeIDs.sorted().flatMap { index.candidates(for: $0, series: seriesID, on: server) }
+      let all = FavoriteChild.Episode.candidates(in: files, season: season, order: order,
+        episodeIDs: episodeIDs, seriesID: seriesID, server: server)
       let confirmed = all.filter(\.confirmed)
       let choices = confirmed.isEmpty ? all : confirmed
       guard forSeason || choices.count <= 1 else {
@@ -609,9 +606,11 @@ final class MediaFavorites {
   ) async throws -> FileMatch? {
     guard file.belongsToFavoriteSeries(series, on: server),
       !file.isManualOnly, var target = series.child(file.id.itemID) else { return nil }
-    if !series.isLocal {
-      target.childCheck = .episode(series: series.itemID, tmdbID: file.episode, recorded: file.item)
-    }
+    // 中转详情不带路径，合并文件按覆盖的集复核。直连清单仍按文件自己的编号和集号范围复核。
+    let coverage = file.item.isEpisodeSummary
+      ? EpisodeCoverage(ids: file.coverage, firstID: file.firstCoveredID) : EpisodeCoverage()
+    let judgement = EpisodeFileJudgement(file: file.item, tmdbEpisodeID: file.episode, coverage: coverage)
+    target.childCheck = .episode(series: series.itemID, judgement: judgement)
     let seasonID = file.item.episodeSeasonID.map(server.playbackItemID)
     if file.confirmed { return FileMatch(target: target, seasonID: seasonID, confirmed: true) }
     // 合并文件不一定允许快捷起播。只接受索引明确覆盖的集，随后再比对当前文件的实际范围。
@@ -619,7 +618,7 @@ final class MediaFavorites {
     guard let match = file.match, match.hasNoContraryEvidence, !match.numberingConflict,
       match.acceptsCardPlayback || fromGroupPanel || covered else { return nil }
     guard let fresh = try await checkedEpisode(
-      target, seriesID: series.itemID, tmdbID: file.episode, recorded: file.item, api: api, beforeSaving: false
+      target, seriesID: series.itemID, judgement: judgement, api: api, beforeSaving: false
     ) else { return nil }
     return FileMatch(target: target, seasonID: seasonID ?? fresh.episodeSeasonID.map(server.playbackItemID),
       confirmed: fresh.tmdbEpisodeID == file.episode)

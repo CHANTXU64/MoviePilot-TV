@@ -78,7 +78,8 @@ struct MediaServerPosterCard: View {
       opensCollection
         ? "打开合集" : opensApp ? "在媒体服务器 App 中打开" : playsDirectly ? "播放" : "打开详情")
     .compositingGroup()
-    .contextMenu {
+    .watchMarkMenu(LibraryCardFocus(item: item, server: server, origin: origin), api: apiService,
+      active: isPageActive && navigationCoordinator.isStackInteractive) {
       if let onRemoveFavorite {
         RemoveFavoriteButton(action: onRemoveFavorite)
       } else if !item.isCollection {

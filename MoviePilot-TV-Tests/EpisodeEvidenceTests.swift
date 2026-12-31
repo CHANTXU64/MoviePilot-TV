@@ -563,6 +563,95 @@ final class EpisodeEvidenceTests: XCTestCase {
     }
   }
 
+  func testTrailerLooksUpSeasonBeforeSeriesAndCachesOnlyVideoID() async throws {
+    let transport = FakeTransport()
+    transport.respond("/tv/10/season/2/videos", body: #"{"results":[{"type":"Clip","site":"YouTube","key":"abcdefghijk"}]}"#)
+    transport.respond("/tv/10/videos", body: """
+      {"results":[null,{"key":"bad","site":"YouTube","type":"Trailer"},
+        {"key":"123456789ab","site":"YouTube","type":"Teaser","official":true},
+        {"key":"abcdefghijk","site":"YouTube","type":"Trailer"},
+        {"key":"aBC1234_-XY","site":"YouTube","type":"Trailer","official":true,"iso_639_1":"zh"}]}
+      """)
+    let store = TmdbLookupStore(fileURL: nil, transport: transport)
+    let title = try XCTUnwrap(TrailerTitle(kind: .tv, tmdbID: 10, season: 2))
+    let result = try await store.trailer(for: title, access: access)
+    XCTAssertEqual(result?.value, "aBC1234_-XY")
+    let cached = try await store.trailer(for: title, access: nil)
+    XCTAssertEqual(cached, result)
+    XCTAssertEqual(transport.requested.map(\.path), ["/3/tv/10/season/2/videos", "/3/tv/10/videos"])
+  }
+
+  func testUnreadableTrailerBatchIsRetriedWhileEmptyBatchIsCached() async throws {
+    let transport = FakeTransport()
+    let store = TmdbLookupStore(fileURL: nil, transport: transport)
+    let title = try XCTUnwrap(TrailerTitle(kind: .movie, tmdbID: 10, season: nil))
+    let path = "/movie/10/videos"
+    transport.respond(path, body: #"{"results":[null,{"site":"YouTube"}]}"#)
+    do {
+      _ = try await store.trailer(for: title, access: access)
+      XCTFail("全批坏项不能作为正常缺失返回")
+    } catch is DecodingError {}
+    transport.respond(path, body: #"{"results":[]}"#)
+    let empty = try await store.trailer(for: title, access: access)
+    XCTAssertNil(empty)
+    let cached = try await store.trailer(for: title, access: nil)
+    XCTAssertNil(cached)
+    XCTAssertEqual(transport.count, 2)
+  }
+
+  func testUnreadableSeasonFallsBackToSeriesThenRecoversWithoutWaitingForExpiry() async throws {
+    let transport = FakeTransport()
+    let store = TmdbLookupStore(fileURL: nil, transport: transport)
+    let title = try XCTUnwrap(TrailerTitle(kind: .tv, tmdbID: 10, season: 2))
+    let season = "/tv/10/season/2/videos"
+    transport.respond(season, body: #"{"results":[null]}"#)
+    transport.respond("/tv/10/videos", body: #"{"results":[{"key":"abcdefghijk","site":"YouTube","type":"Trailer"}]}"#)
+    let first = try await store.trailer(for: title, access: access)
+    XCTAssertEqual(first?.value, "abcdefghijk")
+    transport.respond(season, body: #"{"results":[null,{"key":"123456789ab","site":"YouTube","type":"Trailer"}]}"#)
+    let recovered = try await store.trailer(for: title, access: access)
+    XCTAssertEqual(recovered?.value, "123456789ab")
+    XCTAssertEqual(transport.requested.map(\.path), ["/3" + season, "/3/tv/10/videos", "/3" + season])
+  }
+
+  func testTrailerNetworkFailureDoesNotPauseEpisodeLookup() async throws {
+    let transport = FakeTransport()
+    transport.respond("/find/1", body: #"{"tv_episode_results":[{"id":101,"show_id":10}]}"#)
+    let store = TmdbLookupStore(fileURL: nil, transport: transport)
+    let title = try XCTUnwrap(TrailerTitle(kind: .movie, tmdbID: 10, season: nil))
+    for expected in [TmdbDirectError.unreachable, .coolingDown] {
+      do {
+        _ = try await store.trailer(for: title, access: access)
+        XCTFail("预告片应在连接失败后暂停重试")
+      } catch {
+        XCTAssertEqual(error as? TmdbDirectError, expected)
+      }
+    }
+    let found = try await store.findEpisodes(source: "tvdb", value: "1", access: access, deadline: nil)
+    XCTAssertEqual(found, [TmdbFoundEpisode(id: 101, showID: 10)])
+    XCTAssertEqual(transport.requested.map(\.path), ["/3/movie/10/videos", "/3/find/1"])
+  }
+
+  func testTrailerRateLimitStillPausesEpisodeLookup() async throws {
+    let transport = FakeTransport()
+    transport.respond("/movie/10/videos", status: 429, body: "{}", headers: ["Retry-After": "30"])
+    let store = TmdbLookupStore(fileURL: nil, transport: transport)
+    let title = try XCTUnwrap(TrailerTitle(kind: .movie, tmdbID: 10, season: nil))
+    do {
+      _ = try await store.trailer(for: title, access: access)
+      XCTFail("预告片应报告限流")
+    } catch {
+      XCTAssertEqual(error as? TmdbDirectError, .coolingDown)
+    }
+    do {
+      _ = try await store.findEpisodes(source: "tvdb", value: "1", access: access, deadline: nil)
+      XCTFail("TMDB 限流期间不能继续发请求")
+    } catch {
+      XCTAssertEqual(error as? TmdbDirectError, .coolingDown)
+    }
+    XCTAssertEqual(transport.count, 1)
+  }
+
   private func temporaryFile() -> URL {
     FileManager.default.temporaryDirectory.appendingPathComponent("tmdb-\(UUID().uuidString).json")
   }

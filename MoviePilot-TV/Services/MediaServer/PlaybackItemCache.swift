@@ -28,7 +28,12 @@ final class PlaybackItemCache {
     var notifiedSeries: Set<Int> = []
     var verified: [Int: (series: Int, target: MoviePilotEpisode, file: ServerMediaItem)] = [:]
 
-    init(_ entries: [Int: String]) { self.entries = entries }
+    let numbersByItem: [String: [Int]]
+
+    init(_ entries: [Int: String]) {
+      self.entries = entries
+      numbersByItem = Dictionary(grouping: entries.keys) { entries[$0] ?? "" }
+    }
 
     enum Comparison { case same, additional, incomplete, conflictingIDs }
 
@@ -46,6 +51,28 @@ final class PlaybackItemCache {
   }
 
   let episodeMaps: CoalescingCache<SeasonKey, SeasonMap>
+
+  /// 按本人清单中的文件分别更新合并范围。清单和详情共用同一份，起播前复核才对得上。
+  /// 它描述文件本身，不随详情缓存过期，否则播放中途换版会把同一份文件当成已变化。
+  private var combinedEpisodes: [Key: ClosedRange<Int>] = [:]
+
+  func setCombined(_ ranges: [String: ClosedRange<Int>], of items: some Sequence<String>, on server: PlaybackServer) {
+    for id in items { combinedEpisodes[Key(server: server, itemID: id)] = ranges[id] }
+  }
+
+  func isCombined(_ id: String, first: Int, on server: PlaybackServer) -> Bool {
+    guard let range = combinedEpisodes[Key(server: server, itemID: id)] else { return false }
+    return range.lowerBound == first && range.upperBound > first
+  }
+
+  func covering(_ item: MoviePilotMediaItem, on server: PlaybackServer) -> MoviePilotMediaItem {
+    guard let id = item.item_id else { return item }
+    return item.covering(combinedEpisodes[Key(server: server, itemID: id)])
+  }
+
+  func cachedDetail(for key: Key) -> ServerMediaItem? {
+    moviePilotDetails.cachedValue(for: key)?.covering(combinedEpisodes[key]).item()
+  }
 
   private struct PartList: Sendable {
     let files: [PlaybackPart]
@@ -95,6 +122,7 @@ final class PlaybackItemCache {
   }
 
   func invalidate(server: UUID) {
+    combinedEpisodes = combinedEpisodes.filter { $0.key.server != server }
     moviePilotDetails.invalidate { $0.server == server }
     episodeMaps.invalidate { $0.series.server == server }
     parts.invalidate { $0.connection == server }
@@ -109,6 +137,7 @@ final class PlaybackItemCache {
   func invalidateParts() { parts.invalidateAll() }
 
   func invalidateAll() {
+    combinedEpisodes.removeAll()
     moviePilotDetails.invalidateAll()
     episodeMaps.invalidateAll()
     invalidateParts()

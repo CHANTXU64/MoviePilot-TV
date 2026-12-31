@@ -10,13 +10,28 @@
 - 上游在允许范围内已提供修复时，移除该条镜像并重新解析。否则先确认 fork 提供了兼容的已修复版本，避免仅更新锁文件。
 - 核对 Xcode 解析日志的实际仓库和 `Package.resolved` 中的版本、提交号。镜像生效时锁文件中的原始 URL 可能不变。同步更新 [第三方许可](../MoviePilot-TV/Models/ThirdPartyNotices.swift)、对应许可原文和 [ThirdPartyNoticesTests](../MoviePilot-TV-Tests/ThirdPartyNoticesTests.swift) 的源码链接检查。
 
+## YouTube 预告片构建选项
+
+`MPTV_YOUTUBE_IN_APP` 决定是否编入 YouTube 预告片解析器和「预告片强制跳转 YouTube」开关。关闭时仍可用 YouTube App 打开链接，本地预告片和花絮的播放方式不变。
+
+| 构建方式 | 默认值 |
+| --- | --- |
+| Xcode Debug | `YES` |
+| Xcode Release、Archive（含用于 TestFlight 的归档） | `NO` |
+| GitHub Release 工作流生成的侧载 IPA | `YES` |
+| `scripts/apple-tv-renew.sh` 真机安装和续签 | `YES` |
+
+手工构建可在 `xcodebuild` 命令中传入 `MPTV_YOUTUBE_IN_APP=YES` 或 `MPTV_YOUTUBE_IN_APP=NO`。为 TestFlight 归档时保留默认 Release 配置，或显式指定 `NO`。应用里的强制跳转开关只改变播放方式。
+
 ## IPA 打包与重签
 
 主 App 和 Top Shelf 扩展位于同一个 IPA 内。发布包尚未使用 Apple 开发者证书签名，需要用户通过侧载工具重新签名后安装。
 
 发布流程使用本地 ad-hoc 签名保留主 App 和扩展的 App Group 权限声明，供重签工具识别。包内不包含维护者的 provisioning profile 或私钥；这种本地签名不能用于真机安装。
 
-CI 和 Release 工作流统一调用 `scripts/package-ipa.py`。该脚本移除开发者 profile，为主 App 和扩展写入重签所需的共享组元数据，并在生成 IPA 前验证扩展存在、签名完整和共享组一致。不要直接把关闭签名后编译出的 `.app` 压缩发布。
+Release 工作流调用 `scripts/package-ipa.py` 打包已经编译好的 `.app`。可传入 `--expect-youtube-in-app YES` 或 `--expect-youtube-in-app NO` 核对构建选项，不匹配时会停止打包。要更改选项，需重新编译。
+
+打包脚本移除开发者 profile，为主 App 和扩展写入重签所需的共享组元数据，并在生成 IPA 前验证扩展存在、签名完整和共享组一致。不要直接把关闭签名后编译出的 `.app` 压缩发布。
 
 ```bash
 python3 scripts/package-ipa.py \
@@ -33,6 +48,8 @@ App 和扩展使用同一套规则，从各自的签名中识别 `TopShelfAppGro
 如果其他工具采用不同的组名改写规则，需要由重签流程同步修改主 App 与扩展 Info.plist 中的 `TopShelfAppGroupIdentifier`。这是工具兼容性排查，不是普通安装步骤。
 
 ## 源码构建与续签
+
+要安装只用 YouTube App 打开链接的版本，可运行 `MPTV_YOUTUBE_IN_APP=NO BUNDLE_ID="com.yourname.MoviePilotTV" bash scripts/apple-tv-renew.sh`。切换该参数后，即使已有签名仍然有效，脚本也会重新构建。定时续签时请沿用相同的环境变量。
 
 `scripts/apple-tv-renew.sh` 把 `BUNDLE_ID` 传给工程的 `APP_BUNDLE_IDENTIFIER`，同时派生 App Group。使用已有 Group 时，可通过 `APP_GROUP_IDENTIFIER="group.yourteam.SharedLibrary"` 覆盖；构建和产物定位会沿用同一配置。更换 Group 后需打开 App，重新生成 Top Shelf 内容。
 

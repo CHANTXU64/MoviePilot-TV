@@ -81,7 +81,7 @@ final class PermissionVisibleEntryTests: XCTestCase {
     // 站点选择在搜索菜单的二级菜单里，整个菜单在 search 权限门之后。
     XCTAssertTrue(
       containsTokensInOrder(source, [
-        "if canSearchResources {\n              // 搜索资源、搜索字幕收进一个圆形按钮的菜单",
+        "if canSearchResources {\n        // 搜索资源、搜索字幕收进一个圆形按钮的菜单",
         "SearchSiteSelectionMenuItems(viewModel: viewModel.siteFilter)",
       ]) && source.components(separatedBy: "SearchSiteSelectionMenuItems(").count == 3,
       "详情页站点筛选必须跟随 search 权限。"

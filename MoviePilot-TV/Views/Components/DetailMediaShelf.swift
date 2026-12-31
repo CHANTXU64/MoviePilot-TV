@@ -3,21 +3,19 @@ import SwiftUI
 /// 详情页第二页的媒体卡片货架：标题 + 横向卡片，聚焦时预载候选，接近行尾加载下一页。
 ///
 /// 「推荐」「豆瓣推荐」「类似」三行只有标题和数据源不同，焦点、图片加载窗口和预载防抖都走这一份，
-/// 避免同一套逻辑抄三遍。行标题在第一行让位（`firstVisibleRow`）的规则也在这里统一处理。
+/// 避免同一套逻辑抄三遍。
 struct DetailMediaShelf: View {
   @EnvironmentObject private var apiService: APIService
   @Environment(\.detailRowEntryID) private var entryID
   /// 行标题。
   let title: String
-  /// 行标识，与 `MediaDetailView.firstVisibleRow` 比对，决定这一行是否显示自己那行标题。
-  let rowID: String
   /// 行数据。
   @ObservedObject var paginator: Paginator<MediaInfo>
   /// 行尾状态由详情页统一给出：离场后是冻结值，不跟着取消分页闪掉。
   let tail: DetailShelfTail
   let onRetry: () -> Void
-  let showContentPage: Bool
-  let firstVisibleRow: String
+  /// 要不要显示标题和卡片角标，由 `DetailPageRows.row` 给出。
+  let showsHeader: Bool
   /// 图片地址规则变化时卡片要重载，取值见 `APIService.imageConfigurationIdentity`。
   let imageConfigurationIdentity: String
   let onTap: (MediaInfo) -> Void
@@ -29,11 +27,6 @@ struct DetailMediaShelf: View {
   /// 图片加载窗口的锚点：最近聚焦过的卡片。
   @State private var imageAnchorId: MediaInfo.ID?
   @FocusState private var focusedId: MediaInfo.ID?
-
-  /// 第一行不重复画标题；翻到第二页后所有行都有标题。
-  private var showsHeader: Bool {
-    showContentPage || firstVisibleRow != rowID
-  }
 
   /// 这一行是否已经有内容、应该渲染。行内部的 `if` 和详情页的插入动画键共用这一份判断，
   /// 避免以后货架加了「有错误也显示重试卡」之类的分支后，键和实际插入漂移。

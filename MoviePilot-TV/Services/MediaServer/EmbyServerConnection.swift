@@ -65,8 +65,8 @@ struct EmbyConnector: MediaServerConnector {
     let effectiveBinding: EmbyAccountBinding?
     if authorization != nil {
       guard support == .supported, fetched.count == 1, let binding = fetched.first,
-        binding.isReadable, binding.isPersonal,
-        users.filter({ $0.name == binding.remote_username }).count == 1,
+        binding.isReadable,
+        binding.status == .unbound || (binding.isPersonal && users.filter({ $0.name == binding.remote_username }).count == 1),
         scope.latestBinding(for: server.name) == binding.retainingUpdateTime(from: scope.latestBinding(for: server.name))
       else { throw PlaybackError.noServerUser(server: server.name) }
       effectiveBinding = binding
@@ -161,18 +161,46 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
       .serverItem(usesUserData: usesUserData, image: imageURL)
   }
 
+  func trailerInfo(for itemID: String, expected: LibraryItemExpectation, strict: Bool) async throws -> EmbyItem? {
+    guard let detail = try await perform(.readItem, {
+      try await client.item(id: itemID, userID: userID, timeout: EmbyClient.quickTimeout)
+    }), expected.accepts(detail.serverItem(), strict: strict), !detail.serverItem().discMetadata.denied else { return nil }
+    return detail
+  }
+
+  func localTrailer(for itemID: String) async throws -> [PlaybackRoute]? {
+    let trailers = try await perform(.readItem) {
+      try await client.localTrailers(itemID: itemID, userID: userID)
+    }
+    for trailer in trailers.prefix(3) {
+      try Task.checkCancellation()
+      do {
+        let stream = try await prepareStream(for: trailer.serverItem(usesUserData: false), version: .automatic)
+        return stream.allRoutes
+      } catch {
+        try PlaybackServerPool.rethrowIfInterrupted(error)
+      }
+    }
+    return nil
+  }
+
   func additionalParts(itemID: String, sourceID: String?) async throws -> [PlaybackPart] {
     try await perform(.readItem) {
       try await client.additionalParts(itemID: itemID, userID: userID)
     }.map { $0.part(usesUserData: usesUserData, image: chapterImageURL) }
   }
 
-  func items(ids: [String], includingMediaSources: Bool) async throws -> [ServerMediaItem] {
+  private func embyItems(ids: [String], includingMediaSources: Bool) async throws -> [EmbyItem] {
     guard !ids.isEmpty else { return [] }
     return try await perform(.readItem) {
       try await client.items(
         ids: ids, userID: userID, includingMediaSources: includingMediaSources, timeout: EmbyClient.quickTimeout)
-    }.map { $0.serverItem(usesUserData: usesUserData, image: imageURL) }
+    }
+  }
+
+  func items(ids: [String], includingMediaSources: Bool) async throws -> [ServerMediaItem] {
+    try await embyItems(ids: ids, includingMediaSources: includingMediaSources)
+      .map { $0.serverItem(usesUserData: usesUserData, image: imageURL) }
   }
 
   func searchItems(
@@ -248,6 +276,31 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
 
   func playbackVersions(for item: ServerMediaItem, isPlayback: Bool) async throws -> PlaybackVersions {
     versions(for: item, info: try await playbackInfo(for: item, isPlayback: isPlayback))
+  }
+
+  enum MovieMarkSource {
+    case selectable(ServerMediaItem, PlaybackVersions)
+    case solePrimary(sourceID: String)
+  }
+
+  /// 无兼容流只说明当前设备不能直放。条目清单须另行证明唯一版本归属，播放权限仍由服务器决定。
+  func movieMarkSource(id: String, expected: LibraryItemExpectation) async throws -> MovieMarkSource {
+    let rows = try await embyItems(ids: [id], includingMediaSources: true)
+    guard rows.count == 1, let row = rows.first, row.id == id else { throw PlaybackError.notFound }
+    let item = row.serverItem(usesUserData: usesUserData)
+    guard item.kind == .movie, item.hasFile, expected.accepts(item, strict: false) else { throw PlaybackError.notFound }
+    guard !item.discMetadata.denied else { throw APIError.requestRejected("当前媒体服务器账号无权访问这部电影") }
+    let info = try await requestPlaybackInfo(for: item, isPlayback: false)
+    if let code = info.errorCode?.nilIfBlank {
+      guard code.caseInsensitiveCompare("NoCompatibleStream") == .orderedSame else {
+        throw APIError.requestRejected("媒体服务器拒绝读取播放信息，无法核对电影版本")
+      }
+      guard info.explicitlyEmptySources, let source = row.solePrimarySourceID else {
+        throw APIError.requestRejected("无法确认不可直放的电影版本，请从媒体库选择具体条目")
+      }
+      return .solePrimary(sourceID: source)
+    }
+    return .selectable(item, versions(for: item, info: info))
   }
 
   /// 原盘续播和主动查找允许没有兼容单流，明确的访问限制仍然阻止读盘。

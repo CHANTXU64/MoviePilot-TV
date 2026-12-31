@@ -18,6 +18,8 @@ jobs:
     name: Build unsigned tvOS IPA
     runs-on: xcode-27
     timeout-minutes: 45
+    env:
+      MPTV_YOUTUBE_IN_APP: "YES"
 
     steps:
       - name: Checkout
@@ -45,6 +47,7 @@ jobs:
             -project "MoviePilot-TV.xcodeproj" \
             -scheme "MoviePilot-TV" \
             -configuration Release \
+            MPTV_YOUTUBE_IN_APP="$MPTV_YOUTUBE_IN_APP" \
             -destination "generic/platform=tvOS" \
             -derivedDataPath build/DerivedData \
             CODE_SIGNING_ALLOWED=NO \
@@ -61,6 +64,7 @@ jobs:
         run: |
           python3 scripts/package-ipa.py \
             --app "build/DerivedData/Build/Products/Release-appletvos/MoviePilot-TV.app" \
+            --expect-youtube-in-app "$MPTV_YOUTUBE_IN_APP" \
             --output "build/MoviePilot-TV-unsigned.ipa"
 
       - name: Collect and verify dSYMs

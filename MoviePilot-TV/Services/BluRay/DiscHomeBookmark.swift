@@ -31,11 +31,13 @@ nonisolated struct DiscHomeBookmark: Codable, Sendable {
   private let entry: DiscInventory.Entry
   private let playlist, timeline: String
   private let source, poster, backdrop: String?
+  private(set) var originalLanguage: String?
   private let episodeID: Int?
   private let episodes: [Episode]
 
   init(work: DiscWork, entry: DiscInventory.Entry, playlist: String, timeline: String,
-    source: String?, poster: String?, backdrop: String?, queued: QueuedEpisode?, verifiedRange: DiscEpisodeRange?) {
+    source: String?, poster: String?, backdrop: String?, originalLanguage: String?,
+    queued: QueuedEpisode?, verifiedRange: DiscEpisodeRange?) {
     self.work = work
     self.entry = entry
     self.playlist = playlist
@@ -43,6 +45,7 @@ nonisolated struct DiscHomeBookmark: Codable, Sendable {
     self.source = source
     self.poster = poster
     self.backdrop = backdrop
+    self.originalLanguage = TrackSelectionPolicy.originalAudioLanguage(originalLanguage)
     episodeID = queued?.episode.tmdbEpisodeID
     // 只保留已核实的同盘分集。手选节目只还原这一集，不据此猜测下一集。
     if let queued, let range = verifiedRange, range == entry.range, range.season == work.season {
@@ -76,6 +79,19 @@ nonisolated struct DiscHomeBookmark: Codable, Sendable {
     return try JSONDecoder().decode(Self.self, from: bytes)
   }
 
+  private func sameProgram(as other: Self) -> Bool {
+    work.identity == other.work.identity && episodeID == other.episodeID && entry.root == other.entry.root
+      && playlist == other.playlist && timeline == other.timeline
+  }
+
+  /// 仅补同一节目缺失的原始语言。目录、节目范围和本次展示信息仍用新核实的值。
+  @MainActor mutating func restoreLanguage(from position: LocalWatchPositions.Position?, key: String,
+    in store: LocalWatchPositions) {
+    guard originalLanguage == nil, let position, let data = position.context?.discBookmark,
+      let saved = Self.current(data, key: key, position: position, in: store), sameProgram(as: saved) else { return }
+    originalLanguage = TrackSelectionPolicy.originalAudioLanguage(saved.originalLanguage)
+  }
+
   /// 同一节目每次保存的密文都可能不同。旧卡和现存书签必须在同一分区、同一进度键下指向同一节目。
   @MainActor static func current(_ bookmark: Data, key: String, position: LocalWatchPositions.Position,
     in store: LocalWatchPositions) -> Self? {
@@ -85,8 +101,7 @@ nonisolated struct DiscHomeBookmark: Codable, Sendable {
       LibraryRecognitionHistory.digest([context.identity, "playlist", record.timeline]) == key else { return nil }
     if data != bookmark {
       guard let prior = try? decode(bookmark, secret: secret, partition: store.server, key: key),
-        prior.work.identity == record.work.identity, prior.episodeID == record.episodeID,
-        prior.entry.root == record.entry.root, prior.playlist == record.playlist, prior.timeline == record.timeline
+        prior.sameProgram(as: record)
       else { return nil }
     }
     return record
@@ -150,7 +165,7 @@ nonisolated struct DiscHomeBookmark: Codable, Sendable {
       imdb_id: work.ids["imdb"], tvdb_id: work.ids["tvdb"].flatMap(Int.init),
       source: source, media_id: source.flatMap { work.ids[ExternalMediaID.normalizedSource($0)] },
       title: title, original_title: work.titles.dropFirst().first, type: work.type, year: work.year,
-      poster_path: poster, backdrop_path: backdrop, episode_group: work.group)
+      poster_path: poster, backdrop_path: backdrop, episode_group: work.group, original_language: originalLanguage)
     guard DiscWork(media, season: work.season, group: work.group) == work else { return nil }
     let queued: QueuedEpisode?
     if let season = work.season {

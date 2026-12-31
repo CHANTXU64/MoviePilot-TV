@@ -9,10 +9,10 @@ nonisolated struct FavoriteTarget: Hashable, Codable, Sendable {
   private(set) var destination: PlaybackServer.Destination?
   private enum CodingKeys: String, CodingKey { case server, itemID, serverType }
 
-  /// 面板实际选中的季或文件，只供新增收藏前核对，不参与收藏键和持久化。
+  /// 面板实际选中的季或文件，供新增收藏和标记观看状态前核对，不参与收藏键和持久化。
   indirect enum ChildCheck: Sendable {
     case season(series: String, number: Int)
-    case episode(series: String, tmdbID: Int, recorded: ServerMediaItem)
+    case episode(series: String, judgement: EpisodeFileJudgement)
   }
   var childCheck: ChildCheck?
 
@@ -109,7 +109,8 @@ nonisolated struct MediaFavorite: Decodable, Identifiable, Equatable, Sendable {
   let subtitle: String?
   let year: String?
   let image: String?
-  let played: Bool
+  let playedFlag: Bool?
+  var played: Bool { playedFlag == true }
   let unplayedCount: Int?
 
   var id: String { target.gridID }
@@ -148,7 +149,7 @@ nonisolated struct MediaFavorite: Decodable, Identifiable, Equatable, Sendable {
     year = (try? container.decodeIfPresent(FlexibleString.self, forKey: .year))?.value.nilIfBlank
     image = (try? container.decodeIfPresent(String.self, forKey: .image))?.nilIfBlank
     // 观看状态只用来画角标，给不出时不画。
-    played = (try? container.decodeIfPresent(FlexibleBool.self, forKey: .played))?.value ?? false
+    playedFlag = (try? container.decodeIfPresent(FlexibleBool.self, forKey: .played))?.value
     unplayedCount = try? container.decodeIfPresent(Int.self, forKey: .unplayed_count)
   }
 
@@ -180,6 +181,20 @@ nonisolated struct FavoriteChild: Equatable, Sendable {
     let listing: [MoviePilotEpisode]?
     var groupID: String?
     var file: EpisodeFileCandidate?
+
+    var order: [TmdbEpisode]? {
+      listing?.map { TmdbEpisode(id: $0.tmdbEpisodeID, episodeNumber: $0.episodeNumber,
+        seasonNumber: $0.seasonNumber, name: $0.name, airDate: $0.airDate) }
+    }
+
+    @MainActor static func candidates(
+      in files: [ServerMediaItem], season: Int, order: [TmdbEpisode], episodeIDs: Set<Int>,
+      seriesID: Int, server: PlaybackServer
+    ) -> [EpisodeFileCandidate] {
+      let index = ServerEpisodeIndex(serverName: server.name, hasSeries: true, episodes: files,
+        lists: [.init(episodeGroup: nil, season: season): order], permitsNumberPlayback: true)
+      return episodeIDs.sorted().flatMap { index.candidates(for: $0, series: seriesID, on: server) }
+    }
   }
 
   struct GroupSeason: Equatable, Sendable {
@@ -201,6 +216,19 @@ nonisolated struct FavoriteChild: Equatable, Sendable {
   static func == (lhs: Self, rhs: Self) -> Bool {
     lhs.series.requestID == rhs.series.requestID && lhs.season == rhs.season
       && lhs.episode == rhs.episode && lhs.groupSeason == rhs.groupSeason
+  }
+
+  /// 季面板和剧集栏共用分季映射。剧集组中的序号不能直接当成媒体库季号。
+  static func season(
+    _ season: TmdbSeason, series: FavoriteTarget?, media: MediaInfo, group: String?, seasons: [TmdbSeason]
+  ) -> Self? {
+    guard let series, let number = season.subscriptionSeason else { return nil }
+    guard let group = group?.nilIfBlank else { return Self(series: series, season: number) }
+    let ref = MediaServerItemRef(itemID: series.itemID, server: series.server,
+      origin: series.destination.map(LibraryItemOrigin.server) ?? .current)
+    guard let context = EpisodePlaybackContext(media: media, episodeGroup: group,
+      seasons: seasons.compactMap(\.subscriptionSeason), libraryItem: ref) else { return nil }
+    return Self(series: series, season: number, groupSeason: .init(context: context, count: season.episode_count))
   }
 
   func selecting(_ file: EpisodeFileCandidate?) -> Self {
@@ -340,12 +368,21 @@ extension APIService {
   }
 
   func fetchFavoriteSeasons(_ target: FavoriteTarget) async throws -> [Int: String] {
+    try await librarySeasonIDs(target) { self.canFavorite(target) }
+  }
+
+  /// 收藏和标记整季都必须拿到同一部剧下唯一的季条目。
+  func librarySeasonIDs(_ target: FavoriteTarget, allowed: () -> Bool) async throws -> [Int: String] {
     struct Season: Decodable {
       let item_id: String
       let season_number: Int
       let item_type, series_id, server, server_type: String?
     }
-    let seasonData = try await favoriteData("/mediaserver/seasons", target: target, params: ["itemid": target.itemID])
+    let seasonData = try await bearerRequest {
+      guard allowed() else { throw CancellationError() }
+      return try self.buildEndpoint(path: "/mediaserver/seasons", params: ["server": target.server, "itemid": target.itemID])
+    }
+    guard allowed() else { throw CancellationError() }
     let rows = try await decodeOrUnwrap([LossyDecodable<Season>].self, from: seasonData)
     let seasons = try LossyDecodable.validValues(rows).filter { row in
       row.season_number >= 0 && row.item_id.nilIfBlank != nil
@@ -363,8 +400,18 @@ extension APIService {
   func fetchFavoriteEpisodes(
     _ series: FavoriteTarget, season: Int, on server: PlaybackServer
   ) async throws -> [ServerMediaItem] {
-    let data = try await favoriteData("/mediaserver/season-episodes", target: series,
-      params: ["itemid": series.itemID, "season": String(season)])
+    try await libraryEpisodes(series, season: season, on: server) { self.canFavorite(series) }
+  }
+
+  func libraryEpisodes(
+    _ series: FavoriteTarget, season: Int, on server: PlaybackServer, allowed: () -> Bool
+  ) async throws -> [ServerMediaItem] {
+    let data = try await bearerRequest {
+      guard allowed() else { throw CancellationError() }
+      return try self.buildEndpoint(path: "/mediaserver/season-episodes",
+        params: ["server": series.server, "itemid": series.itemID, "season": String(season)])
+    }
+    guard allowed() else { throw CancellationError() }
     let rows = try await decodeOrUnwrap([MoviePilotMediaItem].self, from: data)
     return try rows.map { row in
       let entry = row.normalized(for: server)

@@ -411,8 +411,8 @@ nonisolated final class URLSessionTmdbTransport: TmdbTransport, @unchecked Senda
 /// TMDB 查询的本机缓存和限速，全 App 共用一份（TMDB 公开数据，不分账号）。
 /// - 缓存：反查到的和完整、已播完一阵的季列表存 60 天；反查不到、这一季不存在的存 7 天（TMDB 可能补上关联）；
 ///   最近播出、标题还是占位名或缺日期的季列表只存 3 天（TMDB 会补正）。失败不缓存。存在 Caches 目录，系统清掉也只是重新查。
-/// - 限速：同时最多两个请求；同一请求在途时合并。遇到 429 按 `Retry-After`（没有时 60 秒）暂停，连不上暂停 10 分钟，
-///   期间直接报 `coolingDown`，不再发请求。
+/// - 同时最多两个请求，合并在途查询。429 按 Retry-After（默认 60 秒）统一暂停。
+///   网络连接失败只暂停同一用途的查询 10 分钟，避免详情页查预告片影响剧集匹配。
 actor TmdbLookupStore: TmdbEpisodeDirectory {
   static let shared = TmdbLookupStore()
 
@@ -426,6 +426,7 @@ actor TmdbLookupStore: TmdbEpisodeDirectory {
     case found([TmdbFoundEpisode])
     case episodes([CachedEpisode])
     case language(String?)
+    case trailer(String?)
   }
 
   struct CachedEpisode: Codable, Equatable, Sendable {
@@ -447,7 +448,9 @@ actor TmdbLookupStore: TmdbEpisodeDirectory {
   private let maxConcurrent: Int
   private var entries: [String: Entry]?
   private var inFlight: [String: Task<Payload, Error>] = [:]
-  private var pausedUntil: Date?
+  private enum Purpose { case episodes, trailers }
+  private var unreachableUntil: [Purpose: Date] = [:]
+  private var rateLimitedUntil: Date?
   private var running = 0
   private var waiters: [CheckedContinuation<Void, Never>] = []
   private var saveTask: Task<Void, Never>?
@@ -533,6 +536,28 @@ actor TmdbLookupStore: TmdbEpisodeDirectory {
     return language
   }
 
+  /// 剧集行只提供默认顺序季号。找不到该季预告时再查整剧。
+  func trailer(for title: TrailerTitle, access: TmdbAccess?) async throws -> TrailerVideoID? {
+    let deadline = ContinuousClock.now.advanced(by: .seconds(8))
+    let paths = title.paths
+    for (index, path) in paths.enumerated() {
+      try Task.checkCancellation()
+      let key = "trailer|" + path.joined(separator: "/")
+      do {
+        let payload = try await cached(key, access: access, deadline: deadline, purpose: .trailers) {
+          let data = try await self.get(access, path: path, query: ["language": "zh-CN", "include_video_language": "zh,en,null"])
+          let id = try data.flatMap { try JSONDecoder().decode(TrailerVideos.self, from: $0).preferred }
+          return (.trailer(id?.value), id == nil ? 6 * 3600 : Self.freshLife)
+        }
+        if case .trailer(let raw) = payload, let video = TrailerVideoID(raw) { return video }
+      } catch is DecodingError where index + 1 < paths.count {
+        // 季预告回包无法识别时不缓存该季的缺失，仍可尝试整剧。
+        continue
+      }
+    }
+    return nil
+  }
+
   /// 季列表存多久：有集刚播出（30 天内）或还没播、缺日期、标题是占位名时 TMDB 还会补正，只存几天。
   nonisolated private static func life(of episodes: [CachedEpisode], now: Date) -> TimeInterval {
     guard !episodes.isEmpty else { return missLife }
@@ -544,15 +569,15 @@ actor TmdbLookupStore: TmdbEpisodeDirectory {
   /// 有没过期的缓存就用；`access` 为 nil 时到此为止，没有就抛 `notCached`（不等在途的请求）。否则同一请求在途时等它，
   /// 再否则限速后发请求，成功的存起来。排队拿到名额时已过 `deadline` 就不发。
   private func cached(
-    _ key: String, access: TmdbAccess?, deadline: ContinuousClock.Instant?,
+    _ key: String, access: TmdbAccess?, deadline: ContinuousClock.Instant?, purpose: Purpose = .episodes,
     load: @escaping @Sendable () async throws -> (Payload, TimeInterval)
   ) async throws -> Payload {
     let stored = loadEntries()
     if let entry = stored[key], entry.expiresAt > now() { return entry.payload }
     guard access != nil else { throw TmdbDirectError.notCached }
     if let task = inFlight[key] { return try await task.value }
-    if let pausedUntil, pausedUntil > now() { throw TmdbDirectError.coolingDown }
-    let task = Task<Payload, Error> { try await self.perform(key, deadline: deadline, load: load) }
+    try checkCooldown(for: purpose)
+    let task = Task<Payload, Error> { try await self.perform(key, deadline: deadline, purpose: purpose, load: load) }
     inFlight[key] = task
     defer { inFlight[key] = nil }
     return try await task.value
@@ -560,15 +585,21 @@ actor TmdbLookupStore: TmdbEpisodeDirectory {
 
   /// 排队拿到请求名额后再看一次是否暂停（排队期间可能刚遇到限流），再发请求。
   private func perform(
-    _ key: String, deadline: ContinuousClock.Instant?, load: @Sendable () async throws -> (Payload, TimeInterval)
+    _ key: String, deadline: ContinuousClock.Instant?, purpose: Purpose,
+    load: @Sendable () async throws -> (Payload, TimeInterval)
   ) async throws -> Payload {
     await acquire()
     defer { release() }
     if let deadline, ContinuousClock.now >= deadline { throw CancellationError() }
-    if let pausedUntil, pausedUntil > now() { throw TmdbDirectError.coolingDown }
-    let (payload, life) = try await load()
-    store(key, Entry(expiresAt: now().addingTimeInterval(life), payload: payload))
-    return payload
+    try checkCooldown(for: purpose)
+    do {
+      let (payload, life) = try await load()
+      store(key, Entry(expiresAt: now().addingTimeInterval(life), payload: payload))
+      return payload
+    } catch let error as URLError where error.code != .cancelled {
+      unreachableUntil[purpose] = now().addingTimeInterval(Self.unreachablePause)
+      throw TmdbDirectError.unreachable
+    }
   }
 
   private func store(_ key: String, _ entry: Entry) {
@@ -635,9 +666,10 @@ actor TmdbLookupStore: TmdbEpisodeDirectory {
     }
   }
 
-  private func pause(for interval: TimeInterval) {
-    let until = now().addingTimeInterval(interval)
-    if pausedUntil.map({ $0 < until }) ?? true { pausedUntil = until }
+  private func checkCooldown(for purpose: Purpose) throws {
+    let current = now()
+    if let rateLimitedUntil, rateLimitedUntil > current { throw TmdbDirectError.coolingDown }
+    if let until = unreachableUntil[purpose], until > current { throw TmdbDirectError.coolingDown }
   }
 
   /// 发一个 GET。404 返回 nil：这一季、这部剧不存在，或反查的编号格式不对（查不到时 TMDB 本来返回 200 和空结果），
@@ -654,14 +686,7 @@ actor TmdbLookupStore: TmdbEpisodeDirectory {
     guard let url = components.url else { throw TmdbDirectError.notConfigured("MoviePilot 的 TMDB 接口地址认不出") }
     var request = URLRequest(url: url)
     request.setValue("application/json", forHTTPHeaderField: "Accept")
-    let data: Data
-    let response: HTTPURLResponse
-    do {
-      (data, response) = try await transport.data(for: request, proxy: access.proxy)
-    } catch let error as URLError where error.code != .cancelled {
-      pause(for: Self.unreachablePause)
-      throw TmdbDirectError.unreachable
-    }
+    let (data, response) = try await transport.data(for: request, proxy: access.proxy)
     switch response.statusCode {
     case 200..<300:
       return data
@@ -669,7 +694,8 @@ actor TmdbLookupStore: TmdbEpisodeDirectory {
       return nil
     case 429:
       let retryAfter = response.value(forHTTPHeaderField: "Retry-After").flatMap(TimeInterval.init) ?? 60
-      pause(for: min(max(retryAfter, 1), 3600))
+      let until = now().addingTimeInterval(min(max(retryAfter, 1), 3600))
+      rateLimitedUntil = max(rateLimitedUntil ?? until, until)
       throw TmdbDirectError.coolingDown
     default:
       throw TmdbDirectError.status(response.statusCode)

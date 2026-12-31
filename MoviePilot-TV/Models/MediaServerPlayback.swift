@@ -311,6 +311,13 @@ nonisolated enum PlaybackPreferences {
     NotificationCenter.default.post(name: inAppPlaybackDidChangeNotification, object: nil)
   }
 
+  #if MPTV_YOUTUBE_IN_APP
+  static let forceYouTubeAppKey = "playback.forceYouTubeApp"
+  static var forceYouTubeApp: Bool {
+    bool(forKey: forceYouTubeAppKey, default: false)
+  }
+  #endif
+
   #if DEBUG || TESTING
   static let discScanDiagnosticsKey = "playback.discScanDiagnostics"
   static let nativeVideoFrameDiagnosticsKey = "playback.nativeVideoFrameDiagnostics"
@@ -604,6 +611,17 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
     externalIDs.merge(previous.externalIDs) { current, _ in current }
   }
 
+  /// 中转条目的结束集号来自按季映射，重新核对后可能补上，也可能撤掉。
+  mutating func setLastEpisode(_ number: Int?) { episodeNumberEnd = number }
+
+  /// 选中时还没认出合并、播放中才认出的，仍是同一个文件，复核时沿用选中时的集号。撤掉或改变已有范围照常算变化。
+  func keepingEpisodes(of selected: Self) -> Self {
+    guard id == selected.id, selected.episodeNumberEnd == nil, episodeNumberEnd != nil else { return self }
+    var result = self
+    result.episodeNumberEnd = nil
+    return result
+  }
+
   /// 只补齐同一集的判断依据，保留本轮读取和本机待写合并后的观看记录。
   mutating func supplementEpisode(from detail: ServerMediaItem) {
     guard isEpisodeSummary, ServerEpisodeIndex.matchesSummary(self, detail) else { return }
@@ -679,11 +697,13 @@ nonisolated struct PlaybackMetadata: Equatable, Sendable {
   var posterURL: URL?
   /// 横版图；单集是这一集的剧照或截图。
   var thumbnailURL: URL?
+  /// 电影或所属剧的原始语言，沿用 TMDB 的写法，只有 MoviePilot 有。界面不显示，选音轨用（见 `TrackSelectionPolicy`）。
+  var originalLanguage: String?
 
   init(
     title: String? = nil, seriesName: String? = nil, seasonNumber: Int? = nil, episodeNumber: Int? = nil,
     overview: String? = nil, premiereDate: String? = nil, communityRating: Double? = nil,
-    officialRating: String? = nil, posterURL: URL? = nil, thumbnailURL: URL? = nil
+    officialRating: String? = nil, posterURL: URL? = nil, thumbnailURL: URL? = nil, originalLanguage: String? = nil
   ) {
     self.title = trimmedNonEmpty([title])
     self.seriesName = trimmedNonEmpty([seriesName])
@@ -695,6 +715,7 @@ nonisolated struct PlaybackMetadata: Equatable, Sendable {
     self.officialRating = trimmedNonEmpty([officialRating])
     self.posterURL = posterURL
     self.thumbnailURL = thumbnailURL
+    self.originalLanguage = trimmedNonEmpty([originalLanguage])
   }
 
   /// 0 分是“没有评分”（TMDB 没人打分时就是 0），不显示。
@@ -710,7 +731,8 @@ nonisolated struct PlaybackMetadata: Equatable, Sendable {
       overview: overview ?? fallback.overview, premiereDate: premiereDate ?? fallback.premiereDate,
       communityRating: communityRating ?? fallback.communityRating,
       officialRating: officialRating ?? fallback.officialRating, posterURL: posterURL ?? fallback.posterURL,
-      thumbnailURL: thumbnailURL ?? fallback.thumbnailURL)
+      thumbnailURL: thumbnailURL ?? fallback.thumbnailURL,
+      originalLanguage: originalLanguage ?? fallback.originalLanguage)
   }
 
   /// 播放器标题：电影只有片名；剧集主标题是「第 N 季 第 M 集 · 集名」，副标题是剧名。

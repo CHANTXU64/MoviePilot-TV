@@ -300,7 +300,7 @@ final class EpisodeMatchingTests: XCTestCase {
     XCTAssertTrue(partial.recoveryFailures.contains(4), "允许起播不代表能判定其他集缺失")
     assertManual(missing.applying(to: native, hints: .init(), unverified: [4]))
     var knownConflict = native
-    knownConflict.previousRecoveryIDs["f"] = [104, 201]
+    knownConflict.previousRecoveryIDs["f"] = .init(first: [104, 201])
     assertManual(missing.applying(to: knownConflict, hints: .init()))
     var inconsistent = groups
     inconsistent.include(group: "extra", season: 4, list: [TmdbEpisode(id: 104, episodeNumber: 1, airDate: "2021-01-01")], count: 1)
@@ -1709,7 +1709,7 @@ final class EpisodeMatchingTests: XCTestCase {
 
 extension EpisodeMatchingTests {
   @MainActor
-  func testMPNumberPlaybackRequiresANonconflictingSingleEpisode() async throws {
+  func testMPNumberPlaybackRequiresANonconflictingFileOfTheSeries() async throws {
     let files = [
       file("e1", episode: 1, premiere: "2025-01-01", seriesID: "s"),
       file("e2", episode: 2, premiere: "2025-03-12", seriesID: "s"),
@@ -1721,8 +1721,8 @@ extension EpisodeMatchingTests {
     for id in [101, 102, 103, 104, 105] {
       let result = index.availability(of: id)
       guard case .uncertain(_, var match) = result else { return XCTFail("季集号不升级为确定") }
-      XCTAssertEqual(EpisodeEntry(availability: result).primaryAction, id <= 102 ? .play : .openPanel)
-      XCTAssertEqual(EpisodeResolver.accepts(match, .confirmedOnly), id <= 102)
+      XCTAssertEqual(EpisodeEntry(availability: result).primaryAction, id <= 104 ? .play : .openPanel)
+      XCTAssertEqual(EpisodeResolver.accepts(match, .confirmedOnly), id <= 104)
       match.identityConflict = true
       XCTAssertFalse(match.acceptsCardPlayback)
       XCTAssertFalse(EpisodeResolver.accepts(match, .confirmedOnly))
