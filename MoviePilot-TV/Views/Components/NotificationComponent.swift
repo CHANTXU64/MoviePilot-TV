@@ -6,12 +6,11 @@ enum NoticeStyle {
   static let maxWidth: CGFloat = 720
   /// 单行高度的一半：一行是胶囊，折行后是同样圆角的方块。
   static let cornerRadius: CGFloat = 36
-  /// 普通页面从安全区顶边再往下让开标签栏，免得盖住正在切换的标签。
-  static let pageTopInset: CGFloat = 70
   static let animation = Animation.easeInOut(duration: 0.2)
 
+  /// 出现时淡入并轻微下移，消失时原地淡出。减弱动态效果时只有淡入淡出。
   static func transition(reduceMotion: Bool) -> AnyTransition {
-    reduceMotion ? .opacity : .offset(y: -20).combined(with: .opacity)
+    reduceMotion ? .opacity : .asymmetric(insertion: .offset(y: -20).combined(with: .opacity), removal: .opacity)
   }
 
   /// 按字数给够读完的时间。警告和失败再短也多留一会儿，免得错过。
@@ -70,20 +69,29 @@ struct NoticeMessage: View {
   }
 }
 
+/// 叠在一起的提示：新的固定出现在最上面，旧的往下让；上面的先消失时，下面的移回原位。
+struct NoticeStackView: View {
+  @ObservedObject var stack: NoticeStack
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  var body: some View {
+    VStack(alignment: .trailing, spacing: 16) {
+      ForEach(stack.notices) { notice in
+        NoticeMessage(message: notice.message, type: notice.type)
+          // 减弱动态效果时只给淡入淡出加动画，位置直接换。
+          .transition(NoticeStyle.transition(reduceMotion: reduceMotion).animation(NoticeStyle.animation))
+      }
+    }
+    .animation(reduceMotion ? nil : NoticeStyle.animation, value: stack.notices.map(\.id))
+  }
+}
+
 struct NotificationModifier: ViewModifier {
   @EnvironmentObject var notificationManager: NotificationManager
-  @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   func body(content: Content) -> some View {
     content.overlay(alignment: .topTrailing) {
-      ZStack {
-        if notificationManager.isShowing {
-          NoticeMessage(message: notificationManager.message, type: notificationManager.type)
-            .transition(NoticeStyle.transition(reduceMotion: reduceMotion))
-        }
-      }
-      .padding(.top, NoticeStyle.pageTopInset)
-      .animation(NoticeStyle.animation, value: notificationManager.isShowing)
+      NoticeStackView(stack: notificationManager.stack)
     }
   }
 }

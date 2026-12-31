@@ -257,7 +257,7 @@ final class TrialSubscribeReminder {
 extension VideoPlayer {
   /// 「连按两下播放键订阅第 1 季」，左边的圈显示还有几秒自动消失。只是文字，不能聚焦。
   struct TrialSubscribeHint: View {
-    @ObservedObject var toast: ToastProxy
+    @ObservedObject var stack: NoticeStack
     @Environment(ViewState.self) private var viewState
     @Environment(MediaSession.self) private var mediaSession
     @EnvironmentObject private var focus: FocusCoordinator
@@ -266,7 +266,7 @@ extension VideoPlayer {
 
     private var canDisplay: Bool {
       let reminder = mediaSession.trialReminder
-      return scenePhase == .active && !toast.isPresenting && viewState.allowsSkipShortcut && reminder.isPlaybackReady
+      return scenePhase == .active && stack.notices.isEmpty && viewState.allowsSkipShortcut && reminder.isPlaybackReady
         && mediaSession.segments.action == nil
     }
 

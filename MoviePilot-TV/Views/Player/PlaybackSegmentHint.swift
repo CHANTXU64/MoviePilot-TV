@@ -26,7 +26,7 @@ extension VideoPlayer {
 
   /// 仅显示快捷键，不参与播放器焦点和字幕布局。
   struct SegmentHint: View {
-    @ObservedObject var toast: ToastProxy
+    @ObservedObject var stack: NoticeStack
     @Environment(ViewState.self) private var viewState
     @Environment(MediaSession.self) private var mediaSession
     @EnvironmentObject private var focus: FocusCoordinator
@@ -36,7 +36,7 @@ extension VideoPlayer {
     @State private var visible: MediaSegmentObserver.Action?
 
     private var action: MediaSegmentObserver.Action? {
-      guard scenePhase == .active, !toast.isPresenting, viewState.allowsSkipShortcut,
+      guard scenePhase == .active, stack.notices.isEmpty, viewState.allowsSkipShortcut,
         mediaSession.trialReminder.visibleOffer == nil else { return nil }
       return mediaSession.segments.action
     }

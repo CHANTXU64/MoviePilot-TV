@@ -53,17 +53,17 @@ struct VideoPlayer: View {
         .onChange(of: mediaSession.commandError, initial: true) { _, message in
             guard let message else { return }
 
-            viewState.toastProxy.present(message, type: .error)
+            viewState.notices.present(message, type: .error)
         }
         .onChange(of: mediaSession.enginePlayer.subtitleSelectionFailure) { _, failure in
             guard failure != nil else { return }
 
-            viewState.toastProxy.present(L10n.subtitleLoadFailed, type: .warning)
+            viewState.notices.present(L10n.subtitleLoadFailed, type: .warning)
         }
         .onChange(of: droppedAudioMessage, initial: true) { _, message in
             guard let message else { return }
 
-            viewState.toastProxy.present(message, type: .warning)
+            viewState.notices.present(message, type: .warning)
         }
         .onChange(of: mediaSession.playbackNotice) { _, _ in
             presentPlaybackNoticeIfPossible()
@@ -88,6 +88,6 @@ struct VideoPlayer: View {
         guard !mediaSession.isPlayerCovered,
               let message = mediaSession.consumePlaybackNotice()
         else { return }
-        viewState.toastProxy.present(message, type: .info)
+        viewState.notices.present(message, type: .info)
     }
 }

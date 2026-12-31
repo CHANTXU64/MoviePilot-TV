@@ -56,11 +56,11 @@ class NotificationManager: ObservableObject {
   // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
   nonisolated deinit {}
 
-  @Published private(set) var isShowing: Bool = false
-  @Published private(set) var message: String = ""
-  @Published private(set) var type: NotificationType = .info
+  let stack = NoticeStack()
+  var isShowing: Bool { !stack.notices.isEmpty }
+  /// 最新一条的文字。
+  var message: String { stack.notices.first?.message ?? "" }
 
-  private var task: Task<Void, Never>?
   private var cancellables = Set<AnyCancellable>()
 
   func showDetailAccessDenied() {
@@ -71,8 +71,7 @@ class NotificationManager: ObservableObject {
     manager.sessions.map(\.instanceID).removeDuplicates().dropFirst()
       .sink { [weak self] _ in
         guard let self else { return }
-        self.task?.cancel()
-        self.isShowing = false
+        self.stack.clear()
         self.pageSender = nil
       }
       .store(in: &cancellables)
@@ -173,20 +172,8 @@ class NotificationManager: ObservableObject {
     return sender
   }
 
-  /// 不给 `duration` 时按字数和类型停留。
   func show(message: String, type: NotificationType = .info, duration: TimeInterval? = nil) {
     if let forward { return forward(message, type, duration) }
-    task?.cancel()
-    self.message = message
-    self.type = type
-    isShowing = true
-    NoticeStyle.announce(message)
-
-    let duration = duration ?? NoticeStyle.duration(for: message, type: type)
-    task = Task { [weak self] in
-      try? await Task.sleep(for: .seconds(duration))
-      guard !Task.isCancelled, let self else { return }
-      self.isShowing = false
-    }
+    stack.present(message, type: type, duration: duration)
   }
 }

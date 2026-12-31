@@ -12,6 +12,31 @@ final class NoticeBannerTests: XCTestCase {
     XCTAssertEqual(NoticeStyle.duration(for: String(repeating: "字", count: 31), type: .info), 8)
   }
 
+  func testStackKeepsTwoNewestAndEachExpiresOnItsOwn() async throws {
+    let stack = NoticeStack()
+    func shown() -> [String] { stack.notices.map(\.message) }
+    stack.present("一", type: .info, duration: 60)
+    stack.present("二", type: .info, duration: 0.05)
+    XCTAssertEqual(shown(), ["二", "一"], "新的在上面")
+    try await Task.sleep(for: .milliseconds(300))
+    XCTAssertEqual(shown(), ["一"], "上面的到时间，不带走下面的")
+
+    stack.present("三", type: .info, duration: 60)
+    stack.present("四", type: .info, duration: 60)
+    XCTAssertEqual(shown(), ["四", "三"], "第三条顶掉最旧的")
+    stack.clear()
+    XCTAssertTrue(shown().isEmpty)
+  }
+
+  func testRepeatedMessageOnlyRestartsItsTimer() async throws {
+    let stack = NoticeStack()
+    stack.present("加载失败", type: .error, duration: 0.05)
+    stack.present("加载失败", type: .error, duration: 60)
+    XCTAssertEqual(stack.notices.count, 1)
+    try await Task.sleep(for: .milliseconds(300))
+    XCTAssertEqual(stack.notices.count, 1, "旧计时不能收走重新计时的提示")
+  }
+
   /// 最长的几条提示以前横贯屏幕，盖住标签栏。
   func testLongMessageWrapsWithinMaxWidth() {
     let screen = CGSize(width: 1760, height: 960)
