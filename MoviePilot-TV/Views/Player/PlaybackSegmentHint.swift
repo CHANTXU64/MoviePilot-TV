@@ -46,18 +46,16 @@ extension VideoPlayer {
       let pending = history.hasShown ? nil : action
       ZStack {
         if let action, visible == action {
-          PlayPauseDoublePressHint(text: action.segment.kind.actionTitle)
-            .font(.subheadline.bold())
-            .foregroundStyle(.primary)
-            .padding(.vertical, 16)
-            .padding(.horizontal, 24)
-            .playerGlass(in: Capsule())
-            .transition(reduceMotion ? .identity : .opacity)
+          NoticeBanner {
+          } label: {
+            PlayPauseDoublePressHint(text: action.segment.kind.actionTitle)
+          }
+          .transition(NoticeStyle.transition(reduceMotion: reduceMotion))
         }
       }
-      .allowsHitTesting(false)
       .accessibilityHidden(true)
-      .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: visible)
+      // 被消息顶掉或片段结束时 `action` 先变，跟着实际显示的内容才有淡出。
+      .animation(NoticeStyle.animation, value: visible == action ? visible : nil)
       .onChange(of: mediaSession.segments.current) { history.enterSegment() }
       .onChange(of: viewState.presentation) { old, new in
         history.changePresentation(from: old, to: new)

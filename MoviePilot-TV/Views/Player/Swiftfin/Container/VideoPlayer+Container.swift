@@ -23,6 +23,7 @@
 // - 键盘才有的按键原样交给系统，由系统转成遥控器按键再送来（见 `isKeyboardOnlyPress`）。
 // - 大屏上标签区域的高度按标签和面板的实际尺寸算（`PlayerPanelLayout`）：标签和打开后的简介面板底边都落在底部安全区上。
 //   原版收起时固定露出 120（标签离屏幕底只剩约 30），打开时取屏幕高度的三分之一。
+// - 提示条不用原版的 `OverlayToastView`（顶部居中），和快捷键提示一起放在右上角。
 //
 
 import SwiftUI
@@ -168,17 +169,16 @@ extension VideoPlayer {
             let playbackControls: AnyView
 
             var body: some View {
-                Group {
-                    OverlayToastView(proxy: viewState.toastProxy) { playbackControls }
-                        .overlay(alignment: .topTrailing) {
-                            ZStack(alignment: .topTrailing) {
-                                SegmentHint(toast: viewState.toastProxy)
-                                TrialSubscribeHint(toast: viewState.toastProxy)
-                            }
-                            .padding(.top, viewState.supplementInsets.top)
-                            .padding(.trailing, viewState.supplementInsets.trailing)
+                playbackControls
+                    .overlay(alignment: .topTrailing) {
+                        ZStack(alignment: .topTrailing) {
+                            ToastOverlay(toast: viewState.toastProxy)
+                            SegmentHint(toast: viewState.toastProxy)
+                            TrialSubscribeHint(toast: viewState.toastProxy)
                         }
-                }
+                        .padding(.top, viewState.supplementInsets.top)
+                        .padding(.trailing, viewState.supplementInsets.trailing)
+                    }
             }
         }
 

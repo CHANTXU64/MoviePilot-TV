@@ -162,13 +162,17 @@ nonisolated enum AppSymbol {
   static let warning = "exclamationmark.triangle.fill"
   /// 提示信息；和成功、失败、警告一样用实心。
   static let info = "info.circle.fill"
+  /// 右上角提示条里的四种状态：用空心，免得一整块颜色比文字还抢眼。
+  static let noticeInfo = "info.circle"
+  static let noticeSuccess = "checkmark.circle"
+  static let noticeWarning = "exclamationmark.triangle"
+  static let noticeFailure = "xmark.circle"
   static let empty = "tray"
   static let noComments = "text.bubble"
   static let noResults = "doc.text.magnifyingglass"
 
   // MARK: 播放器（沿用 Swiftfin 播放界面的图标）
 
-  static let playbackError = "exclamationmark.triangle"
   /// 进度条时间旁的暂停标记，同 Apple TV App（圆圈里两道竖线），与「暂停」同一个图标。
   static let playbackPaused = pause
   /// 跳过片头、片尾等片段；上一集、下一集用 `previousItem` / `nextItem`。

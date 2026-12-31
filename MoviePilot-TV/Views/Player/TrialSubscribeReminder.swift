@@ -275,21 +275,16 @@ extension VideoPlayer {
       let offer = reminder.visibleOffer
       ZStack {
         if let offer {
-          HStack(spacing: 16) {
+          NoticeBanner {
             CountdownRing(seconds: TrialSubscribeReminder.countdownSeconds)
+          } label: {
             PlayPauseDoublePressHint(text: "订阅\(offer.seasonTitle)")
           }
-          .font(.subheadline.bold())
-          .foregroundStyle(.primary)
-          .padding(.vertical, 16)
-          .padding(.horizontal, 24)
-          .playerGlass(in: Capsule())
-          .transition(reduceMotion ? .identity : .opacity)
+          .transition(NoticeStyle.transition(reduceMotion: reduceMotion))
         }
       }
-      .allowsHitTesting(false)
       .accessibilityHidden(true)
-      .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: offer)
+      .animation(NoticeStyle.animation, value: offer)
       .onChange(of: canDisplay, initial: true) { _, value in reminder.canDisplay = value }
       .onDisappear { reminder.canDisplay = false }
       .onChange(of: offer) { _, offer in
@@ -322,7 +317,7 @@ extension VideoPlayer {
           .font(.caption2.bold())
           .monospacedDigit()
       }
-      .frame(width: 44, height: 44)
+      .frame(width: 36, height: 36)
       .onAppear {
         withAnimation(.linear(duration: Double(seconds))) { fraction = 0 }
       }

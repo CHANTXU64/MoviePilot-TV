@@ -27,7 +27,7 @@ enum NotificationType {
   var tintColor: Color {
     switch self {
     case .info:
-      return .blue
+      return .primary
     case .success:
       return .green
     case .warning:
@@ -40,13 +40,13 @@ enum NotificationType {
   var icon: String {
     switch self {
     case .info:
-      AppSymbol.info
+      AppSymbol.noticeInfo
     case .success:
-      AppSymbol.success
+      AppSymbol.noticeSuccess
     case .warning:
-      AppSymbol.warning
+      AppSymbol.noticeWarning
     case .error:
-      AppSymbol.failure
+      AppSymbol.noticeFailure
     }
   }
 }
@@ -97,7 +97,7 @@ class NotificationManager: ObservableObject {
 
     manager.notifications(.searchSitesLoading)
       .sink { [weak self] _ in
-        self?.show(message: "正在加载站点，请稍后再按一次搜索。", type: .info, duration: 2)
+        self?.show(message: "正在加载站点，请稍后再按一次搜索。", type: .info, duration: 3)
       }
       .store(in: &cancellables)
 
@@ -138,7 +138,7 @@ class NotificationManager: ObservableObject {
       .sink { [weak self] _ in
         self?.show(
           message: "登录状态多次验证失败，下次操作时会自动重试。若仍失败，请检查服务器连接或退出后重新登录。",
-          type: .warning, duration: 8
+          type: .warning
         )
       }
       .store(in: &cancellables)
@@ -156,9 +156,9 @@ class NotificationManager: ObservableObject {
   /// 根节点负责显示，实例内的页面只拿到绑定本实例的发送端。
   /// 换票沿用同一发送端；页面任务晚于实例结束时，连根节点的计时器也不能碰。
   private var pageSender: (source: APIServiceSessionSnapshot, sender: NotificationManager)?
-  private var forward: ((String, NotificationType, TimeInterval) -> Void)?
+  private var forward: ((String, NotificationType, TimeInterval?) -> Void)?
 
-  private init(forward: @escaping (String, NotificationType, TimeInterval) -> Void) {
+  private init(forward: @escaping (String, NotificationType, TimeInterval?) -> Void) {
     self.forward = forward
   }
 
@@ -173,22 +173,20 @@ class NotificationManager: ObservableObject {
     return sender
   }
 
-  func show(message: String, type: NotificationType = .info, duration: TimeInterval = 5) {
+  /// 不给 `duration` 时按字数和类型停留。
+  func show(message: String, type: NotificationType = .info, duration: TimeInterval? = nil) {
     if let forward { return forward(message, type, duration) }
     task?.cancel()
     self.message = message
     self.type = type
-    withAnimation(.spring()) {
-      self.isShowing = true
-    }
+    isShowing = true
+    NoticeStyle.announce(message)
 
+    let duration = duration ?? NoticeStyle.duration(for: message, type: type)
     task = Task { [weak self] in
-      let nanoseconds = UInt64(max(0, duration) * 1_000_000_000)
-      try? await Task.sleep(nanoseconds: nanoseconds)
+      try? await Task.sleep(for: .seconds(duration))
       guard !Task.isCancelled, let self else { return }
-      withAnimation(.spring()) {
-        self.isShowing = false
-      }
+      self.isShowing = false
     }
   }
 }

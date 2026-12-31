@@ -10,22 +10,12 @@
 //
 // 修改：
 // - 析构显式标为 `nonisolated`（tvOS 18.4–26.2 上，隔离析构在主线程、Task 之外执行会崩溃）。
-// - `present` 可指定显示时长，默认仍为 2 秒。
+// - 只收文字和类型（`NotificationType`），停留时间按字数和类型算（`NoticeStyle`），开着旁白时念出来。
+// - 去掉没有用到的 `Toaster`；显示由 `ToastOverlay` 负责，外观同普通页面的通知。
 //
 
 import Combine
 import SwiftUI
-
-@propertyWrapper
-struct Toaster: DynamicProperty {
-
-    @EnvironmentObject
-    private var toastProxy: ToastProxy
-
-    var wrappedValue: ToastProxy {
-        toastProxy
-    }
-}
 
 @MainActor
 class ToastProxy: ObservableObject {
@@ -36,11 +26,11 @@ class ToastProxy: ObservableObject {
     @Published
     var isPresenting: Bool = false
     @Published
-    private(set) var systemName: String? = nil
+    private(set) var message: String = ""
     @Published
-    private(set) var title: Text = Text(String.empty)
+    private(set) var type: NotificationType = .info
 
-    private let pokeTimer = PokeIntervalTimer(defaultInterval: 2)
+    private let pokeTimer = PokeIntervalTimer()
     private var pokeCancellable: AnyCancellable?
 
     init() {
@@ -50,29 +40,38 @@ class ToastProxy: ObservableObject {
             }
     }
 
-    /// `duration` 为 nil 时显示 2 秒；句子较长、需要读完的提示可以给长一些。
-    func present(_ title: String, systemName: String? = nil, duration: TimeInterval? = nil) {
-        present(Text(title), systemName: systemName, duration: duration)
-    }
-
-    func present(_ title: Text, systemName: String? = nil, duration: TimeInterval? = nil) {
-        self.title = title
-        self.systemName = systemName
-
-        poke(equalsPrevious: title == self.title, duration: duration)
-    }
-
-    private func poke(equalsPrevious: Bool, duration: TimeInterval?) {
-        withAnimation(.easeInOut(duration: 0.2)) {
-            isPresenting = true
-        }
-
-        pokeTimer.poke(interval: duration)
+    func present(_ message: String, type: NotificationType) {
+        self.message = message
+        self.type = type
+        isPresenting = true
+        NoticeStyle.announce(message)
+        pokeTimer.poke(interval: NoticeStyle.duration(for: message, type: type))
     }
 
     func dismiss() {
-        withAnimation(.easeInOut(duration: 0.2)) {
-            isPresenting = false
+        isPresenting = false
+    }
+}
+
+extension VideoPlayer {
+
+    /// 播放器里的一句话提示，和快捷键提示在同一个位置；它显示时快捷键提示让开。
+    struct ToastOverlay: View {
+
+        @ObservedObject
+        var toast: ToastProxy
+
+        @Environment(\.accessibilityReduceMotion)
+        private var reduceMotion
+
+        var body: some View {
+            ZStack {
+                if toast.isPresenting {
+                    NoticeMessage(message: toast.message, type: toast.type)
+                        .transition(NoticeStyle.transition(reduceMotion: reduceMotion))
+                }
+            }
+            .animation(NoticeStyle.animation, value: toast.isPresenting)
         }
     }
 }

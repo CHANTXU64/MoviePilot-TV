@@ -14,7 +14,7 @@
 // - 原版 `onAppear` 里 `attach(player:)` 换成 `mediaSession.start()`（起播与上报由 `PlaybackSession` 负责）。
 // - 不用 Router：会话停止时由 `MediaSession` 调外部传入的退出闭包，去掉 `router.dismiss()`。
 // - 起播失败由 `PlaybackSession` 结束会话并在外层提示，去掉原版的错误重试弹窗；去掉投屏、iOS 状态栏与屏幕方向相关修饰。
-// - 图标名改从 AppSymbol 取（项目统一图标来源），图标本身不变。
+// - 提示条只传文字和类型，图标由 `NotificationType` 决定。
 // - 引擎报告音频无法交付时，用播放器的提示条显示几秒后自动收起；起播遮挡（外层 `InAppPlaybackScreen`）揭开后再出。
 //
 
@@ -26,9 +26,6 @@ struct VideoPlayer: View {
     private var viewState: ViewState = .init()
 
     let mediaSession: MediaSession
-
-    /// 一句话要读完，比默认的 2 秒长一些。
-    private static let longToastDuration: TimeInterval = 5
 
     /// 引擎报告音频无法交付时的提示；起播遮挡期间先不出，揭开后再出（提示条在遮挡下面）。
     private var droppedAudioMessage: String? {
@@ -56,17 +53,17 @@ struct VideoPlayer: View {
         .onChange(of: mediaSession.commandError, initial: true) { _, message in
             guard let message else { return }
 
-            viewState.toastProxy.present(message, systemName: AppSymbol.playbackError)
+            viewState.toastProxy.present(message, type: .error)
         }
         .onChange(of: mediaSession.enginePlayer.subtitleSelectionFailure) { _, failure in
             guard failure != nil else { return }
 
-            viewState.toastProxy.present(L10n.subtitleLoadFailed, systemName: AppSymbol.playbackError, duration: Self.longToastDuration)
+            viewState.toastProxy.present(L10n.subtitleLoadFailed, type: .warning)
         }
         .onChange(of: droppedAudioMessage, initial: true) { _, message in
             guard let message else { return }
 
-            viewState.toastProxy.present(message, systemName: AppSymbol.playbackError, duration: Self.longToastDuration)
+            viewState.toastProxy.present(message, type: .warning)
         }
         .onChange(of: mediaSession.playbackNotice) { _, _ in
             presentPlaybackNoticeIfPossible()
@@ -91,7 +88,6 @@ struct VideoPlayer: View {
         guard !mediaSession.isPlayerCovered,
               let message = mediaSession.consumePlaybackNotice()
         else { return }
-        viewState.toastProxy.present(
-            message, systemName: AppSymbol.info, duration: Self.longToastDuration)
+        viewState.toastProxy.present(message, type: .info)
     }
 }
