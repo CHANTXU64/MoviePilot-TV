@@ -142,6 +142,21 @@ final class DiscSearchStore {
     return (entry, choice.discID)
   }
 
+  /// 盘打开后收尾：沿用的选择要还是原来那张盘，用户新选的记下来。
+  func settle(_ disc: BluRayDisc, in inventory: DiscInventory, episode: MoviePilotEpisode?, entry: DiscInventory.Entry,
+    expected: String?, picked: Bool, api: APIService, confirm: () throws -> Void = {}) throws {
+    if let expected, expected != disc.discID {
+      discard(expected, root: entry.root, work: inventory.work, api: api)
+      throw DiscError.changed
+    }
+    try confirm()
+    // 按别的编排编号的集不进这一季的记忆，不算保存失败。
+    if picked, !inventory.work.ids.isEmpty, inventory.candidates(for: episode).contains(entry),
+      !saveChoice(in: inventory, episode: episode, entry: entry, discID: disc.discID, api: api) {
+      disc.selectionNotSaved()
+    }
+  }
+
   @discardableResult
   func saveChoice(in inventory: DiscInventory, episode: MoviePilotEpisode?, entry: DiscInventory.Entry,
     discID: String?, api: APIService) -> Bool {
@@ -173,9 +188,9 @@ final class DiscSearchStore {
       }
     }
     guard !entries.isEmpty else { return nil }
-    // 不完整的整理记录不能证明唯一。完整手查过同一批目录时仍沿用手查结果。
+    // 不完整的整理记录不能证明唯一。手查核对过同一批目录时仍沿用手查结果。
     let confirmed = manual.map { saved in
-      !saved.partial && !work.ids.isEmpty && saved.entries.count == entries.count &&
+      !work.ids.isEmpty && saved.entries.count == entries.count &&
         zip(saved.entries, entries).allSatisfy { $0.verified && $0.root == $1.root && $0.range == $1.range }
     } ?? false
     let partial = manual?.partial == true || (!confirmed && !hints.isEmpty && incomplete)
@@ -193,26 +208,32 @@ final class DiscSearchStore {
       entries[index] = .init(root: disc.entry.root, range: disc.entry.range, verified: true)
       discs[disc.entry.root] = disc.id
     }
-    return DiscInventory(work: work, entries: entries, partial: partial, singleCandidate: skipPicker, confirmedDiscs: discs)
+    return DiscInventory(work: work, entries: entries, partial: partial, singleCandidate: skipPicker,
+      uncheckedRoots: manual?.uncheckedRoots, confirmedDiscs: discs)
   }
 
-  func remember(_ inventory: DiscInventory, api: APIService) {
-    guard !inventory.partial || !inventory.entries.isEmpty, var data = load(api) else { return }
+  func remember(_ result: DiscInventory, api: APIService, addingFolder: Bool = false) {
+    guard var data = load(api) else { return }
+    let previous = data.searches.last { $0.work == result.work }
+    let inventory = addingFolder ? result.addingMovieFolder(to: previous) : result
+    if inventory.partial, inventory.entries.isEmpty, previous == nil { return }
     if !inventory.partial {
       confirmed.removeAll { disc in
         disc.work == inventory.work && !inventory.entries.contains { $0.root == disc.entry.root && $0.range == disc.entry.range }
       }
+      data.choices?.removeAll { choice in
+        choice.work == inventory.work && !inventory.entries.contains {
+          $0.root == choice.entry.root && $0.range == choice.entry.range
+        }
+      }
     }
-    // 用户重新完整查找时允许改选，失败或只查到部分目录不能抹掉原来的选择。
-    if !inventory.partial { data.choices?.removeAll { $0.work == inventory.work } }
-    var entries = inventory.entries
-    if inventory.partial, let previous = data.searches.last(where: { $0.work == inventory.work }) {
-      let checked = Set(entries.map(\.root))
-      entries += previous.entries.filter { !checked.contains($0.root) }
-    }
+    let old = inventory.uncheckedEntries(from: previous?.entries ?? []).prefix(max(0, 16 - inventory.entries.count))
+    let entries = Array(inventory.entries.prefix(16)) + Array(old)
+    let unchecked = (inventory.uncheckedRoots ?? []).union(old.map(\.root)).intersection(entries.map(\.root))
     data.searches.removeAll { $0.work == inventory.work }
     if !entries.isEmpty {
-      data.searches.append(DiscInventory(work: inventory.work, entries: Array(entries.prefix(16)), partial: inventory.partial))
+      data.searches.append(DiscInventory(work: inventory.work, entries: entries, partial: inventory.partial,
+        uncheckedRoots: unchecked.isEmpty ? nil : unchecked))
       data.searches = Array(data.searches.suffix(128))
     }
     archive = data

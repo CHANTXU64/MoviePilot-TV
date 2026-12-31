@@ -7,13 +7,16 @@ import SwiftUI
 final class PlaybackFailurePrompt {
   let failure: PlaybackCoordinator.Failure
   private var opensLibrary = false
+  private var retries = false
 
   init(_ failure: PlaybackCoordinator.Failure) { self.failure = failure }
   nonisolated deinit {}
 
   func selectLibrary() { opensLibrary = true }
+  func selectRetry() { retries = failure.canRetry }
 
   func finish(on coordinator: PlaybackCoordinator) {
+    if retries { return coordinator.retryDiscPreparation(failure.id) }
     coordinator.dismissFailure(failure.id) { self.opensLibrary }
   }
 }
@@ -84,6 +87,12 @@ struct PlaybackPrompts: ViewModifier {
   @State private var alert: PlaybackFailurePrompt?
   @State private var dismissed: PlaybackFailurePrompt?
 
+  private func closeAlert() {
+    guard let prompt = alert else { return }
+    dismissed = prompt
+    alert = nil
+  }
+
   /// 只读系统的音频活动标志，区分播放器停止后其他应用恢复音频的情况。
   private func logFailurePrompt(_ event: String) {
     let audio = AVAudioSession.sharedInstance()
@@ -98,14 +107,13 @@ struct PlaybackPrompts: ViewModifier {
         "无法播放",
         isPresented: Binding(
           get: { alert != nil },
-          set: { shown in
-            guard !shown, let prompt = alert else { return }
-            dismissed = prompt
-            alert = nil
-          }
+          set: { shown in if !shown { closeAlert() } }
         ),
         presenting: alert
       ) { prompt in
+        if prompt.failure.canRetry {
+          Button("重试") { prompt.selectRetry() }
+        }
         if prompt.failure.libraryAppURL != nil {
           Button {
             prompt.selectLibrary()
@@ -129,7 +137,11 @@ struct PlaybackPrompts: ViewModifier {
             selection.finish(on: coordinator)
           } else if let failure = coordinator.failure {
             logFailurePrompt(failure.libraryAppURL == nil ? "呈现失败弹窗" : "呈现失败弹窗（可跳转媒体库）")
-            alert = PlaybackFailurePrompt(failure)
+            let prompt = PlaybackFailurePrompt(failure)
+            alert = prompt
+            #if TESTING
+              coordinator.onFailurePromptForTesting?(prompt, closeAlert)
+            #endif
           }
         }
       }

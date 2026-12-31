@@ -3368,7 +3368,7 @@ class MediaDetailViewModel: ObservableObject {
     if case .localDisc(let requested, _) = target {
       guard case .localDisc(let current, _)? = displayedPlaybackTarget, current.work == requested.work,
         Set(current.entries.map(\.root)) == Set(requested.entries.map(\.root)), let refreshed = current.target() else {
-        coordinator.inform("原盘已变化，请重新选择")
+        coordinator.inform("蓝光原盘有变化，请重新选择")
         return
       }
       if let movieDiscSearchTarget {

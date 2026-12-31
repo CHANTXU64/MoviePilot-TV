@@ -88,6 +88,13 @@ final class LibraryMovieDetailModel: ObservableObject {
     return MediaInfo(tmdb_id: id, source: "themoviedb", type: mediaType)
   }
 
+  func offersDiscSearchGuide(for episode: MoviePilotEpisode? = nil) -> Bool {
+    guard isCurrent, api.accessPolicy.canViewDetails, coordinator.offersDiscSearch,
+      !movie.isVideo, standalone == nil, movie.isSeries == (episode != nil) else { return false }
+    let release = movie.isSeries ? episode?.airDate : detail?.premiere_date
+    return EpisodeEntry.notAiredDate(release) == nil
+  }
+
   func openTMDB(using handler: MediaActionHandler, source: MediaActionSource?) async -> MediaInfo? {
     guard isCurrent, api.requireDetailAccess() else { return nil }
     return await handler.getTMDBJumpTarget(

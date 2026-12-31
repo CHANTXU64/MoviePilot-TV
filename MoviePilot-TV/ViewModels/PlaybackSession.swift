@@ -154,6 +154,7 @@ final class PlaybackSession: Identifiable {
       next.playbackDestination = prepared.playbackDestination
     } else if next.episode == nil { next.setEpisodeContext(prepared.episode) }
     next.discExpectation = prepared.discExpectation
+    if next.linkedDisc == nil { next.linkedDisc = prepared.discForReturn }
     if next.moviePilot == nil {
       next.moviePilot = prepared.moviePilot
       next.workTMDBID = episode?.context.tmdbID ?? prepared.workTMDBID
@@ -635,6 +636,7 @@ final class PlaybackSession: Identifiable {
     progressTask = nil
     player?.stop()
     prepared.stream.primary.payload.disc?.revoke()
+    prepared.linkedDisc?.disc.revoke()
     restart?.original.stream.primary.payload.disc?.revoke()
     PlaybackEngineLog.detach(self)
     PlaybackEngineLog.unregister(registeredLogSecrets)
@@ -917,7 +919,10 @@ final class PlaybackSession: Identifiable {
       var message = resolved.kind == "bdmv" ? resolved.message : PlaybackFailureMessage.message(
         for: resolved, source: mediaSource, beforeFirstFrame: beforeFirstFrame)
       if beforeFirstFrame, let reason = prepared.stream.discAttempt?.fallbackReason {
-        message = reason.localizedDescription + "。原版本播放失败，" + message
+        // 盘没读成，服务器也播不了这个文件夹时，只说读盘的原因。
+        let discMessage = scope.failureMessage(for: reason)
+        message = message == PlaybackFailureMessage.unsupportedDiscFolder
+          ? discMessage : discMessage + "。原版本播放失败，" + message
       }
       // 首帧前恢复失败只更新面板原因。后续段的文件名和时钟都可能与所选版本不同。
       if restart != nil {
@@ -1207,7 +1212,7 @@ extension PlaybackSession {
           && (source.id != next.versionSource.id || next.stream.primary.payload.disc != nil)) else { return .stop }
         return .previous(.init(
           item: playback.item, identity: playback.version.identity, partIndex: playback.partIndex,
-          file: playback.stream.version.identity, name: source.name, position: position,
+          file: playback.stream.version.identity, name: playback.displayedVersionName, position: position,
           mainPosition: retainedMainPosition ?? position, measurement: playback.measurement(playerSeconds: measured),
           disc: disc, discAttempt: playback.stream.discAttempt))
       case .starting(let policy), .failedBeforeFrame(let policy):

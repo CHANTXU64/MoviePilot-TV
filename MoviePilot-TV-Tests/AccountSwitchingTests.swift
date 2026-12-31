@@ -3331,7 +3331,7 @@ extension AccountSwitchingTests {
       try await Task.sleep(for: .milliseconds(10))
     }
     let request = try XCTUnwrap(app.discPicker.request, app.failure?.message ?? "")
-    app.discPicker.pick(try XCTUnwrap(request.options.first), remember: false, for: request.id)
+    app.discPicker.pick(try XCTUnwrap(request.options.first), for: request.id)
     return app
   }
 
@@ -3800,7 +3800,7 @@ extension AccountSwitchingTests {
     let request = try XCTUnwrap(app.discPicker.request)
     XCTAssertTrue(request.playlist)
     XCTAssertEqual(request.episodeNumber, 82)
-    app.discPicker.pick(try XCTUnwrap(request.options.first), remember: false, for: request.id)
+    app.discPicker.pick(try XCTUnwrap(request.options.first), for: request.id)
     app.discPicker.finish(request.id)
     let result = try await lookup.value
     let disc = try XCTUnwrap(result)
@@ -3877,14 +3877,14 @@ extension AccountSwitchingTests {
     XCTAssertFalse(api.canReadLocalDisc)
     let media = MediaInfo(tmdb_id: 42, title: "Film", type: "电影")
     let target = PlaybackTarget.serverItem(serverName: server.name, itemID: "42", destination: server.destination)
-    XCTAssertNil(DiscSearch(api, media: media, available: nil, play: { _ in }))
-    let search = try XCTUnwrap(DiscSearch(api, media: media, available: nil, hasServerItem: true) { inventory in
-      XCTAssertNil(inventory)
-      app.findDisc(for: target)
-    })
-    XCTAssertFalse(search.viaServer, "电影和管理员一样先查找，再选择播放")
+    XCTAssertNil(DiscSearch(api, media: media, known: nil, serverTarget: nil))
+    let search = try XCTUnwrap(DiscSearch(api, media: media, known: nil, serverTarget: target))
+    XCTAssertTrue(search.canSearch)
+    XCTAssertNil(search.known)
+    let shortcuts = try await app.movieDiscDirectories()
+    XCTAssertTrue(shortcuts.isEmpty, "借用管理员读盘不能向普通用户公开管理员的媒体库根目录")
     await stub.respond("/mediaserver/detail", status: 404)
-    search.play(nil)
+    app.findDisc(for: target)
     await app.resolvingTask?.value
     let reads = await stub.calls(under: "/storage/")
     XCTAssertTrue(reads.isEmpty, "本人条目已经失效，不能查找原盘")
@@ -3900,14 +3900,17 @@ extension AccountSwitchingTests {
     let root = try XCTUnwrap(DiscPath("/data/movies/Film"))
     try await stub.respondToDiscList("/data/movies/", items: [.directory(root)])
     _ = try await stubMemberDisc(root)
-    search.play(nil)
+    let found = try await search.find()
+    XCTAssertEqual(found.entries.map(\.root), [root], "普通用户和管理员一样，先列出找到的盘")
+    XCTAssertFalse(app.isResolving)
+    XCTAssertNil(app.discPicker.request)
+    app.findDisc(for: target)
     for _ in 0..<200 where app.discPicker.request == nil && app.failure == nil {
       try await Task.sleep(for: .milliseconds(10))
     }
     let request = try XCTUnwrap(app.discPicker.request, "\(String(describing: app.failure))")
     XCTAssertEqual(request.options.count, 1)
-    XCTAssertFalse(request.options.contains { $0.label.contains("/data") })
-    XCTAssertTrue(request.acceptsFolder)
+    XCTAssertFalse(request.options.contains { $0.detail?.contains("/data") == true })
     let paths = await stub.discRequests
     XCTAssertTrue(paths.contains("/data/movies/"))
     XCTAssertTrue(paths.contains("/data/movies/Film/BDMV/"))
@@ -3918,8 +3921,18 @@ extension AccountSwitchingTests {
     app.discPicker.finish(request.id, cancelled: true)
     await app.resolvingTask?.value
     XCTAssertNil(app.session)
+    let manual = try await app.checkMovieDisc(root, for: media)
+    var selected = DiscPanelSelection()
+    selected.includeFolder(manual, in: search)
+    selected.choose(root)
+    await stub.respond("/mediaserver/detail", status: 404)
+    app.invalidateItemDetails()
+    try XCTUnwrap(selected.playback(in: search, hasFile: false, movieFilesUnavailable: true)).start()
+    await app.resolvingTask?.value
+    XCTAssertNil(app.session, "手动指定目录也必须核实本人媒体库的电影")
+    XCTAssertNotNil(app.failure)
     defaults.set("hide", forKey: key)
-    XCTAssertNil(DiscSearch(api, media: media, available: nil, hasServerItem: true, play: { _ in }))
+    XCTAssertNil(DiscSearch(api, media: media, known: nil, serverTarget: target))
   }
 
   func testMemberDiscLookupUsesOnlyMatchingMountWithoutSharingSetup() async throws {
@@ -3969,7 +3982,6 @@ extension AccountSwitchingTests {
     for _ in 0..<150 where app.discPicker.request == nil { try await Task.sleep(for: .milliseconds(5)) }
     let request = try XCTUnwrap(app.discPicker.request)
     XCTAssertEqual(request.options.count, 1)
-    XCTAssertTrue(request.acceptsFolder)
     app.discPicker.finish(request.id, cancelled: true)
     _ = try? await lookup.value
     let paths = await stub.discRequests
@@ -4066,15 +4078,15 @@ extension AccountSwitchingTests {
     XCTAssertTrue(browsing.isEmpty, "浏览时只查整理记录")
     let hinted = try XCTUnwrap(app.cachedDiscs(for: media))
     XCTAssertEqual(hinted.entries.map(\.root), [root])
-    XCTAssertNil(DiscSearch(api, media: media, available: hinted, play: { _ in }), "本人看不到的电影不给入口")
-    let search = try XCTUnwrap(DiscSearch(api, media: media, available: hinted, hasServerItem: true, play: { _ in }))
-    XCTAssertEqual(search.available, hinted)
+    let target = PlaybackTarget.serverItem(serverName: server.name, itemID: "42", destination: server.destination)
+    XCTAssertNil(DiscSearch(api, media: media, known: hinted, serverTarget: nil), "本人看不到的电影不给入口")
+    let search = try XCTUnwrap(DiscSearch(api, media: media, known: hinted, serverTarget: target))
+    XCTAssertEqual(search.known?.inventory, hinted)
 
     let found = try await app.searchDiscs(for: media)
     XCTAssertEqual(found.entries.map(\.root), [root])
     XCTAssertEqual(app.cachedDiscs(for: media)?.entries.map(\.root), [root], "查找结果要留在本人账号里")
 
-    let target = PlaybackTarget.serverItem(serverName: server.name, itemID: "42", destination: server.destination)
     let searched = await stub.calls(under: "/storage/").count
     await stub.respond("/mediaserver/detail", status: 404)
     app.findDisc(for: target, media: media, inventory: found)

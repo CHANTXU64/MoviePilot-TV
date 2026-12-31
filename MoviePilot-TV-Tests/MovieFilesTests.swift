@@ -274,6 +274,7 @@ final class MovieFilesTests: XCTestCase {
     panel.load(partial, partial: true)
     XCTAssertTrue(panel.searching)
     XCTAssertTrue(panel.canPlay)
+    XCTAssertTrue(panel.canChooseDisc, "有文件完成核对后就可选盘，不必等待其他服务器")
     XCTAssertTrue(panel.offersRetry)
     XCTAssertTrue(panel.isRefreshing)
     panel.choose(b)
@@ -281,6 +282,26 @@ final class MovieFilesTests: XCTestCase {
     panel.load(list([ready(a), ready(b)]))
     XCTAssertEqual(panel.current?.id, b.id)
     XCTAssertFalse(panel.offersRetry)
+  }
+
+  func testDiscSelectionCanProceedWhileMovieFilesLoadOrFail() {
+    var panel = MoviePlaybackPanel()
+    XCTAssertTrue(panel.prefersFile(afterSearch: false))
+    XCTAssertFalse(panel.prefersFile(afterSearch: true))
+    XCTAssertTrue(panel.filesUnavailable)
+    panel.load(nil)
+    XCTAssertFalse(panel.prefersFile(afterSearch: false))
+    XCTAssertTrue(panel.canPlay, "无盘时仍可从原来的入口重试")
+    panel.load(list([], unread: ["offline"]))
+    XCTAssertFalse(panel.prefersFile(afterSearch: true))
+    XCTAssertTrue(panel.filesUnavailable)
+    panel.beginRefresh()
+    XCTAssertTrue(panel.canChooseDisc, "没有旧文件时重新读取也不阻塞手动读盘")
+    panel.load(list([]))
+    XCTAssertFalse(panel.filesUnavailable, "已核实没有普通文件的媒体库仍可关联原盘")
+    panel.load(list([MovieFileOption(file: file("42"), details: nil)]))
+    XCTAssertTrue(panel.prefersFile(afterSearch: true))
+    XCTAssertFalse(panel.filesUnavailable)
   }
 
   func testMoviePanelDistinguishesMissingFilesFromUnavailableDetails() {

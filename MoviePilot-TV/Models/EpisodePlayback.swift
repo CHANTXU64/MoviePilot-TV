@@ -321,6 +321,8 @@ nonisolated struct EpisodeFilePick: Equatable, Sendable {
   var tracks = RequestedTracks()
   /// 预览时实际读到的文件。试看刚入库时，集列表可能还没有这份候选。
   var candidate: EpisodeFileCandidate? = nil
+  /// 仅面板本次起播的指定蓝光版本需要手选标题。
+  var manualDiscTitle = false
 
   func versionID(for file: ServerFileRef) -> String? {
     isVersionChosen && file == self.file ? sourceID : nil

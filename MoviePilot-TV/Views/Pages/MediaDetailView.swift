@@ -131,6 +131,8 @@ struct MediaDetailView: View {
   @FocusState private var focusedAuxiliaryHeader: DetailHeaderAccessory?
   @Environment(\.playbackFocusHandoff) private var playbackFocusHandoff
   @State private var showsPlaybackOptions = false
+  /// 是从蓝光原盘图标打开的。面板里的查找会让头部的「播放」出现或消失，关掉后要给焦点找位置。
+  @State private var optionsFromDiscButton = false
   /// 等面板退场再起播，播放界面不能盖在还没关掉的面板上。
   @State private var afterPlaybackOptions: (() -> Void)?
 
@@ -512,7 +514,6 @@ struct MediaDetailView: View {
             && (!preloadTask.preloadsEpisodeGroups || seasons.episodeGroupCatalog.loadRequest > 0))
       }
     }
-    .environmentObject(subscriptionHandler)
     .onDisappear {
       cancelHeaderSubscriptionActions()
       requestsSeasonFocus = false
@@ -728,7 +729,8 @@ struct MediaDetailView: View {
     }
     .sheet(isPresented: $showsPlaybackOptions, onDismiss: runAfterPlaybackOptions) {
       MoviePlaybackSheet(
-        movie: viewModel.detail, resumes: viewModel.movieWatchState?.resumes == true,
+        movie: viewModel.detail, inLibrary: viewModel.inAppPlaybackTarget != nil,
+        resumes: viewModel.movieWatchState?.resumes == true,
         header: viewModel.moviePlayDecision?.target.movieFile,
         loadFiles: { await viewModel.movieFileOptions(onUpdate: $0) },
         setPreferred: viewModel.movieFilePreferenceWriter,
@@ -743,6 +745,18 @@ struct MediaDetailView: View {
               returningTo: .detailHeader(routeID: routeID), on: apiService.sessionScope.playbackCoordinator
             ) {
               viewModel.playMovie(choice)
+            }
+          }
+          showsPlaybackOptions = false
+        },
+        onPlayDisc: { disc in
+          let snapshot = apiService.sessionSnapshot()
+          afterPlaybackOptions = {
+            guard apiService.isSessionUnchanged(from: snapshot) else { return }
+            playbackFocusHandoff.play(
+              returningTo: .detailHeader(routeID: routeID), on: apiService.sessionScope.playbackCoordinator
+            ) {
+              disc.start()
             }
           }
           showsPlaybackOptions = false
@@ -817,9 +831,13 @@ struct MediaDetailView: View {
   }
 
   private func runAfterPlaybackOptions() {
-    let action = afterPlaybackOptions
-    afterPlaybackOptions = nil
-    action?()
+    if let action = afterPlaybackOptions {
+      afterPlaybackOptions = nil
+      return action()
+    }
+    // 打开面板的按钮还在时，系统自己会把焦点还给它。
+    guard optionsFromDiscButton == showsHeaderPlay, navigationCoordinator.topEntryID == routeID else { return }
+    if showsHeaderPlay { focusedButton = .play } else { focusedAuxiliaryHeader = .discSearch }
   }
 
   private func navigateFromSecondPage(to destination: Person) {
@@ -1170,9 +1188,18 @@ struct MediaDetailView: View {
           .focused($focusedAuxiliaryHeader, equals: .trailer)
           .transition(.opacity)
         }
-        if !showsHeaderPlay, let movieSearch {
-          DiscSearchButton(search: movieSearch, compact: true)
-            .focused($focusedAuxiliaryHeader, equals: .discSearch)
+        if !showsHeaderPlay, movieSearch(for: nil)?.canSearch == true {
+          Button {
+            optionsFromDiscButton = true
+            showsPlaybackOptions = true
+          } label: {
+            Image(systemName: AppSymbol.bluRayDisc)
+              .foregroundStyle(.primary)
+          }
+          .buttonBorderShape(.circle)
+          .focused($focusedAuxiliaryHeader, equals: .discSearch)
+          .transition(.opacity)
+          .accessibilityLabel("蓝光原盘")
         }
         other()
       }
@@ -1224,54 +1251,24 @@ struct MediaDetailView: View {
     }
   }
 
-  private var movieSearch: DiscSearch? { movieSearch(for: nil) }
-
   private func movieSearch(for file: MovieFile?) -> DiscSearch? {
     guard allowsRequests, !isEntryLoading, viewModel.detail.type == "电影" else { return nil }
-    let header = viewModel.movieServerTarget
-    let serverItem = file.map { PlaybackTarget.movieFile($0.target(expected: LibraryItemExpectation(media: viewModel.detail)),
-      fallback: nil) } ?? header
-    return DiscSearch(apiService, media: viewModel.detail, available: viewModel.movieDisc, hasServerItem: serverItem != nil) { inventory in
-      let snapshot = apiService.sessionSnapshot()
-      let play = {
-        guard apiService.isSessionUnchanged(from: snapshot) else { return }
-        let coordinator = apiService.sessionScope.playbackCoordinator
-        let target: PlaybackTarget
-        if let inventory, let local = inventory.target(),
-          viewModel.movieDisc == inventory || coordinator.cachedDiscs(for: viewModel.detail) == inventory {
-          target = serverItem ?? local
-        } else if inventory == nil, let serverItem {
-          target = serverItem
-        } else {
-          coordinator.inform("原盘已变化，请重新进入详情页")
-          return
-        }
-        guard file != nil || header == viewModel.movieServerTarget else {
-          coordinator.inform("播放文件已变化，请重新选择")
-          return
-        }
-        playbackFocusHandoff.play(returningTo: .detailHeader(routeID: routeID), on: coordinator) {
-          if serverItem != nil { coordinator.findDisc(for: target, media: viewModel.detail, inventory: inventory) }
-          else { coordinator.play(target, media: viewModel.detail) }
-        }
-      }
-      if showsPlaybackOptions {
-        afterPlaybackOptions = play
-        showsPlaybackOptions = false
-      } else { play() }
+    let selected = file.map {
+      PlaybackTarget.movieFile($0.target(expected: LibraryItemExpectation(media: viewModel.detail)), fallback: nil)
     }
+    return DiscSearch(
+      apiService, media: viewModel.detail, known: viewModel.movieDisc, serverTarget: selected ?? viewModel.movieServerTarget)
   }
 
   @ViewBuilder
   private var playbackOptionsButton: some View {
-    let playbackTarget = viewModel.inAppPlaybackTarget
+    let playbackTarget = viewModel.displayedPlaybackTarget
     // 剧在集列表里逐集选。
-    if viewModel.detail.type == "电影", playbackTarget == nil, viewModel.movieDisc != nil {
-      if let movieSearch { DiscSearchButton(search: movieSearch, compact: true) }
-    } else if viewModel.detail.type == "电影" {
+    if viewModel.detail.type == "电影" {
       Button {
         guard allowsRequests, !isEntryLoading, playbackTarget != nil else { return }
-        viewModel.freezeHeaderSelection()
+        if viewModel.inAppPlaybackTarget != nil { viewModel.freezeHeaderSelection() }
+        optionsFromDiscButton = false
         showsPlaybackOptions = true
       } label: {
         Image(systemName: AppSymbol.playbackOptions)
@@ -1996,6 +1993,7 @@ struct MediaDetailView: View {
     DetailMediaShelf(
       title: viewModel.recommendationsShelfTitle,
       paginator: viewModel.recommendPaginator,
+      subscriptionHandler: subscriptionHandler,
       tail: viewModel.shelfTail(for: viewModel.recommendPaginator),
       onRetry: { viewModel.retryShelf(viewModel.recommendPaginator) },
       showsHeader: showsHeader,
@@ -2011,6 +2009,7 @@ struct MediaDetailView: View {
       DetailMediaShelf(
         title: "豆瓣推荐",
         paginator: viewModel.doubanRecommendPaginator,
+        subscriptionHandler: subscriptionHandler,
         tail: viewModel.shelfTail(for: viewModel.doubanRecommendPaginator),
         onRetry: { viewModel.retryShelf(viewModel.doubanRecommendPaginator) },
         showsHeader: showsHeader,
@@ -2028,6 +2027,7 @@ struct MediaDetailView: View {
       DetailMediaShelf(
         title: title,
         paginator: viewModel.sourceRecommendPaginator,
+        subscriptionHandler: subscriptionHandler,
         tail: viewModel.shelfTail(for: viewModel.sourceRecommendPaginator),
         onRetry: { viewModel.retryShelf(viewModel.sourceRecommendPaginator) },
         showsHeader: showsHeader,
@@ -2042,6 +2042,7 @@ struct MediaDetailView: View {
     DetailMediaShelf(
       title: "类似",
       paginator: viewModel.similarPaginator,
+      subscriptionHandler: subscriptionHandler,
       tail: viewModel.shelfTail(for: viewModel.similarPaginator),
       onRetry: { viewModel.retryShelf(viewModel.similarPaginator) },
       showsHeader: showsHeader,

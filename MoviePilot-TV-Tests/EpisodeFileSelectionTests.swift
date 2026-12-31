@@ -717,8 +717,10 @@ final class EpisodeFileSelectionTests: XCTestCase {
     var request = original.request
     request.retry += 1
     let refreshed = EpisodePanelFile(request)
+    XCTAssertEqual(original.restoringSelection(for: request)?.pick?.sourceID, "b")
     var reads = 0
     await refreshed.load(preserving: original) { _ in
+      XCTAssertEqual(refreshed.restoringSelection(for: request)?.pick?.sourceID, "b")
       reads += 1
       return details
     }
@@ -823,6 +825,24 @@ final class EpisodeFileSelectionTests: XCTestCase {
       }, onRemember: { _ in }, onAction: { _, _ in })
     let stops = try await focusStops(in: sheet)
     XCTAssertEqual(stops, 1, "只应有播放按钮，上一集重读过不应让本集多出读取中按钮")
+  }
+
+  func testPickedDiscMakesPanelPlayableAndKeepsTrialReason() throws {
+    let entry = DiscInventory.Entry(root: try XCTUnwrap(DiscPath("/library/Show/S01E01-E12")), range: nil, verified: true)
+    let missing = EpisodeEntry(availability: .notOnServer, trialBlock: .unsupported("试看需要管理员账号")).panel
+    XCTAssertFalse(missing.buttons.contains(.play))
+    let ready = EpisodeActionSheet.panel(for: .disc(entry), replacing: missing)
+    XCTAssertEqual(ready.tone, .ready)
+    XCTAssertEqual(ready.headline, "可以播放")
+    XCTAssertEqual(ready.detail, "蓝光原盘")
+    XCTAssertEqual(ready.buttons, [.play] + missing.buttons)
+    XCTAssertEqual(ready.trialNote, missing.trialNote ?? missing.detail, "换掉结论后仍要说明为什么不能试看")
+    XCTAssertEqual(ready.defaultButtonIndex, 0)
+    let undecided = EpisodeActionSheet.panel(for: .undecided, replacing: missing)
+    XCTAssertEqual(undecided.tone, .caution)
+    XCTAssertEqual(undecided.buttons.first, .play)
+    let playable = EpisodeEntry(availability: .playable(server: "emby")).panel
+    XCTAssertEqual(EpisodeActionSheet.panel(for: .disc(entry), replacing: playable).buttons, playable.buttons, "播放按钮不重复")
   }
 
   func testUnavailableTrialStillTakesFocus() async throws {

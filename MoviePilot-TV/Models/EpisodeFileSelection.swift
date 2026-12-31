@@ -57,7 +57,7 @@ nonisolated struct EpisodeFileCandidate: Equatable, Sendable, Identifiable {
     !isManualOnly && item.seriesID != nil && item.seasonNumber != nil && item.episodeNumber != nil
   }
 
-  private var durationLabel: String? {
+  var durationLabel: String? {
     guard let seconds = item.runtimeSeconds, seconds.isFinite, seconds >= 60 else { return nil }
     return "\(Int(min(seconds / 60, 99999))) 分钟"
   }
@@ -233,6 +233,13 @@ nonisolated struct EpisodeFileSelection: Equatable, Sendable {
   }
 
   var source: ServerMediaSource? { details.sources[choice.index] }
+
+  var discTitlePick: EpisodeFilePick? {
+    guard source?.isBluRayFolder == true, choice.role != .extra, canPickTracks,
+      details.candidate?.isManualOnly != true else { return nil }
+    return EpisodeFilePick(file: details.file, sourceID: sourceID, isVersionChosen: true,
+      candidate: details.candidate, manualDiscTitle: true)
+  }
 
   func versionSource(_ id: String) -> ServerMediaSource? {
     if id == details.defaultSourceID { return details.sources[details.defaultChoice.index] }

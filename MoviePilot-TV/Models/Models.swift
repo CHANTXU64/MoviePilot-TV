@@ -1781,7 +1781,7 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
   /// 本地投影只存在于继续观看行，不进入媒体服务器协议。
   var localDisc: LocalWatchPositions.Context?
   var discHomeCard: DiscHomeCard?
-  var localDiscLabel: String? { localDisc.map { $0.label ?? "蓝光原盘" } }
+  var localDiscLabel: String? { localDisc.map { DiscEdition.title(forSaved: $0.label) } }
 
   /// 图片 URL 在主线程按当前图片设置计算，避免后台 JSON 解码访问主线程 APIService。
   /// `cardPosterPixelWidth` 只给卡片用；详情入口拿同一个 URL 当全屏背景兜底，不传，保持原图。

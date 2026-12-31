@@ -49,7 +49,7 @@ struct SystemView: View {
   #endif
   @State private var clearingMemory: APIServiceSessionSnapshot?
   @State private var showsEpisodeTrialRule = false
-  @State private var showsDiscSettings = false
+  @State private var showsDiscMappings = false
   /// 等待确认的退出登录或移除账号。
   @State private var accountConfirmation: AccountConfirmation?
   /// 添加账号、重新登录表单，由根视图呈现。
@@ -266,7 +266,7 @@ struct SystemView: View {
       revokingPlaintext = nil
       clearingMemory = nil
       showsEpisodeTrialRule = false
-      showsDiscSettings = false
+      showsDiscMappings = false
       accountConfirmation = nil
       accountForm = nil
     }
@@ -347,8 +347,8 @@ struct SystemView: View {
     .sheet(isPresented: $showAppInfo) {
       appInfoSheet
     }
-    .sheet(isPresented: $showsDiscSettings) {
-      BluRaySettingsView(api: apiService)
+    .sheet(isPresented: $showsDiscMappings) {
+      DiscMappingSheet(api: apiService)
     }
     .sheet(isPresented: $showsEpisodeTrialRule) {
       EpisodeTrialRuleSheet(service: apiService.sessionScope.episodeTrial, apiService: apiService)
@@ -415,7 +415,7 @@ struct SystemView: View {
       Button("清除", role: .destructive) { viewModel.clearPlaybackMemory(for: snapshot) }
       Button("取消", role: .cancel) {}
     } message: { _ in
-      Text("将清除当前账号在这台 Apple TV 上记住的音轨、字幕、文本样式、播放版本、蓝光选盘和盘内播放列表选择、首选文件、上次播放的电影文件和剧集服务器、画面比例和各部剧的片头片尾设置。播放进度和各项预设会保留。")
+      Text("将清除当前账号在这台 Apple TV 上记住的音轨、字幕、文本样式、播放版本、蓝光原盘和标题的选择、首选文件、上次播放的电影文件和剧集服务器、画面比例和各部剧的片头片尾设置。播放进度和各项预设会保留。")
     }
   }
 
@@ -495,7 +495,7 @@ struct SystemView: View {
   private var settingsCanHandleExit: Bool {
     !topShelfPresentation.blocksInteraction && isSelected
       && !showAppInfo && updateNotice == nil && selectedDetail == nil
-      && !showLogoutConfirmation && clearingMemory == nil && !showsEpisodeTrialRule && !showsDiscSettings
+      && !showLogoutConfirmation && clearingMemory == nil && !showsEpisodeTrialRule && !showsDiscMappings
       && accountConfirmation == nil && accountForm == nil && revokingPlaintext == nil && orderResetPage == nil
   }
 
@@ -1923,12 +1923,6 @@ struct SystemView: View {
   private var playbackPage: some View {
     VStack(spacing: 38) {
       playbackSections(viewModel.playbackSettingSections)
-      if viewModel.backendSupportsInAppPlayback, viewModel.inAppPlaybackEnabled, apiService.canOfferDiscSearch {
-        section(nil) {
-          Button { showsDiscSettings = true } label: { row("蓝光原盘", showsDisclosure: true) }
-            .focused($focusedItem, equals: .bluRay)
-        }
-      }
     }
   }
 
@@ -1970,6 +1964,25 @@ struct SystemView: View {
       }
       .font(.body.bold())
       .focused($focusedItem, equals: .inAppPlayback)
+    case .discSearchButton:
+      DiscSearchModeMenu(
+        title: "蓝光原盘查找按钮", coordinator: apiService.sessionScope.playbackCoordinator
+      ) { value in
+        row("蓝光原盘查找按钮", value: value, isShared: isShared(.discSearchButton))
+      }
+      .focused($focusedItem, equals: .discSearchButton)
+    case .discMappings:
+      if apiService.canRequestSuperUserEndpoints {
+        let count = apiService.verifiedDiscSettings.mappings.count
+        Button {
+          showsDiscMappings = true
+        } label: {
+          row("蓝光目录映射", value: count == 0 ? "未添加" : "\(count) 条", showsDisclosure: true)
+        }
+        .focused($focusedItem, equals: .discMappings)
+      } else {
+        readOnlySettingRow("蓝光目录映射", value: "仅管理员可修改", focus: .discMappings)
+      }
     case .upscalesFullHDVideo:
       if UpscaleAvailability.isSupported {
         Toggle(
@@ -2434,8 +2447,8 @@ struct SystemView: View {
       return "每个账号有自己的搜索记录和大部分设置。"
     case .playbackSettings:
       guard viewModel.backendSupportsInAppPlayback else { return playbackVersionRequirement.detail }
-      // 第一组就是应用内播放开关；关着时子页只有这一项，不列其他内容。
-      return SystemSettingsNavigation.joinedList(viewModel.playbackSettingSections.dropFirst().map(\.title))
+      // 应用内播放关着时子页只有这个开关，没有带标题的分组，不列其他内容。
+      return SystemSettingsNavigation.joinedList(viewModel.playbackSettingSections.compactMap(\.title))
     case .playbackPreferences, .librarySettings, .displayAndPages, .detailSettings, .searchSettings, .about:
       return SystemSettingsNavigation.rootCategorySummary(for: focusedItem, availability: settingsAvailability)
     case .memoryOptimization:
@@ -2522,9 +2535,15 @@ struct SystemView: View {
         : "默认手动，进入片尾时连按两下播放键播放下一集。自动切集可能错过彩蛋。关闭后仍可在播完时连播。播放器「…」里的「本剧片头片尾」会同时覆盖两项预设，所有季共用。"
     case .clearMemory:
       guard apiService.accountData.hasPreferenceAccount else { return "账号信息恢复后才能清除。" }
-      return "清除选轨、选版、蓝光选盘、盘内播放列表选择、首选文件、上次播放的电影文件和剧集服务器、画面比例和各部剧的片头片尾记忆。播放进度和各项预设会保留。播放记忆仅保存在本机，存储空间不足时可能被系统清理。"
-    case .bluRay:
-      return "通过 MoviePilot 读取本地媒体库中的蓝光文件夹。"
+      return "清除选轨、选版、蓝光原盘和标题的选择、首选文件、上次播放的电影文件和剧集服务器、画面比例和各部剧的片头片尾记忆。播放进度和各项预设会保留。播放记忆仅保存在本机，存储空间不足时可能被系统清理。"
+    case .discSearchButton:
+      return "在电影和单集的播放选项里显示“查找蓝光原盘”，用来找 NAS 上的蓝光文件夹。选“自动”时，有媒体库经 MoviePilot 播放才显示。选“关”不影响已经找到的原盘。"
+    case .discMappings:
+      if viewModel.moviePilotOnly, apiService.backendVersion.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) {
+        return "只使用 MoviePilot 播放时无法获取 Emby 本地路径。已有映射会保留，恢复直连后生效。"
+      }
+      let text = "仅适用于 Emby 直连。找不到原盘或对应错了才需要添加。"
+      return apiService.canRequestSuperUserEndpoints ? text : text + "请切换到管理员账号修改，改好后当前账号也能用。"
     case .moviePilotOnly:
       return "仅用 MoviePilot 提供的播放信息，无法获取媒体库的预告片和花絮。管理员仍可查找 TMDB 预告片。视频可能直连或中转。更改后请重启 App。"
     #if MPTV_YOUTUBE_IN_APP
@@ -2946,7 +2965,7 @@ enum SystemSettingsFocus: Hashable {
     guard accountCount > 1 else { return false }
     switch self {
     case .selectAccountAtLaunch, .preloadTMDBDetails, .memoryOptimization, .logRecording, .losslessSurroundAudio,
-      .moviePilotOnly, .fastStart, .defaultLibraryDetail, .showIndependentVideos, .libraryFolder:
+      .moviePilotOnly, .fastStart, .discSearchButton, .defaultLibraryDetail, .showIndependentVideos, .libraryFolder:
       return true
     #if MPTV_YOUTUBE_IN_APP
     case .forceYouTubeApp:
@@ -3042,7 +3061,7 @@ enum SystemSettingsFocus: Hashable {
   #if MPTV_YOUTUBE_IN_APP
   case forceYouTubeApp
   #endif
-  case bluRay
+  case discSearchButton, discMappings
   case defaultOpenTMDBDetail
   case preloadTMDBDetails
   case focusEmphasis

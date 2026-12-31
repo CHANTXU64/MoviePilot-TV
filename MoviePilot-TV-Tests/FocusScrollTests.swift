@@ -289,11 +289,11 @@ final class FocusScrollTests: XCTestCase {
       return try JSONDecoder().decode(Person.self, from: Data(json.utf8))
     }
     let trending = ResultRow(
-      title: nil, rowId: "trending", items: movies, tail: .none, loadsPageImages: false,
+      title: nil, rowId: "trending", items: movies, subscriptionHandler: SubscriptionHandler(apiService: api),
+      tail: .none, loadsPageImages: false,
       onLoadMore: { _ in }, onRetry: {}, onShareTapped: { _ in }
     )
     .environmentObject(coordinator)
-    .environmentObject(SubscriptionHandler(apiService: api))
     .environmentObject(MediaActionHandler(apiService: api))
     .environmentObject(api)
     try await withWindow(trending) { window in
@@ -438,10 +438,10 @@ final class FocusScrollTests: XCTestCase {
     XCTAssertEqual(first.items.count, 40)
     let results = VStack {
       Button("搜索框") {}
-      UnifiedSearchResult(viewModel: search, imageLifecycle: coordinator.rootLifecycle, onShareTapped: { _ in })
+      UnifiedSearchResult(viewModel: search, imageLifecycle: coordinator.rootLifecycle,
+        subscriptionHandler: SubscriptionHandler(apiService: api), onShareTapped: { _ in })
     }
     .environmentObject(coordinator)
-    .environmentObject(SubscriptionHandler(apiService: api))
     .environmentObject(MediaActionHandler(apiService: api))
     .environmentObject(api)
     try await withWindow(results) { window in

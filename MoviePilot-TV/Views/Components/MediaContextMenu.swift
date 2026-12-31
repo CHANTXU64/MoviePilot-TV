@@ -209,7 +209,7 @@ struct MediaContextMenuItems: View {
 
 struct MediaContextMenu: ViewModifier {
   let item: MediaInfo
-  @EnvironmentObject var subscriptionHandler: SubscriptionHandler
+  let subscriptionHandler: SubscriptionHandler
 
   // 可选的自定义订阅操作
   var onSubscribe: ((MediaInfo) -> Void)? = nil
@@ -230,11 +230,13 @@ struct MediaContextMenu: ViewModifier {
 extension View {
   func mediaContextMenu(
     item: MediaInfo,
+    subscriptionHandler: SubscriptionHandler,
     onSubscribe: ((MediaInfo) -> Void)? = nil
   ) -> some View {
     self.modifier(
       MediaContextMenu(
         item: item,
+        subscriptionHandler: subscriptionHandler,
         onSubscribe: onSubscribe
       )
     )

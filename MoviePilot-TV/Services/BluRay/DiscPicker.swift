@@ -14,26 +14,27 @@ final class DiscPicker: ObservableObject {
   enum Host { case player, interruption }
 
   struct Option: Identifiable {
-    let id: UUID
-    let label: String
-    let canRemember: Bool
+    let id = UUID()
+    let title: String
+    var detail: String?
+    /// 选中后记住，下次播放直接沿用。
+    var remembers = false
   }
   struct Request: Identifiable {
     let id: UUID
+    /// 片名或剧名。
+    let work: String?
     let options: [Option]
     let partial: Bool
     let host: DiscPicker.Host
-    /// 可以输入一个原盘目录来核对。
-    let acceptsFolder: Bool
     let canUseOriginal: Bool
     let feedback: String?
     let episodeNumber: Int?
+    /// 选的是盘里的标题，不是盘。
     let playlist: Bool
   }
   struct Decision {
     let id: UUID?
-    let remember: Bool
-    var text: String?
     var original = false
   }
   @Published private(set) var request: Request?
@@ -47,19 +48,18 @@ final class DiscPicker: ObservableObject {
   private var reply: CheckedContinuation<Decision, Error>?
   private var decision: Decision?
 
-  func choose(_ options: [Option], partial: Bool, host: DiscPicker.Host,
-    acceptsFolder: Bool = false, canUseOriginal: Bool = false, feedback: String? = nil, episodeNumber: Int? = nil,
+  func choose(_ options: [Option], work: String?, partial: Bool, host: DiscPicker.Host,
+    canUseOriginal: Bool = false, feedback: String? = nil, episodeNumber: Int? = nil,
     playlist: Bool = false) async throws -> Decision {
     try Task.checkCancellation()
     guard DiscInteraction.current != .silent else { throw DiscError.incompleteSearch }
-    guard request == nil, !options.isEmpty || acceptsFolder else { throw DiscError.missing }
+    guard request == nil, !options.isEmpty else { throw DiscError.missing }
     let id = UUID()
     return try await withTaskCancellationHandler {
       try await withCheckedThrowingContinuation { reply in
         self.reply = reply
         decision = nil
-        request = Request(id: id, options: options, partial: partial, host: host,
-          acceptsFolder: acceptsFolder,
+        request = Request(id: id, work: work?.nilIfBlank, options: options, partial: partial, host: host,
           canUseOriginal: canUseOriginal && DiscInteraction.current != .afterFailure, feedback: feedback, episodeNumber: episodeNumber, playlist: playlist)
       }
     } onCancel: {
@@ -67,19 +67,14 @@ final class DiscPicker: ObservableObject {
     }
   }
 
-  func pick(_ option: Option, remember: Bool, for id: UUID) {
+  func pick(_ option: Option, for id: UUID) {
     guard let request, request.id == id, request.options.contains(where: { $0.id == option.id }) else { return }
-    decision = Decision(id: option.id, remember: remember && option.canRemember)
+    decision = Decision(id: option.id)
   }
 
   func useOriginal(_ id: UUID) {
     guard request?.id == id, request?.canUseOriginal == true else { return }
-    decision = Decision(id: nil, remember: false, original: true)
-  }
-
-  func submit(_ raw: String, for id: UUID) {
-    guard request?.id == id, request?.acceptsFolder == true, let text = raw.nilIfBlank else { return }
-    decision = Decision(id: nil, remember: false, text: text)
+    decision = Decision(id: nil, original: true)
   }
 
   func finish(_ id: UUID, cancelled: Bool = false) {
@@ -99,7 +94,6 @@ struct DiscPickerHost: ViewModifier {
   let host: DiscPicker.Host
   @State private var presented: DiscPicker.Request?
   @State private var presentingID: UUID?
-  @State private var inputText = ""
 
   func body(content: Content) -> some View {
     if host == .interruption {
@@ -143,56 +137,59 @@ struct DiscPickerHost: ViewModifier {
 
   private func choices(_ request: DiscPicker.Request, close: @escaping () -> Void) -> some View {
     VStack(spacing: 24) {
-      if let number = request.episodeNumber {
-        Text("选择第 \(number) 集的播放列表").font(.title2.bold())
-        Text("无法确定对应的节目。选择合集会整段播放。").foregroundStyle(.secondary)
-      } else if request.playlist {
-        Text("选择蓝光播放列表").font(.title2.bold())
-      } else {
-        Text("选择蓝光原盘").font(.title2.bold())
-        Text(request.options.isEmpty ? "未自动找到原盘，可以补充线索后重试。" : "请选择本次要看的原盘。每张盘分别记录续播位置。")
-          .foregroundStyle(.secondary)
+      Text(request.heading).font(.title2.bold())
+      if let work = request.work { Text(work).font(.headline) }
+      if let note = request.note {
+        Text(note).foregroundStyle(.secondary).multilineTextAlignment(.center)
       }
-      if let feedback = request.feedback { Text(feedback).foregroundStyle(.orange) }
-      if request.partial, !request.options.isEmpty { Text("仅列出已核实的部分原盘").foregroundStyle(.secondary) }
       ScrollView {
         VStack(spacing: 24) {
           ForEach(request.options) { option in
-            Button(option.label) {
-              picker.pick(option, remember: false, for: request.id)
+            Button {
+              picker.pick(option, for: request.id)
               close()
-            }
-            if option.canRemember {
-              Button(request.episodeNumber == nil ? "播放并记住「\(option.label)」对应当前版本" : "播放并记住「\(option.label)」对应本集") {
-                picker.pick(option, remember: true, for: request.id)
-                close()
+            } label: {
+              VStack(alignment: .leading, spacing: 4) {
+                Text(option.title)
+                if let detail = option.detail {
+                  Text(detail).font(.caption).foregroundStyle(.secondary)
+                }
               }
+              .frame(maxWidth: .infinity, alignment: .leading)
+              .monospacedDigit()
             }
           }
           if request.canUseOriginal {
-            Button("使用媒体服务器原版本播放") {
+            Button {
               picker.useOriginal(request.id)
               close()
+            } label: {
+              Text("播放媒体库里的版本").frame(maxWidth: .infinity)
             }
           }
-          if request.acceptsFolder {
-            SheetTextField(title: "目录", placeholder: "MoviePilot 媒体库中的原盘目录", text: $inputText)
-              .textInputAutocapitalization(.never).autocorrectionDisabled()
-            Button("核对这个目录") {
-              picker.submit(inputText, for: request.id)
-              close()
-            }
-            .disabled(inputText.nilIfBlank == nil)
-          }
-          Button("取消", role: .cancel) { close() }
+          Button(role: .cancel) { close() } label: { Text("取消").frame(maxWidth: .infinity) }
         }
         .padding(44)
+      }
+      if let feedback = request.feedback ?? (request.partial ? "有些目录没读到，可能还有别的盘。" : nil) {
+        Text(feedback).font(.caption).foregroundStyle(.secondary)
       }
     }
     .frame(width: 800)
     .padding(60)
     .applySheetStyles()
-    .onChange(of: request.id, initial: true) { inputText = "" }
     .onExitCommand { close() }
+  }
+}
+
+private extension DiscPicker.Request {
+  var heading: String {
+    guard playlist else { return "选择蓝光原盘" }
+    return episodeNumber.map { "选择第 \($0) 集的标题" } ?? "选择标题"
+  }
+
+  var note: String? {
+    guard playlist, episodeNumber != nil else { return nil }
+    return "可以参考本集片长选择标题。选合集会整段播放。"
   }
 }

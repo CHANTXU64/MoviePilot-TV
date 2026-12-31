@@ -839,7 +839,7 @@ private struct EpisodeBrowser: View {
       loadsImage: loadsImage,
       status: canPlayDisc ? .playable : entry?.cardStatus,
       watchProgress: entry == nil ? nil : currentAvailability(season: episode.seasonNumber)?.watchProgress[episode.id],
-      accessibilityStatus: canPlayDisc ? "可播放本地蓝光原盘" : entry?.accessibilityStatus,
+      accessibilityStatus: canPlayDisc ? "可播放蓝光原盘" : entry?.accessibilityStatus,
       // 没有应用内播放时长按只有「详情」，和有播放时一样都有长按菜单。
       menuActions: canPlayDisc ? [.play, .details] : entry?.menuActions ?? [.details],
       onSelect: { select(episode) },
@@ -908,9 +908,26 @@ private struct EpisodeBrowser: View {
   }
 
   private func discOption(_ episode: MoviePilotEpisode) -> DiscInventory? {
-    guard apiService.canReadLocalDisc, let inventory = group.discs[episode.seasonNumber],
-      inventory.work.group == groupID, !inventory.candidates(for: episode).isEmpty else { return nil }
+    guard apiService.canReadLocalDisc, let inventory = knownDiscs(season: episode.seasonNumber),
+      !inventory.candidates(for: episode).isEmpty else { return nil }
     return inventory
+  }
+
+  private func knownDiscs(season: Int) -> DiscInventory? {
+    group.discs[season].flatMap { $0.work.group == groupID ? $0 : nil }
+  }
+
+  /// 单集面板里的蓝光原盘。借用管理员登录时要从本人媒体库里的这一集打开，没有就不列。
+  private func discSearch(
+    for episode: MoviePilotEpisode, entry: EpisodeEntry, choice: EpisodePlaybackChoice
+  ) -> DiscSearch? {
+    guard playback != nil else { return nil }
+    let target: PlaybackTarget? = if entry.canLocateDisc, choice.file?.isManualOnly != true {
+      queued(episode, choice: choice).map { .episode($0, accepting: entry.panelPlaybackAcceptance) }
+    } else { nil }
+    return DiscSearch(
+      apiService, media: media, episode: episode, group: groupID, known: knownDiscs(season: episode.seasonNumber),
+      serverTarget: target)
   }
 
   /// 一集的入口状态；没有应用内播放时为 nil（按下只看简介，长按只有详情）。
@@ -1015,28 +1032,17 @@ private struct EpisodeBrowser: View {
   /// 明确改选文件或轨道时，冻结媒体服务器目标与面板里选中的那一份。
   private func play(
     _ episode: MoviePilotEpisode, accepting acceptance: EpisodeMatchAcceptance, choice: EpisodePlaybackChoice? = nil,
-    disc: DiscInventory? = nil, findDisc: Bool = false
+    disc: DiscInventory? = nil
   ) {
-    guard let playback, let context = playbackContext(playback),
-      case .loaded(let list) = group.episodeStates[episode.seasonNumber]
-    else { return }
+    guard let queued = queued(episode, choice: choice) else { return }
     // 播放器盖上之后退出时，焦点要回到这一集。
     let coordinator = apiService.sessionScope.playbackCoordinator
     playbackFocusHandoff.play(
       returningTo: .episode(ownerID: focusOwnerID, seriesID: tmdbID, id: episode.id), on: coordinator
     ) {
-      let selection = choice ?? EpisodePlaybackChoice(
-        file: episode.tmdbEpisodeID.flatMap { currentAvailability(season: episode.seasonNumber)?.candidates[$0]?.first },
-        isFileChosen: false, pick: nil)
-      let queued = QueuedEpisode.fromDetail(
-        context: context, episode: episode, seasonEpisodes: list, choice: selection)
-      if findDisc {
-        coordinator.findDisc(for: .episode(queued, accepting: acceptance), media: media)
-        return
-      }
       if let disc {
         guard discOption(episode) == disc, let target = disc.target(queued) else {
-          coordinator.inform("原盘已变化，请重新进入详情页")
+          coordinator.inform("蓝光原盘有变化，请重新选择")
           return
         }
         coordinator.play(target, media: media)
@@ -1044,9 +1050,33 @@ private struct EpisodeBrowser: View {
       }
       coordinator.playEpisodeFromDetail(queued, accepting: acceptance, availability: entry(for: episode)?.availability) {
         availability, candidates in
-        pendingConfirmation = (episode, context, availability, candidates)
+        pendingConfirmation = (episode, queued.context, availability, candidates)
       }
     }
+  }
+
+  private func queued(_ episode: MoviePilotEpisode, choice: EpisodePlaybackChoice? = nil) -> QueuedEpisode? {
+    guard let playback, let context = playbackContext(playback),
+      case .loaded(let list) = group.episodeStates[episode.seasonNumber] else { return nil }
+    let selection = choice ?? EpisodePlaybackChoice(
+      file: episode.tmdbEpisodeID.flatMap { currentAvailability(season: episode.seasonNumber)?.candidates[$0]?.first },
+      isFileChosen: false, pick: nil)
+    return QueuedEpisode.fromDetail(context: context, episode: episode, seasonEpisodes: list, choice: selection)
+  }
+
+  /// 单集面板里选了蓝光原盘再按「播放」。
+  private func playDisc(_ disc: DiscPlayback, for episode: MoviePilotEpisode) {
+    let snapshot = apiService.sessionSnapshot()
+    afterPanelDismiss = {
+      guard apiService.isSessionUnchanged(from: snapshot), let queued = queued(episode) else { return }
+      playbackFocusHandoff.play(
+        returningTo: .episode(ownerID: focusOwnerID, seriesID: tmdbID, id: episode.id),
+        on: apiService.sessionScope.playbackCoordinator
+      ) {
+        disc.start(queued)
+      }
+    }
+    panelEpisode = nil
   }
 
   private func presentConfirmation() {
@@ -1147,19 +1177,9 @@ private struct EpisodeBrowser: View {
       incompleteServers: availability?.issues.servers(for: episode.tmdbEpisodeID) ?? [], retry: availability?.retry ?? 0,
       candidates: candidates, episodeNumbers: numbers,
       onSelectFile: { panelRead?.selectedTracks = apiService.sessionScope.playbackCoordinator.beginPanelRead() },
-      discSearch: { choice in
-        guard playback != nil else { return nil }
-        return DiscSearch(apiService, media: media, episode: episode, group: groupID,
-          available: discOption(episode), hasServerItem: entry.canLocateDisc && choice.file?.isManualOnly != true) { inventory in
-          let session = apiService.sessionSnapshot()
-          afterPanelDismiss = {
-            guard apiService.isSessionUnchanged(from: session) else { return }
-            play(episode, accepting: entry.panelPlaybackAcceptance, choice: inventory == nil ? choice : nil,
-              disc: inventory, findDisc: inventory == nil)
-          }
-          panelEpisode = nil
-        }
-      },
+      canReadDiscTitles: apiService.canOfferDiscSearch,
+      discSearch: { discSearch(for: episode, entry: entry, choice: $0) },
+      onPlayDisc: { playDisc($0, for: episode) },
       loadFile: { file in
         guard let panelRead, let playback, let context = playbackContext(playback) else { return nil }
         return await panelRead.details { read in

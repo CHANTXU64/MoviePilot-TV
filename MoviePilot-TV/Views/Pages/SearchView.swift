@@ -134,7 +134,6 @@ struct SearchView: View {
     }
     .environment(\.pageImageLifecycle, navigationCoordinator.rootLifecycle)
     .environmentObject(navigationCoordinator)
-    .environmentObject(subscriptionHandler)
     .onAppear { updateStackForeground() }
     .onChange(of: isSelected) { _, _ in updateStackForeground() }
     .onChange(of: scenePhase) { _, _ in updateStackForeground() }
@@ -257,6 +256,7 @@ struct SearchView: View {
       UnifiedSearchResult(
         viewModel: viewModel,
         imageLifecycle: navigationCoordinator.rootLifecycle,
+        subscriptionHandler: subscriptionHandler,
         onShareTapped: { share in
           guard apiService.accessPolicy.canViewShares else { return }
           subscriptionHandler.forkSheetRequest = share
@@ -351,6 +351,7 @@ struct SearchView: View {
       title: nil,
       rowId: "trending",
       items: trending.items,
+      subscriptionHandler: subscriptionHandler,
       // 热门行只取第一页，没有加载更多，也就不会出现行尾的加载或重试。
       tail: .none,
       loadsPageImages: true,
@@ -496,17 +497,8 @@ struct SearchView: View {
 struct UnifiedSearchResult: View {
   @ObservedObject var viewModel: SearchViewModel
   @ObservedObject var imageLifecycle: PageImageLifecycle
+  let subscriptionHandler: SubscriptionHandler
   let onShareTapped: (SubscribeShare) -> Void
-
-  init(
-    viewModel: SearchViewModel,
-    imageLifecycle: PageImageLifecycle,
-    onShareTapped: @escaping (SubscribeShare) -> Void
-  ) {
-    self.viewModel = viewModel
-    self.imageLifecycle = imageLifecycle
-    self.onShareTapped = onShareTapped
-  }
 
   /// 结果行行尾状态：直接读分页器的实时值，搜索页没有出栈转场，不需要冻结。
   private static func rowTail<Item: Identifiable>(for paginator: Paginator<Item>?) -> DetailShelfTail {
@@ -530,6 +522,7 @@ struct UnifiedSearchResult: View {
         title: title,
         rowId: rowId,
         items: items,
+        subscriptionHandler: subscriptionHandler,
         tail: Self.rowTail(for: paginator),
         loadsPageImages: true,
         isUpdating: isUpdating,
@@ -602,6 +595,7 @@ struct UnifiedSearchResult: View {
         BestResultRow(
           title: "最佳结果",
           items: bestResults,
+          subscriptionHandler: subscriptionHandler,
           searchID: viewModel.moviePaginator?.listID,
           loadsPageImages: true,
           isUpdating: isUpdating,
@@ -795,6 +789,7 @@ struct ResultRow: View {
   let title: String?
   let rowId: String
   let items: [MediaInfo]
+  let subscriptionHandler: SubscriptionHandler
   let tail: DetailShelfTail
   let loadsPageImages: Bool
   /// 新一轮检索还在跑、这一行显示的仍是上一轮的卡片：标题上给一个加载指示。
@@ -802,7 +797,6 @@ struct ResultRow: View {
   let onLoadMore: (MediaInfo.ID?) -> Void
   let onRetry: () -> Void
   let onShareTapped: (SubscribeShare) -> Void
-  @EnvironmentObject var subscriptionHandler: SubscriptionHandler
   @EnvironmentObject private var navigationCoordinator: ImageNavigationCoordinator
   @EnvironmentObject private var mediaActionHandler: MediaActionHandler
 
@@ -870,9 +864,7 @@ struct ResultRow: View {
               }
             )
             .focused($focusedItemId, equals: item.id)
-            .mediaContextMenu(
-              item: item
-            )
+            .mediaContextMenu(item: item, subscriptionHandler: subscriptionHandler)
           }
 
           switch tail {
@@ -1049,13 +1041,13 @@ private struct BestResultRow: View {
   private var memoryOptimization = MemoryOptimizationSettings()
   let title: String
   let items: [BestResultItem]
+  let subscriptionHandler: SubscriptionHandler
   let searchID: UUID?
   let loadsPageImages: Bool
   /// 新一轮检索还在跑、这一行显示的仍是上一轮的卡片：标题上给一个加载指示。
   let isUpdating: Bool
   let onShareTapped: (SubscribeShare) -> Void
   let onItemFocused: () -> Void
-  @EnvironmentObject var subscriptionHandler: SubscriptionHandler
   @EnvironmentObject private var navigationCoordinator: ImageNavigationCoordinator
   @EnvironmentObject private var mediaActionHandler: MediaActionHandler
   @FocusState private var focusedItemId: String?
@@ -1122,9 +1114,7 @@ private struct BestResultRow: View {
               }
             )
             .focused($focusedItemId, equals: item.id)
-            .mediaContextMenu(
-              item: media
-            )
+            .mediaContextMenu(item: media, subscriptionHandler: subscriptionHandler)
           case .person(let person):
             let sourceStr = MediaMetadataText.sourceTitle(for: person.source)
             let jobOrChar =
