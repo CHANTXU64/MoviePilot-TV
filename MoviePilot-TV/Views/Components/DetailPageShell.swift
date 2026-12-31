@@ -101,14 +101,12 @@ struct DetailPageRows {
   fileprivate let focusedRow: FocusState<String?>.Binding
   fileprivate let scroll: FocusRowScroll
 
-  /// 首屏底部只露出首行的卡片，翻到第二页才显示它的标题；其余行一直有标题。
-  func showsHeader(_ name: String) -> Bool { showsContentPage || firstRow != name }
-
   /// 登记第二页的一行，`name` 与 `DetailContentLayout.rows` 里的一致。
+  /// 交给 `content` 的是这一行要不要显示标题：首屏底部只露出首行的卡片，翻到第二页才显示它的标题；其余行一直有标题。
   /// 首行沿用第二页的页顶，其余行登记各自的居中位置。
   /// 定位点放在背景里，不占用行自身的 `id`（剧集行用 `id` 在换剧时重建）。
-  func row<Row: View>(_ name: String, @ViewBuilder _ content: () -> Row) -> some View {
-    content()
+  func row<Row: View>(_ name: String, @ViewBuilder _ content: (_ showsHeader: Bool) -> Row) -> some View {
+    content(showsContentPage || firstRow != name)
       .environment(\.detailRowEntryID, entry?.row == name ? entry?.id : nil)
       .focused(focusedRow, equals: name)
       .background {
@@ -221,7 +219,7 @@ struct DetailPageShell<Hero: View, Rows: View>: View {
     .onChange(of: isHeaderLoading) { _, loading in
       guard !loading else { return }
       // 揭示后通知 VoiceOver 内容已更新；standard 模式初始焦点兜底补到首个可用按钮。
-      // direct 模式的首个焦点由下方 `PresentationReadyAction` 等转场结束再写，这里不写，避免写入被丢弃或触发滚动。
+      // direct 模式的首个焦点由下方 `InitialFocusAction` 等转场结束再写，这里不写，避免写入被丢弃或触发滚动。
       UIAccessibility.post(notification: .announcement, argument: "详情已加载")
       if presentationStyle == .standard, !didReceiveInitialFocus, !isHeaderFocused, !isContentFocused {
         focusedButton.wrappedValue = preferredButton()

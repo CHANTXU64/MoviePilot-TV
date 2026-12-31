@@ -760,7 +760,7 @@ struct MediaDetailView: View {
     let collapsesSeason = !showsSeasonRow || (!showContentPage && seasonIsPlaceholder)
     VStack(alignment: .leading, spacing: collapsesSeason ? 0 : 30) {
       if showsSeasonRow {
-        page.row("season") { seasonSubscriptionSection(collapsed: collapsesSeason) }
+        page.row("season") { _ in seasonSubscriptionSection(collapsed: collapsesSeason) }
           .onGeometryChange(for: CGFloat?.self) { [showContentPage] geometry in
             showContentPage ? geometry.size.height.rounded() : nil
           } action: { height in
@@ -769,7 +769,7 @@ struct MediaDetailView: View {
       }
       VStack(alignment: .leading, spacing: 30) {
         if let episodeTMDBID {
-          page.row("episodes") {
+          page.row("episodes") { showsHeader in
             MediaDetailEpisodesView(
               media: viewModel.detail,
               tmdbID: episodeTMDBID,
@@ -784,7 +784,7 @@ struct MediaDetailView: View {
               seriesSource: viewModel.favoriteSeriesSource,
               allowsRequests: allowsRequests,
               isContentVisible: showContentPage,
-              showsHeader: page.showsHeader("episodes"),
+              showsHeader: showsHeader,
               onExpand: { navigationCoordinator.push($0) },
               onSeasonChange: {
                 trailerSeason = $0
@@ -799,16 +799,16 @@ struct MediaDetailView: View {
           .rowInsertion()
         }
         if placesDoubanDiscussionBeforeCredits {
-          page.row("doubanDiscussion") { doubanDiscussionSection(showsHeader: page.showsHeader("doubanDiscussion")) }
+          page.row("doubanDiscussion") { doubanDiscussionSection(showsHeader: $0) }
         }
-        page.row("credits") { creditsSection(showsHeader: page.showsHeader("credits")) }
+        page.row("credits") { creditsSection(showsHeader: $0) }
         if !placesDoubanDiscussionBeforeCredits {
-          page.row("doubanDiscussion") { doubanDiscussionSection(showsHeader: page.showsHeader("doubanDiscussion")) }
+          page.row("doubanDiscussion") { doubanDiscussionSection(showsHeader: $0) }
         }
-        page.row("doubanRecommendations") { doubanRecommendationsSection }
-        page.row("sourceRecommendations") { sourceRecommendationsSection }
-        page.row("recommendations") { recommendationsSection }
-        page.row("similar") { similarSection }
+        page.row("doubanRecommendations") { doubanRecommendationsSection(showsHeader: $0) }
+        page.row("sourceRecommendations") { sourceRecommendationsSection(showsHeader: $0) }
+        page.row("recommendations") { recommendationsSection(showsHeader: $0) }
+        page.row("similar") { similarSection(showsHeader: $0) }
       }
     }
   }
@@ -1973,15 +1973,13 @@ struct MediaDetailView: View {
   }
 
   @ViewBuilder
-  private var recommendationsSection: some View {
+  private func recommendationsSection(showsHeader: Bool) -> some View {
     DetailMediaShelf(
       title: viewModel.recommendationsShelfTitle,
-      rowID: "recommendations",
       paginator: viewModel.recommendPaginator,
       tail: viewModel.shelfTail(for: viewModel.recommendPaginator),
       onRetry: { viewModel.retryShelf(viewModel.recommendPaginator) },
-      showContentPage: showContentPage,
-      firstVisibleRow: firstVisibleRow,
+      showsHeader: showsHeader,
       imageConfigurationIdentity: apiService.imageConfigurationIdentity,
       onTap: { navigateToMediaFromSecondPage($0) }
     )
@@ -1989,16 +1987,14 @@ struct MediaDetailView: View {
 
   /// 豆瓣推荐：与「类似」同一种货架，放在「TMDB推荐」上面。条目由详情页解析，设置里可以单独关闭。
   @ViewBuilder
-  private var doubanRecommendationsSection: some View {
+  private func doubanRecommendationsSection(showsHeader: Bool) -> some View {
     if viewModel.hasDoubanRecommendations {
       DetailMediaShelf(
         title: "豆瓣推荐",
-        rowID: "doubanRecommendations",
         paginator: viewModel.doubanRecommendPaginator,
         tail: viewModel.shelfTail(for: viewModel.doubanRecommendPaginator),
         onRetry: { viewModel.retryShelf(viewModel.doubanRecommendPaginator) },
-        showContentPage: showContentPage,
-        firstVisibleRow: firstVisibleRow,
+        showsHeader: showsHeader,
         imageConfigurationIdentity: apiService.imageConfigurationIdentity,
         onTap: { navigateToMediaFromSecondPage($0) }
       )
@@ -2008,16 +2004,14 @@ struct MediaDetailView: View {
   /// 来源推荐（Bangumi / AniList）：与「豆瓣推荐」同一种货架，放在豆瓣推荐下面、「TMDB推荐」上面。
   /// 只在从 Bangumi / AniList 卡片打开的页面出现，不受豆瓣开关控制，也不随季切换。
   @ViewBuilder
-  private var sourceRecommendationsSection: some View {
+  private func sourceRecommendationsSection(showsHeader: Bool) -> some View {
     if viewModel.hasSourceRecommendations, let title = viewModel.sourceRecommendationsShelfTitle {
       DetailMediaShelf(
         title: title,
-        rowID: "sourceRecommendations",
         paginator: viewModel.sourceRecommendPaginator,
         tail: viewModel.shelfTail(for: viewModel.sourceRecommendPaginator),
         onRetry: { viewModel.retryShelf(viewModel.sourceRecommendPaginator) },
-        showContentPage: showContentPage,
-        firstVisibleRow: firstVisibleRow,
+        showsHeader: showsHeader,
         imageConfigurationIdentity: apiService.imageConfigurationIdentity,
         onTap: { navigateToMediaFromSecondPage($0) }
       )
@@ -2025,15 +2019,13 @@ struct MediaDetailView: View {
   }
 
   @ViewBuilder
-  private var similarSection: some View {
+  private func similarSection(showsHeader: Bool) -> some View {
     DetailMediaShelf(
       title: "类似",
-      rowID: "similar",
       paginator: viewModel.similarPaginator,
       tail: viewModel.shelfTail(for: viewModel.similarPaginator),
       onRetry: { viewModel.retryShelf(viewModel.similarPaginator) },
-      showContentPage: showContentPage,
-      firstVisibleRow: firstVisibleRow,
+      showsHeader: showsHeader,
       imageConfigurationIdentity: apiService.imageConfigurationIdentity,
       onTap: { navigateToMediaFromSecondPage($0) }
     )

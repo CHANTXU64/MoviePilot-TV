@@ -648,25 +648,10 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertTrue(source.contains(".focused($focusedAuxiliaryHeader, equals: .tmdb)"))
     XCTAssertTrue(source.contains(".focused($focusedAuxiliaryHeader, equals: .playbackOptions)"))
     XCTAssertFalse(source.contains(".focused($focusedAuxiliaryHeader, equals: .library)"))
-    XCTAssertEqual(
-      shell.components(separatedBy: ".disabled(isHeaderLoading || locksContentPage)").count - 1, 1)
     // 加载期被 disabled 的位置逐条登记：订阅、搜索菜单按钮和 TMDB 按钮保持可聚焦，焦点照样能进详情页。
     // 按 `.disabled(...)` 的完整参数比对，不依赖条件的书写顺序或换行；新增一处就会失败。
-    var entryLoadingDisables: [String] = []
-    var searchStart = source.startIndex
-    while let open = source.range(of: ".disabled(", range: searchStart..<source.endIndex) {
-      var depth = 1
-      var index = open.upperBound
-      while index < source.endIndex, depth > 0 {
-        if source[index] == "(" { depth += 1 } else if source[index] == ")" { depth -= 1 }
-        index = source.index(after: index)
-      }
-      let argument = String(source[open.upperBound..<source.index(before: index)])
-      if argument.contains("isEntryLoading") { entryLoadingDisables.append(argument) }
-      searchStart = index
-    }
     XCTAssertEqual(
-      entryLoadingDisables.sorted(),
+      Self.disabledArguments(in: source).filter { $0.contains("isEntryLoading") }.sorted(),
       [
         "playbackTarget == nil || isEntryLoading || !allowsRequests",  // 播放选项（只有电影有）
         "!isDoubanButtonReady || isEntryLoading",  // 豆瓣
@@ -674,6 +659,15 @@ final class SystemViewDefaultStyleTests: XCTestCase {
         "!allowsRequests || isEntryLoading",  // 搜索菜单里的菜单项，菜单按钮本身仍可聚焦
       ].sorted(),
       "加载期新增 disabled 前先确认焦点仍能进详情页，再登记到这里")
+    XCTAssertEqual(
+      Self.disabledArguments(in: shell).sorted(),
+      [
+        "!allowsRequests && presentationStyle == .standard",  // 会话可用之前，普通推入的整页
+        "isHeaderLoading || locksContentPage",  // 第二页内容
+      ],
+      "外壳里新增 disabled 会影响所有详情页，先确认加载期头部按钮仍可聚焦，再登记到这里")
+    let hero = try Self.source(at: "MoviePilot-TV/Views/Components/DetailHero.swift")
+    XCTAssertEqual(Self.disabledArguments(in: hero), [], "首屏加载期只画占位，不禁用按钮")
     // 搜索菜单的 disabled 只挂在菜单项上：挪到外层菜单按钮，加载期按钮就失去焦点资格。
     let searchItemsDisabled = try XCTUnwrap(source.range(of: ".disabled(!allowsRequests || isEntryLoading)"))
     let afterSearchItems = source[searchItemsDisabled.upperBound...]
@@ -688,6 +682,23 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertFalse(containerSource.contains("isLoadingFocusAnchorFocused"))
     XCTAssertFalse(containerSource.contains(".focusable(!isReady)"))
     XCTAssertFalse(containerSource.contains(".disabled(!isReady)"))
+  }
+
+  /// 源码里每个 `.disabled(...)` 的完整参数。
+  private static func disabledArguments(in source: String) -> [String] {
+    var arguments: [String] = []
+    var searchStart = source.startIndex
+    while let open = source.range(of: ".disabled(", range: searchStart..<source.endIndex) {
+      var depth = 1
+      var index = open.upperBound
+      while index < source.endIndex, depth > 0 {
+        if source[index] == "(" { depth += 1 } else if source[index] == ")" { depth -= 1 }
+        index = source.index(after: index)
+      }
+      arguments.append(String(source[open.upperBound..<source.index(before: index)]))
+      searchStart = index
+    }
+    return arguments
   }
 
   func testMediaDetailSeasonInformationButtonStaysEnabled() throws {

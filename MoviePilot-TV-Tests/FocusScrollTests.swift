@@ -1299,18 +1299,87 @@ final class FocusScrollTests: XCTestCase {
     }
   }
 
+  /// 「其他信息」把焦点交给真实的演职员行：第一次落在第一位，之后回到上次停留的那位，切到职员后从头开始。
+  func testOtherInfoEntersTheRealCreditsRowAtTheBrowsedPerson() async throws {
+    let people = try JSONDecoder().decode([Person].self, from: JSONSerialization.data(
+      withJSONObject: (1...12).map { ["id": "\($0)", "name": "人物 \($0)"] }))
+    try await withDetailShell(rows: ["credits"], makeWindow: { CardFocusWindow(windowScene: $0) }) { model, _, showsHeader in
+      DetailCreditsRow(
+        cast: people, crew: Array(people.prefix(9)), kind: model.creditKind,
+        selection: Binding(get: { model.creditKind }, set: { model.creditKind = $0 }),
+        castTail: .none, showsHeader: showsHeader, loadMoreCast: { model.focusedCast = $0 }, onRetryCast: {},
+        onOpen: { _ in })
+    } run: { model, window in
+      let host = try XCTUnwrap(window as? CardFocusWindow)
+      let system = try XCTUnwrap(UIFocusSystem.focusSystem(for: window))
+      let stride = PersonCard.imageSize.width + 40
+      @MainActor func enter() { model.entry = DetailRowEntry(row: "credits") }
+      @MainActor func leave() async throws {
+        model.request = nil
+        await nextMainTurn()
+        model.request = .play
+        try await wait("应回到头部") { model.button == .play && !model.showsContentPage }
+        model.focusedCast = nil
+      }
+      try await wait { model.button == .play }
+
+      enter()
+      try await wait("第一次应落在第一位演员，实际 \(model.focusedCast ?? "-")") {
+        model.focusedCast == people[0].id && model.row == "credits" && model.showsContentPage
+      }
+      let scroll = try XCTUnwrap(horizontalScroll(in: window))
+      host.target = try XCTUnwrap(cardsInScroll(scroll).first {
+        guard let frame = HorizontalFocusVisibility.frame(of: $0, in: scroll) else { return false }
+        return abs(frame.midX - (81 + PersonCard.imageSize.width / 2 + 3 * stride)) < 5
+      })
+      system.requestFocusUpdate(to: host)
+      system.updateFocusIfNeeded()
+      host.target = nil
+      try await wait("应移到第四位演员，实际 \(model.focusedCast ?? "-")") { model.focusedCast == people[3].id }
+
+      try await leave()
+      enter()
+      try await wait("再次进入应回到第四位演员，实际 \(model.focusedCast ?? "-")") {
+        model.focusedCast == people[3].id && model.showsContentPage
+      }
+
+      try await leave()
+      model.creditKind = .crew
+      await nextMainTurn()
+      enter()
+      try await wait("切到职员后应从第一位开始，焦点 \(String(describing: focusFrame(in: window)))") {
+        guard let frame = focusFrame(in: window) else { return false }
+        return model.row == "credits" && model.focusedCast == nil
+          && abs(frame.midX - (81 + PersonCard.imageSize.width / 2)) < 5 && frame.height > 200
+      }
+    }
+  }
+
   private func withDetailShell(
     _ run: (DetailShellFixture, UIWindow) async throws -> Void
+  ) async throws {
+    try await withDetailShell(rows: ["first", "second", "third"]) { _, name, showsHeader in
+      VStack(alignment: .leading) {
+        if showsHeader { Text(name) }
+        DetailShellRow(name: name)
+      }
+    } run: { try await run($0, $1) }
+  }
+
+  private func withDetailShell<Row: View>(
+    rows: [String], makeWindow: (UIWindowScene) -> UIWindow = { UIWindow(windowScene: $0) },
+    @ViewBuilder row: @escaping (DetailShellFixture, String, Bool) -> Row,
+    run: (DetailShellFixture, UIWindow) async throws -> Void
   ) async throws {
     let api = APIService.isolatedTestingInstance()
     let navigation = ImageNavigationCoordinator(apiService: api)
     // 外壳只给栈顶的页面写焦点。
     let entry = try navigation.push(JSONDecoder().decode(Person.self, from: Data(#"{"id":"1"}"#.utf8)))
     let model = DetailShellFixture(routeID: entry.id)
-    let content = DetailShellHost(model: model, imageLifecycle: navigation.rootLifecycle)
+    let content = DetailShellHost(model: model, imageLifecycle: navigation.rootLifecycle, rowNames: rows, rowContent: row)
       .environmentObject(navigation)
       .environmentObject(api)
-    try await withWindow(content) { try await run(model, $0) }
+    try await withWindow(content, makeWindow: makeWindow) { try await run(model, $0) }
   }
 
   private func pageScroll(in view: UIView) -> UIScrollView? {
@@ -2676,6 +2745,8 @@ private final class DetailShellFixture: ObservableObject {
   @Published var focusesTab = false
   @Published var focusesAccessory = false
   @Published var ended = 0
+  @Published var creditKind = MediaDetailCreditKind.cast
+  var focusedCast: Person.ID?
   var canReturnToPlay = true
   var button: DetailHeaderButton?
   var accessory: DetailHeaderAccessory?
@@ -2688,10 +2759,12 @@ private final class DetailShellFixture: ObservableObject {
   init(routeID: UUID) { self.routeID = routeID }
 }
 
-/// 真实外壳加最少的内容：三个头部按钮、三行按钮，和一个代替顶部 Tab 栏的按钮。
-private struct DetailShellHost: View {
+/// 真实外壳加最少的内容：三个头部按钮、用例给的几行，和一个代替顶部 Tab 栏的按钮。
+private struct DetailShellHost<Row: View>: View {
   @ObservedObject var model: DetailShellFixture
   let imageLifecycle: PageImageLifecycle
+  let rowNames: [String]
+  @ViewBuilder let rowContent: (DetailShellFixture, String, Bool) -> Row
   @State private var showsContentPage = false
   @FocusState private var button: DetailHeaderButton?
   @FocusState private var accessory: DetailHeaderAccessory?
@@ -2707,7 +2780,7 @@ private struct DetailShellHost: View {
       allowsRequests: true, isHeaderLoading: false, isContentLoading: false, title: "测试影片",
       showsContentPage: $showsContentPage, focusedButton: $button, focusedAccessory: $accessory, focusedRow: $row,
       rowEntry: model.entry, preferredButton: { .play }, canReturnToPlay: { model.canReturnToPlay },
-      contentLayout: { DetailContentLayout(rows: ["first", "second", "third"]) },
+      contentLayout: { DetailContentLayout(rows: rowNames) },
       onHeroFocus: { model.heroFocusCount += 1 }
     ) {
       HStack {
@@ -2716,13 +2789,8 @@ private struct DetailShellHost: View {
         Button("收藏") {}.focused($accessory, equals: .favorite)
       }
     } rows: { page in
-      ForEach(["first", "second", "third"], id: \.self) { name in
-        page.row(name) {
-          VStack(alignment: .leading) {
-            if page.showsHeader(name) { Text(name) }
-            DetailShellRow(name: name)
-          }
-        }
+      ForEach(rowNames, id: \.self) { name in
+        page.row(name) { rowContent(model, name, $0) }
         .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).midY } action: { model.rowCenters[name] = $0 }
       }
     }
