@@ -21908,6 +21908,76 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(titleSearchCount(), 0)
   }
 
+  func testLibraryDiscGuideWaitsForManualTMDBJumpAndRespectsSearchMode() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let defaults = UserDefaults.standard
+    let key = PlaybackPreferences.discSearchModeKey
+    let old = defaults.object(forKey: key)
+    defer { defaults.set(old, forKey: key) }
+    defaults.set("automatic", forKey: key)
+    let (coordinator, api, streams) = mpPlayback(version: "v3.3.9")
+    _ = try await mpConnection(coordinator)
+    let server = try XCTUnwrap(coordinator.favoriteCatalog?.server(named: "mp"))
+    let origin = MediaLibraryServer(name: "mp", destination: server.destination)
+    let card = try JSONDecoder().decode(MediaServerPlayItem.self, from: Data(
+      #"{"item_id":"42","type":"电影","title":"同名电影","item_type":"Movie","server_type":"jellyfin"}"#.utf8))
+    let movie = LibraryMovie(server: origin, itemID: "42", card: card, library: nil)
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|42"] = #"{"item_id":"42","item_type":"Movie","title":"同名电影","year":2024}"#
+      $0.mediaDetails["/api/v1/media/search"] = #"[{"tmdb_id":444,"title":"同名电影","type":"电影","year":"2024"}]"#
+    }
+    let model = LibraryMovieDetailModel(api: api, movie: movie)
+    await model.load()
+    XCTAssertNotNil(model.playbackTarget)
+    XCTAssertNil(model.serverTMDBID)
+    XCTAssertTrue(model.offersDiscSearchGuide())
+    defaults.set("hide", forKey: key)
+    XCTAssertFalse(model.offersDiscSearchGuide())
+    defaults.set("show", forKey: key)
+    XCTAssertTrue(model.offersDiscSearchGuide())
+    XCTAssertEqual(titleSearchCount(), 0)
+    let target = await model.openTMDB(using: MediaActionHandler(apiService: api), source: nil)
+    XCTAssertEqual(target?.tmdb_id, 444)
+    XCTAssertNil(target?.libraryMovie)
+    XCTAssertEqual(titleSearchCount(), 1)
+    XCTAssertTrue(streams.selected.isEmpty)
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains {
+      $0.url.path.contains("/storage/") || $0.url.path.hasSuffix("/history/transfer")
+    })
+  }
+
+  func testLibraryDiscGuideChecksSelectedEpisodeAndOpensSeries() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let defaults = UserDefaults.standard
+    let key = PlaybackPreferences.discSearchModeKey
+    let old = defaults.object(forKey: key)
+    defer { defaults.set(old, forKey: key) }
+    defaults.set("show", forKey: key)
+    let (coordinator, api, streams) = mpPlayback(version: "v3.3.9")
+    _ = try await mpConnection(coordinator)
+    let server = try XCTUnwrap(coordinator.favoriteCatalog?.server(named: "mp"))
+    let origin = MediaLibraryServer(name: "mp", destination: server.destination)
+    let card = try JSONDecoder().decode(MediaServerPlayItem.self, from: Data(
+      #"{"item_id":"s1","type":"电视剧","title":"长风渡","item_type":"Series","server_type":"jellyfin"}"#.utf8))
+    let future = #"{"item_id":"e2","item_type":"Episode","title":"第二集","season_number":1,"episode_number":2,"series_id":"s1","premiere_date":"2999-01-01"}"#
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|s1"] = Self.mpSeries
+      $0.browse["mp|seasons|s1"] = "[\(Self.mpSeason)]"
+      $0.browse["mp|season-episodes|s1|season1"] = "[\(Self.mpEpisode),\(future)]"
+    }
+    let model = LibraryMovieDetailModel(api: api, movie: .init(server: origin, itemID: "s1", card: card, library: nil))
+    await model.load()
+    let rows = try XCTUnwrap(model.directory).rows
+    let episodes = rows.enumerated().map { MoviePilotEpisode(library: $0.element, index: $0.offset) }
+    XCTAssertEqual(episodes.map { model.offersDiscSearchGuide(for: $0) }, [true, false])
+    let target = await model.openTMDB(using: MediaActionHandler(apiService: api), source: nil)
+    XCTAssertEqual(target?.tmdb_id, 100)
+    XCTAssertEqual(target?.type, "电视剧")
+    XCTAssertNil(target?.libraryMovie)
+    XCTAssertEqual(titleSearchCount(), 0)
+    XCTAssertTrue(streams.selected.isEmpty)
+  }
+
   func testLibraryMovieHeroKeepsFocusWhenServerRespondsAndNeverRecognizesOnEntry() async throws {
     backendVersion = "v3.2.10"
     let (home, _, card) = try await makeLatestCardHome(listsLatestItems: false)

@@ -29,10 +29,14 @@ struct LibraryMovieDetailView: View {
   @State private var contentPage = false
   @State private var selection = MediaDetailCreditKind.cast
   @State private var showsOptions = false
-  @State private var pendingPlayback: PlaybackTarget?
   @State private var episodeSheet: EpisodeSheet?
-  @State private var pendingReturn: PlaybackFocusTarget?
+  @State private var afterOptions: OptionsAction?
   @State private var reading: Reading?
+
+  private enum OptionsAction {
+    case play(PlaybackTarget, returningTo: PlaybackFocusTarget?)
+    case openTMDB
+  }
 
   private struct EpisodeSheet: Identifiable {
     let id: String
@@ -134,6 +138,7 @@ struct LibraryMovieDetailView: View {
       }
     }
     .onReceive(coordinator.libraryCatalogChanges) { _ in model.objectWillChange.send() }
+    .onReceive(coordinator.discSearch.changes) { _ in model.objectWillChange.send() }
     .onReceive(NotificationCenter.default.publisher(for: PlaybackPreferences.inAppPlaybackDidChangeNotification)) { _ in
       model.progressRevision += 1
     }
@@ -153,39 +158,54 @@ struct LibraryMovieDetailView: View {
       subscriptionHandler = SubscriptionHandler(apiService: api)
     }
     .mediaSubscriptionAlerts(using: subscriptionHandler)
-    .sheet(item: $episodeSheet, onDismiss: {
-      defer { pendingPlayback = nil; pendingReturn = nil }
-      if let pendingPlayback, let pendingReturn { play(pendingPlayback, returningTo: pendingReturn) }
-    }) { sheet in
+    .sheet(item: $episodeSheet, onDismiss: finishOptions) { sheet in
       LibraryEpisodeOptions(model: model, api: api, play: { target in
-        pendingPlayback = target
-        pendingReturn = sheet.focus
+        afterOptions = .play(target, returningTo: sheet.focus)
         episodeSheet = nil
-      }, fileID: sheet.id)
+      }, fileID: sheet.id, onOpenDiscDetail: openDiscDetail)
     }
     .sheet(item: $reading) { content in
       ReadingSheet(title: content.title, blocks: content.blocks)
     }
-    .sheet(isPresented: $showsOptions, onDismiss: {
-      defer { pendingPlayback = nil }
-      if let pendingPlayback { play(pendingPlayback) }
-    }) {
-      // 面板跟随入页时的原条目，播放权限或目录刷新只影响能否起播。
-      if case .libraryVideo(let video, _) = model.movie.playbackTarget {
-        LibraryVideoOptions(video: video, model: model, api: api) { target in
-          pendingPlayback = target
-          showsOptions = false
-        }
-      } else {
-        MoviePlaybackSheet(
-          movie: model.presentation, resumes: model.progress?.resumes == true, header: nil,
-          loadFiles: { await model.files(onUpdate: $0) }, setPreferred: nil, watchMarks: api.sessionScope.watchMarks,
-          onPlay: { choice in
-            pendingPlayback = model.playbackTarget(for: choice)
-            showsOptions = false
-            if pendingPlayback == nil { coordinator.inform("播放来源已变化，请重新打开详情页") }
-          })
+    .sheet(isPresented: $showsOptions, onDismiss: finishOptions) { movieOptions }
+  }
+
+  @ViewBuilder
+  private var movieOptions: some View {
+    // 面板跟随入页时的原条目，播放权限或目录刷新只影响能否起播。
+    if case .libraryVideo(let video, _) = model.movie.playbackTarget {
+      LibraryVideoOptions(video: video, model: model, api: api) { target in
+        afterOptions = .play(target, returningTo: nil)
+        showsOptions = false
       }
+    } else {
+      let guide: (() -> Void)? = model.offersDiscSearchGuide() ? { openDiscDetail() } : nil
+      MoviePlaybackSheet(
+        movie: model.presentation, resumes: model.progress?.resumes == true, header: nil,
+        loadFiles: { await model.files(onUpdate: $0) }, setPreferred: nil, watchMarks: api.sessionScope.watchMarks,
+        onPlay: { choice in
+          showsOptions = false
+          guard let target = model.playbackTarget(for: choice) else {
+            coordinator.inform("播放来源已变化，请重新打开详情页")
+            return
+          }
+          afterOptions = .play(target, returningTo: nil)
+        }, onOpenDiscDetail: guide)
+    }
+  }
+
+  private func openDiscDetail() {
+    afterOptions = .openTMDB
+    episodeSheet = nil
+    showsOptions = false
+  }
+
+  private func finishOptions() {
+    defer { afterOptions = nil }
+    switch afterOptions {
+    case .play(let target, let focus): play(target, returningTo: focus)
+    case .openTMDB: openTMDB()
+    case nil: break
     }
   }
 
@@ -380,7 +400,7 @@ struct LibraryMovieDetailView: View {
   }
 
   private func openTMDB() {
-    guard active, tmdbTask == nil else { return }
+    guard active, navigation.topEntryID == routeID, tmdbTask == nil else { return }
     let token = navigation.sourceToken()
     let source = MediaActionSource(coordinator: navigation, token: token)
     tmdbTask = Task {

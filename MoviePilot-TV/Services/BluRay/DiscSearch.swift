@@ -328,6 +328,26 @@ struct DiscSearchNotice: View {
   }
 }
 
+struct LibraryDiscSearchButton: View {
+  let isEpisode: Bool
+  let openTMDB: () -> Void
+  @State private var showsGuide = false
+
+  var body: some View {
+    SheetActionButton(title: "查找蓝光原盘", systemImage: AppSymbol.bluRayDisc,
+      loadingTitle: "", isLoading: false) { showsGuide = true }
+      .accessibilityHint("查看如何在 TMDB 详情页查找蓝光原盘")
+      .alert("请在 TMDB 详情页查找蓝光原盘", isPresented: $showsGuide) {
+        Button("打开 TMDB 详情", action: openTMDB)
+        Button("取消", role: .cancel) {}
+      } message: {
+        Text(isEpisode
+          ? "进入详情页后，选择要看的那一集，再按「查找蓝光原盘」。选好原盘后按「播放」。"
+          : "进入详情页后，在「播放选项」中按「查找蓝光原盘」。在「文件」里选好原盘后按「播放」。")
+      }
+  }
+}
+
 /// 「查找蓝光原盘」按钮，进展和结果由 `DiscSearchNotice` 显示。查找留在面板里进行，关掉面板就停止。
 struct DiscSearchButton: View {
   let search: DiscSearch

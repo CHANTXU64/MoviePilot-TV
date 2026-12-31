@@ -240,6 +240,7 @@ struct MoviePlaybackSheet: View {
   /// 文件没读出来时为 nil，按首屏「播放」播。
   let onPlay: (Choice?) -> Void
   var onPlayDisc: (DiscPlayback) -> Void = { _ in }
+  var onOpenDiscDetail: (() -> Void)? = nil
 
   private enum FocusedButton { case play, search }
   @FocusState private var focusedButton: FocusedButton?
@@ -379,6 +380,9 @@ struct MoviePlaybackSheet: View {
             SheetActionButton(title: "手动指定目录", systemImage: AppSymbol.discMappingDirectory,
               loadingTitle: "", isLoading: false, isDisabled: inLibrary && !panel.canChooseDisc) { showsFolderEntry = true }
           }
+        } else if let onOpenDiscDetail {
+          LibraryDiscSearchButton(isEpisode: false, openTMDB: onOpenDiscDetail)
+            .focused($focusedButton, equals: .search)
         }
         if let watchMarks, selectedDisc == nil, let target = panel.watchMarkTarget(for: movie) {
           WatchMarkButton(marks: watchMarks, target: target)

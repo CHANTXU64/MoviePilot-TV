@@ -134,6 +134,7 @@ struct LibraryEpisodeOptions: View {
   let api: APIService
   let play: (PlaybackTarget) -> Void
   @State var fileID: String
+  var onOpenDiscDetail: (() -> Void)? = nil
   @State private var selection: EpisodeFileSelection?
   @State private var failed = false
   @FocusState private var focusesPlay: Bool
@@ -169,6 +170,9 @@ struct LibraryEpisodeOptions: View {
         if let target {
           SheetActionButton(title: file.watchState.resumes ? "继续播放" : "播放",
             systemImage: AppSymbol.play, loadingTitle: "", isLoading: false, focus: $focusesPlay) { play(target) }
+          if let onOpenDiscDetail, model.offersDiscSearchGuide(for: episode) {
+            LibraryDiscSearchButton(isEpisode: true, openTMDB: onOpenDiscDetail)
+          }
         }
         if let item {
           SheetFavoriteButton(favorites: api.sessionScope.favorites, itemID: item, target: "这一集",
