@@ -722,25 +722,28 @@ struct SearchResultScroll<Content: View>: View {
   /// 焦点换到某一行时把整行滚到屏幕正中，和详情页一致。
   ///
   /// 系统只滚到刚好露出焦点，焦点行贴在屏幕底部、下一行完全看不见，再往下按会猛跳一大段。
-  /// 第一行交给系统：键盘收起后系统不让内容顶部高过收起的搜索栏，第一行居中会先上去再被系统拉回来。
+  /// 第一行不居中：键盘收起后系统不让内容顶部高过收起的搜索栏，居中会先上去再被系统拉回来。
+  /// 从下面回到第一行时滚回页顶，让键盘重新展开；键盘收着时上方只有居中的范围栏，靠边的卡片按上到不了。
+  /// 从搜索框或范围栏下来时本来就在页顶，交给系统。
   /// 和详情页一样不在末尾留空白，靠后的行居中时由滚动区停在末尾。
-  private func scrollToFocusedRow(_ row: String, proxy: ScrollViewProxy) {
-    guard row != firstRow else { return rowScroll.cancel() }
-    rowScroll.move(proxy, to: row, anchor: .bottom, reduceMotion: reduceMotion)
+  private func scrollToFocusedRow(_ row: String, from previous: String?, proxy: ScrollViewProxy) {
+    let isFirst = row == firstRow
+    if isFirst, previous == nil { return rowScroll.cancel() }
+    rowScroll.move(proxy, to: row, anchor: isFirst ? .top : .bottom, reduceMotion: reduceMotion)
   }
 
   var body: some View {
     ScrollViewReader { proxy in
       resultsScrollView
         // 焦点回到搜索框或范围栏时为 nil，再下来也算换行。
-        .onChange(of: focusedRow) { _, row in
+        .onChange(of: focusedRow) { previous, row in
           guard let row else {
             rowScroll.cancel()
             return
           }
           rowScroll.schedule {
             guard focusedRow == row else { return }
-            scrollToFocusedRow(row, proxy: proxy)
+            scrollToFocusedRow(row, from: previous, proxy: proxy)
           }
         }
         .onDisappear { rowScroll.reset() }
@@ -775,8 +778,12 @@ extension View {
   func scrollRow(_ row: String, layout: SearchRowLayout) -> some View {
     focused(layout.focusedRow, equals: row)
       .background {
-        layout.scroll.bottomAlignedRowMarker(
-          row, centered: row != layout.firstRow && layout.markerHeight > 0, height: layout.markerHeight)
+        if row == layout.firstRow {
+          layout.scroll.pageMarker(row)
+        } else {
+          layout.scroll.bottomAlignedRowMarker(
+            row, centered: layout.markerHeight > 0, height: layout.markerHeight)
+        }
       }
   }
 }
