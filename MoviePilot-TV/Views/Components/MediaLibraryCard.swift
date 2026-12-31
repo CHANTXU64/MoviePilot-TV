@@ -22,6 +22,7 @@ struct MediaLibraryCard: View {
   /// 多台服务器时才写服务器名。
   let showsServerName: Bool
   let loadsImage: Bool
+  var isPageActive = true
   let action: () -> Void
 
   @FocusState private var isFocused: Bool
@@ -94,7 +95,7 @@ struct MediaLibraryCard: View {
       participatesInPageLifecycle: true,
       skipsMemoryCache: true,
       // 一屏有好几张卡，只播选中的那张。
-      playsAnimation: isFocused && !reduceMotion && playsAnimatedImages,
+      playsAnimation: isFocused && isPageActive && !reduceMotion && playsAnimatedImages,
       onFailure: {
         if let coverImage { unavailableCover = coverImage }
       }
