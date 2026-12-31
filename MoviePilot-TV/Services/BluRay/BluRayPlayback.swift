@@ -294,7 +294,8 @@ extension PlaybackPlan {
       let selected: BluRayDisc?
       do {
         selected = try await VerifiedPlaybackTarget.episodeDisc(version, connection: connection, scope: read.scope,
-          queued: episode, host: host, fromQueue: fromDiscQueue, searchLibrary: searchLibrary, inventory: discInventory)
+          queued: episode, host: host, fromQueue: fromDiscQueue, searchLibrary: searchLibrary, inventory: discInventory,
+          manualTitle: findDisc && pick?.manualDiscTitle == true)
       } catch is CancellationError { throw CancellationError() }
       catch let miss as DiscLookupMiss {
         if findDisc { throw miss.reason }

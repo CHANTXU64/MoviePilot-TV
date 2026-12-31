@@ -47,6 +47,8 @@ nonisolated enum AppSymbol {
   static let unsubscribe = "minus.circle"
   static let removeFromContinueWatching = "minus.circle"
   static let addDiscMapping = "plus.circle"
+  static let editDiscMapping = "pencil"
+  static let discMappingDirectory = "folder"
   static let removeDiscMapping = "minus.circle"
   /// 洗版：已经有一份，再换成更好的版本，用向上的箭头表示「升级」。
   static let bestVersion = "arrow.up.circle"

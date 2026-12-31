@@ -386,6 +386,23 @@ extension BluRayPlaybackTests {
       server: "A", type: .emby).isEmpty)
   }
 
+  func testDiscMappingFieldErrorsAndLocalDirectoryChoices() throws {
+    for (path, message) in [("", "填写"), (" /nas", "空格"), ("/nas ", "空格"), ("C:\\nas", "反斜杠"),
+      ("movies", "开头"), ("/nas//tv", "连续"), ("/nas/../tv", "路径段"), ("/", "根目录")] {
+      let issue = try XCTUnwrap(DiscSettings.pathProblem(path, field: "MoviePilot 目录"))
+      XCTAssertTrue(issue.contains("MoviePilot 目录") && issue.contains(message), issue)
+    }
+    XCTAssertNil(DiscSettings.pathProblem("/NAS 1/电影/", field: "MoviePilot 目录"))
+    let paths = DiscSettings.directoryChoices([
+      .init(library_path: "/tv", library_storage: "local"),
+      .init(library_path: "/movies", library_storage: "local"),
+      .init(library_path: "/movies/", library_storage: "local"),
+      .init(library_path: "/cloud", library_storage: "other"),
+      .init(library_path: "/bad/../path", library_storage: "local")
+    ])
+    XCTAssertEqual(paths.map(\.value), ["/movies", "/tv"])
+  }
+
   func testDiscMappingEditKeepsOtherRulesAndRejectsDuplicateSource() throws {
     let original = DiscMapping(server: "Emby", source: "/data", destination: "/old")
     let second = DiscMapping(server: "Emby", source: "/tv", destination: "/series")

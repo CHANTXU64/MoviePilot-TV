@@ -36,6 +36,27 @@ struct DiscSearchModeMenu<Label: View>: View {
 }
 
 extension DiscSettings {
+  static func directServers(in servers: [PlaybackServer]) -> [String] {
+    Dictionary(grouping: servers, by: \.name).compactMap { name, entries in
+      entries.count == 1 && entries.first?.access == .embyDirect ? name : nil
+    }.sorted()
+  }
+
+  static func directoryChoices(_ libraries: [DiscLibrary]) -> [DiscPath] {
+    Set(libraries.compactMap(\.root)).sorted { $0.value.utf8.lexicographicallyPrecedes($1.value.utf8) }
+  }
+
+  static func pathProblem(_ raw: String, field: String) -> String? {
+    if raw.isEmpty { return "请填写\(field)" }
+    if raw != raw.trimmingCharacters(in: .whitespacesAndNewlines) { return "\(field)首尾不能有空格或换行" }
+    if raw.contains("\\") { return "\(field)请使用 / 分隔，不能使用反斜杠" }
+    if !raw.hasPrefix("/") { return "\(field)要以 / 开头" }
+    if raw.contains("//") { return "\(field)不能有连续的斜杠 //" }
+    if raw.split(separator: "/").contains(where: { $0 == "." || $0 == ".." }) { return "\(field)不能包含 . 或 .. 路径段" }
+    if raw == "/" { return "\(field)请选择根目录下的文件夹" }
+    return DiscPath(raw) == nil ? "\(field)包含无效字符" : nil
+  }
+
   /// 编辑时原位替换，不能占用同一服务器上另一条映射的源目录。
   func saving(_ rule: DiscMapping, replacing original: DiscMapping?) -> Self? {
     guard !mappings.contains(where: {
@@ -76,7 +97,9 @@ struct DiscMappingSheet: View {
   @State private var phase = Phase.loading
   @State private var deleting: DiscMapping?
   @State private var editing: DiscMapping?
-  @State private var checking: DiscMapping?
+  private enum Check: Equatable { case checking, result(String) }
+  @State private var checks: [DiscMapping: Check] = [:]
+  @State private var directories: [DiscPath] = []
   @State private var retry = 0
   @FocusState private var isServerFocused: Bool
 
@@ -116,13 +139,18 @@ struct DiscMappingSheet: View {
       if loadedKey != loadKey { loadedKey = loadKey }
     }
     .task(id: loadedKey ?? loadKey) { await load() }
-    .task(id: checking) {
-      guard let rule = checking, admin else { return }
-      let snapshot = api.sessionSnapshot()
-      let warning = await rule.warning(using: api)
-      guard !Task.isCancelled, checking == rule, api.isSessionUnchanged(from: snapshot), admin else { return }
-      checking = nil
-      if problem == nil { problem = warning }
+    .background {
+      // 检查只属于刚保存的规则，不随左栏滚动或重新布局重复发起。
+      ForEach(settings.mappings.filter { checks[$0] == .checking }, id: \.self) { rule in
+        Color.clear.task {
+          guard admin, settings.account == api.discAccount else { return }
+          let snapshot = api.sessionSnapshot()
+          let warning = await rule.warning(using: api)
+          guard !Task.isCancelled, api.isSessionUnchanged(from: snapshot), admin,
+            settings.mappings.contains(rule) else { return }
+          checks[rule] = .result(warning ?? "映射已保存，MoviePilot 目录可读取")
+        }
+      }
     }
     .onChange(of: loadKey) { _, key in loadedKey = key }
     .alert("删除这条目录映射？", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
@@ -143,7 +171,7 @@ struct DiscMappingSheet: View {
       VStack(alignment: .leading, spacing: 12) {
         Text("蓝光目录映射")
           .font(.headline.bold())
-        Text("媒体服务器和 MoviePilot 的目录会自动对应，找不到原盘或对应错了才需要添加。例如同一个文件夹，在媒体服务器里是 /media/movies，在 MoviePilot 里是 /data/movies。")
+        Text("仅适用于 Emby 直连。找不到原盘或对应错了才需要添加。例如同一目录在 Emby 里是 /media/movies，在 MoviePilot 里是 /data/movies。")
           .font(.caption)
           .foregroundStyle(.secondary)
           .fixedSize(horizontal: false, vertical: true)
@@ -171,7 +199,6 @@ struct DiscMappingSheet: View {
       ForEach(settings.mappings, id: \.self) { rule in
         Menu {
           Button("编辑") {
-            checking = nil
             problem = nil
             editing = rule
             server = rule.server
@@ -193,10 +220,18 @@ struct DiscMappingSheet: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(2)
                 .truncationMode(.middle)
+              if phase == .loaded && !servers.contains(rule.server) {
+                Text("当前未使用 Emby 直连，映射未生效").font(.caption2)
+              } else if let status = checks[rule] {
+                switch status {
+                case .checking: Text("已保存，正在检查 MoviePilot 目录…").font(.caption2)
+                case .result(let text): Text(text).font(.caption2).fixedSize(horizontal: false, vertical: true)
+                }
+              }
             }
             .multilineTextAlignment(.leading)
             .frame(maxWidth: .infinity, alignment: .leading)
-            Image(systemName: editing == rule ? AppSymbol.save : AppSymbol.menuDisclosure)
+            Image(systemName: editing == rule ? AppSymbol.editDiscMapping : AppSymbol.menuDisclosure)
               .foregroundStyle(.secondary)
               .accessibilityHidden(true)
           }
@@ -210,10 +245,13 @@ struct DiscMappingSheet: View {
   @ViewBuilder
   private var form: some View {
     if phase == .loaded, servers.isEmpty {
-      Text("没有可选的 Emby 或 Jellyfin，请检查 MoviePilot 中的媒体服务器配置和名称是否重复。")
+      Text(PlaybackPreferences.moviePilotOnly && api.backendVersion.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion)
+        ? "已开启“只使用 MoviePilot 播放”，目录映射暂不生效。已有设置会保留。"
+        : "没有可直连的 Emby，请检查服务器配置和名称是否重复。经 MoviePilot 播放时无法获取服务器端的本地路径。")
         .foregroundStyle(.secondary)
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity, alignment: .leading)
+      if let problem { SheetMessageBlock(message: problem).padding(.top, 20) }
       SheetActionButton(title: "关闭", loadingTitle: "关闭", isLoading: false, closesSheet: true) {}
         .padding(.top, 28)
     } else {
@@ -225,8 +263,21 @@ struct DiscMappingSheet: View {
           .focused($isServerFocused)
         SheetInlineTextField(title: "媒体服务器目录", text: $from)
           .textInputAutocapitalization(.never).autocorrectionDisabled()
-        SheetInlineTextField(title: "MoviePilot 目录", text: $to)
-          .textInputAutocapitalization(.never).autocorrectionDisabled()
+        HStack(spacing: 16) {
+          SheetInlineTextField(title: "MoviePilot 目录", text: $to)
+            .textInputAutocapitalization(.never).autocorrectionDisabled()
+          if !directories.isEmpty {
+            Menu {
+              ForEach(directories, id: \.self) { path in
+                Button(path.value) { to = path.value; problem = nil }
+              }
+            } label: {
+              Image(systemName: AppSymbol.discMappingDirectory)
+            }
+            .menuStyle(.button)
+            .accessibilityLabel("选择 MoviePilot 媒体库目录")
+          }
+        }
       }
       SheetRetryingMessage(
         message: problem, isBusy: phase == .loading, retry: phase == .failed ? { retry += 1 } : nil,
@@ -257,10 +308,12 @@ struct DiscMappingSheet: View {
       problem = "请重新选择媒体服务器"
       return
     }
-    guard let source = DiscPath(from), let target = DiscPath(to) else {
-      problem = "两个目录都要填完整，以 / 开头"
+    if let issue = DiscSettings.pathProblem(from, field: "媒体服务器目录")
+      ?? DiscSettings.pathProblem(to, field: "MoviePilot 目录") {
+      problem = issue
       return
     }
+    guard let source = DiscPath(from), let target = DiscPath(to) else { return }
     let rule = DiscMapping(server: server, source: source.value, destination: target.value)
     guard let next = settings.saving(rule, replacing: editing) else {
       problem = "这个媒体服务器目录已经添加过，请在左侧选择对应的映射进行编辑"
@@ -268,7 +321,7 @@ struct DiscMappingSheet: View {
     }
     if update(next) {
       endEditing()
-      checking = rule
+      checks[rule] = .checking
     }
   }
 
@@ -280,7 +333,7 @@ struct DiscMappingSheet: View {
       return false
     }
     settings = next
-    checking = nil
+    checks = checks.filter { next.mappings.contains($0.key) }
     problem = nil
     return true
   }
@@ -288,7 +341,8 @@ struct DiscMappingSheet: View {
   private func load() async {
     phase = .loading
     servers = []
-    checking = nil
+    checks = [:]
+    directories = []
     deleting = nil
     if settings.account != api.discAccount || !admin {
       endEditing()
@@ -299,12 +353,15 @@ struct DiscMappingSheet: View {
     guard admin else { return fail() }
     let snapshot = api.sessionSnapshot()
     do {
-      let clients = try await api.fetchMediaServerClients()
+      let catalog = try await api.sessionScope.playbackCoordinator.playbackServerCatalog(
+        forceRefresh: retry > 0, waitForConnections: false)
       guard api.isSessionUnchanged(from: snapshot), !Task.isCancelled, admin else { return }
-      let names = clients.filter { ["emby", "jellyfin"].contains($0.type.lowercased()) }.map(\.name)
-      servers = names.filter { name in clients.filter { $0.name == name }.count == 1 }.sorted()
+      servers = DiscSettings.directServers(in: catalog.servers)
       if !servers.contains(server), editing == nil { server = servers.first ?? "" }
       phase = .loaded
+      guard !servers.isEmpty, let libraries = try? await api.discLibraries(),
+        api.isSessionUnchanged(from: snapshot), !Task.isCancelled, admin else { return }
+      directories = DiscSettings.directoryChoices(libraries)
     } catch {
       guard api.isSessionUnchanged(from: snapshot), !Task.isCancelled else { return }
       fail()

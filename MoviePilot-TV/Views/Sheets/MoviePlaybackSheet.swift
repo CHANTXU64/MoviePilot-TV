@@ -12,12 +12,14 @@ struct MoviePlaybackPanel {
   private(set) var searching = true
   private(set) var verifying: Set<String> = []
   private var chosen: MovieFile?
+  private var chosenBookmark: DiscPath?
   private var selections: [ServerFileRef: EpisodeFileSelection] = [:]
 
   var current: MovieFileOption? {
     if let chosen {
-      // 手选媒体库文件时使用该文件自己的进度，首屏和自动选择仍可恢复关联原盘。
-      return options.first(where: { chosen.matches($0.file) })?.serverOption
+      guard let option = options.first(where: { chosen.matches($0.file) }) else { return nil }
+      if let chosenBookmark { return option.resumeRoot == chosenBookmark ? option : nil }
+      return option.serverOption
     }
     return options.first { $0.id == automatic }
   }
@@ -27,6 +29,22 @@ struct MoviePlaybackPanel {
   var needsReselection: Bool { !searching && !options.isEmpty && chosen != nil && current == nil }
   /// 已经读完，媒体库里没有能播的文件。
   var noFiles: Bool { phase == .ready && options.isEmpty && unreadServers.isEmpty }
+  var filesUnavailable: Bool { options.isEmpty && !noFiles }
+  /// 已有文件时保留原选择。查找期间只要用户还没主动找盘，就等待媒体库给出默认文件。
+  func prefersFile(afterSearch: Bool) -> Bool {
+    !options.isEmpty || chosen != nil || (searching && !afterSearch)
+  }
+
+  /// 书签按账号和节目核实过，独立于查找缓存。只补到菜单，不恢复为整部电影的查找结果。
+  func discEntries(_ discs: PanelDiscs?) -> [DiscInventory.Entry] {
+    var entries = discs?.entries ?? []
+    for option in options {
+      if let root = option.resumeRoot, !entries.contains(where: { $0.root == root }) {
+        entries.append(.init(root: root, range: nil, verified: false))
+      }
+    }
+    return entries
+  }
   var canPlay: Bool {
     guard phase != .refreshing else { return false }
     if let current {
@@ -60,7 +78,7 @@ struct MoviePlaybackPanel {
   }
   var choice: MoviePlaybackSheet.Choice? {
     guard canPlay, let current else { return nil }
-    return .init(file: current.file, isFileChosen: chosen != nil, pick: selection?.pick)
+    return .init(file: current.file, isFileChosen: chosen != nil, pick: current.resumeRoot == nil ? selection?.pick : nil)
   }
 
   /// 默认或记忆版本可以有独立的条目编号。选择未就绪时不能先写主条目。
@@ -143,13 +161,21 @@ struct MoviePlaybackPanel {
 
   mutating func choose(_ file: MovieFile) {
     guard !isLoading else { return }
+    chosenBookmark = nil
     chosen = file
+  }
+
+  mutating func chooseBookmark(_ root: DiscPath) -> Bool {
+    guard !isLoading, let option = options.first(where: { $0.resumeRoot == root }) else { return false }
+    chosen = option.file
+    chosenBookmark = root
+    return true
   }
 
   mutating func update(_ value: EpisodeFileSelection, for file: MovieFile) {
     guard !isLoading, let current, file.matches(current.file), value.details == selection?.details else { return }
     selections[file.id] = value
-    if value.pick != nil { chosen = current.file }
+    if value.pick != nil { choose(current.file) }
   }
 
   /// 确认框打开时，轨道和分卷仍可能返回。只核对本次操作绑定的文件、归属和动作。
@@ -162,7 +188,7 @@ struct MoviePlaybackPanel {
   }
 
   mutating func setPreferred(_ file: MovieFile?, enabled: Bool) {
-    if let file { chosen = file }
+    if let file { choose(file) }
     editedPreference = phase.isReading
     preferred = enabled ? file?.preference : nil
     for index in options.indices {
@@ -215,8 +241,7 @@ struct MoviePlaybackSheet: View {
   private var current: MovieFileOption? { panel.current }
   private var options: [MovieFileOption] { panel.options }
   private var search: DiscSearch? { searchDisc(current?.file) }
-  /// 媒体库里有文件，或还不知道有没有：不自动改选蓝光原盘。
-  private var hasFile: Bool { inLibrary && !panel.noFiles }
+  private var hasFile: Bool { inLibrary && panel.prefersFile(afterSearch: discs.found != nil) }
   /// nil 表示选的是媒体库里的文件。
   private var selectedDisc: DiscPanelSelection.Current? { discs.current(in: search, hasFile: hasFile) }
   private var canPlay: Bool { selectedDisc != nil || inLibrary && panel.canPlay }
@@ -295,14 +320,18 @@ struct MoviePlaybackSheet: View {
           title: selectedDisc == nil && (current?.file.watchState.resumes ?? resumes) ? "继续播放" : "播放",
           systemImage: AppSymbol.play, loadingTitle: "", isLoading: false, isDisabled: !canPlay
         ) {
-          if let disc = discs.playback(in: search, hasFile: hasFile) { return onPlayDisc(disc) }
+          if let disc = discs.playback(in: search, hasFile: hasFile, movieFilesUnavailable: inLibrary && panel.filesUnavailable) {
+            return onPlayDisc(disc)
+          }
           guard canPlay else { return }
           onPlay(panel.choice)
         }
         .focused($focusedButton, equals: .play)
         if let search, search.canSearch {
-          DiscSearchButton(search: search, selection: $discs, hasFile: hasFile)
-            .focused($focusedButton, equals: .search)
+          DiscSearchButton(search: search, selection: $discs, hasFile: { inLibrary && panel.prefersFile(afterSearch: true) }) {
+            if focusedButton == .search { focusedButton = .play }
+          }
+          .focused($focusedButton, equals: .search)
         }
         if let watchMarks, selectedDisc == nil, let target = panel.watchMarkTarget(for: movie) {
           WatchMarkButton(marks: watchMarks, target: target)
@@ -323,25 +352,24 @@ struct MoviePlaybackSheet: View {
 
   private var fileControls: some View {
     let available = discs.discs(search)
+    let entries = panel.discEntries(available)
     // 书签续播只改变勾选和展示。按「继续播放」仍需核对保存的节目和进度。
-    let resume = available?.entries.first { $0.root == current?.resumeRoot }
+    let resume = entries.first { $0.root == current?.resumeRoot }
     let disc = selectedDisc ?? resume.map(DiscPanelSelection.Current.disc)
-    let discOptions = available?.options ?? []
+    let discOptions = PanelDiscs.options(for: entries, unchecked: available?.unchecked ?? [])
     return VStack(alignment: .leading, spacing: 16) {
       if let disc {
         discRow(disc, options: fileOptions + discOptions)
         // 音轨和字幕要打开盘才知道。
         Text("音轨和字幕在播放时选择。").font(.caption).foregroundStyle(.secondary)
-      } else if panel.needsReselection || (current == nil && !(options.isEmpty && (panel.searching || discOptions.isEmpty))) {
+      } else if panel.needsReselection || (current == nil && (!discOptions.isEmpty || !options.isEmpty)) {
         if panel.needsReselection {
           Text("选中的文件已不可用，请重新选择文件或重新读取。").font(.caption)
         }
-        Menu(panel.needsReselection ? "重新选择文件" : "选择文件") {
-          ForEach(fileOptions + discOptions) { option in
-            Button { choose(option.value) } label: { option.menuLabel(truncatesTitle: false) }
-          }
-        }
-        .applySheetStyles()
+        PlaybackFileMenu(options: fileOptions + discOptions, current: nil,
+          value: panel.needsReselection ? "重新选择文件" : "选择文件",
+          detail: PlaybackPanelItem.countText(files: options.count, discs: discOptions.count), choose: choose)
+          .applySheetStyles()
       } else if let current, panel.showsFileRow || !discOptions.isEmpty {
         fileRow(current, options: fileOptions + discOptions)
       }
@@ -362,7 +390,7 @@ struct MoviePlaybackSheet: View {
         .transition(.opacity)
       }
     }
-    .disabled(inLibrary && panel.isLoading)
+    .disabled(inLibrary && panel.isLoading && (!options.isEmpty || discOptions.isEmpty))
     .animation(.default, value: panel.isLoading)
     .padding(.top, 24)
   }
@@ -401,9 +429,14 @@ struct MoviePlaybackSheet: View {
 
   private func choose(_ item: PlaybackPanelItem) {
     switch item {
-    case .disc(let root): discs.choose(root)
+    case .disc(let root):
+      if discs.discs(search)?.entries.contains(where: { $0.root == root }) == true {
+        discs.choose(root)
+      } else if panel.chooseBookmark(root) {
+        discs.chooseFile()
+      }
     case .file(let id):
-      guard let option = options.first(where: { $0.id == id }) else { return }
+      guard !panel.isLoading, let option = options.first(where: { $0.id == id }) else { return }
       discs.chooseFile()
       panel.choose(option.file)
       problem = nil

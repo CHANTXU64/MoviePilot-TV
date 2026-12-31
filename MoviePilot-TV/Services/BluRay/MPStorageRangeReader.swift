@@ -1,8 +1,15 @@
 import AetherEngine
 import Foundation
+import Observation
 
 /// 一次授权下的所有读指针。撤销时先关门，再唤醒正在等网络的解封装线程。
-nonisolated final class DiscLifetime: @unchecked Sendable {
+nonisolated final class DiscLifetime: Observable, @unchecked Sendable {
+  private let observation = ObservationRegistrar()
+  /// 只有播放菜单订阅撤销事件，读流线程直接检查 valid。
+  var canReturn: Bool {
+    observation.access(self, keyPath: \.canReturn)
+    return valid
+  }
   private let lock = NSLock()
   private var stopped = false
   private var paused = false
@@ -27,9 +34,11 @@ nonisolated final class DiscLifetime: @unchecked Sendable {
   }
 
   func revoke() {
-    let current = lock.withLock {
-      stopped = true
-      return readers.allObjects
+    let current = observation.withMutation(of: self, keyPath: \.canReturn) {
+      lock.withLock {
+        stopped = true
+        return readers.allObjects
+      }
     }
     for reader in current { reader.revoke() }
   }

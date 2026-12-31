@@ -33,7 +33,9 @@ struct InAppPlaybackScreen: View {
           .focusable()
           .focusEffectDisabled()
           .focused($isLoadingFocused)
-          .onAppear { isLoadingFocused = true }
+          .onChange(of: coordinator.failure == nil, initial: true) { _, active in
+            isLoadingFocused = active
+          }
           .onExitCommand {
             guard coordinator.discPicker.request == nil, coordinator.failure == nil else { return }
             if let mediaSession, coordinator.session === mediaSession.session {
@@ -616,7 +618,7 @@ final class MediaSession {
       player: enginePlayer,
       startSeconds: session.startSeconds, previous: previous)
     item.versionID = session.playback.displayedVersionID
-    item.offersDisc = session.playback.discForReturn != nil
+    item.returnDisc = session.playback.discForReturn?.disc
     item.activePartIndex = session.playback.partIndex
     playbackItem = item
     // 同一文件原位重试时不动，没写进记忆的选择（花絮、光盘副标题）也保留。
@@ -1068,7 +1070,11 @@ final class MediaSession {
   }
 
   func returnToDisc() {
-    guard !isStopped, interruptionMessage == nil, let disc = session.playback.discForReturn else { return }
+    guard !isStopped, interruptionMessage == nil else { return }
+    guard let disc = session.playback.discForReturn else {
+      postNotice("蓝光原盘已不可用，请从详情页重新打开")
+      return
+    }
     switchPlayback(.disc(disc))
   }
 
@@ -1343,7 +1349,8 @@ final class MediaPlayerItem {
   }
   fileprivate(set) var versionID: String?
   /// 这次播放里播过关联的蓝光原盘，换到普通版本后还能切回。
-  fileprivate(set) var offersDisc = false
+  fileprivate weak var returnDisc: BluRayDisc?
+  var offersDisc: Bool { returnDisc?.canReturn == true }
   fileprivate var activePartIndex = 0
   var selectedPartID: String? {
     guard parts.count > 1, parts.indices.contains(activePartIndex) else { return nil }

@@ -1177,6 +1177,7 @@ private struct EpisodeBrowser: View {
       incompleteServers: availability?.issues.servers(for: episode.tmdbEpisodeID) ?? [], retry: availability?.retry ?? 0,
       candidates: candidates, episodeNumbers: numbers,
       onSelectFile: { panelRead?.selectedTracks = apiService.sessionScope.playbackCoordinator.beginPanelRead() },
+      canReadDiscTitles: apiService.canOfferDiscSearch,
       discSearch: { discSearch(for: episode, entry: entry, choice: $0) },
       onPlayDisc: { playDisc($0, for: episode) },
       loadFile: { file in

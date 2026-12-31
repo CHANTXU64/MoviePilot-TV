@@ -2443,7 +2443,10 @@ struct SystemView: View {
     case .discSearchButton:
       return "在电影和单集的播放选项里显示“查找蓝光原盘”，用来找 NAS 上的蓝光文件夹。选“自动”时，有媒体库经 MoviePilot 播放才显示。选“关”不影响已经找到的原盘。"
     case .discMappings:
-      let text = "媒体服务器和 MoviePilot 的目录会自动对应，找不到原盘或对应错了才需要添加。"
+      if viewModel.moviePilotOnly, apiService.backendVersion.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) {
+        return "只使用 MoviePilot 播放时无法获取 Emby 本地路径。已有映射会保留，恢复直连后生效。"
+      }
+      let text = "仅适用于 Emby 直连。找不到原盘或对应错了才需要添加。"
       return apiService.canRequestSuperUserEndpoints ? text : text + "请切换到管理员账号修改，改好后当前账号也能用。"
     case .moviePilotOnly:
       return "仅用 MoviePilot 提供的播放信息，无法获取媒体库的预告片和花絮。管理员仍可查找 TMDB 预告片。视频可能直连或中转。更改后请重启 App。"

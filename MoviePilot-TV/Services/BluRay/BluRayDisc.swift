@@ -69,6 +69,7 @@ nonisolated final class BluRayDisc: Sendable, Equatable {
   }
   var durationSeconds: Double { main.durationSeconds }
   var revoked: Bool { !snapshot.lifetime.valid }
+  var canReturn: Bool { snapshot.lifetime.canReturn }
   func closeReaders() { snapshot.lifetime.closeReaders() }
   func revoke() { snapshot.lifetime.revoke() }
   deinit { revoke() }

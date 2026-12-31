@@ -19,6 +19,7 @@ struct PlaybackFileLoading: View {
 /// 有得选时整行是一个菜单按钮，没得选时只显示。只显示的行不接焦点，所以不能并排，否则旁边那格很难移过去。
 struct EpisodeFileSection: View {
   @Binding var selection: EpisodeFileSelection
+  var showsTracks = true
 
   var body: some View {
     let source = selection.source
@@ -40,15 +41,17 @@ struct EpisodeFileSection: View {
             selection: Binding { selection.sourceID } set: { selection.selectVersion($0) })
         }
       }
-      if !selection.canPickTracks && (!selection.audioTracks.isEmpty || !selection.subtitleTracks.isEmpty) {
-        Text("媒体服务器的版本编号无法区分这份文件，请在播放时选择音轨和字幕。")
-          .font(.caption).foregroundStyle(.secondary)
+      if showsTracks {
+        if !selection.canPickTracks && (!selection.audioTracks.isEmpty || !selection.subtitleTracks.isEmpty) {
+          Text("媒体服务器的版本编号无法区分这份文件，请在播放时选择音轨和字幕。")
+            .font(.caption).foregroundStyle(.secondary)
+        }
+        Group {
+          audioRow
+          subtitleRow
+        }
+        .disabled(!selection.canPickTracks)
       }
-      Group {
-        audioRow
-        subtitleRow
-      }
-      .disabled(!selection.canPickTracks)
     }
     .applySheetStyles()
   }

@@ -333,11 +333,18 @@ enum PlaybackPreparation {
       selection = PlaybackPlan.discOnly(item, on: connection).selection
     }
     guard let api = scope.apiService else { throw CancellationError() }
+    let manualTitle = episode?.pick?.manualDiscTitle == true
+    if manualTitle {
+      guard item.kind == .episode, !findDisc, let pick = episode?.pick,
+        pick.file == ServerFileRef(server: connection.serverName, itemID: item.id),
+        selection.version.uniqueSourceID == pick.sourceID, selection.version.source.isBluRayFolder,
+        !selection.version.isExtra else { throw DiscError.changed }
+    }
     return PlaybackPlan(
       connection: connection, selection: selection,
       recentAlternative: findDisc || episode?.isManualOnly == true || episode?.pick != nil
         ? nil : versions.flatMap { scope.recentAlternative(for: selection.version, in: $0, on: connection) },
-      findDisc: findDisc, searchLibrary: findDisc,
+      findDisc: findDisc || manualTitle, searchLibrary: findDisc,
       episode: episode, moviePilot: episode.map { PlaybackMetadataLookup.metadata(for: $0, api: api) }, pick: episode?.pick,
       groupEvidence: groupEvidence)
   }

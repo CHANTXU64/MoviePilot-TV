@@ -213,11 +213,13 @@ final class VerifiedPlaybackTarget {
   /// 先从本人的连接复核单集和整剧，再选用可用的读盘账号。
   static func episodeDisc(_ version: PlaybackVersion, connection: any MediaServerConnection,
     scope: PlaybackScope, queued: QueuedEpisode?, host: DiscPicker.Host, fromQueue: Bool, searchLibrary: Bool = false,
-    inventory: DiscInventory? = nil) async throws -> BluRayDisc? {
+    inventory: DiscInventory? = nil, manualTitle: Bool = false) async throws -> BluRayDisc? {
     guard let (target, owner) = try await episodeTarget(version, connection: connection, scope: scope, queued: queued,
-      host: host, fromQueue: fromQueue, searchLibrary: searchLibrary) else { return nil }
+      host: host, fromQueue: fromQueue, searchLibrary: searchLibrary, manualTitle: manualTitle) else { return nil }
     target.inventory = inventory
-    if inventory?.asksAgain == true { target.episodeSelector?.asksAgain = true }
+    if !fromQueue, inventory?.asksAgain == true || manualTitle {
+      target.episodeSelector?.asksAgain = true
+    }
     return try await target.locate(using: owner)
   }
 
@@ -235,7 +237,7 @@ final class VerifiedPlaybackTarget {
 
   private static func episodeTarget(_ version: PlaybackVersion, connection: any MediaServerConnection,
     scope: PlaybackScope, queued: QueuedEpisode?, host: DiscPicker.Host, fromQueue: Bool,
-    searchLibrary: Bool) async throws -> (target: VerifiedPlaybackTarget, owner: APIService)? {
+    searchLibrary: Bool, manualTitle: Bool = false) async throws -> (target: VerifiedPlaybackTarget, owner: APIService)? {
     let original = version.item
     guard original.kind == .episode, !version.isExtra, version.source.isBluRayFolder || searchLibrary,
       queued?.isManualOnly != true, let owner = scope.apiService, owner.canOfferDiscSearch else { return nil }
@@ -255,7 +257,8 @@ final class VerifiedPlaybackTarget {
     let expected = verifiedCopy == true ? queued?.context.expected : nil
     let additional = expected?.externalIDs.filter { work?.ids[$0.key] == nil } ?? [:]
     let target = Self(scope: scope, connection: connection, version: version, item: item, ids: ids,
-      additionalIDs: additional, explicit: searchLibrary, pickerHost: host, memoryKey: nil, offersOriginal: !searchLibrary)
+      additionalIDs: additional, explicit: searchLibrary, pickerHost: host, memoryKey: nil,
+      offersOriginal: !searchLibrary && !manualTitle)
     try await target.verifySelection(on: item)
     target.work = work
     target.queued = queued
@@ -302,18 +305,35 @@ final class VerifiedPlaybackTarget {
   fileprivate func listEpisodeDiscs(using access: DiscAccess, api: APIService) async throws -> EpisodeDiscs {
     guard let selector = episodeSelector else { throw DiscError.missing }
     let direct = try await directDiscs(using: access)
-    let entries: [DiscInventory.Entry]
-    var season: DiscInventory?
-    if !direct.loaders.isEmpty {
-      entries = direct.loaders.map { .init(root: $0.root, range: selector.range, verified: direct.certain) }
-    } else {
-      guard let work else { throw DiscError.missing }
-      let found = try await MoviePilotDiscLocator.inventory(work, target: self, access: access, api: api, search: true)
-      entries = matching(found, number: selector.number)
-      season = found
+    let linked = direct.loaders.map { DiscInventory.Entry(root: $0.root, range: selector.range, verified: direct.certain) }
+    let roots = Set(linked.map(\.root))
+    guard let work else {
+      guard !linked.isEmpty else { throw DiscError.missing }
+      return EpisodeDiscs(work: nil, entries: linked, partial: false, season: nil, directRoots: roots)
     }
-    return EpisodeDiscs(work: work, entries: entries, partial: season?.partial ?? false,
-      season: selector.sameOrder ? season : nil)
+    // 仅主动查找补查其他盘。自动起播仍可直接用媒体库指向的目录。
+    let found: DiscInventory
+    do {
+      found = try await MoviePilotDiscLocator.inventory(work, target: self, access: access, api: api, search: true)
+    } catch {
+      try scope.check()
+      try connection.validateForReading()
+      try await access.checkAuthorization()
+      guard !linked.isEmpty, !(error is CancellationError) else { throw error }
+      switch DiscError.sanitized(error) {
+      case .missing, .interrupted, .incompleteSearch, .http(403), .http(404), .http(500...599):
+        return EpisodeDiscs(work: work, entries: linked, partial: true, season: nil, directRoots: roots)
+      default: throw error
+      }
+    }
+    let entries = linked + matching(found, number: selector.number).filter { !roots.contains($0.root) }
+    // 直达路径只能证明这一文件。已知集号范围且和详情同编排时，才可作为整季线索。
+    let extra = linked.filter { entry in
+      entry.verified && entry.range != nil && !found.entries.contains { $0.root == entry.root }
+    }
+    let season = DiscInventory(work: work, entries: found.entries + extra, partial: found.partial)
+    return EpisodeDiscs(work: work, entries: entries, partial: found.partial,
+      season: selector.sameOrder ? season : nil, directRoots: roots)
   }
 
   fileprivate func locateEpisode(using access: DiscAccess, api: APIService) async throws -> BluRayDisc {
@@ -510,6 +530,7 @@ struct EpisodeDiscs {
   let partial: Bool
   /// 集号和详情页一致时的整季结果，可以按详情页这一季记住。
   let season: DiscInventory?
+  let directRoots: Set<DiscPath>
 }
 
 extension DiscAccess {

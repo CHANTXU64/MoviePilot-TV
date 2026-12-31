@@ -234,6 +234,13 @@ nonisolated struct EpisodeFileSelection: Equatable, Sendable {
 
   var source: ServerMediaSource? { details.sources[choice.index] }
 
+  var discTitlePick: EpisodeFilePick? {
+    guard source?.isBluRayFolder == true, choice.role != .extra, canPickTracks,
+      details.candidate?.isManualOnly != true else { return nil }
+    return EpisodeFilePick(file: details.file, sourceID: sourceID, isVersionChosen: true,
+      candidate: details.candidate, manualDiscTitle: true)
+  }
+
   func versionSource(_ id: String) -> ServerMediaSource? {
     if id == details.defaultSourceID { return details.sources[details.defaultChoice.index] }
     return PlaybackVersionPolicy.UniqueIDs(details.sources)[id].map { details.sources[$0] }

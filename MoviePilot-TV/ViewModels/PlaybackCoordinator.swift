@@ -698,6 +698,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   }
 
   #if TESTING
+    var onFailurePromptForTesting: ((PlaybackFailurePrompt, @escaping () -> Void) -> Void)?
     var isResolving: Bool { resolvingTask != nil }
     var resolveTaskForTesting: Task<Void, Never>? { resolvingTask }
     var switchTaskForTesting: Task<Void, Never>? { session?.switchTask }
@@ -726,13 +727,20 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   /// 只采纳本人连接上核对过的电影原盘路径。中转没有提供本地路径时，仍按作品查找。
   private func mappedMovieRoots(_ target: PlaybackTarget?, work: DiscWork, settings: DiscSettings) async throws -> [DiscPath] {
-    guard work.season == nil, let target, let id = target.itemID,
-      let name = target.movieFile?.file.server ?? target.libraryItemRef?.server ?? target.serverFile?.server,
-      settings.mappings.contains(where: { $0.server == name }) else { return [] }
+    guard work.season == nil, let target, let id = target.itemID, !settings.mappings.isEmpty else { return [] }
+    let owner = target.movieFile?.file.server ?? target.libraryItemRef?.server ?? target.serverFile?.server
     let destination: PlaybackServer.Destination?
     if case .server(let owner) = target.libraryOrigin { destination = owner }
     else { destination = target.destination }
     return try await serverPool.withCatalog { catalog in
+      let name: String
+      if let owner { name = owner }
+      else {
+        guard target.libraryItemRef != nil, catalog.playable.count == 1, let only = catalog.playable.first,
+          catalog.itemIDPolicy(on: only.name, owner: nil, origin: target.libraryOrigin) == .single else { return [] }
+        name = only.name
+      }
+      guard settings.mappings.contains(where: { $0.server == name }) else { return [] }
       let server = try catalog.serverForDirectItem(named: name, destination: destination)
       guard server.access == .embyDirect else { return [] }
       return try await self.serverPool.withConnection(to: server) { connection in
@@ -782,7 +790,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     else { throw DiscError.unavailable }
     var result = PanelDiscs(
       inventory: DiscInventory(work: found.work ?? work, entries: found.entries, partial: found.partial),
-      entries: found.entries, needsServerItem: true)
+      entries: found.entries, requiredTarget: target, directRoots: found.directRoots)
     if let season = found.season {
       // 和按详情页查找的结果一起记，之前读到的整理记录不能再补回这次已排除的盘。
       let inventory = DiscInventory(work: work, entries: season.entries, partial: season.partial)
@@ -790,7 +798,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         (self.scope.now(), inventory)
       }
       discSearch.remember(inventory, api: api)
-      result = PanelDiscs(inventory: inventory, entries: found.entries)
+      if found.directRoots.isEmpty { result = PanelDiscs(inventory: inventory, entries: found.entries) }
     }
     guard !found.entries.isEmpty else { throw found.partial ? DiscError.incompleteSearch : DiscError.missing }
     return result
