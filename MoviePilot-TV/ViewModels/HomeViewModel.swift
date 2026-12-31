@@ -731,10 +731,10 @@ class HomeViewModel: ObservableObject {
     _ item: MediaServerPlayItem, server: String, playableServers: Set<String>, serverType: String? = nil,
     canRequestSuperUserEndpoints: Bool, backendVersion: BackendVersion
   ) -> String? {
+    let availability = InAppPlaybackAvailability(
+      canRequestSuperUserEndpoints: canRequestSuperUserEndpoints, backendVersion: backendVersion)
     guard playableServers.contains(server), item.playbackKind != nil, item.playbackKind != .season,
-      InAppPlaybackAvailability(
-        canRequestSuperUserEndpoints: canRequestSuperUserEndpoints, backendVersion: backendVersion
-      ).offers(mediaType: item.type)
+      item.playbackKind == .video ? availability.isEnabled() : availability.offers(mediaType: item.type)
     else { return nil }
     return serverItemID(item, serverType: serverType, playbackVersion: backendVersion)
   }

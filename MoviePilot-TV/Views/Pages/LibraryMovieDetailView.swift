@@ -167,14 +167,21 @@ struct LibraryMovieDetailView: View {
       defer { pendingPlayback = nil }
       if let pendingPlayback { play(pendingPlayback) }
     }) {
-      MoviePlaybackSheet(
-        movie: model.presentation, resumes: model.progress?.resumes == true, header: nil,
-        loadFiles: { await model.files(onUpdate: $0) }, setPreferred: nil, watchMarks: api.sessionScope.watchMarks,
-        onPlay: { choice in
-          pendingPlayback = model.playbackTarget(for: choice)
+      if case .libraryVideo(let video, _) = model.playbackTarget {
+        LibraryVideoOptions(video: video, model: model, api: api) { target in
+          pendingPlayback = target
           showsOptions = false
-          if pendingPlayback == nil { coordinator.inform("播放来源已变化，请重新打开详情页") }
-        })
+        }
+      } else {
+        MoviePlaybackSheet(
+          movie: model.presentation, resumes: model.progress?.resumes == true, header: nil,
+          loadFiles: { await model.files(onUpdate: $0) }, setPreferred: nil, watchMarks: api.sessionScope.watchMarks,
+          onPlay: { choice in
+            pendingPlayback = model.playbackTarget(for: choice)
+            showsOptions = false
+            if pendingPlayback == nil { coordinator.inform("播放来源已变化，请重新打开详情页") }
+          })
+      }
     }
   }
 

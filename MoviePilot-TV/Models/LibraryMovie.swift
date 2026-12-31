@@ -19,7 +19,44 @@ struct LibraryMovie: Hashable {
 
   var playbackTarget: PlaybackTarget? {
     guard !isSeries, let itemID else { return nil }
+    if isVideo { return .libraryVideo(LibraryVideo(server: server, id: itemID)) }
     return .serverItem(serverName: server.name, itemID: itemID, destination: server.destination, fileOnly: true)
+  }
+}
+
+/// Video 也可能是电影的后续分卷，只有明确的独立视频入口才按原条目取流。
+nonisolated struct LibraryVideo: Equatable, Sendable {
+  let server: MediaLibraryServer
+  let id: String
+
+  @MainActor func verified(on connection: any MediaServerConnection) async throws -> ServerMediaItem {
+    guard connection.serverName == server.name, let file = try await connection.item(id: id, timeout: nil),
+      file.id == id, file.kind == .video, file.hasFile else { throw PlaybackError.notFound }
+    return file
+  }
+
+  @MainActor func prepare(
+    on connection: any MediaServerConnection, read: PlaybackProgressRead, pick: EpisodeFilePick?
+  ) async throws -> PreparedPlayback {
+    let file = ServerFileRef(server: server.name, itemID: id)
+    guard pick == nil || pick?.file == file else { throw PlaybackError.notFound }
+    let item = try await verified(on: connection)
+    var plan = try await Self.plan(
+      for: item, on: connection, scope: read.scope, preferredSourceID: pick?.versionID(for: file))
+    plan.pick = pick
+    var playback = try await plan.prepareStream(using: read)
+    playback.playbackDestination = server.destination
+    return playback
+  }
+
+  /// 首播与播放中换版都已核对原条目。续播点或换版位置由各自的调用方决定。
+  @MainActor static func plan(
+    for item: ServerMediaItem, on connection: any MediaServerConnection, scope: PlaybackScope, preferredSourceID: String?
+  ) async throws -> PlaybackPlan {
+    let versions = try await connection.playbackVersions(for: item, isPlayback: true)
+    let selection = try await PlaybackPreparation.selectForPlayback(
+      from: versions, item: item, on: connection, scope: scope, workTMDBID: nil, preferredSourceID: preferredSourceID)
+    return PlaybackPlan(connection: connection, selection: selection)
   }
 }
 

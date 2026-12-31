@@ -700,7 +700,8 @@ enum PlaybackSwitch {
         guard Self.alternatives(to: original).contains(where: { $0.id == versionID }) else {
           throw PlaybackError.notFound
         }
-        let item = original.item.kind == .episode ? try await versionItem(for: original, on: connection) : original.item
+        let item = original.item.kind == .episode || original.item.kind == .video
+          ? try await versionItem(for: original, on: connection) : original.item
         let versions = try await connection.playbackVersions(for: item, isPlayback: true)
         let selection = try versions.select(.manual(versionID))
         let version = selection.version
@@ -752,7 +753,11 @@ enum PlaybackSwitch {
         }
       }
       var plan: PlaybackPlan
-      if let queued, sourceID == nil {
+      if original.item.kind == .video {
+        guard let sourceID, id == original.item.id else { throw PlaybackError.notFound }
+        let item = try await versionItem(for: original, on: connection)
+        plan = try await LibraryVideo.plan(for: item, on: connection, scope: read.scope, preferredSourceID: sourceID)
+      } else if let queued, sourceID == nil {
         if let local = connection as? DiscLibraryConnection {
           guard let inventory = local.queue?.inventory, case .playable(let item) = inventory.queueStatus(queued.episode),
             item.id == id else { throw DiscError.changed }

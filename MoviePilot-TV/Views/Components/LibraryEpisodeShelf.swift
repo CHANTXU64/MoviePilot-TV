@@ -88,6 +88,45 @@ struct LibraryEpisodeShelf: View {
   }
 }
 
+struct LibraryVideoOptions: View {
+  let video: LibraryVideo
+  @ObservedObject var model: LibraryMovieDetailModel
+  let api: APIService
+  let play: (PlaybackTarget) -> Void
+  @State private var selection: EpisodeFileSelection?
+  @State private var failed = false
+  @FocusState private var focusesPlay: Bool
+
+  var body: some View {
+    ReadingSheet(
+      title: model.title, blocks: model.fileSummary.map { ReadingBlock($0) },
+      focusesBodyByDefault: false, size: .expanded, minimumReadingHeight: 160
+    ) {
+      SheetActionButton(title: model.progress?.resumes == true ? "继续播放" : "播放",
+        systemImage: AppSymbol.play, loadingTitle: "", isLoading: false, focus: $focusesPlay) {
+        play(.libraryVideo(video, pick: selection?.pick))
+      }
+    } footer: {
+      if let visible = selection {
+        EpisodeFileSection(selection: Binding(get: { visible }, set: { selection = $0 }))
+      } else if failed {
+        Text("无法读取版本和轨道，可尝试直接播放").font(.caption)
+      } else {
+        PlaybackFileLoading(message: "正在读取版本和轨道")
+      }
+    }
+    .defaultFocus($focusesPlay, true)
+    .task(id: video) {
+      do {
+        let details = try await api.sessionScope.playbackCoordinator.libraryVideoOptions(video)
+        if !Task.isCancelled { selection = EpisodeFileSelection(details) }
+      } catch {
+        if !Task.isCancelled { failed = true }
+      }
+    }
+  }
+}
+
 /// 面板只允许在本集的副本中选择文件，版本、音轨和字幕沿用普通详情控件。
 struct LibraryEpisodeOptions: View {
   @Environment(\.dismiss) private var dismiss

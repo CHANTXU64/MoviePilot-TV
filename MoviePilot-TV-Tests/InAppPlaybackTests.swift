@@ -21920,6 +21920,22 @@ extension PlaybackCoordinatorTests {
     try await checkLibraryHero(api: api, movie: movie, gate: gate)
   }
 
+  func testLibraryVideoHeroKeepsPlayFocusAndSkipsTMDBWithAnExternalID() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let (coordinator, api, _) = mpPlayback(admin: false, canExplore: true)
+    _ = try await mpConnection(coordinator)
+    let server = try XCTUnwrap(coordinator.favoriteCatalog?.server(named: "mp"))
+    let origin = MediaLibraryServer(name: "mp", destination: server.destination)
+    let card = MediaServerPlayItem(id: "42", title: "拍摄记录", type: "视频", server_type: .jellyfin,
+      item_id: FlexibleString("42"), item_type: "Video")
+    let gate = DispatchSemaphore(value: 0)
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|42"] = #"{"item_id":"42","title":"短片","item_type":"Video","tmdb_id":"123","can_play":true}"#
+      $0.browseGates["mp|detail|42"] = gate
+    }
+    try await checkLibraryHero(api: api, movie: .init(server: origin, itemID: "42", card: card, library: nil), gate: gate)
+  }
+
   func testLibrarySeriesKeepsFocusWhileEpisodesArriveWithoutTMDB() async throws {
     enableInAppPlaybackPreferenceForTest()
     let (coordinator, api, _) = mpPlayback()
@@ -34821,6 +34837,147 @@ extension PlaybackCoordinatorTests {
         || path.hasPrefix("/api/v1/history/transfer")
     }
     XCTAssertEqual(forbidden.map(\.url.path), [], file: file, line: line)
+  }
+
+  func testLibraryVideoOpensOriginalWithoutMatchingAndResumesViaMP() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let (coordinator, api, _) = mpPlayback(admin: false, canExplore: true)
+    coordinator.serverPoolForTesting.moviePilotConnector = MoviePilotConnector()
+    let prefs = LibraryMoviePreferences.shared
+    let original = prefs.opensLibraryDetail
+    defer { prefs.opensLibraryDetail = original }
+    prefs.opensLibraryDetail = false
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaDetails["/api/v1/mediaserver/latest"] = "[]"
+      $0.browse["mp|stream-info|42|v42"] = Self.manifest()
+      $0.browse["mp|detail|42"] = String(Self.mpMovie.dropLast()).replacingOccurrences(of: "Movie", with: "Video")
+        + #","tmdb_id":"333","overview":"拍摄记录"}"#
+    }
+    let home = HomeViewModel(apiService: api)
+    await home.refreshData(includeContinueWatching: false)
+    let server = try movieFolder(home, server: "mp").server
+    let info = try JSONDecoder().decode(MediaServerLibrary.self, from: Data(
+      #"{"id":"clips","type":"未知","server_type":"jellyfin"}"#.utf8))
+    let folder = MediaLibrary(server: server, info: info).includingIndependentVideos(true)
+    let row = try JSONDecoder().decode(MediaServerBrowseItem.self, from: Data(
+      #"{"item_id":"42","item_type":"Video","title":"拍摄记录","media_type":"电影"}"#.utf8))
+    let card = try XCTUnwrap(MediaServerPlayItem(row, in: folder.info))
+    let source = try XCTUnwrap(home.recognitionServer(for: folder))
+    await home.loadLibraryLinks(for: [card], on: source, library: folder)
+    await home.focusCard(card, server: server.name, origin: server.destination, library: folder)
+    XCTAssertNil(home.loadPosterFallback(for: card, server: server.name))
+    XCTAssertTrue(mpReads.isEmpty)
+    let entry = try libraryMovie(await home.cardDestination(
+      for: card, server: server.name, using: MediaActionHandler(apiService: api), source: nil, library: folder))
+    let model = LibraryMovieDetailModel(api: api, movie: entry)
+    await model.load()
+    await model.readProgress()
+    XCTAssertEqual(model.detail?.overview, "拍摄记录")
+    XCTAssertNil(model.serverTMDBID)
+    XCTAssertNil(model.similarSource)
+    XCTAssertTrue(model.progress?.resumes == true)
+    guard case .libraryVideo(let video, _) = model.playbackTarget else { return XCTFail("应使用原视频条目") }
+    let options = try await coordinator.libraryVideoOptions(video)
+    XCTAssertEqual(options.sources.first?.id, "v42")
+    await run(coordinator, .libraryVideo(video, pick: EpisodeFileSelection(options).pick))
+    defer { coordinator.endCurrentSession() }
+    XCTAssertEqual(coordinator.session?.startSeconds, 61)
+    XCTAssertEqual(coordinator.session?.item.kind, .video)
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertEqual(session.playback.versionSource.id, "v42")
+    XCTAssertNil(coordinator.session?.playback.queueContext)
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.positionConfirmed(103, isPlaying: true))
+    coordinator.endCurrentSession()
+    await coordinator.reporterForTesting.waitForQueued()
+    XCTAssertEqual(mpEventNames, ["Start", "Stop"])
+    XCTAssertEqual(mpEvents.last?["item_id"] as? String, "42")
+    XCTAssertEqual(mpEvents.last?["position_ms"] as? Int, 103000)
+    XCTAssertEqual(titleSearchCount(), 0)
+    XCTAssertTrue(mpReads.allSatisfy { $0.url.lastPathComponent == "detail" })
+  }
+
+  func testLibraryVideoDirectUsesSelectedSourceAndRejectsReplacement() async throws {
+    backendVersion = "v3.4.0"
+    PlaybackURLProtocol.stub.configure {
+      $0.bindings = #"[{"server":"a","server_type":"emby","status":"bound","remote_username":"admin"}]"#
+      $0.mediaDetails["/api/v1/mediaserver/latest"] = "[]"
+    }
+    let (home, _, _) = try await makeLatestCardHome(listsLatestItems: false)
+    let api = try XCTUnwrap(services.last)
+    let coordinator = api.sessionScope.playbackCoordinator
+    let video = LibraryVideo(server: try movieFolder(home).server, id: "800")
+    PlaybackURLProtocol.stub.configure {
+      $0.items["\(Self.lan)|800"] = """
+        {"Id":"800","Name":"短片","Type":"Video","RunTimeTicks":\(Self.twoHours),
+         "UserData":{"Played":false,"PlaybackPositionTicks":760000000}}
+        """
+      $0.playbackInfo = """
+        {"PlaySessionId":"ps1","MediaSources":[
+         {"Id":"main","ItemId":"800","Container":"mkv","Protocol":"File"},
+         {"Id":"alternate","ItemId":"800","Container":"mp4","Protocol":"File"}]}
+        """
+    }
+    let state = try await coordinator.libraryVideoProgress(video)
+    XCTAssertTrue(state.resumes)
+    var choice = EpisodeFileSelection(try await coordinator.libraryVideoOptions(video))
+    choice.selectVersion("alternate")
+    await run(coordinator, .libraryVideo(video, pick: choice.pick))
+    XCTAssertEqual(coordinator.session?.startSeconds, 76)
+    XCTAssertEqual(coordinator.session?.playback.versionSource.id, "alternate")
+    let session = try XCTUnwrap(coordinator.session)
+    try await checkLibraryVideoSwitch(coordinator, session: session, itemID: "800", to: "main")
+    PlaybackURLProtocol.stub.configure { $0.items["\(Self.lan)|800"] = Self.movie(id: "800", tmdb: nil) }
+    coordinator.invalidateItemDetails()
+    coordinator.switchItem(to: "800", mediaSourceID: "alternate", startPosition: 151, in: session) { result in
+      guard case .failed = result else { return XCTFail("同号条目已变为电影，不应换版") }
+    }
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(session.playback.versionSource.id, "main")
+    XCTAssertEqual(titleSearchCount(), 0)
+    coordinator.endCurrentSession()
+    coordinator.invalidateItemDetails()
+    await run(coordinator, .libraryVideo(video))
+    XCTAssertNil(coordinator.session)
+    XCTAssertNotNil(coordinator.failure)
+  }
+
+  func testLibraryVideoSwitchesVersionViaMPOnOriginalItem() async throws {
+    let (coordinator, _, streams) = mpPlayback(admin: false)
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|42"] = """
+        {"item_id":"42","item_type":"Video","title":"短片","duration_ms":7200000,
+         "media_sources":[{"id":"main","container":"mkv"},{"id":"alternate","container":"mp4"}]}
+        """
+    }
+    _ = try await mpConnection(coordinator)
+    let server = try XCTUnwrap(coordinator.favoriteCatalog?.server(named: "mp"))
+    let video = LibraryVideo(server: .init(name: server.name, destination: server.destination), id: "42")
+    var choice = EpisodeFileSelection(try await coordinator.libraryVideoOptions(video))
+    choice.selectVersion("main")
+    await run(coordinator, .libraryVideo(video, pick: choice.pick))
+    defer { coordinator.endCurrentSession() }
+    let session = try XCTUnwrap(coordinator.session)
+    try await checkLibraryVideoSwitch(coordinator, session: session, itemID: "42", to: "alternate")
+    XCTAssertEqual(streams.selected, ["mp|42|main", "mp|42|alternate"])
+    XCTAssertEqual(titleSearchCount(), 0)
+  }
+
+  private func checkLibraryVideoSwitch(
+    _ coordinator: PlaybackCoordinator, session: PlaybackSession, itemID: String, to version: String
+  ) async throws {
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.positionConfirmed(147, isPlaying: true))
+    coordinator.switchItem(to: itemID, mediaSourceID: version, startPosition: 147, in: session) { result in
+      guard case .switched = result else { return XCTFail("播放中切换独立视频版本失败 \(result)") }
+    }
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertTrue(coordinator.session === session)
+    XCTAssertEqual(session.item.id, itemID)
+    XCTAssertEqual(session.item.kind, .video)
+    XCTAssertEqual(session.mediaSource.id, version)
+    XCTAssertEqual(session.startSeconds, 147)
+    XCTAssertNil(session.playback.queueContext)
   }
 
   func testLibraryMovieTrimemediaHomeGUIDOpensDetailAndResumesThroughMP() async throws {

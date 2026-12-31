@@ -59,6 +59,7 @@ indirect enum PlaybackTarget: Equatable {
   case serverEpisode(serverName: String, itemID: String, destination: PlaybackServer.Destination? = nil)
   /// 已核对单集，但 MP 没有返回所属剧编号。只播放原文件，不查整剧或建立队列。
   case standaloneEpisode(MediaLibraryServer, ServerMediaItem)
+  case libraryVideo(LibraryVideo, pick: EpisodeFilePick? = nil)
   case libraryEpisode(LibraryQueuedEpisode, pick: EpisodeFilePick? = nil)
   /// 详情页（TMDB 来源）的「继续播放」判断按服务器上的这份播（没有反证）。`judgement` 是判断时读到的这份和当成哪一集：
   /// 起播时现读的条目过不了和按集起播同一处复核（`ServerEpisodeIndex.admit`：编号、季号集号、路径变了，或播出日期
@@ -75,7 +76,7 @@ indirect enum PlaybackTarget: Equatable {
     switch self {
     case .serverEpisode(let server, let id, _), .serverItem(let server, let id, _, _):
       return ServerFileRef(server: server, itemID: id)
-    case .libraryItem, .movieFile, .seriesFile, .episode, .localDisc, .libraryEpisode, .standaloneEpisode:
+    case .libraryItem, .movieFile, .seriesFile, .episode, .localDisc, .libraryEpisode, .standaloneEpisode, .libraryVideo:
       return nil
     }
   }
@@ -110,6 +111,7 @@ indirect enum PlaybackTarget: Equatable {
     switch self {
     case .serverEpisode(_, _, let destination), .serverItem(_, _, let destination, _): destination
     case .standaloneEpisode(let server, _): server.destination
+    case .libraryVideo(let video, _): video.server.destination
     case .libraryEpisode(let entry, _): entry.series.server.destination
     case .seriesFile(_, _, _, let destination, _): destination
     case .episode(let queued, _): queued.intent.candidate?.destination ?? queued.continuationDestination
@@ -124,6 +126,7 @@ indirect enum PlaybackTarget: Equatable {
     case .libraryItem(_, _, _, let origin): origin
     case .movieFile(let movie, _): .server(movie.destination)
     case .standaloneEpisode(let server, _): .server(server.destination)
+    case .libraryVideo(let video, _): .server(video.server.destination)
     case .libraryEpisode(let entry, _): .server(entry.series.server.destination)
     case .serverItem, .serverEpisode, .seriesFile, .episode, .localDisc: .current
     }
@@ -137,7 +140,7 @@ indirect enum PlaybackTarget: Equatable {
   var requiresFile: Bool {
     switch self {
     case .serverItem(_, _, _, let fileOnly): fileOnly
-    case .serverEpisode, .seriesFile, .libraryEpisode, .standaloneEpisode: true
+    case .serverEpisode, .seriesFile, .libraryEpisode, .standaloneEpisode, .libraryVideo: true
     case .libraryItem, .movieFile, .episode, .localDisc: false
     }
   }
@@ -154,6 +157,7 @@ indirect enum PlaybackTarget: Equatable {
     case .seriesFile(_, let judgement, _, _, _): judgement.file?.id
     case .movieFile(let movie, _): movie.file.itemID
     case .standaloneEpisode(_, let file): file.id
+    case .libraryVideo(let video, _): video.id
     case .libraryEpisode(let entry, _): entry.id
     case .episode, .localDisc: nil
     }
@@ -837,6 +841,29 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   func queueDirectory(_ series: LibrarySeries, refresh: Bool) async throws -> LibraryEpisodeDirectory {
     try await withPlaybackAccess { try await libraryDirectory(series, refresh: refresh) }
+  }
+
+  func libraryVideoProgress(_ video: LibraryVideo) async throws -> PlaybackWatchState {
+    try await withPlaybackAccess {
+      await reporter.waitForQueued(atMost: Self.pendingReportWait)
+      guard let server = libraryServer(video.server) else { throw PlaybackError.notFound }
+      let read = reporter.progressRead
+      return try await serverPool.withNamedConnection(to: server) { connection in
+        let item = try await video.verified(on: connection)
+        return try await read.includingParts(item, on: connection).watchState
+      }
+    }
+  }
+
+  func libraryVideoOptions(_ video: LibraryVideo) async throws -> EpisodeFileDetails {
+    try await withPlaybackAccess {
+      guard let server = libraryServer(video.server) else { throw PlaybackError.notFound }
+      return try await serverPool.withNamedConnection(to: server) { connection in
+        let item = try await video.verified(on: connection)
+        return try await PlaybackPreparation.fileDetails(of: item, on: connection, scope: self.scope,
+          workTMDBID: nil, originalLanguage: nil)
+      }
+    }
   }
 
   func libraryEpisodeOptions(_ entry: LibraryQueuedEpisode) async throws -> EpisodeFileDetails {
@@ -2093,7 +2120,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         guard let file = judgement.file else { return nil }
         (itemID, expected, owner) = (file.id, nil, nil)
         servers = [try catalog.serverForDirectItem(named: serverName, destination: target.destination)]
-      case .movieFile, .episode, .localDisc, .libraryEpisode, .standaloneEpisode:
+      case .movieFile, .episode, .localDisc, .libraryEpisode, .standaloneEpisode, .libraryVideo:
         return nil
       }
       origin = target.libraryOrigin
@@ -2338,6 +2365,12 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       candidates = [try catalog.serverForDirectItem(named: serverName, destination: target.destination)]
     case .localDisc(let inventory, let episode):
       return (try await prepareLocal(inventory, episode: episode, media: media, read: read), nil)
+    case .libraryVideo(let video, let pick):
+      let server = try catalog.serverForDirectItem(named: video.server.name, destination: video.server.destination)
+      let playback = try await serverPool.withConnection(to: server) { connection in
+        try await video.prepare(on: connection, read: read, pick: pick)
+      }
+      return (playback, nil)
     case .standaloneEpisode(let source, let listed):
       let server = try catalog.serverForDirectItem(named: source.name, destination: source.destination)
       let playback = try await serverPool.withConnection(to: server) { connection in

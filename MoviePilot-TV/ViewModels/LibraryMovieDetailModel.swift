@@ -311,9 +311,14 @@ final class LibraryMovieDetailModel: ObservableObject {
   func readProgress() async {
     guard !movie.isSeries else { return }
     guard let target = playbackTarget else { return }
-    let decision = await coordinator.movieSelection(for: target)
+    let state: PlaybackWatchState?
+    if case .libraryVideo(let video, _) = target {
+      state = try? await coordinator.libraryVideoProgress(video)
+    } else {
+      state = await coordinator.movieSelection(for: target)?.watchState
+    }
     guard !Task.isCancelled, playbackTarget == target else { return }
-    progress = decision?.watchState
+    progress = state
     hasReadProgress = true
   }
 
