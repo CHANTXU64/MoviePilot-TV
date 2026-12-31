@@ -539,15 +539,21 @@ actor TmdbLookupStore: TmdbEpisodeDirectory {
   /// 剧集行只提供默认顺序季号。找不到该季预告时再查整剧。
   func trailer(for title: TrailerTitle, access: TmdbAccess?) async throws -> TrailerVideoID? {
     let deadline = ContinuousClock.now.advanced(by: .seconds(8))
-    for path in title.paths {
+    let paths = title.paths
+    for (index, path) in paths.enumerated() {
       try Task.checkCancellation()
       let key = "trailer|" + path.joined(separator: "/")
-      let payload = try await cached(key, access: access, deadline: deadline, purpose: .trailers) {
-        let data = try await self.get(access, path: path, query: ["language": "zh-CN", "include_video_language": "zh,en,null"])
-        let id = try data.flatMap { try JSONDecoder().decode(TrailerVideos.self, from: $0).preferred }
-        return (.trailer(id?.value), id == nil ? 6 * 3600 : Self.freshLife)
+      do {
+        let payload = try await cached(key, access: access, deadline: deadline, purpose: .trailers) {
+          let data = try await self.get(access, path: path, query: ["language": "zh-CN", "include_video_language": "zh,en,null"])
+          let id = try data.flatMap { try JSONDecoder().decode(TrailerVideos.self, from: $0).preferred }
+          return (.trailer(id?.value), id == nil ? 6 * 3600 : Self.freshLife)
+        }
+        if case .trailer(let raw) = payload, let video = TrailerVideoID(raw) { return video }
+      } catch is DecodingError where index + 1 < paths.count {
+        // 季预告回包无法识别时不缓存该季的缺失，仍可尝试整剧。
+        continue
       }
-      if case .trailer(let raw) = payload, let video = TrailerVideoID(raw) { return video }
     }
     return nil
   }

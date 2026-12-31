@@ -581,6 +581,39 @@ final class EpisodeEvidenceTests: XCTestCase {
     XCTAssertEqual(transport.requested.map(\.path), ["/3/tv/10/season/2/videos", "/3/tv/10/videos"])
   }
 
+  func testUnreadableTrailerBatchIsRetriedWhileEmptyBatchIsCached() async throws {
+    let transport = FakeTransport()
+    let store = TmdbLookupStore(fileURL: nil, transport: transport)
+    let title = try XCTUnwrap(TrailerTitle(kind: .movie, tmdbID: 10, season: nil))
+    let path = "/movie/10/videos"
+    transport.respond(path, body: #"{"results":[null,{"site":"YouTube"}]}"#)
+    do {
+      _ = try await store.trailer(for: title, access: access)
+      XCTFail("全批坏项不能作为正常缺失返回")
+    } catch is DecodingError {}
+    transport.respond(path, body: #"{"results":[]}"#)
+    let empty = try await store.trailer(for: title, access: access)
+    XCTAssertNil(empty)
+    let cached = try await store.trailer(for: title, access: nil)
+    XCTAssertNil(cached)
+    XCTAssertEqual(transport.count, 2)
+  }
+
+  func testUnreadableSeasonFallsBackToSeriesThenRecoversWithoutWaitingForExpiry() async throws {
+    let transport = FakeTransport()
+    let store = TmdbLookupStore(fileURL: nil, transport: transport)
+    let title = try XCTUnwrap(TrailerTitle(kind: .tv, tmdbID: 10, season: 2))
+    let season = "/tv/10/season/2/videos"
+    transport.respond(season, body: #"{"results":[null]}"#)
+    transport.respond("/tv/10/videos", body: #"{"results":[{"key":"abcdefghijk","site":"YouTube","type":"Trailer"}]}"#)
+    let first = try await store.trailer(for: title, access: access)
+    XCTAssertEqual(first?.value, "abcdefghijk")
+    transport.respond(season, body: #"{"results":[null,{"key":"123456789ab","site":"YouTube","type":"Trailer"}]}"#)
+    let recovered = try await store.trailer(for: title, access: access)
+    XCTAssertEqual(recovered?.value, "123456789ab")
+    XCTAssertEqual(transport.requested.map(\.path), ["/3" + season, "/3/tv/10/videos", "/3" + season])
+  }
+
   func testTrailerNetworkFailureDoesNotPauseEpisodeLookup() async throws {
     let transport = FakeTransport()
     transport.respond("/find/1", body: #"{"tv_episode_results":[{"id":101,"show_id":10}]}"#)

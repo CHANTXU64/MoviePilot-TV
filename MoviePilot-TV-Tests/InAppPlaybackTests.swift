@@ -2917,6 +2917,28 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.contains("/Videos/") })
   }
 
+  func testPlexEmptyExtrasWithoutMetadataIsAnOrdinaryMiss() async throws {
+    configureTrailerLibrary(type: "plex", item: "42")
+    PlaybackURLProtocol.stub.configure {
+      $0.localTrailers["\(Self.lan)|42"] = #"{"MediaContainer":{"size":0}}"#
+    }
+    let coordinator = makeCoordinator(makeService())
+    let pool = coordinator.serverPoolForTesting
+    let expected = expectation(tmdb: "123")
+    try await pool.withCatalog { catalog in
+      let server = try XCTUnwrap(catalog.playableServer(named: "library"))
+      try await pool.withConnection(to: server) { connection in
+        let mp = try XCTUnwrap(connection as? MoviePilotServerConnection)
+        let adapter = try XCTUnwrap(pool.trailerAdapter(for: mp.client))
+        let detail = try await mp.client.detail("42")
+        let item = try XCTUnwrap(detail?.item())
+        let match = try await adapter.lookup(item: item, expected: expected)
+        XCTAssertNil(match)
+      }
+    }
+    XCTAssertTrue(PlaybackURLProtocol.stub.requests().contains { $0.url.path == "/prefix/library/metadata/42/extras" })
+  }
+
   func testPlexTrailerOnlyPlaysLocalTrailerPartAndRechecksMovie() async throws {
     configureTrailerLibrary(type: "plex", item: "42")
     PlaybackURLProtocol.stub.configure {
@@ -3008,6 +3030,31 @@ final class PlaybackCoordinatorTests: XCTestCase {
     let result = await plan.play(using: api) { _, _ in XCTFail("绑定失效后不能改用管理员"); return .finished }
     XCTAssertEqual(result, .youtube(URL(string: "youtube://watch/aBC1234_-XY")!))
     XCTAssertEqual(PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/LocalTrailers") }.count, 1)
+  }
+
+  func testJellyfinBindingLostWhileLocalTrailersAreInFlightRejectsLateRoute() async throws {
+    configureTrailerLibrary(type: "jellyfin", item: Self.jellyMovie)
+    PlaybackURLProtocol.stub.configure {
+      $0.localTrailers["\(Self.lan)|\(Self.jellyMovie)"] = """
+        [{"Type":"Trailer","Id":"\(Self.jellyTrailer)"}]
+        """
+    }
+    let (api, plan) = try await detailTrailerPlan(itemID: Self.jellyMovie, owner: "library")
+    guard case .local = plan.source else { return XCTFail("应先找到本地预告片") }
+    let coordinator = api.sessionScope.playbackCoordinator
+    let server = try XCTUnwrap(coordinator.serverPoolForTesting.currentServer(named: "library"))
+    let path = "/prefix/Items/\(Self.jellyMovie)/LocalTrailers"
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure { $0.browseGates[path] = gate }
+    let playback = Task {
+      await plan.play(using: api) { _, _ in XCTFail("绑定已失效，不能使用晚到的播放地址"); return .finished }
+    }
+    try await waitUntil { PlaybackURLProtocol.stub.requests().filter { $0.url.path == path }.count == 2 }
+    coordinator.updateBindingInvalid(true, for: server)
+    gate.signal()
+    let result = await playback.value
+    XCTAssertEqual(result, .youtube(URL(string: "youtube://watch/aBC1234_-XY")!))
   }
 
   func testPlexAndJellyfinTrailerLookupRespectsMoviePilotOnly() async throws {
@@ -28803,7 +28850,7 @@ private final class PlaybackURLProtocol: URLProtocol {
       respond(200, scenario.episodes["\(host)|\(seriesID)"] ?? #"{"Items":[]}"#, after: scenario.episodesGates[host])
     } else if path.hasSuffix("/LocalTrailers") || path.hasSuffix("/extras") {
       let itemID = url.deletingLastPathComponent().lastPathComponent
-      respond(200, scenario.localTrailers["\(host)|\(itemID)"] ?? "[]")
+      respond(200, scenario.localTrailers["\(host)|\(itemID)"] ?? "[]", after: scenario.browseGates[path])
     } else if path.hasSuffix("/AdditionalParts") {
       let itemID = url.deletingLastPathComponent().lastPathComponent
       let parts = scenario.additionalParts["\(host)|\(itemID)"]

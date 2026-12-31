@@ -61,12 +61,18 @@ nonisolated struct TrailerVideos: Decodable, Sendable {
     let official: Bool?
     let iso_639_1: String?
   }
-  let results: [LossyDecodable<Video>]
+  private enum CodingKeys: CodingKey { case results }
+  let results: [Video]
+
+  init(from decoder: Decoder) throws {
+    let container = try decoder.container(keyedBy: CodingKeys.self)
+    results = try LossyDecodable<Video>.decodeArray(in: container, forKey: .results)
+  }
 
   var preferred: TrailerVideoID? {
     var best: (Int, TrailerVideoID)?
-    for entry in results {
-      guard let video = entry.value, video.site == "YouTube", ["Trailer", "Teaser"].contains(video.type),
+    for video in results {
+      guard video.site == "YouTube", ["Trailer", "Teaser"].contains(video.type),
         let id = TrailerVideoID(video.key) else { continue }
       let score = (video.type == "Trailer" ? 4 : 0) + (video.official == true ? 2 : 0) + (video.iso_639_1 == "zh" ? 1 : 0)
       if score > (best?.0 ?? -1) { best = (score, id) }

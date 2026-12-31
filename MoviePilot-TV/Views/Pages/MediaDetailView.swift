@@ -442,13 +442,13 @@ struct MediaDetailView: View {
   }
   @FocusState private var focusedButton: ButtonField?
   @State private var singleSeasonAction: Task<Void, Never>?
-  /// Hero 里另外几个可聚焦按钮：播放选项、收藏、TMDB、豆瓣、来源条目（Bangumi / AniList）、跳转媒体库。
+  /// Hero 里的辅助按钮，包括收藏、已看标记和预告片。
   ///
   /// 它们不进 `ButtonField`：那个枚举是「首选焦点 / 播放后焦点恢复」的目标集合，TMDB 识别期与
   /// 播放返回都不该把焦点写到这些按钮上。但判断「焦点是否还在头部按钮上」时必须算上它们，
   /// 否则焦点停在这些按钮上时第二页会被误锁。
   enum AuxiliaryHeaderField {
-    case playbackOptions, favorite, watchMark, discSearch, tmdb, douban, source, library, trailer
+    case playbackOptions, favorite, watchMark, trailer, discSearch, tmdb, douban, source, library
   }
   @State private var trailerSeason: Int?
   @State private var loadedTrailer: TrailerPlan?
@@ -1771,16 +1771,20 @@ struct MediaDetailView: View {
   private func handleTrailerResult(_ plan: TrailerPlan, _ result: TrailerPlan.Result) {
     guard navigationCoordinator.topEntryID == routeID, scenePhase == .active, plan.canPlay(using: apiService) else { return }
     switch result {
-    case .youtube(let url):
+    case .youtube(let url, let inAppFailed):
       let reason: String
-      switch plan.source {
-      case .local: reason = "本地预告片无法起播"
-      case .youtube: reason = plan.libraryDestination == nil ? "TMDB 提供的是 YouTube 链接" : "媒体库提供的是 YouTube 链接"
+      if inAppFailed {
+        reason = "YouTube 预告片未能在应用内起播，也无法打开 YouTube App"
+      } else {
+        switch plan.source {
+        case .local: reason = "本地预告片无法起播，也无法打开 YouTube App"
+        case .youtube: reason = "无法打开 YouTube App"
+        }
       }
       openURL(url) { accepted in
         if !accepted && apiService.isSessionUnchanged(from: plan.snapshot) {
-          Logger.warning("[Trailer] \(reason)，系统未能打开 YouTube")
-          notificationManager.show(message: "\(reason)，请确认已安装 YouTube App。", type: .error)
+          Logger.warning("[Trailer] \(reason)")
+          notificationManager.show(message: "\(reason)。请确认已安装 YouTube App。", type: .error)
         }
       }
     case .interrupted:
@@ -1807,6 +1811,13 @@ struct MediaDetailView: View {
           if showsHeaderPlay { playbackOptionsButton }
           if canSubscribeMedia { heroActionButton(play: false) }
         }
+        favoriteButton
+        if let target = viewModel.watchMarkTarget {
+          WatchMarkButton(marks: apiService.sessionScope.watchMarks, target: target, compact: true,
+            disabled: !pageRequestsAllowed || isEntryLoading)
+            .focused($focusedAuxiliaryHeader, equals: .watchMark)
+            .transition(.opacity)
+        }
         if let trailerPlan {
           Button {
             guard presentedTrailer == nil, scenePhase == .active, trailerPlan.canPlay(using: apiService) else { return }
@@ -1821,13 +1832,6 @@ struct MediaDetailView: View {
           .accessibilityHint(trailerPlan.accessibilityHint)
           .focused($focusedAuxiliaryHeader, equals: .trailer)
           .transition(.opacity)
-        }
-        favoriteButton
-        if let target = viewModel.watchMarkTarget {
-          WatchMarkButton(marks: apiService.sessionScope.watchMarks, target: target, compact: true,
-            disabled: !pageRequestsAllowed || isEntryLoading)
-            .focused($focusedAuxiliaryHeader, equals: .watchMark)
-            .transition(.opacity)
         }
         if !showsHeaderPlay, let movieSearch {
           DiscSearchButton(search: movieSearch, compact: true)

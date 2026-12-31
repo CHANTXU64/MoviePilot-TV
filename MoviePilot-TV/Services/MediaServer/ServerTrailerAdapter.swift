@@ -30,7 +30,7 @@ struct ServerTrailerAdapter {
     let binding: EmbyAccountBinding?
     if type == .jellyfin {
       guard await client.scope.personalBindingStatus(for: client.server)?.hasKnownUser == true,
-        let current = client.scope.latestBinding(for: client.server.name), current.isReadable, current.status.hasKnownUser
+        let current = client.scope.latestBinding(for: client.server.name)
       else { return nil }
       binding = current
     } else {
@@ -40,13 +40,13 @@ struct ServerTrailerAdapter {
 
     for base in config.candidateBaseURLs where base.user == nil && base.password == nil {
       let headers = type == .plex ? ["X-Plex-Token": token] : ["Authorization": "MediaBrowser Token=\"\(token)\""]
-      let server = Server(base: base, headers: headers, session: session, client: client)
+      let server = Server(base: base, headers: headers, session: session, client: client, binding: binding)
       do {
         let match: Match?
-        if let binding {
+        if type == .jellyfin {
           match = try await server.jellyfin(
-            item, expected: expected, binding: binding, configuredUser: config.username, remoteOnly: remoteOnly)
-          guard client.scope.latestBinding(for: client.server.name) == binding else { return nil }
+            item, expected: expected, configuredUser: config.username, remoteOnly: remoteOnly)
+          guard server.hasCurrentBinding else { return nil }
         } else {
           match = try await server.plex(item)
         }
@@ -65,9 +65,17 @@ struct ServerTrailerAdapter {
     let headers: [String: String]
     let session: URLSession
     let client: MoviePilotMediaClient
+    let binding: EmbyAccountBinding?
+
+    var hasCurrentBinding: Bool {
+      guard let binding else { return true }
+      return client.scope.binding(for: client.server).hasKnownUser
+        && client.scope.latestBinding(for: client.server.name) == binding
+    }
 
     func get<T: Decodable & Sendable>(_ path: String) async throws -> T {
       try client.check()
+      guard hasCurrentBinding else { throw PlaybackError.notFound }
       guard let url = MediaServerBaseURL.resolve(path, under: base) else { throw URLError(.badURL) }
       var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: MediaServerHTTP.quickTimeout)
       request.allHTTPHeaderFields = headers
@@ -92,10 +100,9 @@ struct ServerTrailerAdapter {
     }
 
     func jellyfin(
-      _ item: ServerMediaItem, expected: LibraryItemExpectation, binding: EmbyAccountBinding, configuredUser: String?,
-      remoteOnly: Bool
+      _ item: ServerMediaItem, expected: LibraryItemExpectation, configuredUser: String?, remoteOnly: Bool
     ) async throws -> Match? {
-      guard let id = Self.jellyfinID(item.id) else { return nil }
+      guard let binding, let id = Self.jellyfinID(item.id) else { return nil }
       let users: [LossyDecodable<EmbyUser>] = try await get("Users")
       guard let account = EmbyPlaybackAccount(
         users: users.compactMap(\.value), preferredNames: [client.scope.apiService?.currentUserName, configuredUser],
@@ -136,7 +143,7 @@ struct ServerTrailerAdapter {
       // 先遍历全部候选。花絮只取制作相关内容，排除删减片段和正片节选。
       let order = ["trailer", "behindTheScenes", "featurette", "interview"]
       var best: (rank: Int, match: Match)?
-      for clip in result.MediaContainer.Metadata.compactMap(\.value) {
+      for clip in (result.MediaContainer.Metadata ?? []).compactMap(\.value) {
         guard clip.type == "clip", let rank = order.firstIndex(of: clip.subtype), rank < (best?.rank ?? order.count),
           clip.ratingKey?.value != id, clip.guid?.lowercased().hasPrefix("iva://") != true else { continue }
         for media in clip.Media ?? [] {
@@ -159,7 +166,7 @@ struct ServerTrailerAdapter {
   nonisolated private struct PlexExtras: Decodable, Sendable {
     let MediaContainer: Container
     struct Container: Decodable, Sendable {
-      let Metadata: [LossyDecodable<Clip>]
+      let Metadata: [LossyDecodable<Clip>]?
     }
     struct Clip: Decodable, Sendable {
       let type, subtype: String

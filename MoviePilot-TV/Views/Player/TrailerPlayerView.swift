@@ -19,7 +19,7 @@ struct TrailerPlayerView: View {
         if let player { player.surface.opacity(ready ? 1 : 0) }
         if !ready {
           ProgressView("正在准备\(plan.title)").foregroundStyle(.white)
-        } else if player?.isPlaying == false {
+        } else if player?.wantsPlayback == false {
           Image(systemName: AppSymbol.playbackPaused)
             .font(.system(size: 90)).foregroundStyle(.white).shadow(radius: 10)
         }
@@ -30,7 +30,7 @@ struct TrailerPlayerView: View {
     .buttonStyle(.plain)
     .focusEffectDisabled()
     .ignoresSafeArea()
-    .accessibilityLabel(ready ? (player?.isPlaying == true ? "暂停\(plan.title)" : "播放\(plan.title)") : "正在准备\(plan.title)")
+    .accessibilityLabel(ready ? (player?.wantsPlayback == true ? "暂停\(plan.title)" : "播放\(plan.title)") : "正在准备\(plan.title)")
     .accessibilityHint("左右跳转十秒，按返回键退出")
     .onPlayPauseCommand(perform: toggle)
     .onMoveCommand { direction in
@@ -57,7 +57,7 @@ struct TrailerPlayerView: View {
 
   private func toggle() {
     guard let player, ready else { return }
-    if player.isPlaying { player.pause() } else { player.play() }
+    player.togglePlayPause()
   }
 
   private func stop() {

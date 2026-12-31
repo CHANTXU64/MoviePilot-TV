@@ -104,6 +104,7 @@
 - 真实后端兼容测试默认跳过。只有明确要求时才加 `--include-backend-tests` 并用 `--only-testing` 限定套件，命令、开关和副作用约束见 `docs/backend-compatibility-tests.md`。它在 `Testing started` 后可能几分钟没有输出，不要当成卡死，看 `.xcresult` 再下结论。
 - 新增或修改会访问真实后端的测试前，先确认它会不会改数据或触发后台动作（订阅搜索、reset、暂停/恢复、保存订阅、重新整理、添加/删除下载或订阅等）。优先写只读测试；确实需要副作用的放进 `BackendCompatibilitySideEffectTests` 这类显式副作用套件，带独立开关、限制目标、记录并恢复原状态。
 - 普通修改后兼容测试跑不通时，记录失败命令、用例和错误摘要后停下，如实报告；只有当前任务就是新增或修改兼容测试，或用户要求排查兼容失败时，才继续诊断。
+- PR CI 在 tvOS 27.2 全套测试后，还用 `XCODE_XCCONFIG_FILE` 指定 `MPTV_YOUTUBE_IN_APP = NO`，定向验证仅跳转 YouTube App 的预告片和设置入口。日常验证仍按本次改动选择用例。
 - 脚本或 CI 改了标准命令时，同步本节。
 
 ### 1. 真实开发环境（Mac + Xcode）

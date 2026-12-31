@@ -157,7 +157,7 @@ struct TrailerPlan: Identifiable {
 
   enum Result: Equatable {
     case finished, cancelled, unavailable, interrupted
-    case youtube(URL)
+    case youtube(URL, inAppFailed: Bool = false)
   }
 
   @MainActor
@@ -210,6 +210,7 @@ struct TrailerPlan: Identifiable {
       }
       guard active() else { return .cancelled }
       Logger.info("[Trailer] 应用内未能起播，尝试打开 YouTube")
+      return .youtube(video.appURL, inAppFailed: true)
     }
     #endif
     return .youtube(video.appURL)

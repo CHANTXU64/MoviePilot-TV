@@ -140,7 +140,7 @@ final class TrailerTests: XCTestCase {
     for reply in [TrailerProtocol.Reply.login, .wrongID, .wrongHost, .malformed, .redirect] {
       let plan = try onlinePlan(api, reply: reply)
       let result = await plan.play(using: api) { _, _ in XCTFail("不应播放无效清单"); return .finished }
-      XCTAssertEqual(result, .youtube(video.appURL))
+      XCTAssertEqual(result, .youtube(video.appURL, inAppFailed: true))
       XCTAssertEqual(TrailerProtocol.requests.count, 2)
       XCTAssertFalse(TrailerProtocol.requests.contains { $0.url?.host != "www.youtube.com" })
     }
@@ -149,7 +149,7 @@ final class TrailerTests: XCTestCase {
   func testOnlyYouTubeStartupFailureCanOpenExternalApp() async throws {
     let api = viewer()
     for (outcome, expected): (TrailerPlan.FileResult, TrailerPlan.Result) in [
-      (.failedToStart, .youtube(video.appURL)), (.interrupted, .interrupted), (.cancelled, .cancelled)
+      (.failedToStart, .youtube(video.appURL, inAppFailed: true)), (.interrupted, .interrupted), (.cancelled, .cancelled)
     ] {
       let plan = try onlinePlan(api)
       let result = await plan.play(using: api) { _, _ in outcome }
@@ -198,6 +198,34 @@ final class TrailerTests: XCTestCase {
     XCTAssertEqual(result, .youtube(video.appURL))
   }
   #endif
+
+  func testPlayPauseDuringSeekUsesPlaybackIntentUntilTransportSettles() async throws {
+    let engine = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: engine.signals, canSeek: true, openStream: engine.openStream)
+    defer { player.stop() }
+    player.load(.init(media: .url(mp4)), startTime: nil, selection: TrackSelectionPolicy())
+    try await engine.waitUntilEngineTakesOver(player)
+    engine.finishReading(chapters: [])
+    engine.hasFirstFrame = true
+    engine.publishTransport(.seeking)
+    XCTAssertFalse(player.isPlaying)
+    XCTAssertTrue(player.wantsPlayback)
+    player.togglePlayPause()
+    XCTAssertFalse(player.wantsPlayback)
+    engine.publishTransport(.loading)
+    XCTAssertFalse(player.wantsPlayback)
+    engine.publishTransport(.paused)
+    engine.publishTransport(.seeking)
+    XCTAssertFalse(player.wantsPlayback)
+    player.togglePlayPause()
+    XCTAssertTrue(player.wantsPlayback)
+    engine.publishTransport(.loading)
+    XCTAssertTrue(player.wantsPlayback)
+    engine.publishTransport(.paused)
+    XCTAssertFalse(player.wantsPlayback)
+    engine.publishTransport(.playing)
+    XCTAssertTrue(player.wantsPlayback)
+  }
 
   func testPresentedTrailerPlaysFixtureToEndAndDoesNotOpenYouTube() async throws {
     let api = viewer()

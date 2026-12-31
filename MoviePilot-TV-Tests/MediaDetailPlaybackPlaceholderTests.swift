@@ -1579,9 +1579,16 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
         $0.existsResponse = Self.existsJSON(itemID: id, server: "Plex")
         $0.playLinks[id] = Self.plexPlayJSON(itemID: id)
       }
-      if index == 0 { model.applyFullDetail(detail) }
-      else { service.settingsForTesting = settings }
-      let ready = await waitUntil { self.preplayParts(model.libraryAppURL).metadataKey == "/library/metadata/\(id)" }
+      if index == 0 {
+        model.applyFullDetail(detail)
+      } else {
+        XCTAssertTrue(model.hasCheckedTrailerLibrary)
+        service.settingsForTesting = settings
+        XCTAssertFalse(model.hasCheckedTrailerLibrary, "撤销旧库目标时同步停止预告片查询，不能等下一轮主线程")
+      }
+      let ready = await waitUntil {
+        model.hasCheckedTrailerLibrary && self.preplayParts(model.libraryAppURL).metadataKey == "/library/metadata/\(id)"
+      }
       XCTAssertTrue(ready)
       let link = try XCTUnwrap(DetailPlaceholderURLProtocol.stub.requests().last { $0.path.hasSuffix("/play/\(id)") })
       let query = URLComponents(url: link, resolvingAgainstBaseURL: false)?.queryItems ?? []

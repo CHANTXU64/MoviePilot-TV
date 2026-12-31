@@ -646,9 +646,11 @@ class MediaDetailViewModel: ObservableObject {
       installHintBasedHeaderState()
       return
     }
+    hasCheckedTrailerLibrary = false
     mediaServerExistsTask?.cancel()
     cancelProgressLoad()
     episodePlayback = nil
+    movieDiscSearchTarget = nil
     installPlaybackTarget(nil)
     setLibraryJumpState(.hidden)
   }
