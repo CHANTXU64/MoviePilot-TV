@@ -1763,7 +1763,7 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
   var percent: Double?
   /// 「已看」或「N 集未看」，只有浏览媒体库的条目给。
   var watchText: String?
-  /// 缺失与明确未看分开；长按时不能据角标缺失猜测操作方向。
+  /// 缺失时不显示已看角标，长按仍可选择标为已看。
   var played: Bool?
   /// 浏览接口的原始归属，只在当前列表复核单季和单集，不进入首页协议。
   var browseSeriesID: String?

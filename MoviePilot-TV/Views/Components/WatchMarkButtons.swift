@@ -2,12 +2,19 @@ import Combine
 import SwiftUI
 
 struct WatchMarkAction {
-  let desired: Bool
+  let kind: WatchMarkTarget.Kind
+  let title: String
+  let icon: String
   let busy: Bool
   let perform: () -> Void
 
-  var title: String { desired ? "标为已看" : "标为未看" }
-  var icon: String { desired ? AppSymbol.unwatched : AppSymbol.watched }
+  var accessibilityLabel: String {
+    switch kind {
+    case .series: "整剧，" + title
+    case .season: "本季，" + title
+    default: title
+    }
+  }
 }
 
 /// 一次交互只对所在页面的本次选择有效。切走后即使再次选回同一文件，也不能由旧操作更新面板。
@@ -24,15 +31,18 @@ final class WatchMarkInteraction {
   @ObservationIgnored private var task: Task<Void, Never>?
   var busy: Bool { operation != nil || refreshing }
 
-  func select(_ item: WatchMarkTarget?) {
-    guard current != item else { return }
+  func select(_ item: WatchMarkTarget?, active: Bool = true) {
+    if let loaded, loaded.target != item { self.loaded = nil }
+    let selection = active ? item : nil
+    guard current != selection else { return }
     task?.cancel()
     task = nil
     operation = nil
-    current = item
-    loaded = nil
+    current = selection
+    // 暂停时只保留同一条目的显示，恢复后需重新读取才能操作。
+    if active { loaded = nil }
     problem = nil
-    refreshing = false
+    refreshing = selection?.fromCard == false
   }
 
   func load(_ item: WatchMarkTarget, using marks: ManualWatchMarks, revision: Int) async {
@@ -60,22 +70,38 @@ final class WatchMarkInteraction {
 
   /// 用按钮显示时的状态确定方向。卡片缺少观看记录时，仍可明确选择标为已看。
   func action(
-    for item: WatchMarkTarget, listed: Bool? = nil, using marks: ManualWatchMarks,
+    for item: WatchMarkTarget, listed: Bool? = nil, active: Bool = true, using marks: ManualWatchMarks,
     didSave: @escaping () -> Void = {}
   ) -> WatchMarkAction {
     let preview = loaded?.target == item ? loaded : nil
-    let desired = (preview?.detail.played ?? listed) != true
-    return WatchMarkAction(desired: desired, busy: busy || marks.isSaving(item)) {
+    if !active && !item.fromCard && preview == nil {
+      return WatchMarkAction(kind: item.kind, title: "观看状态", icon: AppSymbol.progress, busy: false) {}
+    }
+    let saving = marks.isSaving(item)
+    if active && (busy || saving || (!item.fromCard && current != item)) {
+      let reading = !saving && !item.fromCard && (current != item || preview == nil)
+      return WatchMarkAction(kind: item.kind, title: reading ? "正在读取观看状态" : "正在保存观看状态",
+        icon: AppSymbol.unwatched, busy: true) {}
+    }
+    guard item.fromCard || preview != nil else {
+      return WatchMarkAction(kind: item.kind, title: "重新读取观看状态", icon: AppSymbol.retry, busy: false) {
+        self.perform(item, preview: nil, desired: nil, using: marks, didSave: didSave)
+      }
+    }
+    let desired = item.fromCard ? listed != true : preview?.detail.played != true
+    return WatchMarkAction(kind: item.kind, title: desired ? "标为已看" : "标为未看",
+      icon: desired ? AppSymbol.unwatched : AppSymbol.watched, busy: false) {
+      guard active else { return }
       self.perform(item, preview: preview, desired: desired, using: marks, didSave: didSave)
     }
   }
 
   private func perform(
-    _ item: WatchMarkTarget, preview: WatchMarkPreview?, desired: Bool, using marks: ManualWatchMarks,
+    _ item: WatchMarkTarget, preview: WatchMarkPreview?, desired: Bool?, using marks: ManualWatchMarks,
     didSave: @escaping () -> Void
   ) {
-    guard current == item, marks.bound(item) == item, !busy, !marks.isSaving(item) else { return }
-    if let preview, preview != loaded { return }
+    guard current == item, marks.bound(item) == item, preview == loaded, !busy, !marks.isSaving(item) else { return }
+    let revision = refresh
     let id = UUID()
     operation = id
     task = Task {
@@ -91,6 +117,13 @@ final class WatchMarkInteraction {
       guard isCurrent() else { return }
       var sent = false
       do {
+        // 重试只恢复当前按钮的状态，不能替用户决定写入方向。
+        guard let desired else {
+          let checked = try await marks.read(item)
+          guard isCurrent(), revision == refresh else { return }
+          loaded = checked
+          return
+        }
         let checked: WatchMarkPreview
         if let preview { checked = preview }
         else {
@@ -103,7 +136,7 @@ final class WatchMarkInteraction {
           }
         }
         try await marks.save(checked, played: desired) {
-          guard isCurrent() else { throw CancellationError() }
+          guard isCurrent(), revision == refresh else { throw CancellationError() }
           // 发出 POST 后由会话接收回执。离开页面只撤销 UI 发布权。
           task = nil
           sent = true
@@ -111,7 +144,7 @@ final class WatchMarkInteraction {
         guard isCurrent() else { return }
         didSave()
       } catch {
-        guard isCurrent(), sent || !(error is CancellationError) else { return }
+        guard isCurrent(), sent || (revision == refresh && !(error is CancellationError)) else { return }
         if !sent && loaded != nil { reload() }
         if case APIError.confirmedForbidden = error {
           problem = "当前账号没有修改权限，请检查 MoviePilot 中的媒体服务器账号绑定"
@@ -138,6 +171,13 @@ final class WatchMarkInteraction {
   }
 }
 
+#if TESTING
+nonisolated struct WatchMarkLabelKey: PreferenceKey {
+  static let defaultValue: String? = nil
+  static func reduce(value: inout String?, nextValue: () -> String?) { value = nextValue() ?? value }
+}
+#endif
+
 /// 操作与错误提示由页面持有，长按菜单关闭后仍可处理回执。
 private struct WatchMarkControl<Content: View>: View {
   let marks: ManualWatchMarks
@@ -152,24 +192,28 @@ private struct WatchMarkControl<Content: View>: View {
 
   private struct Request: Equatable {
     let target: WatchMarkTarget?
+    let active: Bool
     let refresh: Int
   }
 
   var body: some View {
     let bound = marks.bound(target)
-    let current = active && scenePhase == .active ? bound : nil
-    let request = Request(target: current, refresh: interaction.refresh)
-    let updates = current?.fromCard == false ? marks.coordinator?.watchStateUpdates.eraseToAnyPublisher() : nil
-    let action = bound.map { interaction.action(for: $0, listed: listed, using: marks, didSave: didSave) }
+    let enabled = active && scenePhase == .active
+    let request = Request(target: bound, active: enabled, refresh: interaction.refresh)
+    let updates = enabled && bound?.fromCard == false ? marks.coordinator?.watchStateUpdates.eraseToAnyPublisher() : nil
+    let action = bound.map { interaction.action(for: $0, listed: listed, active: enabled, using: marks, didSave: didSave) }
     return content(action)
-      .onChange(of: current, initial: true) { _, value in interaction.select(value) }
+      #if TESTING
+      .preference(key: WatchMarkLabelKey.self, value: action?.accessibilityLabel)
+      #endif
+      .onChange(of: request, initial: true) { interaction.select(bound, active: enabled) }
       .onDisappear { interaction.select(nil) }
       .task(id: request) {
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled, enabled, let bound else { return }
         // 首次显示或目录晚到时，读取不依赖 onChange 与 task 的执行顺序。
-        interaction.select(current)
-        guard let current, !current.fromCard else { return }
-        await interaction.load(current, using: marks, revision: request.refresh)
+        interaction.select(bound)
+        guard !bound.fromCard else { return }
+        await interaction.load(bound, using: marks, revision: request.refresh)
       }
       .onReceive(updates ?? Combine.Empty<WatchStateChange, Never>().eraseToAnyPublisher()) { change in
         interaction.changed(change)
@@ -199,11 +243,12 @@ struct WatchMarkButton: View {
           }
           .buttonBorderShape(.circle)
           .disabled(disabled)
-          .accessibilityLabel(action.title)
-          .accessibilityValue(action.busy ? "正在保存" : target.item.server)
+          .accessibilityLabel(action.accessibilityLabel)
+          .accessibilityValue(target.item.server)
         } else {
-          SheetActionButton(title: action.title, systemImage: action.icon, loadingTitle: "正在核对观看状态",
+          SheetActionButton(title: action.title, systemImage: action.icon, loadingTitle: action.title,
             isLoading: action.busy, isDisabled: disabled, action: action.perform)
+            .accessibilityLabel(action.accessibilityLabel)
         }
       }
     }
@@ -221,12 +266,13 @@ struct SeasonWatchMarkButton: View {
       if let action {
         Button(action: action.perform) {
           Label {
-            Text(action.busy ? "正在更新" : action.title)
+            Text(action.title)
           } icon: {
             LoadingIcon(systemImage: action.icon, isLoading: action.busy)
           }
         }
         .disabled(!active)
+        .accessibilityLabel(action.accessibilityLabel)
       }
     }
   }
@@ -245,6 +291,7 @@ extension View {
         if let action {
           Button(action: action.perform) { Label(action.title, systemImage: action.icon) }
             .disabled(action.busy)
+            .accessibilityLabel(action.accessibilityLabel)
         }
         items()
       }

@@ -32,7 +32,6 @@ nonisolated struct WatchMarkTarget: Equatable {
   var tmdbID: Int?
   var expectedWork: LibraryItemExpectation?
   var followsMoviePlayback = false
-  var grouped = false
   var requiresEpisodeID = false
   var continuing = false
   var cardTitle: String?
@@ -43,7 +42,7 @@ nonisolated struct WatchMarkTarget: Equatable {
     lhs.item.requestID == rhs.item.requestID && lhs.kind == rhs.kind && lhs.parent == rhs.parent
       && lhs.followsMoviePlayback == rhs.followsMoviePlayback
       && lhs.primaryItem == rhs.primaryItem && lhs.expectedWork == rhs.expectedWork
-      && lhs.season == rhs.season && lhs.episode == rhs.episode && lhs.tmdbID == rhs.tmdbID && lhs.grouped == rhs.grouped
+      && lhs.season == rhs.season && lhs.episode == rhs.episode && lhs.tmdbID == rhs.tmdbID
       && lhs.requiresEpisodeID == rhs.requiresEpisodeID && lhs.continuing == rhs.continuing
       && lhs.fromCard == rhs.fromCard && lhs.cardTitle == rhs.cardTitle && lhs.cardYear == rhs.cardYear
   }
@@ -75,7 +74,7 @@ nonisolated struct WatchMarkTarget: Equatable {
     guard let episode = child.episode else {
       if child.groupSeason != nil && resolved.librarySeason == nil { return nil }
       return Self(item: resolved.target, kind: .season, parent: child.series.itemID,
-        season: resolved.librarySeason ?? child.season, grouped: child.groupSeason != nil)
+        season: resolved.librarySeason ?? child.season)
     }
     guard case .episode(let parent, let judgement) = resolved.target.childCheck,
       let recorded = judgement.file, let id = judgement.tmdbEpisodeID, judgement.coverage.ids.count <= 1,
