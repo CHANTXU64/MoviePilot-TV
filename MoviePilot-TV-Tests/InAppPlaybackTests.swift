@@ -21923,6 +21923,25 @@ extension PlaybackCoordinatorTests {
     try await checkLibraryHero(api: api, movie: movie, gate: gate)
   }
 
+  func testLibraryDetailRendersSimilarCardsWithoutAParentSubscriptionHandler() async throws {
+    backendVersion = "v3.2.10"
+    let (home, card, _) = try await makeLatestCardHome(listsLatestItems: false)
+    let api = try XCTUnwrap(services.last)
+    let folder = try movieFolder(home)
+    let movie = LibraryMovie(server: folder.server, itemID: "731", card: card, library: folder)
+    let gate = DispatchSemaphore(value: 0)
+    let path = "/api/v1/tmdb/similar/222/电影"
+    let cards = (1...16).map {
+      #"{"tmdb_id":\#($0),"title":"类似影片\#($0)","type":"电影","source":"themoviedb"}"#
+    }
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["a|detail|731"] = #"{"item_id":"731","item_type":"Movie","title":"测试电影","tmdb_id":"222"}"#
+      $0.browseGates["a|detail|731"] = gate
+      $0.mediaDetails[path] = "[\(cards.joined(separator: ","))]"
+    }
+    try await checkLibraryHero(api: api, movie: movie, gate: gate, similarPath: path)
+  }
+
   func testLibraryVideoHeroKeepsPlayFocusAndSkipsTMDBWithAnExternalID() async throws {
     enableInAppPlaybackPreferenceForTest()
     let (coordinator, api, _) = mpPlayback(admin: false, canExplore: true)
@@ -21980,7 +21999,7 @@ extension PlaybackCoordinatorTests {
 
   private func checkLibraryHero(
     api: APIService, movie: LibraryMovie, gate: DispatchSemaphore, expected: DetailHeaderButton = .play,
-    checkProgressRefresh: Bool = false
+    checkProgressRefresh: Bool = false, similarPath: String? = nil
   ) async throws {
     final class FocusProbe { var button: DetailHeaderButton? }
     let focus = FocusProbe()
@@ -22034,8 +22053,19 @@ extension PlaybackCoordinatorTests {
     }
     XCTAssertTrue(navigation.topEntryID == entry.id)
     XCTAssertNil(navigation.preloadTask(for: entry))
+    if let similarPath {
+      // 这份详情没有演职员和文件行，只有「类似」卡片会撑出超宽的横向滚动区。
+      func hasShelf(_ view: UIView) -> Bool {
+        if let scroll = view as? UIScrollView, scroll.contentSize.width > window.bounds.width { return true }
+        return view.subviews.contains(where: hasShelf)
+      }
+      try await waitUntil { hasShelf(window) }
+      XCTAssertTrue(PlaybackURLProtocol.stub.requests().contains { $0.url.path == similarPath })
+    }
     let paths = PlaybackURLProtocol.stub.requests().map(\.url.path)
-    XCTAssertFalse(paths.contains { $0.hasPrefix("/api/v1/media/") || $0.contains("/tmdb/") || $0.contains("/douban/") })
+    XCTAssertFalse(paths.contains {
+      $0 != similarPath && ($0.hasPrefix("/api/v1/media/") || $0.contains("/tmdb/") || $0.contains("/douban/"))
+    })
   }
 
   func testLibraryMovieHeroMarksOnlyTheVersionActuallyPlayed() async throws {

@@ -514,7 +514,6 @@ struct MediaDetailView: View {
             && (!preloadTask.preloadsEpisodeGroups || seasons.episodeGroupCatalog.loadRequest > 0))
       }
     }
-    .environmentObject(subscriptionHandler)
     .onDisappear {
       cancelHeaderSubscriptionActions()
       requestsSeasonFocus = false
@@ -1994,6 +1993,7 @@ struct MediaDetailView: View {
     DetailMediaShelf(
       title: viewModel.recommendationsShelfTitle,
       paginator: viewModel.recommendPaginator,
+      subscriptionHandler: subscriptionHandler,
       tail: viewModel.shelfTail(for: viewModel.recommendPaginator),
       onRetry: { viewModel.retryShelf(viewModel.recommendPaginator) },
       showsHeader: showsHeader,
@@ -2009,6 +2009,7 @@ struct MediaDetailView: View {
       DetailMediaShelf(
         title: "豆瓣推荐",
         paginator: viewModel.doubanRecommendPaginator,
+        subscriptionHandler: subscriptionHandler,
         tail: viewModel.shelfTail(for: viewModel.doubanRecommendPaginator),
         onRetry: { viewModel.retryShelf(viewModel.doubanRecommendPaginator) },
         showsHeader: showsHeader,
@@ -2026,6 +2027,7 @@ struct MediaDetailView: View {
       DetailMediaShelf(
         title: title,
         paginator: viewModel.sourceRecommendPaginator,
+        subscriptionHandler: subscriptionHandler,
         tail: viewModel.shelfTail(for: viewModel.sourceRecommendPaginator),
         onRetry: { viewModel.retryShelf(viewModel.sourceRecommendPaginator) },
         showsHeader: showsHeader,
@@ -2040,6 +2042,7 @@ struct MediaDetailView: View {
     DetailMediaShelf(
       title: "类似",
       paginator: viewModel.similarPaginator,
+      subscriptionHandler: subscriptionHandler,
       tail: viewModel.shelfTail(for: viewModel.similarPaginator),
       onRetry: { viewModel.retryShelf(viewModel.similarPaginator) },
       showsHeader: showsHeader,

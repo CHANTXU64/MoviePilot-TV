@@ -19,6 +19,7 @@ struct LibraryMovieDetailView: View {
   @ObservedObject private var api: APIService
   @ObservedObject private var imageLifecycle: PageImageLifecycle
   @StateObject private var model: LibraryMovieDetailModel
+  @State private var subscriptionHandler: SubscriptionHandler
   private let routeID: UUID
   private let allowsRequests: Bool
 
@@ -54,6 +55,7 @@ struct LibraryMovieDetailView: View {
     self.imageLifecycle = imageLifecycle
     self.allowsRequests = allowsRequests
     _model = StateObject(wrappedValue: LibraryMovieDetailModel(api: api, movie: movie))
+    _subscriptionHandler = State(initialValue: SubscriptionHandler(apiService: api))
   }
 
   private var coordinator: PlaybackCoordinator { api.sessionScope.playbackCoordinator }
@@ -146,6 +148,11 @@ struct LibraryMovieDetailView: View {
     .preference(key: LibraryHeroFocusKey.self, value: button)
     #endif
     .onDisappear { cancelRequests() }
+    .onReceive(api.navigationResets) { _ in
+      subscriptionHandler.cancelPresentation()
+      subscriptionHandler = SubscriptionHandler(apiService: api)
+    }
+    .mediaSubscriptionAlerts(using: subscriptionHandler)
     .sheet(item: $episodeSheet, onDismiss: {
       defer { pendingPlayback = nil; pendingReturn = nil }
       if let pendingPlayback, let pendingReturn { play(pendingPlayback, returningTo: pendingReturn) }
@@ -337,6 +344,7 @@ struct LibraryMovieDetailView: View {
       page.row("similar") { header in
         DetailMediaShelf(
           title: "类似", paginator: model.similar,
+          subscriptionHandler: subscriptionHandler,
           tail: .resolve(isLoadingMore: model.similar.isLoadingMore, hasError: model.similar.hasError),
           onRetry: { model.similar.startRetryAfterError() }, showsHeader: header,
           imageConfigurationIdentity: api.imageConfigurationIdentity,
