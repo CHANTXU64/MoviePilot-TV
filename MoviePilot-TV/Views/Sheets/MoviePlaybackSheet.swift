@@ -287,6 +287,7 @@ struct MoviePlaybackSheet: View {
       Spacer(minLength: 24)
 
       VStack(spacing: 20) {
+        if search?.canSearch == true { DiscSearchNotice(selection: discs) }
         SheetActionButton(
           title: selectedDisc == nil && (current?.file.watchState.resumes ?? resumes) ? "继续播放" : "播放",
           systemImage: AppSymbol.play, loadingTitle: "", isLoading: false, isDisabled: !canPlay

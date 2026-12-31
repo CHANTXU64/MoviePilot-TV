@@ -488,6 +488,7 @@ struct EpisodeActionSheet: View {
         // 按位置标识按钮：状态变化时（试看 → 取消试看）第一个按钮还是同一个位置，焦点不跳走。
         let needsCheck = readingRetry || !incompleteServers.isEmpty || (presentation.offersPlayback && (panel.proceedsDespiteWarning || fileProblem != nil))
         let buttons = needsCheck && !panel.buttons.contains(.recheck) ? panel.buttons + [.recheck] : panel.buttons
+        if searchDisc?.canSearch == true { DiscSearchNotice(selection: discs) }
         if let first = buttons.first { panelButton(first, index: 0, note: panel.trialNote) }
         // 始终在第一个按钮下面，和电影的播放选项一样。
         if let searchDisc, searchDisc.canSearch {

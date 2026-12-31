@@ -98,6 +98,8 @@ struct DiscPanelSelection {
 
   private(set) var found: PanelDiscs?
   private var pick = Pick.automatic
+  fileprivate var isSearching = false
+  fileprivate var message: String?
 
   func discs(_ search: DiscSearch?) -> PanelDiscs? {
     guard let search else { return nil }
@@ -135,44 +137,49 @@ struct DiscPanelSelection {
   }
 }
 
-/// 「查找蓝光原盘」按钮和它下面的结果。查找留在面板里进行，关掉面板就停止。
+/// 查找的进展和结果。放在按钮组最上面，只占左栏的空白，出现和消失时按钮不移动。
+struct DiscSearchNotice: View {
+  let selection: DiscPanelSelection
+
+  var body: some View {
+    if let text = selection.isSearching ? "再按一次停止查找。" : selection.message {
+      Text(text)
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+  }
+}
+
+/// 「查找蓝光原盘」按钮，进展和结果由 `DiscSearchNotice` 显示。查找留在面板里进行，关掉面板就停止。
 struct DiscSearchButton: View {
   let search: DiscSearch
   @Binding var selection: DiscPanelSelection
   /// 找到盘以后，媒体库里没有能播的文件，默认会选中它。
   let hasFile: Bool
   var isDisabled = false
-  @State private var running = false
-  @State private var message: String?
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 12) {
-      Button {
-        running.toggle()
-        message = nil
-      } label: {
-        HStack(spacing: 8) {
-          LoadingIcon(systemImage: AppSymbol.bluRayDisc, isLoading: running)
-          Text(running ? "正在查找…" : selection.discs(search) == nil ? "查找蓝光原盘" : "重新查找蓝光原盘")
-            .lineLimit(1)
-            .minimumScaleFactor(0.8)
-        }
-        .frame(maxWidth: .infinity)
+    Button {
+      selection.isSearching.toggle()
+      selection.message = nil
+    } label: {
+      HStack(spacing: 8) {
+        LoadingIcon(systemImage: AppSymbol.bluRayDisc, isLoading: selection.isSearching)
+        Text(selection.isSearching ? "正在查找…" : selection.discs(search) == nil ? "查找蓝光原盘" : "重新查找蓝光原盘")
+          .lineLimit(1)
+          .minimumScaleFactor(0.8)
       }
-      .disabled(isDisabled)
-      if let text = running ? "再按一次停止查找。" : message {
-        Text(text)
-          .font(.caption)
-          .foregroundStyle(.secondary)
-          .fixedSize(horizontal: false, vertical: true)
-      }
+      .frame(maxWidth: .infinity)
     }
-    .task(id: running) {
-      guard running else { return }
+    .disabled(isDisabled)
+    .task(id: selection.isSearching) {
+      guard selection.isSearching else { return }
       await find()
-      if !Task.isCancelled { running = false }
+      if !Task.isCancelled { selection.isSearching = false }
     }
-    .onChange(of: message) { _, text in
+    .onChange(of: selection.message) { _, text in
       if let text { UIAccessibility.post(notification: .announcement, argument: text) }
     }
   }
@@ -182,11 +189,11 @@ struct DiscSearchButton: View {
       let discs = try await search.find()
       try Task.checkCancellation()
       selection.finish(discs)
-      message = Self.summary(discs, isSelected: selection.current(in: search, hasFile: hasFile)?.item != nil)
+      selection.message = Self.summary(discs, isSelected: selection.current(in: search, hasFile: hasFile)?.item != nil)
     } catch {
       guard !Task.isCancelled else { return }
       if error as? DiscError == .missing { selection.finish(nil) }
-      message = Self.message(for: error, isEpisode: search.episode != nil)
+      selection.message = Self.message(for: error, isEpisode: search.episode != nil)
     }
   }
 
