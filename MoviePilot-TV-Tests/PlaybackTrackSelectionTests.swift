@@ -147,6 +147,146 @@ final class PlaybackTrackSelectionTests: XCTestCase {
     }
   }
 
+  func testDiscWithoutDefaultAudioFallsBackToOriginalLanguage() {
+    func languages(
+      _ source: ServerMediaSource?, _ original: String?, preference: TrackSettings.Audio = .automatic,
+      memory: String? = nil
+    ) -> [String] {
+      let remembered = memory.map { TrackFeatures(PlayerTrack(id: 9, language: $0, codec: "ac3")) }
+      return TrackSelectionPolicy(
+        source: source, settings: .init(audio: preference), memory: TrackMemory(audio: remembered),
+        originalLanguage: original
+      ).loadPreferences().audioLanguages
+    }
+    let iso = ServerMediaSource(id: "v", container: "iso")
+    XCTAssertEqual(languages(iso, "en"), ["en"])
+    XCTAssertEqual(languages(iso, "zh"), ["zh", "yue"])
+    XCTAssertEqual(languages(iso, "cn"), ["yue", "zh"], "TMDB 的 cn 是粤语，盘里只标中文时也要选中")
+    XCTAssertEqual(languages(iso, nil), [], "不知道原始语言时仍由引擎选")
+    XCTAssertEqual(languages(nil, "ja"), ["ja"], "光盘副标题同样没有默认音轨")
+    XCTAssertEqual(languages(iso, "ja", preference: .english, memory: "deu"), ["de", "en", "ja"], "记忆和首选语言在前")
+
+    let mkv = ServerMediaSource(id: "v", container: "mkv")
+    XCTAssertEqual(languages(mkv, "zh"), [], "文件可能自带默认标记")
+    let analyzed = ServerMediaSource(id: "v", container: "bluray", tracks: [
+      ServerTrack(kind: .audio, serverStreamIndex: 1, position: 1, codec: "dts", language: "ger")
+    ], defaultAudioStreamIndex: 1)
+    XCTAssertEqual(languages(analyzed, "zh"), [], "服务器给了默认音轨")
+
+    // 载入后没有更可靠的依据，保留引擎按语言选中的那条，不再换轨。
+    let tracks = [
+      PlayerTrack(id: 1, language: "deu", codec: "eac3"), PlayerTrack(id: 2, language: "zho", codec: "truehd"),
+    ]
+    let policy = TrackSelectionPolicy(source: iso, originalLanguage: "zh")
+    XCTAssertEqual(policy.audioDecision(tracks: tracks, map: .init(), selected: nil), 2)
+    XCTAssertEqual(policy.audioDecision(tracks: tracks, map: .init(), selected: 2), 2)
+    let cantonese = tracks + [PlayerTrack(id: 3, language: "yue", codec: "ac3")]
+    var preview = TrackSelectionPolicy(source: iso, originalLanguage: "cn")
+    XCTAssertEqual(preview.audioDecision(tracks: cantonese, map: .init(), selected: nil), 3)
+    preview.settings.audio = .mandarin
+    XCTAssertEqual(preview.audioDecision(tracks: cantonese, map: .init(), selected: nil), 2)
+    preview.memory.audio = TrackFeatures(tracks[0])
+    XCTAssertEqual(preview.audioDecision(tracks: cantonese, map: .init(), selected: nil), 1)
+    let server = TrackSelectionPolicy(source: analyzed, originalLanguage: "zh", hasDiscImageRoute: true)
+    XCTAssertEqual(server.loadPreferences().audioLanguages, [])
+    XCTAssertEqual(server.loadPreferences().audioSourceStreamIndex, 1)
+  }
+
+  func testDiscOriginalAudioKeepsEngineQualityChoiceWithinLanguage() {
+    let disc = ServerMediaSource(id: "iso", container: "iso", tracks: [
+      ServerTrack(kind: .audio, serverStreamIndex: 1, position: 1, codec: "ac3", language: "chi", title: "国语"),
+      ServerTrack(kind: .audio, serverStreamIndex: 2, position: 2, codec: "ac3", language: "chi", title: "粤语"),
+      ServerTrack(kind: .audio, serverStreamIndex: 3, position: 3, codec: "truehd", language: "chi", title: "粤语"),
+    ])
+    let policy = TrackSelectionPolicy(source: disc, originalLanguage: "cn")
+    let tracks = disc.tracks.enumerated().map { PlayerTrack($0.element, id: $0.offset + 1) }
+    XCTAssertNil(policy.loadPreferences().audioSourceStreamIndex, "同语言多轨时由引擎选音质")
+    XCTAssertEqual(policy.audioDecision(tracks: tracks, map: .init(), selected: 3), 3)
+    XCTAssertEqual(policy.audioDecision(tracks: tracks, map: .init(), selected: 1), 2)
+    let marked = PlayerTrack(id: 4, language: "eng", codec: "ac3", isDefault: true)
+    XCTAssertEqual(policy.audioDecision(tracks: tracks + [marked], map: .init(), selected: 3), 4)
+    let mandarin = TrackSelectionPolicy(source: disc, originalLanguage: "zh")
+    let regional = PlayerTrack(id: 5, language: "zh-CN", codec: "truehd")
+    XCTAssertEqual(mandarin.audioDecision(tracks: tracks + [regional], map: .init(), selected: 5), 5)
+  }
+
+  func testDiscPreviewMatchesTwoLetterOriginalToThreeLetterTrack() {
+    let source = ServerMediaSource(id: "v", container: "iso")
+    let tracks = [
+      PlayerTrack(id: 1, language: "ger", codec: "ac3"),
+      PlayerTrack(id: 2, language: "por", codec: "ac3"),
+      PlayerTrack(id: 3, language: "hin", codec: "ac3"),
+    ]
+    for (language, expected) in [("pt", 2), ("hi", 3)] {
+      let policy = TrackSelectionPolicy(source: source, originalLanguage: language)
+      XCTAssertEqual(policy.audioDecision(tracks: tracks, map: .init(), selected: nil), expected)
+      XCTAssertEqual(policy.loadPreferences().audioLanguages, [language])
+    }
+  }
+
+  func testDiscPreviewMatchesBibliographicAndTerminologicalLanguageCodes() {
+    let source = ServerMediaSource(id: "iso", container: "iso")
+    for (language, bibliographic, terminological) in [
+      ("nl", "dut", "nld"), ("cs", "cze", "ces"), ("mi", "mao", "mri"), ("el", "gre", "ell"),
+      ("fa", "per", "fas"), ("ms", "may", "msa"), ("ro", "rum", "ron"), ("sk", "slo", "slk"),
+      ("is", "ice", "isl"), ("sq", "alb", "sqi"), ("hy", "arm", "hye"), ("eu", "baq", "eus"),
+      ("my", "bur", "mya"), ("ka", "geo", "kat"), ("mk", "mac", "mkd"), ("bo", "tib", "bod"),
+      ("cy", "wel", "cym"), ("zh", "chi", "zho"), ("fr", "fre", "fra"), ("de", "ger", "deu"),
+    ] {
+      let policy = TrackSelectionPolicy(source: source, originalLanguage: language)
+      let tracks = [
+        PlayerTrack(id: 1, language: "eng", codec: "aac"),
+        PlayerTrack(id: 2, language: terminological, codec: "aac", isCommentary: true),
+        PlayerTrack(id: 3, language: bibliographic, codec: "aac"),
+      ]
+      XCTAssertEqual(policy.audioDecision(tracks: tracks, map: .init(), selected: nil), 3, language)
+      XCTAssertEqual(policy.audioDecision(tracks: Array(tracks.prefix(2)), map: .init(), selected: nil), 2, language)
+    }
+  }
+
+  func testDiscOriginalLanguageIgnoresPlaceholdersAndUnrelatedDefaultFlags() {
+    let source = ServerMediaSource(id: "iso", container: "iso", tracks: [
+      ServerTrack(kind: .subtitle, serverStreamIndex: 1, position: 1, isDefault: true),
+      ServerTrack(kind: .audio, serverStreamIndex: 2, position: 2, isDefault: true, isExternal: true),
+    ])
+    for original in ["", "  ", " und ", "XX"] {
+      let policy = TrackSelectionPolicy(source: source, originalLanguage: original)
+      XCTAssertEqual(policy.loadPreferences().audioLanguages, [])
+    }
+    let policy = TrackSelectionPolicy(source: source, originalLanguage: " CN ")
+    XCTAssertEqual(policy.loadPreferences().audioLanguages, ["yue", "zh"])
+    let tracks = [PlayerTrack(id: 1, language: "de", codec: "aac", isDefault: true, isExternal: true),
+                  PlayerTrack(id: 2, language: "yue", codec: "aac")]
+    XCTAssertEqual(policy.audioDecision(tracks: tracks, map: .init(), selected: nil), 2)
+  }
+
+  func testDiscDefaultFlagChecksTrackIdentityBeforeKeepingACandidate() {
+    let main = PlayerTrack(id: 1, language: "nld", codec: "aac")
+    let commentary = PlayerTrack(id: 2, language: "nld", codec: "aac", isCommentary: true)
+    let tracks = [main, commentary]
+    let source = ServerMediaSource(id: "iso", container: "iso", tracks: [
+      ServerTrack(kind: .audio, serverStreamIndex: 1, position: 1, codec: "aac", language: "dut"),
+      ServerTrack(kind: .audio, serverStreamIndex: 2, position: 2, codec: "aac", language: "dut", isDefault: true),
+    ])
+    let policy = TrackSelectionPolicy(source: source, originalLanguage: "en")
+    let map = PlaybackTrackIndexMap(source: source, external: [], audio: tracks, subtitles: [])
+    XCTAssertEqual(policy.loadPreferences().audioSourceStreamIndex, 2)
+    XCTAssertNil(map.playerID(2, kind: .audio))
+    XCTAssertEqual(policy.audioDecision(tracks: tracks, map: map, selected: 2), 1, "候选编号误中解说时回到主轨")
+
+    let other = PlayerTrack(id: 2, language: "en", codec: "aac")
+    for index in [2, nil] {
+      let disc = ServerMediaSource(id: "iso", container: "iso", tracks: [
+        ServerTrack(kind: .audio, serverStreamIndex: index, position: 1, codec: "aac", language: "dut", isDefault: true)
+      ])
+      let policy = TrackSelectionPolicy(source: disc, originalLanguage: "en")
+      let map = PlaybackTrackIndexMap(source: disc, external: [], audio: [main, other], subtitles: [])
+      XCTAssertEqual(policy.loadPreferences().audioLanguages, [])
+      XCTAssertEqual(map.serverIndex(1, kind: .audio), index)
+      XCTAssertEqual(policy.audioDecision(tracks: [main, other], map: map, selected: 2), 1)
+    }
+  }
+
   func testAudioMemoryUsesCurrentFileIndexAndPrefersMainTrack() {
     let remembered = PlayerTrack(id: 71, title: "日语", language: "jpn", codec: "aac")
     let source = ServerMediaSource(id: "v", container: "mkv", tracks: [

@@ -261,6 +261,7 @@ struct PreparedPlayback {
     read: PlaybackProgressRead? = nil
   ) {
     self.connection = connection
+    self.moviePilot = original?.moviePilot ?? moviePilot
     // 首次播放、原通道重开、故障回切在这里汇合，始终按本次实际播放的版本重建本地时钟。
     var stream = stream
     if stream.discAttempt == nil, stream.version.source.isBluRayFolder, stream.version.isSeparateDisc,
@@ -268,8 +269,14 @@ struct PreparedPlayback {
       stream.discAttempt = DiscAttempt(independent: true, triedDirectory: false)
     }
     if stream.discAttempt != nil, let read {
-      let local = DiscWatchProgress.make(for: stream, on: connection, scope: read.scope, episode: original?.episode ?? episode)
+      let local = DiscWatchProgress.make(for: stream, on: connection, scope: read.scope,
+        episode: original?.episode ?? episode, originalLanguage: self.moviePilot?.originalLanguage)
       stream.discAttempt?.local = local
+      if let language = local?.bookmarkLanguage {
+        var metadata = self.moviePilot ?? PlaybackMetadata()
+        metadata.originalLanguage = language
+        self.moviePilot = metadata
+      }
     }
     let discOnly = stream.discAttempt?.independent == true
     self.stream = discOnly ? PreparedStream(
@@ -303,7 +310,6 @@ struct PreparedPlayback {
     workTMDBID = original?.workTMDBID
     pick = original?.pick
     discExpectation = original?.discExpectation
-    self.moviePilot = original?.moviePilot ?? moviePilot
     setEpisodeContext(original?.episode ?? episode)
     pendingUpdate = read?.pendingUpdate(for: self)
   }
@@ -1536,17 +1542,18 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   }
 
   func movieFileOptions(
-    for target: PlaybackTarget, workTMDBID: Int?, header: MovieFileTarget? = nil,
+    for target: PlaybackTarget, workTMDBID: Int?, originalLanguage: String? = nil, header: MovieFileTarget? = nil,
     onUpdate: (@MainActor (MovieFileList) -> Void)? = nil
   ) async -> MovieFileList? {
     let panel = MoviePanelRead(
-      read: beginPanelRead(), workTMDBID: workTMDBID, header: header, onUpdate: onUpdate)
+      read: beginPanelRead(), workTMDBID: workTMDBID, originalLanguage: originalLanguage, header: header, onUpdate: onUpdate)
     return await readMovieFiles(target, panel: panel)?.list
   }
 
   private struct MoviePanelRead {
     let read: PlaybackPanelRead
     let workTMDBID: Int?
+    let originalLanguage: String?
     let header: MovieFileTarget?
     let onUpdate: (@MainActor (MovieFileList) -> Void)?
   }
@@ -1693,7 +1700,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
                 do {
                   return .details(file.id.itemID, try await PlaybackPreparation.fileDetails(
                     of: file.item, on: connection, scope: scope, workTMDBID: panel.workTMDBID,
-                    localDisc: file.watchState.localDisc))
+                    originalLanguage: panel.originalLanguage, localDisc: file.watchState.localDisc))
                 } catch {
                   try await PlaybackServerPool.rethrowIfInterrupted(error)
                   Logger.warning("[Playback] 播放选项没能读取文件信息（\(server.name)）：\(PlaybackError.message(for: error))")

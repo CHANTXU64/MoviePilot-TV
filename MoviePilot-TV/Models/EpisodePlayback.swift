@@ -205,6 +205,13 @@ nonisolated struct EpisodePlaybackContext: Equatable, Sendable {
   }
   /// MoviePilot 详情里剧的海报（原样的路径或地址），播放界面的信息面板用。
   let seriesPosterPath: String?
+  /// MoviePilot 详情里剧的原始语言，见 `PlaybackMetadata.originalLanguage`。
+  let originalLanguage: String?
+
+  /// 用户可以单独播放编号指向其他剧的文件，这时本剧的语言不能用来选轨。
+  func originalLanguage(for candidate: EpisodeFileCandidate?) -> String? {
+    candidate?.match?.identityConflict == true ? nil : originalLanguage
+  }
 
   /// 没有有效 TMDB 编号或不是电视剧时为 nil：集列表接口只认 TMDB。
   init?(media: MediaInfo, episodeGroup: String?, seasons: [Int], libraryItem: MediaServerItemRef?) {
@@ -220,6 +227,7 @@ nonisolated struct EpisodePlaybackContext: Equatable, Sendable {
     seriesYear = trimmedNonEmpty([media.year])
     transferNames = Self.transferNames(for: media)
     seriesPosterPath = trimmedNonEmpty([media.poster_path])
+    originalLanguage = trimmedNonEmpty([media.original_language])
   }
 
   /// 服务器上这部剧的集索引的缓存键：同样的外部编号和入库条目找到的是同一批整剧条目。
