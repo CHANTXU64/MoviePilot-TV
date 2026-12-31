@@ -243,7 +243,7 @@ struct HomeView: View {
       guard nearby, isPageActive else { return }
       await libraryRows.load(library)
       guard let server else { return }
-      await viewModel.loadLibraryLinks(for: libraryRows.row(for: library).shownItems, on: server)
+      await viewModel.loadLibraryLinks(for: libraryRows.row(for: library).shownItems, on: server, library: library)
     }
   }
 
@@ -900,6 +900,7 @@ private struct MediaSectionView: View {
       origin: library?.server.destination ?? viewModel.mediaServerDestination(named: selectedServer),
       loadsImage: loadsImage,
       onPlay: { play($0, from: item) },
+      library: library,
       onOpenCollection: library.map { library in
         { navigationCoordinator.push(MediaLibraryBrowseRequest(library: library, collection: item)) }
       },
@@ -989,7 +990,7 @@ private struct MediaSectionView: View {
       active: isPageActive && navigationCoordinator.isStackInteractive, continuing: true) {
       MediaFavoriteMenuButton(card: LibraryCardFocus(item: item, server: server, origin: origin), continuing: true)
       // 按下做的那一种不再重复列出。
-      if action != .detail && navigationCoordinator.canViewDetails {
+      if action != .detail && (navigationCoordinator.canViewDetails || item.playbackKind == .movie) {
         Button {
           openDetail(item, server: server, origin: origin)
         } label: {
@@ -1048,13 +1049,19 @@ private struct MediaSectionView: View {
       coordinator: navigationCoordinator, token: navigationSource)
     let loadingPosterURL = item.imageURLs(using: apiService).image
     Task {
-      guard let target = await viewModel.continueWatchingDetailTarget(
-        for: item, server: server, origin: origin, using: mediaActionHandler, source: actionSource)
-      else { return }
-      let sourcePosterSources = cardPosterSources(for: item, server: server)
-      navigationCoordinator.push(
-        target, loadingPosterURL: loadingPosterURL, sourcePosterSources: sourcePosterSources,
-        ifCurrent: navigationSource)
+      switch await viewModel.cardDestination(
+        for: item, server: server, origin: origin, using: mediaActionHandler, source: actionSource, resume: true)
+      {
+      case .libraryMovie(let movie):
+        guard navigationCoordinator.isCurrent(navigationSource) else { return }
+        navigationCoordinator.push(movie)
+      case .detail(let target):
+        let sourcePosterSources = cardPosterSources(for: item, server: server)
+        navigationCoordinator.push(
+          target, loadingPosterURL: loadingPosterURL, sourcePosterSources: sourcePosterSources,
+          ifCurrent: navigationSource)
+      case .play, nil: break
+      }
     }
   }
 

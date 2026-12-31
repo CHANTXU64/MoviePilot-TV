@@ -229,7 +229,7 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
     while !unread.isEmpty {
       let page = Array(unread.suffix(Self.pageSize))
       unread.removeLast(page.count)
-      guard await home.loadLibraryLinks(for: page, on: server),
+      guard await home.loadLibraryLinks(for: page, on: server, library: request.library),
         !Task.isCancelled, !paginator.isRetired, linkedCards?.server == server else { return }
       linkedCards?.ids.formUnion(page.map(\.id))
     }

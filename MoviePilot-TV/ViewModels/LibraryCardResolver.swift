@@ -52,9 +52,10 @@ final class LibraryCardResolver: ObservableObject {
 
   init(apiService: APIService) { api = apiService }
 
-  var canAutoRecognize: Bool {
+  func canAutoRecognize(in library: MediaLibrary?) -> Bool {
     api.isValid && api.playbackAvailability.canReadMediaRows && api.accessPolicy.canViewDetails
-      && api.accountData.bool(for: .autoRecognizeLibraryItems)
+      && (library.map { LibraryMoviePreferences.shared.recognizes($0, baseURL: api.baseURL) }
+        ?? api.accountData.bool(for: .autoRecognizeLibraryItems))
   }
 
   func clear(servers: Set<String>? = nil) {
@@ -153,13 +154,13 @@ final class LibraryCardResolver: ObservableObject {
 
   func resolve(
     _ item: MediaServerPlayItem, on server: PlaybackServer, itemID: String?,
-    resume: Bool, trigger: Trigger
+    resume: Bool, library: MediaLibrary? = nil, trigger: Trigger
   ) async throws -> Result {
     let session = api.sessionSnapshot()
     func validate() throws {
       guard isCurrent(server, session: session) else { throw CancellationError() }
       let allowed = switch trigger {
-      case .focus: canAutoRecognize
+      case .focus: canAutoRecognize(in: library)
       case .press(let attempt), .detail(let attempt): attempt.canPublish
       case .manual(let attempt): attempt?.canPublish != false
       }
@@ -186,7 +187,7 @@ final class LibraryCardResolver: ObservableObject {
 
     if let result = confirmed() { return result }
     var addedAt = batchItems[key]?.addedAt
-    if resume || item.playbackKind == .episode {
+    if resume || item.playbackKind == .episode || (item.playbackKind == .movie && !api.playbackAvailability.isEnabled()) {
       let work = await workLink(itemID: itemID, on: server, type: input.type, resume: resume, trigger: trigger)
       try validate()
       if let result = confirmed() { return result }
@@ -222,7 +223,7 @@ final class LibraryCardResolver: ObservableObject {
     switch trigger {
     case .manual: shouldSearch = true
     case .detail: shouldSearch = match == nil
-    case .focus, .press: shouldSearch = canAutoRecognize && history.shouldCheck(historyKey, addedAt: addedAt)
+    case .focus, .press: shouldSearch = canAutoRecognize(in: library) && history.shouldCheck(historyKey, addedAt: addedAt)
     }
     if shouldSearch {
       do {
@@ -239,7 +240,7 @@ final class LibraryCardResolver: ObservableObject {
       }
       try validate()
       if let result = confirmed() { return result }
-      guard trigger.isExplicit || canAutoRecognize else { throw CancellationError() }
+      guard trigger.isExplicit || canAutoRecognize(in: library) else { throw CancellationError() }
       history.record(match, key: historyKey, addedAt: addedAt, account: api.accountData)
     }
     let result = Result(

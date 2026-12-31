@@ -16,6 +16,15 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
   let discMetadata: BluRayMetadata
   let tmdb_id, tvdb_id, imdb_id, douban_id: String?
   let media_sources: [Source]?
+  let poster, backdrop, thumb: String?
+  let useCookies: Bool?
+  let genres: [String]
+  let people: [Credit]
+
+  struct Credit: Decodable, Sendable {
+    let name: String
+    let type, role, image: String?
+  }
   let chapters: [Chapter]?
   private(set) var parts: [Part]?
 
@@ -24,7 +33,7 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
     case original_title, year, media_source, media_id
     case premiere_date, official_rating, season_number, episode_number, part_count, child_count, rating
     case duration_ms, resume_position_ms, played, can_play, tmdb_id, tvdb_id, imdb_id, douban_id
-    case media_sources, chapters, parts
+    case media_sources, chapters, parts, poster, backdrop, thumb, use_cookies, genres, people
   }
 
   init(from decoder: Decoder) throws {
@@ -39,6 +48,12 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
     title = try fields.decode(String.self, forKey: .title)
     series_name = try? fields.decode(String.self, forKey: .series_name)
     overview = try? fields.decode(String.self, forKey: .overview)
+    poster = try? fields.decode(String.self, forKey: .poster)
+    backdrop = try? fields.decode(String.self, forKey: .backdrop)
+    thumb = try? fields.decode(String.self, forKey: .thumb)
+    useCookies = try? fields.decode(Bool.self, forKey: .use_cookies)
+    genres = (try? fields.decode([LossyDecodable<String>].self, forKey: .genres))?.compactMap { $0.value?.nilIfBlank } ?? []
+    people = (try? fields.decode([LossyDecodable<Credit>].self, forKey: .people))?.compactMap { $0.value } ?? []
     official_rating = try? fields.decode(String.self, forKey: .official_rating)
     rating = try? fields.decode(Double.self, forKey: .rating)
     premiere_date = try fields.decodeIfPresent(String.self, forKey: .premiere_date)

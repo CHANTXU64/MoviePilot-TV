@@ -67,7 +67,9 @@ struct MediaFavoritesView: View {
       for server in servers {
         guard !Task.isCancelled else { return }
         if let items = grouped[server.name] {
-          await homeViewModel.loadLibraryLinks(for: items.map { MediaServerPlayItem($0) }, on: server)
+          let source = MediaLibraryServer(name: server.name, destination: server.destination)
+          await homeViewModel.loadLibraryLinks(
+            for: items.map { MediaServerPlayItem($0) }, on: server, library: MediaLibrary(server: source, info: .favorites))
         }
       }
     }
@@ -195,7 +197,7 @@ struct MediaFavoritesView: View {
         navigationCoordinator.push(
           target, loadingPosterURL: poster?.resolveURLs(using: apiService).first,
           sourcePosterSources: [poster].compactMap { $0 }, ifCurrent: navigationSource)
-      case .play:
+      case .play, .libraryMovie:
         guard navigationCoordinator.isCurrent(navigationSource) else { return }
         // 整剧起播可能跳到别的季，不能代替用户点选的单季。
         notificationManager.show(message: "无法打开这一季的剧集详情", type: .info)

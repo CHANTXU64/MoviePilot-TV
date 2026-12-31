@@ -155,6 +155,7 @@ struct MediaLibraryGridCard: View, Equatable {
       origin: library.server.destination,
       loadsImage: true,
       onPlay: onPlay,
+      library: library,
       onOpenCollection: onOpenCollection,
       onRemoveFavorite: onRemoveFavorite,
       onFocus: onFocus,

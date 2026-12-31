@@ -812,6 +812,32 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   var favoriteCatalog: PlaybackServerCatalog? { scope.catalog }
 
+  func libraryMovieServer(_ movie: LibraryMovie) -> PlaybackServer? {
+    guard let server = scope.catalog?.server(named: movie.server.name), server.destination == movie.server.destination,
+      isCurrentDestination(server.destination) else { return nil }
+    return server
+  }
+
+  /// 通过 MP 读展示资料，和中转播放共用当前账号的详情缓存。直连的进度另从实际播放连接读取。
+  func libraryMovieDetail(_ movie: LibraryMovie, refresh: Bool = false) async throws -> MoviePilotMediaItem {
+    guard let api = scope.apiService, let server = libraryMovieServer(movie),
+      api.canBrowseLibrary(on: movie.server), let id = movie.itemID else { throw PlaybackError.notFound }
+    let detail: MoviePilotMediaItem?
+    if api.backendVersion.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) {
+      let client = MoviePilotMediaClient(server: server, scope: scope) { [weak self] in
+        guard let self, self.libraryMovieServer(movie)?.identity == server.identity,
+          self.scope.apiService?.canBrowseLibrary(on: movie.server) == true else { throw CancellationError() }
+      }
+      detail = try await client.detail(id, forceRefresh: refresh)
+    } else {
+      detail = try await api.fetchLibraryMovie(on: movie.server, itemID: id, refresh: refresh).normalized(for: server)
+    }
+    try scope.check()
+    guard let detail, detail.belongs(to: server), detail.item_id == id, detail.item()?.kind == .movie,
+      libraryMovieServer(movie)?.identity == server.identity else { throw PlaybackError.notFound }
+    return detail
+  }
+
   /// 收藏自己读详情，合并文件的范围和播放共用一份。
   func coveringCombined(_ detail: MoviePilotMediaItem, on server: PlaybackServer) -> MoviePilotMediaItem {
     scope.items.covering(detail, on: server)

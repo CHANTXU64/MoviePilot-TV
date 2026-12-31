@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// 媒体服务器条目的海报卡：「最近添加」、每个库的行和库的浏览页共用。
-/// 能在应用内播放时按下打开详情页，认不出是哪部片就直接播放；否则跳到媒体服务器 App。合集打开合集里的内容。
+/// 电影总是进入详情。合集打开合集里的内容。
 struct MediaServerPosterCard: View {
   /// 卡片海报向服务端请求的缩略宽度，与卡片降采样后实际保留的像素一致。
   static let posterPixelWidth = MediaCard.posterThumbnailMaxWidth(for: MediaCard.defaultPosterSize)
@@ -21,6 +21,8 @@ struct MediaServerPosterCard: View {
   let loadsImage: Bool
   /// 不经过详情页直接起播，由所在的行或页面登记退出后焦点交回哪张卡。
   let onPlay: (PlaybackTarget) -> Void
+  var library: MediaLibrary? = nil
+  private var recognizes: Bool { viewModel.allowsMovieRecognition(item, in: library) }
   /// 打开这个合集；不会出现合集的地方不传。
   var onOpenCollection: (() -> Void)? = nil
   /// 收藏页的卡片才有「取消收藏」。
@@ -45,8 +47,6 @@ struct MediaServerPosterCard: View {
       bottomLeftText: item.watchText,
       bottomLeftSecondaryText: onRemoveFavorite != nil && viewModel.mediaLibraryServers.count > 1 ? server : nil,
       source: nil,
-      // 左下角标出按下不是打开详情页的卡片：跳到媒体服务器 App 的是跳转图标；没有 TMDB 编号、
-      // MoviePilot 没有详情页的，按下直接播放，是播放图标（和单集卡片一样）。其余的按下打开详情页。
       bottomLeftIcon: opensApp ? AppSymbol.openInLibrary : playsDirectly ? AppSymbol.play : nil,
       loadsImage: loadsImage,
       action: {
@@ -64,14 +64,14 @@ struct MediaServerPosterCard: View {
       },
       // 媒体服务器上没有封面或读不到时，改用 TMDB 海报。合集不是影片，按名称找只会找错。
       onPosterUnavailable: {
-        guard !item.isCollection else { return }
+        guard recognizes, !item.isCollection else { return }
         viewModel.loadPosterFallback(for: item, server: server)
       }
     )
     .prepareFocusedFavorite(focus, using: apiService)
     .task(id: focus) {
       guard let focus else { return }
-      await viewModel.focusCard(focus.item, server: focus.server, origin: focus.origin)
+      await viewModel.focusCard(focus.item, server: focus.server, origin: focus.origin, library: library)
     }
     .accessibilityValue(item.watchText ?? "")
     .accessibilityHint(
@@ -97,7 +97,7 @@ struct MediaServerPosterCard: View {
         }
       }
       if !item.isCollection {
-        if navigationCoordinator.canViewDetails {
+        if recognizes && navigationCoordinator.canViewDetails {
           LibraryRecognitionButton(viewModel: viewModel, item: item, server: server, origin: origin)
         }
         MediaServerSearchMenuItems(viewModel: viewModel, item: item, server: server, origin: origin)
@@ -112,11 +112,10 @@ struct MediaServerPosterCard: View {
         .mediaServer(
           image: $0, useCookies: item.use_cookies?.value, cardPosterPixelWidth: Self.posterPixelWidth)
       },
-      viewModel.posterFallbackSource(for: item, server: server)
+      recognizes ? viewModel.posterFallbackSource(for: item, server: server) : nil
     )
   }
 
-  /// 打开详情页，没有 TMDB 编号的直接播放（见 `HomeViewModel.cardDestination`）。
   /// 期间页面变了（已经进了别的页）就不再推入、不再起播。
   private func openDetail() {
     let navigationSource = navigationCoordinator.sourceToken()
@@ -124,7 +123,7 @@ struct MediaServerPosterCard: View {
     let loadingPosterURL = item.imageURLs(using: apiService).image
     Task {
       switch await viewModel.cardDestination(
-        for: item, server: server, origin: origin, using: mediaActionHandler, source: actionSource)
+        for: item, server: server, origin: origin, using: mediaActionHandler, source: actionSource, library: library)
       {
       case .detail(let target):
         let sources = posterSources
@@ -136,6 +135,9 @@ struct MediaServerPosterCard: View {
         navigationCoordinator.push(
           target, loadingPosterURL: loadingPosterURL, sourcePosterSources: entrySources,
           ifCurrent: navigationSource)
+      case .libraryMovie(let movie):
+        guard navigationCoordinator.isCurrent(navigationSource) else { return }
+        navigationCoordinator.push(movie)
       case .play(let target):
         guard navigationCoordinator.isCurrent(navigationSource) else { return }
         onPlay(target)

@@ -27,6 +27,7 @@ struct SystemView: View {
   @StateObject private var exploreContentSources: ExploreViewModel
   @StateObject private var logViewerViewModel: LogViewerViewModel
   @StateObject private var mediaSources: MediaSourceOptionsModel
+  @ObservedObject private var moviePreferences = LibraryMoviePreferences.shared
   @StateObject private var mediaLibraries: MediaLibraryListModel
   @ObservedObject private var apiService: APIService
   @ObservedObject private var searchHistory: SearchHistoryStore
@@ -305,6 +306,9 @@ struct SystemView: View {
       guard !Task.isCancelled else { return }
       didLoadSystemInfo = true
       await viewModel.loadSites()
+    }
+    .onChange(of: canConfigureLibraryRecognition) { _, available in
+      if !available, route.last == .libraryRecognition { pop() }
     }
     .onChange(of: canConfigureMediaLibraries) { _, available in
       guard !available, route.last == .mediaLibraries else { return }
@@ -599,6 +603,8 @@ struct SystemView: View {
                 }
               case .exploreContent:
                 if canConfigureExplore { exploreContentPage }
+              case .libraryRecognition:
+                if canConfigureLibraryRecognition { libraryRecognitionPage }
               case .mediaLibraries:
                 if canConfigureMediaLibraries { mediaLibrariesPage }
               case .playback:
@@ -729,9 +735,18 @@ struct SystemView: View {
             .focused($focusedItem, equals: .mediaLibraries)
           }
           if canConfigureLibraryRecognition {
-            Toggle("自动识别未刮削媒体", isOn: $viewModel.autoRecognizeLibraryItems)
-              .font(.body.bold())
-              .focused($focusedItem, equals: .autoRecognizeLibraryItems)
+            Button {
+              mediaLibraries.restartEditingSession()
+              push(.libraryRecognition)
+            } label: {
+              row("影视信息识别", isShared: isShared(.autoRecognizeLibraryItems), showsDisclosure: true)
+            }
+            .focused($focusedItem, equals: .autoRecognizeLibraryItems)
+            Toggle(isOn: $moviePreferences.opensLibraryDetail) {
+              SettingTitle("默认打开媒体库详情", isShared: isShared(.defaultLibraryDetail))
+            }
+            .font(.body.bold())
+            .focused($focusedItem, equals: .defaultLibraryDetail)
           }
         }
       }
@@ -1465,6 +1480,35 @@ struct SystemView: View {
     }
     .task(id: exploreContentSources.editingSessionID) {
       await exploreContentSources.refreshSources()
+    }
+  }
+
+  private var libraryRecognitionPage: some View {
+    titledPage("影视信息识别") {
+      if canConfigureMediaLibraries {
+        catalogStatusRow("媒体库列表", state: mediaLibraries.settingsState) {
+          mediaLibraries.restartEditingSession(forceRefresh: true)
+        }
+        ForEach(mediaLibraries.orderedLibraries) { library in
+          let title = mediaLibraries.hasMultipleServers && !library.isFavorites
+            ? "\(library.name) · \(library.server.name)" : library.name
+          let address = apiService.baseURL
+          Toggle(isOn: Binding(
+            get: { moviePreferences.recognizes(library, baseURL: address) },
+            set: { moviePreferences.setRecognition($0, for: library, baseURL: address) }
+          )) {
+            SettingTitle(title, isShared: isShared(.libraryFolder(library.id)))
+          }
+          .font(.body.bold())
+          .focused($focusedItem, equals: .libraryFolder(library.id))
+        }
+      }
+      Toggle("剧集、最近添加与继续观看", isOn: $viewModel.autoRecognizeLibraryItems)
+        .font(.body.bold())
+        .focused($focusedItem, equals: .legacyRecognition)
+    }
+    .task(id: mediaLibraries.editingSessionID) {
+      if canConfigureMediaLibraries { await mediaLibraries.loadForSettings() }
     }
   }
 
@@ -2232,7 +2276,7 @@ struct SystemView: View {
       } ?? .topShelfExploreSource
     case .root, .displayAndPages, .detail, .search, .about, .advanced,
       .mediaSourceSelection, .siteSelection, .subtitleSiteSelection, .hardFilter, .softFilter,
-      .topShelfExplore, .recommendation, .exploreContent, .mediaLibraries, .playback,
+      .topShelfExplore, .recommendation, .exploreContent, .libraryRecognition, .mediaLibraries, .playback,
       .playbackPreferences, .logs:
       target = .accounts
     }
@@ -2247,7 +2291,7 @@ struct SystemView: View {
     case .root, .connection, .accounts, .displayAndPages, .detail, .search, .about,
       .advanced, .changelog, .licenses, .logs, .mediaSourceSelection, .memoryOptimization,
       .siteSelection, .subtitleSiteSelection, .hardFilter, .playback, .playbackPreferences,
-      .recommendation, .exploreContent, .mediaLibraries,
+      .recommendation, .exploreContent, .libraryRecognition, .mediaLibraries,
       .topShelfSelection, .topShelfRecommendations, .topShelfExplore,
       .topShelfExploreSources, .topShelfExploreField, .none:
       return .hardFilterNone
@@ -2261,7 +2305,7 @@ struct SystemView: View {
     case .root, .connection, .accounts, .displayAndPages, .detail, .search, .about,
       .advanced, .changelog, .licenses, .logs, .mediaSourceSelection, .memoryOptimization,
       .siteSelection, .subtitleSiteSelection, .hardFilter, .playback, .playbackPreferences,
-      .recommendation, .exploreContent, .mediaLibraries,
+      .recommendation, .exploreContent, .libraryRecognition, .mediaLibraries,
       .topShelfSelection, .topShelfRecommendations, .topShelfExplore,
       .topShelfExploreSources, .topShelfExploreField, .none:
       return .hardFilterRule(ruleId)
@@ -2356,8 +2400,12 @@ struct SystemView: View {
       return SystemSettingsNavigation.rootCategorySummary(for: focusedItem, availability: settingsAvailability)
     case .memoryOptimization:
       return pageDescription(for: .memoryOptimization)
-    case .autoRecognizeLibraryItems:
-      return "聚焦停留或点开时，按标题搜索 TMDB。添加满 30 天仍未匹配就停止自动识别。长按卡片可手动识别。含私人视频时可关闭。"
+    case .autoRecognizeLibraryItems, .libraryFolder:
+      return "按文件夹设置电影识别。关闭后，该库的电影直接进入媒体库详情，不自动匹配或补图。最近添加和继续观看不受文件夹设置影响。"
+    case .defaultLibraryDetail:
+      return "媒体库的电影默认打开媒体库详情。继续观看仍然点按续播，长按可打开详情。"
+    case .legacyRecognition:
+      return "控制剧集、最近添加和继续观看中未刮削条目的自动片名识别。已知编号和手动识别仍可用。"
     case .focusEmphasis:
       return "给选中的卡片加一圈白边。"
     case .preloadTMDBDetails:
@@ -2463,6 +2511,8 @@ struct SystemView: View {
       return "减少内存占用，往回翻时图片可能要重新加载。"
     case .logs:
       return "最长保留 7 天。"
+    case .libraryRecognition:
+      return "关闭后仍可在媒体库详情中手动选择 TMDB。"
     case .recommendation, .exploreContent, .mediaLibraries:
       return isOrderingContent ? "按一下拿起一行，上下滑动移动，再按一下放下。" : nil
     case .root, .accounts, .connection, .displayAndPages, .detail, .search, .about,
@@ -2547,6 +2597,7 @@ enum SystemSettingsPage: Hashable {
   case softFilter
   case recommendation
   case exploreContent
+  case libraryRecognition
   case mediaLibraries
   case topShelfSelection
   case topShelfRecommendations
@@ -2632,6 +2683,8 @@ enum SystemSettingsNavigation {
       return .recommendationOrdering
     case .exploreContent:
       return .exploreContentOrdering
+    case .libraryRecognition:
+      return nil
     case .mediaLibraries:
       return .mediaLibrariesOrdering
     case .playback:
@@ -2665,7 +2718,7 @@ enum SystemSettingsNavigation {
         return .playbackSettings
       case .playbackPreferences:
         return availability.hasPlaybackPreferences ? .playbackPreferences : .playbackSettings
-      case .displayAndPages, .mediaLibraries, .recommendation, .exploreContent:
+      case .displayAndPages, .libraryRecognition, .mediaLibraries, .recommendation, .exploreContent:
         return .displayAndPages
       case .detail:
         return availability.canViewDetails ? .detailSettings : firstFocus(on: .root, availability: availability)
@@ -2676,6 +2729,8 @@ enum SystemSettingsNavigation {
       }
     case .displayAndPages:
       switch poppedPage {
+      case .libraryRecognition where availability.canConfigureLibraryRecognition:
+        return .autoRecognizeLibraryItems
       case .mediaLibraries where availability.canConfigureMediaLibraries:
         return .mediaLibraries
       case .recommendation where availability.canConfigureRecommendations:
@@ -2831,7 +2886,7 @@ enum SystemSettingsFocus: Hashable {
     guard accountCount > 1 else { return false }
     switch self {
     case .selectAccountAtLaunch, .preloadTMDBDetails, .memoryOptimization, .logRecording, .losslessSurroundAudio,
-      .moviePilotOnly, .fastStart:
+      .moviePilotOnly, .fastStart, .defaultLibraryDetail, .autoRecognizeLibraryItems, .libraryFolder:
       return true
     #if MPTV_YOUTUBE_IN_APP
     case .forceYouTubeApp:
@@ -2903,6 +2958,9 @@ enum SystemSettingsFocus: Hashable {
   case appInfo
   case autoSearch
   case autoRecognizeLibraryItems
+  case defaultLibraryDetail
+  case libraryFolder(String)
+  case legacyRecognition
   case episodeTrialRule
   case playbackSettings
   case playbackPreferences

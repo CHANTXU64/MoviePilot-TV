@@ -148,8 +148,8 @@ final class FeaturePermissionTests: XCTestCase {
     let card = try JSONDecoder().decode(
       MediaServerPlayItem.self, from: Data(#"{"title":"需识别","type":"电影"}"#.utf8))
     let latest = await home.cardDestination(for: card, server: "emby", using: handler, source: nil)
-    let resume = await home.continueWatchingDetailTarget(
-      for: card, server: "emby", origin: nil, using: handler, source: nil)
+    let resume = await home.cardDestination(
+      for: card, server: "emby", origin: nil, using: handler, source: nil, resume: true)
     XCTAssertNil(latest)
     XCTAssertNil(resume)
     let opened = await handler.openMediaDetail(media, in: stack, sourceToken: stack.sourceToken())

@@ -1,0 +1,272 @@
+import Combine
+import SwiftUI
+
+struct LibraryMovieDetailView: View {
+  @EnvironmentObject private var navigation: ImageNavigationCoordinator
+  @EnvironmentObject private var handler: MediaActionHandler
+  @EnvironmentObject private var notifications: NotificationManager
+  @Environment(\.scenePhase) private var phase
+  @Environment(\.playbackFocusHandoff) private var handoff
+  @ObservedObject private var api: APIService
+  @ObservedObject private var imageLifecycle: PageImageLifecycle
+  @StateObject private var model: LibraryMovieDetailModel
+  private let routeID: UUID
+  private let allowsRequests: Bool
+
+  @FocusState private var button: DetailHeaderButton?
+  @FocusState private var accessory: DetailHeaderAccessory?
+  @FocusState private var focusedRow: String?
+  @State private var contentPage = false
+  @State private var selection = MediaDetailCreditKind.cast
+  @State private var showsOptions = false
+  @State private var pendingPlayback: PlaybackTarget?
+  @State private var reading: Reading?
+  @State private var retry = 0
+  @State private var progressRevision = 0
+  @State private var tmdbTask: Task<Void, Never>?
+
+  private struct Reading: Identifiable {
+    let id = UUID()
+    let title: String
+    let blocks: [ReadingBlock]
+  }
+
+  init(api: APIService, movie: LibraryMovie, routeID: UUID, imageLifecycle: PageImageLifecycle, allowsRequests: Bool) {
+    self.api = api
+    self.routeID = routeID
+    self.imageLifecycle = imageLifecycle
+    self.allowsRequests = allowsRequests
+    _model = StateObject(wrappedValue: LibraryMovieDetailModel(api: api, movie: movie))
+  }
+
+  private var coordinator: PlaybackCoordinator { api.sessionScope.playbackCoordinator }
+  private var active: Bool {
+    allowsRequests && phase == .active && imageLifecycle.phase == .active && model.isCurrent
+  }
+
+  private var card: LibraryCardFocus {
+    LibraryCardFocus(item: model.movie.card, server: model.movie.server.name, origin: model.movie.server.destination)
+  }
+
+  private var creditKind: MediaDetailCreditKind? {
+    .resolved(selected: selection, hasCast: !model.cast.isEmpty, hasCrew: !model.crew.isEmpty, isCastSettled: true)
+  }
+
+  private var showsSimilar: Bool { model.similarSource != nil && DetailMediaShelf.shows(model.similar) }
+
+  private var layout: DetailContentLayout {
+    var rows: [String] = []
+    if creditKind != nil { rows.append("credits") }
+    if !model.fileSummary.isEmpty { rows.append("files") }
+    if showsSimilar { rows.append("similar") }
+    return DetailContentLayout(rows: rows)
+  }
+
+  var body: some View {
+    DetailPageShell(
+      routeID: routeID, imageLifecycle: imageLifecycle, background: model.background(allowsRequests: allowsRequests),
+      allowsRequests: allowsRequests, isHeaderLoading: false, isContentLoading: false, title: model.title,
+      showsContentPage: $contentPage, focusedButton: $button, focusedAccessory: $accessory, focusedRow: $focusedRow,
+      preferredButton: { model.playbackTarget == nil ? .otherInfo : .play },
+      canReturnToPlay: { model.playbackTarget != nil },
+      contentLayout: { layout }
+    ) {
+      hero
+    } rows: { page in
+      rows(page)
+    }
+    .task(id: active ? retry : nil) {
+      if active { await model.load(refresh: retry > 0) }
+    }
+    .task(id: active ? progressRevision : nil) {
+      if active { await model.readProgress() }
+    }
+    .task(id: active ? model.similarSource?.tmdb_id : nil) {
+      guard active, model.similarSource != nil, model.similar.items.isEmpty else { return }
+      await model.similar.refresh()
+    }
+    .task(id: active ? card.favoriteTarget(using: api)?.requestID : nil) {
+      if active { await card.prepareFavorite(using: api) }
+    }
+    .onReceive(coordinator.watchStateUpdates) { change in
+      guard change.serverName == nil || change.serverName == model.movie.server.name else { return }
+      if change.concerns(tmdbID: model.serverTMDBID, itemID: model.movie.itemID) { progressRevision += 1 }
+    }
+    .onReceive(coordinator.libraryCatalogChanges) { _ in model.objectWillChange.send() }
+    .onReceive(NotificationCenter.default.publisher(for: PlaybackPreferences.inAppPlaybackDidChangeNotification)) { _ in
+      progressRevision += 1
+    }
+    .onChange(of: active) { _, active in
+      if !active { cancelRequests() }
+    }
+    .onDisappear { cancelRequests() }
+    .sheet(item: $reading) { content in
+      ReadingSheet(title: content.title, blocks: content.blocks)
+    }
+    .sheet(isPresented: $showsOptions, onDismiss: {
+      defer { pendingPlayback = nil }
+      if let pendingPlayback { play(pendingPlayback) }
+    }) {
+      MoviePlaybackSheet(
+        movie: model.presentation, resumes: model.progress?.resumes == true, header: nil,
+        loadFiles: { await model.files(onUpdate: $0) }, setPreferred: nil, watchMarks: api.sessionScope.watchMarks,
+        onPlay: { choice in
+          pendingPlayback = model.playbackTarget(for: choice)
+          showsOptions = false
+          if pendingPlayback == nil { coordinator.inform("播放来源已变化，请重新打开详情页") }
+        })
+    }
+  }
+
+  private func cancelRequests() {
+    tmdbTask?.cancel()
+    tmdbTask = nil
+    model.similar.cancel()
+  }
+
+  private var hero: some View {
+    DetailHero(
+      title: model.title, primaryFacts: model.facts, overview: model.detail?.overview, secondaryFacts: model.source,
+      credits: model.credits, isLoading: false, isFailed: model.failed, statusMessage: nil, isVerifyingSignIn: false
+    ) {
+      HStack(spacing: 20) {
+        if let target = model.playbackTarget {
+          Button { play(target) } label: {
+            HeroPlayButtonLabel(label: MediaDetailView.heroPlayLabel(
+              isReady: model.hasReadProgress, seriesAction: nil, movieProgress: model.progress?.fraction,
+              resumesMovie: model.progress?.resumes == true))
+          }
+          .accessibilityLabel(model.progress?.resumes == true ? "继续播放" : "播放")
+          .focused($button, equals: .play)
+          Button { showsOptions = true } label: {
+            Image(systemName: AppSymbol.playbackOptions)
+          }
+          .buttonBorderShape(.circle)
+          .accessibilityLabel("播放选项")
+          .focused($accessory, equals: .playbackOptions)
+        }
+        Button(action: showInformation) {
+          Label("影片信息", systemImage: AppSymbol.details)
+        }
+        .focused($button, equals: .otherInfo)
+        favorite
+        if let target = model.watchMarkTarget {
+          WatchMarkButton(marks: api.sessionScope.watchMarks, target: target, compact: true, disabled: !active)
+            .focused($accessory, equals: .watchMark)
+        }
+        if api.accessPolicy.canViewDetails, model.isCurrent {
+          Button(action: openTMDB) {
+            Label("TMDB", systemImage: AppSymbol.link)
+          }
+          .accessibilityHint("手动识别并打开 TMDB 详情")
+          .focused($accessory, equals: .tmdb)
+        }
+        if model.failed {
+          Button { retry += 1 } label: { Image(systemName: AppSymbol.retry) }
+            .buttonBorderShape(.circle)
+            .accessibilityLabel("重新读取媒体库详情")
+            .focused($accessory, equals: .retry)
+        }
+      }
+      .foregroundStyle(.primary)
+    }
+  }
+
+  @ViewBuilder
+  private var favorite: some View {
+    if let target = card.favoriteTarget(using: api),
+      let action = api.sessionScope.favorites.presentation(of: target, listed: model.movie.card.favorite) {
+      Button {
+        let favorites = api.sessionScope.favorites
+        Task {
+          guard active, card.favoriteTarget(using: api)?.requestID == target.requestID else { return }
+          if let problem = await favorites.perform(action, on: target, card: model.movie.card), active {
+            notifications.show(message: problem, type: .error)
+          }
+        }
+      } label: {
+        LoadingIcon(systemImage: action.systemImage, isLoading: action.isLoading)
+      }
+      .buttonBorderShape(.circle)
+      .accessibilityLabel(action.title)
+      .focused($accessory, equals: .favorite)
+    }
+  }
+
+  @ViewBuilder
+  private func rows(_ page: DetailPageRows) -> some View {
+    if let creditKind {
+      page.row("credits") { header in
+        DetailCreditsRow(
+          cast: model.cast, crew: model.crew, kind: creditKind, selection: $selection, castTail: .none,
+          showsHeader: header, loadMoreCast: { _ in }, onRetryCast: {},
+          onOpen: { person in
+            let job = person.job ?? person.character ?? "演员"
+            reading = Reading(title: person.name ?? job, blocks: [.field(model.title, job)])
+          }, serverPortrait: model.portrait)
+      }
+    }
+    if !model.fileSummary.isEmpty {
+      page.row("files") { header in
+        VStack(alignment: .leading, spacing: 20) {
+          if header { Text("文件信息").font(.callout.bold()).foregroundStyle(.secondary).padding(.leading, 89) }
+          FocusedCardScrollView(inset: 81) {
+            HStack(spacing: 40) {
+              ForEach(Array(model.fileSummary.enumerated()), id: \.offset) { _, summary in
+                Button {
+                  reading = Reading(title: model.title, blocks: ReadingSheetLayout.paragraphs(summary).map { ReadingBlock($0) })
+                } label: {
+                  Text(summary).font(.caption).lineLimit(5).multilineTextAlignment(.leading)
+                    .frame(width: 500, height: 220, alignment: .topLeading)
+                }
+              }
+            }
+            .padding(.horizontal, 81)
+            .padding(.vertical, 30)
+          }
+          .scrollClipDisabled()
+          .focusSection()
+        }
+      }
+    }
+    if showsSimilar {
+      page.row("similar") { header in
+        DetailMediaShelf(
+          title: "类似", paginator: model.similar,
+          tail: .resolve(isLoadingMore: model.similar.isLoadingMore, hasError: model.similar.hasError),
+          onRetry: { model.similar.startRetryAfterError() }, showsHeader: header,
+          imageConfigurationIdentity: api.imageConfigurationIdentity,
+          onTap: { navigation.push($0, loadingPosterURL: $0.imageURLs(using: api).poster) })
+      }
+    }
+  }
+
+  private func showInformation() {
+    var blocks = [ReadingBlock.field("媒体库", model.source.joined(separator: " · "))]
+    if !model.facts.isEmpty { blocks.append(.field("影片", model.facts.joined(separator: " · "))) }
+    if let overview = model.detail?.overview { blocks += ReadingSheetLayout.paragraphs(overview).map { ReadingBlock($0) } }
+    for summary in model.fileSummary {
+      blocks.append(.divider)
+      blocks += ReadingSheetLayout.paragraphs(summary).map { ReadingBlock($0) }
+    }
+    reading = Reading(title: model.title, blocks: blocks)
+  }
+
+  private func play(_ target: PlaybackTarget) {
+    guard active, navigation.topEntryID == routeID, model.playbackTarget != nil else { return }
+    handoff.play(returningTo: .detailHeader(routeID: routeID), on: coordinator) {
+      coordinator.play(target, media: model.presentation)
+    }
+  }
+
+  private func openTMDB() {
+    guard active, tmdbTask == nil else { return }
+    let token = navigation.sourceToken()
+    let source = MediaActionSource(coordinator: navigation, token: token)
+    tmdbTask = Task {
+      defer { if !Task.isCancelled { tmdbTask = nil } }
+      guard let target = await model.openTMDB(using: handler, source: source), !Task.isCancelled else { return }
+      navigation.push(target, loadingPosterURL: model.movie.card.imageURLs(using: api).image, ifCurrent: token)
+    }
+  }
+}

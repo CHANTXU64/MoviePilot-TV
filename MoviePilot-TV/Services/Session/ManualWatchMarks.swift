@@ -47,6 +47,12 @@ nonisolated struct WatchMarkTarget: Equatable {
       && lhs.fromCard == rhs.fromCard && lhs.cardTitle == rhs.cardTitle && lhs.cardYear == rhs.cardYear
   }
 
+  /// 两种详情页都按播放选择核对电影版本。播放面板已选定具体文件，按该文件标记。
+  static func detail(_ item: FavoriteTarget, kind: Kind, media: MediaInfo) -> Self {
+    Self(item: item, kind: kind, tmdbID: MediaIdentifier.validNumericIdentifier(media.tmdb_id),
+      expectedWork: LibraryItemExpectation(media: media), followsMoviePlayback: kind == .movie)
+  }
+
   static func file(
     _ ref: ServerFileRef, destination: PlaybackServer.Destination, versionItemID: String, media: MediaInfo
   ) -> Self? {

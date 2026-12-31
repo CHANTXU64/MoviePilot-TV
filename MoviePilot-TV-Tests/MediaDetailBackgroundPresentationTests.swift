@@ -152,6 +152,27 @@ private struct BackdropAnimationProbe: UIViewRepresentable {
 
 @MainActor
 final class MediaDetailEntryPlaceholderTests: XCTestCase {
+  func testLibraryMovieReusesServerThumbnailWithoutOrdinaryDetailPreload() throws {
+    let service = APIService.detailTestingInstance()
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.10")
+    let url = "https://media.example.invalid/\(UUID().uuidString).jpg"
+    let thumbnail = try XCTUnwrap(service.getMediaServerPosterImageURL(
+      image: url, useCookies: true, cardPosterPixelWidth: MediaServerPosterCard.posterPixelWidth))
+    let stack = ImageNavigationCoordinator(apiService: service)
+    stack.setStackForeground(true)
+    defer { stack.retire() }
+    let visible = decodedCard(at: thumbnail, in: stack.rootLifecycle, service: service)
+    defer { visible.cancel() }
+    let card = try JSONDecoder().decode(MediaServerPlayItem.self, from: Data(
+      #"{"item_id":"42","title":"电影","type":"电影","image":"\#(url)","use_cookies":true}"#.utf8))
+    let movie = LibraryMovie(server: MediaLibraryServer(name: "a", destination: .init()),
+      itemID: "42", card: card, library: nil)
+    let entry = stack.push(movie)
+    let placeholder = try XCTUnwrap(stack.lifecycle(for: entry).detailPlaceholder)
+    XCTAssertEqual(max(placeholder.size.width, placeholder.size.height), 320, accuracy: 1)
+    XCTAssertNil(stack.preloadTask(for: entry))
+  }
+
   func testMediaLibraryUsesDecodedThumbnailEvenWhenTheDetailURLDiffers() throws {
     let service = APIService.detailTestingInstance()
     service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.6")

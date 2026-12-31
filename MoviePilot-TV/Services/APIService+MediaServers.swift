@@ -191,6 +191,13 @@ extension APIService {
     }
   }
 
+  /// v3.2.10 起可读条目详情。较早的直连播放版本还没有 MP 播放通道。
+  func fetchLibraryMovie(on server: MediaLibraryServer, itemID: String, refresh: Bool) async throws -> MoviePilotMediaItem {
+    let data = try await libraryData(
+      on: server, path: "/mediaserver/detail", params: ["server": server.name, "itemid": itemID], forceRefresh: refresh)
+    return try await decodeOrUnwrap(MoviePilotMediaItem.self, from: data)
+  }
+
   func canBrowseLibrary(on server: MediaLibraryServer) -> Bool {
     isValid && playbackAvailability.canBrowseLibraries
       && sessionScope.playbackCoordinator.isCurrentDestination(server.destination)

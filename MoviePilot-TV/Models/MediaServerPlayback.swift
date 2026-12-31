@@ -199,6 +199,8 @@ nonisolated struct InAppPlaybackAvailability {
   /// 从这个版本起可按普通账号的文件管理权限启用本地读盘。
   static let fileManagerDiscMinimumVersion = "v3.3.5"
   static let moviePilotMinimumVersion = "v3.3.2"
+  /// 飞牛的详情早于原始流播放上线，旧版详情里的 can_play 不能证明可以取流。
+  static let trimemediaStreamMinimumVersion = "v3.4.0"
   /// `/mediaserver/browse`、`/mediaserver/filters` 的起始版本。
   static let libraryBrowseMinimumVersion = "v3.2.10"
 
