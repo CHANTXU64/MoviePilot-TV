@@ -1885,7 +1885,7 @@ final class AccountSwitchingTests: XCTestCase {
     let previous = SystemViewModel(apiService: manager.current)
     previous.reloadPlaybackSettings()
     let snapshot = manager.current.sessionSnapshot()
-    let firstKey = AccountPreferenceID.episodeFileMemory.storageKey(profileKey: first.profileKey)
+    let firstFile = manager.accountData.playbackMemory.file(.episodeFileMemory, profile: first.profileKey)
     let firstData = Data("unreadable first account".utf8)
     XCTAssertTrue(manager.current.accountData.setData(firstData, for: .episodeFileMemory))
     try login(manager, id: 2)
@@ -1893,13 +1893,13 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertTrue(manager.current.accountData.setData(secondData, for: .episodeFileMemory))
 
     previous.clearPlaybackMemory(for: snapshot)
-    XCTAssertEqual(defaults.data(forKey: firstKey), firstData)
+    XCTAssertEqual(try Data(contentsOf: firstFile), firstData)
     XCTAssertEqual(manager.current.accountData.data(for: .episodeFileMemory), secondData)
     let current = SystemViewModel(apiService: manager.current)
     current.reloadPlaybackSettings()
     current.clearPlaybackMemory(for: manager.current.sessionSnapshot())
     XCTAssertNil(manager.current.accountData.data(for: .episodeFileMemory))
-    XCTAssertEqual(defaults.data(forKey: firstKey), firstData)
+    XCTAssertEqual(try Data(contentsOf: firstFile), firstData)
   }
 
   func testClearPlaybackMemoryForgetsDiscChoicesButKeepsSearchesMappingsAndResume() throws {

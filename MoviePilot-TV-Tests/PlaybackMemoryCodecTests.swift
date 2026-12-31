@@ -73,6 +73,8 @@ final class PlaybackMemoryCodecTests: XCTestCase {
     let profile = "empty"
     let track = AccountPreferenceID.trackMemory.storageKey(profileKey: profile)
     let version = AccountPreferenceID.playbackVersionMemory.storageKey(profileKey: profile)
+    let preferred: [AccountPreferenceID] = [.episodeFileMemory, .movieFileMemory]
+    for kind in preferred { defaults.set(Data("[]".utf8), forKey: kind.storageKey(profileKey: profile)) }
     defaults.set(Data("[]".utf8), forKey: track)
     defaults.set(try PlaybackMemoryCodec.packed(Data(#"{"items":[],"series":[]}"#.utf8)), forKey: version)
     let files = AccountDataStore(defaults: defaults).playbackMemory
@@ -80,6 +82,10 @@ final class PlaybackMemoryCodecTests: XCTestCase {
     XCTAssertNil(defaults.object(forKey: version))
     XCTAssertNil(try files.read(.trackMemory, profile: profile))
     XCTAssertNil(try files.read(.playbackVersionMemory, profile: profile))
+    for kind in preferred {
+      XCTAssertNil(defaults.object(forKey: kind.storageKey(profileKey: profile)))
+      XCTAssertNil(try files.read(kind, profile: profile))
+    }
     XCTAssertTrue(files.lossDates(profile: profile).isEmpty)
   }
 
@@ -89,14 +95,21 @@ final class PlaybackMemoryCodecTests: XCTestCase {
     let key = AccountPreferenceID.playbackVersionMemory.storageKey(profileKey: "offline")
     let old = Data(#"[{"file":{"server":"Emby","itemID":"123"},"sourceID":"v1"}]"#.utf8)
     defaults.set(old, forKey: key)
+    let preferredKey = AccountPreferenceID.movieFileMemory.storageKey(profileKey: "offline")
+    let preferred = Data(#"[{"file":{"server":"Emby","itemID":"123"},"works":["tmdb=1"]}]"#.utf8)
+    defaults.set(preferred, forKey: preferredKey)
     try Data([0]).write(to: files.directory)
     _ = AccountDataStore(defaults: defaults)
     let versions = PlaybackVersionStore(profile: "offline", defaults: defaults)
     XCTAssertEqual(defaults.data(forKey: key), old)
     XCTAssertEqual(versions.preference(for: file), .remembered("v1"))
+    XCTAssertEqual(defaults.data(forKey: preferredKey), preferred)
+    XCTAssertEqual(try files.read(.movieFileMemory, profile: "offline"), preferred)
     try FileManager.default.removeItem(at: files.directory)
     _ = AccountDataStore(defaults: defaults)
     XCTAssertNil(defaults.data(forKey: key))
+    XCTAssertNil(defaults.data(forKey: preferredKey))
+    XCTAssertEqual(try files.read(.movieFileMemory, profile: "offline"), preferred)
     XCTAssertEqual(versions.preference(for: file), .remembered("v1"))
   }
 
