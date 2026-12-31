@@ -31,9 +31,6 @@ extension VideoPlayer.PlaybackControls {
         @Environment(MediaSession.self)
         private var mediaSession
 
-        @Toaster
-        private var toaster: ToastProxy
-
         var focus: FocusState<String?>.Binding?
 
         private var sliderHeight: CGFloat {

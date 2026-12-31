@@ -206,6 +206,36 @@ private func subsequenceMatchScore(text: String, query: String) -> Int {
   return min(max(100 + bonus - gapPenalty - min(text.count, 99), 100), 299)
 }
 
+/// 最佳结果的名字匹配分。标点和空格不影响分档：「流浪地球」对「《流浪地球》」算完全一样，
+/// 「哈利波特」对「哈利·波特与魔法石」算开头一样。
+/// 搜索词连着出现的都在 300 分以上，中间隔了别的字的都在 300 分以下。
+/// 跨标点拼接只从词首开始比。英文还不能拿前一个词加后一个词的开头凑出搜索词，
+/// 例如 it 对 I, Tonya、them 对 The Matrix，除非搜索词自己也在那里断开（spider m 对 Spider-Man）。
+func titleMatchScore(_ title: String, query: String) -> Int {
+  let score = fuzzyMatchScore(text: title, query: query)
+  guard score < 1000 else { return score }
+  var key = "", queryBreaks = Set<Int>()
+  for word in query.lowercased().split(whereSeparator: { !$0.isLetterOrNumber }) {
+    key += word
+    queryBreaks.insert(key.count)
+  }
+  guard !key.isEmpty else { return score }
+  let words = title.lowercased().split { !$0.isLetterOrNumber }
+  func matches(from start: Int) -> Bool {
+    guard words[start...].joined().hasPrefix(key) else { return false }
+    var length = 0, isStitched = false
+    for word in words[start...] {
+      if length > 0, word.first?.isASCII == true, !queryBreaks.contains(length) { isStitched = true }
+      length += word.count
+      if length >= key.count { break }
+    }
+    return !isStitched || length == key.count
+  }
+  guard let start = words.indices.first(where: matches) else { return score }
+  if start > 0 { return max(score, 400 - min(title.count, 100)) }
+  return words.joined() == key ? 1000 : 700 - min(title.count, 100)
+}
+
 private extension Character {
   var isLetterOrNumber: Bool {
     isLetter || isNumber
@@ -428,13 +458,21 @@ class SearchViewModel: ObservableObject {
     let query = unifiedQuery
     let bestScore: (Set<String>, Bool) -> Int = { candidates, allowYearFallback in
       candidates.map { candidate in
-        let s1 = fuzzyMatchScore(text: candidate, query: query)
+        let s1 = titleMatchScore(candidate, query: query)
         guard allowYearFallback, let qNoYear = queryWithoutYear else { return s1 }
-        return max(s1, fuzzyMatchScore(text: candidate, query: qNoYear))
+        return max(s1, titleMatchScore(candidate, query: qNoYear))
       }.max() ?? -1
     }
 
-    var scoredItems: [(item: BestResultItem, score: Int, boost: Int)] = []
+    // 库里已有的片在同一匹配档内提前，分量约等于 TMDB 热度 100 的热门片。
+    // 片名里隔了字才对上的不加，免得不相干的入库影片挤到前面。
+    func libraryBoost(_ media: MediaInfo, score: Int) -> Int {
+      guard score >= 300, let status = MediaStatusQuery(media),
+        apiService.cachedCardHit(for: status) != nil else { return 0 }
+      return 100
+    }
+
+    var scoredItems: [(item: BestResultItem, score: Int, boost: Int, library: Int)] = []
     var sources = Set<String>()
     func popularityBoost(_ value: Double, source: String?, person: Bool = false) -> Int {
       guard let source = MediaIdentifier.normalizedString(source)?.lowercased() else { return 0 }
@@ -468,7 +506,8 @@ class SearchViewModel: ObservableObject {
       // 过滤匹配度极低且无海报的结果，减少噪音
       if !(hasNoPoster && maxS < 50 && pop < 1) {
         let boost = popularityBoost(pop, source: mediaItem.source)
-        scoredItems.append((item: .media(mediaItem), score: maxS, boost: boost))
+        let library = libraryBoost(mediaItem, score: maxS)
+        scoredItems.append((item: .media(mediaItem), score: maxS, boost: boost, library: library))
       }
     }
 
@@ -497,7 +536,7 @@ class SearchViewModel: ObservableObject {
 
       if !(hasNoPoster && maxS < 50 && pop < 1) {
         let boost = popularityBoost(pop, source: mediaItem.source)
-        scoredItems.append((item: .media(mediaItem), score: maxS, boost: boost))
+        scoredItems.append((item: .media(mediaItem), score: maxS, boost: boost, library: 0))
       }
     }
 
@@ -518,7 +557,7 @@ class SearchViewModel: ObservableObject {
 
       if !(hasNoProfileImage && maxS < 50 && pop < 1) {
         let boost = popularityBoost(pop, source: personItem.source, person: true)
-        scoredItems.append((item: .person(personItem), score: maxS, boost: boost))
+        scoredItems.append((item: .person(personItem), score: maxS, boost: boost, library: 0))
       }
     }
 
@@ -534,7 +573,7 @@ class SearchViewModel: ObservableObject {
 
       // 分享结果通常比较优质，放宽准入
       if !(hasNoPoster && maxS < 0) {
-        scoredItems.append((item: .media(shareItem), score: maxS, boost: 0))
+        scoredItems.append((item: .media(shareItem), score: maxS, boost: 0, library: 0))
       }
     }
 
@@ -548,26 +587,30 @@ class SearchViewModel: ObservableObject {
       default: 0
       }
     }
+    // 是否入库与来源无关，混合来源时照样参与比较。
     let comparable = sources.count <= 1
     scoredItems.sort {
       let lhs = band($0.score), rhs = band($1.score)
       if lhs != rhs { return lhs > rhs }
-      if !comparable { return $0.score > $1.score }
-      return $0.score + $0.boost > $1.score + $1.boost
+      let left = $0.score + $0.library, right = $1.score + $1.library
+      if !comparable { return left > right }
+      return left + $0.boost > right + $1.boost
     }
 
-    // 取前 12 个结果，并根据 ID 去重
-    var uniqueItems: [BestResultItem] = []
+    // 根据 ID 去重后取前 12 个。影片超过 8 个时，从末尾让出位置给排在后面、但名字连着对得上的系列、人物和分享。
     var seenIds = Set<String>()
-    for entry in scoredItems {
-      if !seenIds.contains(entry.item.id) {
-        seenIds.insert(entry.item.id)
-        uniqueItems.append(entry.item)
-        if uniqueItems.count == 12 { break }
-      }
+    let ranked = scoredItems.filter { seenIds.insert($0.item.id).inserted }
+    func isFilm(_ item: BestResultItem) -> Bool {
+      guard case .media(let media) = item else { return false }
+      return !media.isCollection && media.subscribeShare == nil
     }
-
-    return uniqueItems
+    var picked = ranked.prefix(12).map(\.item)
+    let spare = max(0, picked.filter(isFilm).count - 8)
+    for entry in ranked.dropFirst(12).filter({ $0.score >= 300 && !isFilm($0.item) }).prefix(spare) {
+      if let last = picked.lastIndex(where: isFilm) { picked.remove(at: last) }
+      picked.append(entry.item)
+    }
+    return picked
   }
 
   /// F-044：把搜索人物的 `job` 投影成**当前语言的显示文本**。
@@ -597,6 +640,9 @@ class SearchViewModel: ObservableObject {
   /// 核心四类全空时留给“订阅分享”的上限。这时页面上没有别的内容，可以多等一会儿；
   /// 到点还没回来就停掉它并说明超时，不能一直转圈等到网络层超时。
   var subscriptionShareEmptyResultTimeoutNanoseconds: UInt64 = 8_000_000_000
+
+  /// 「最佳结果」排序前等入库状态的上限。
+  var libraryStatusTimeoutNanoseconds: UInt64 = 1_000_000_000
 
   /// 聚合搜索的自动检索防抖；打字过程中只有最后一次会真正发出请求。
   /// 拼音组词期间由 `isComposingQuery` 挡住，这里只需要等字上屏后的短暂停顿。
@@ -1184,6 +1230,11 @@ class SearchViewModel: ObservableObject {
       }
       return
     }
+    // 入库状态与下面的分享同时等，各有上限。排序要用到它，卡片随后也直接用这份结果。
+    // 搜索框已经换了词时这一轮不会显示，不去占批量查询的名额。
+    let statusQueries = target == currentTarget
+      ? (moviePag.items + tvPag.items).compactMap { MediaStatusQuery($0) } : []
+    async let libraryStatuses: Void = loadLibraryStatuses(statusQueries)
     // 分享与核心分类并发，等待时间按核心结果区分。
     // 核心四类全空时放宽到 8 秒：这时分享若才是唯一命中，按 3 秒收口会得到一个错的结论；
     // 但也不能一直转圈，到点就停掉这一行并说明超时。
@@ -1210,6 +1261,7 @@ class SearchViewModel: ObservableObject {
         shareOutcome = sharePag?.lastLoadWasCancelled == true ? .cancelled : .finished
       }
     }
+    await libraryStatuses
     guard unifiedRuns.isCurrent(run) else { return }
     // 这一轮的身份必须仍然是搜索框此刻的身份：词或来源任一变了，结果和提示都不该再发布。
     guard target == currentTarget else { return }
@@ -1319,6 +1371,23 @@ class SearchViewModel: ObservableObject {
       try? await Task.sleep(nanoseconds: 1_000_000)
     }
     return false
+  }
+
+  /// 查完或到上限就返回。没赶上的查询照常完成，那些卡片随后只补提示，不再换位置，以免焦点跟着跳。
+  private func loadLibraryStatuses(_ queries: [MediaStatusQuery]) async {
+    let apiService = apiService
+    guard !queries.isEmpty, apiService.canReadCardStatus else { return }
+    let limit = libraryStatusTimeoutNanoseconds
+    await withTaskGroup(of: Void.self) { group in
+      group.addTask {
+        await withTaskGroup(of: Void.self) { lookups in
+          for query in queries { lookups.addTask { _ = try? await apiService.mediaCardStatus(for: query) } }
+        }
+      }
+      group.addTask { try? await Task.sleep(nanoseconds: limit) }
+      await group.next()
+      group.cancelAll()
+    }
   }
 
   // MARK: - 资源搜索
@@ -1788,6 +1857,8 @@ final class SharedMediaFetcher {
   }
 
   private static let initialLookaheadPageLimit = 3
+  /// 「最佳结果」只从首批结果里挑。后端默认每页 8 条，库里的片排在后面时根本进不了候选。
+  private static let pageSize = 20
 
   private func fetchPage(for buffer: RowBuffer) async throws -> [MediaInfo] {
     try Task.checkCancellation()
@@ -1834,7 +1905,8 @@ final class SharedMediaFetcher {
         }
       }
       try Task.checkCancellation()
-      let newItems = try await apiService.searchMedia(query: query, page: localPage, source: source)
+      let newItems = try await apiService.searchMedia(
+        query: query, page: localPage, count: Self.pageSize, source: source)
       try Task.checkCancellation()
       if newItems.isEmpty {
         self.hasMore = false

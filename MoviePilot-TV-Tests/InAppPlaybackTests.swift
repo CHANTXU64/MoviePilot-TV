@@ -13503,7 +13503,6 @@ final class PlaybackCoordinatorTests: XCTestCase {
       .environment(viewState)
       .environment(screen)
       .environmentObject(viewState.focusCoordinator)
-      .environmentObject(viewState.toastProxy)
       .frame(width: 1600, height: 180)
     let host = UIHostingController(rootView: view)
     let window = UIWindow(windowScene: scene)
@@ -30735,7 +30734,7 @@ extension PlaybackCoordinatorTests {
     let previous = scene.windows.first { $0.isKeyWindow }
     let controls = VideoPlayer.PlaybackControls()
       .environment(viewState).environment(screen)
-      .environmentObject(viewState.focusCoordinator).environmentObject(viewState.toastProxy)
+      .environmentObject(viewState.focusCoordinator)
       .environmentObject(service).colorScheme(.dark)
       .padding(.bottom, 16)
       .frame(width: 1600, height: 400)
@@ -31875,7 +31874,7 @@ extension PlaybackCoordinatorTests {
     let previous = scene.windows.first { $0.isKeyWindow }
     let view = VideoPlayer.PlaybackControls.PlaybackProgress()
       .environment(viewState).environment(screen)
-      .environmentObject(viewState.focusCoordinator).environmentObject(viewState.toastProxy)
+      .environmentObject(viewState.focusCoordinator)
       .colorScheme(.dark).padding(.horizontal, 65)
       .frame(width: 1600, height: 180)
       .background(Color(red: 0.07, green: 0.10, blue: 0.15))
@@ -53196,7 +53195,7 @@ extension PlaybackCoordinatorTests {
     }
     let state = container.viewState
     let controls = VideoPlayer.PlaybackControls().environment(state).environment(screen)
-      .environmentObject(state.focusCoordinator).environmentObject(state.toastProxy)
+      .environmentObject(state.focusCoordinator)
       .environmentObject(service).colorScheme(.dark)
     let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
     let previous = scene.windows.first { $0.isKeyWindow }

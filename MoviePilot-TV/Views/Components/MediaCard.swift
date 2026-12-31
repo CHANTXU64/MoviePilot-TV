@@ -336,7 +336,9 @@ struct CardLibraryLookup: View {
   @State private var visible = false
   let query: MediaStatusQuery
   let active: Bool
-  @Binding var hit: MediaStatusQuery?
+  /// 每次换入新一轮搜索结果都变，重搜同一个词也算。留在原位的同一张卡片靠它按新结果更新。
+  var searchID: UUID?
+  @Binding var hit: LibraryCardHit?
 
   private struct Request: Equatable {
     let query: MediaStatusQuery
@@ -344,13 +346,14 @@ struct CardLibraryLookup: View {
     let supportsLocalMediaServer: Bool
     let credential: UUID
     let visible: Bool
+    let searchID: UUID?
   }
 
   var body: some View {
     let request = Request(
       query: query, version: api.backendVersion, supportsLocalMediaServer: api.supportsLocalMediaServer,
       credential: api.session.credentialID,
-      visible: visible && active && scenePhase == .active)
+      visible: visible && active && scenePhase == .active, searchID: searchID)
     Color.clear
       .onGeometryChange(for: Bool.self) { geometry in
         let bounds = CGRect(origin: .zero, size: geometry.size)
@@ -375,7 +378,7 @@ struct CardLibraryLookup: View {
           do {
             let status = try await api.mediaCardStatus(for: query)
             guard !Task.isCancelled else { return }
-            hit = status.item == nil ? nil : query
+            hit = LibraryCardHit(query: query, status: status)
           } catch {
             if !Task.isCancelled { hit = nil }
           }
@@ -402,8 +405,8 @@ struct MediaCard: View {
 
   let title: String
   let libraryQuery: MediaStatusQuery?
-  @State private var libraryHit: MediaStatusQuery?
-  private var inLibrary: Bool { libraryHit != nil && libraryHit == libraryQuery }
+  @State private var libraryHit: LibraryCardHit?
+  private var inLibrary: Bool { libraryHit != nil && libraryHit?.query == libraryQuery }
 
   let posterUrl: URL?
   /// 降尺寸海报加载失败时回退的原始海报 URL。

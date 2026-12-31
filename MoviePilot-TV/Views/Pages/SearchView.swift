@@ -596,6 +596,7 @@ struct UnifiedSearchResult: View {
           title: "最佳结果",
           items: bestResults,
           subscriptionHandler: subscriptionHandler,
+          searchID: viewModel.moviePaginator?.listID,
           loadsPageImages: true,
           isUpdating: isUpdating,
           onShareTapped: onShareTapped,
@@ -1041,6 +1042,7 @@ private struct BestResultRow: View {
   let title: String
   let items: [BestResultItem]
   let subscriptionHandler: SubscriptionHandler
+  let searchID: UUID?
   let loadsPageImages: Bool
   /// 新一轮检索还在跑、这一行显示的仍是上一轮的卡片：标题上给一个加载指示。
   let isUpdating: Bool
@@ -1082,6 +1084,7 @@ private struct BestResultRow: View {
           switch item {
           case .media(let media):
             let subtitle = BestResultCard.mediaSubtitle(for: media)
+            let libraryQuery = MediaStatusQuery(media)
 
             BestResultCard(
               title: media.cleanedTitle ?? "",
@@ -1089,7 +1092,9 @@ private struct BestResultRow: View {
               posterUrl: media.imageURLs(using: apiService).poster,
               posterFallbackUrl: media.imageURLs(using: apiService).posterFallback,
               subtitle: subtitle,
-              libraryQuery: MediaStatusQuery(media),
+              libraryQuery: libraryQuery,
+              knownLibraryHit: libraryQuery.flatMap(apiService.cachedCardHit),
+              searchID: searchID,
               loadsImage: loadsImage,
               action: {
                 if let share = media.subscribeShare {
