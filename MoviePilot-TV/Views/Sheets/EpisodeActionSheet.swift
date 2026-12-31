@@ -275,7 +275,7 @@ struct EpisodeActionSheet: View {
     return activeFile?.discTitlePick
   }
 
-  /// 媒体库里有这一集的文件，或还没查完：不自动改选蓝光原盘。
+  /// 进入面板时已有文件或还在核对媒体库，先保留媒体库的播放入口。
   private var hasFile: Bool { presentation.offersPlayback || isSearching || entry.isCheckingAvailability }
 
   /// nil 表示选的是媒体库里的文件。
@@ -293,7 +293,7 @@ struct EpisodeActionSheet: View {
     return switch disc {
     case .disc: .init(.ready, "可以播放", "蓝光原盘", buttons: buttons, trialNote: note)
     case .undecided:
-      .init(.caution, "找到蓝光原盘", "还不能确定是哪一张，可在“文件”里选择。", buttons: buttons, trialNote: note)
+      .init(.caution, "找到蓝光原盘", "按“播放”确认原盘，或在“文件”里选择。", buttons: buttons, trialNote: note)
     }
   }
 
@@ -443,11 +443,14 @@ struct EpisodeActionSheet: View {
     _ disc: DiscPanelSelection.Current?, discOptions: [PickerOption<PlaybackPanelItem>]
   ) -> some View {
     let options = candidates.enumerated().map { offset, item in
-      PickerOption(
-        title: "文件 \(offset + 1) · \(item.sourceLabel)", value: PlaybackPanelItem.file(item.id),
+      let title = discOptions.isEmpty ? "文件 \(offset + 1)" : "媒体库文件 \(offset + 1)"
+      return PickerOption(
+        title: "\(title) · \(item.sourceLabel)", value: PlaybackPanelItem.file(item.id),
         detail: panelCandidate(item).menuDetail(episodeNumbers: episodeNumbers))
     } + discOptions
-    let count = PlaybackPanelItem.countText(files: candidates.count, discs: discOptions.count)
+    let count = !candidates.isEmpty && !discOptions.isEmpty
+      ? "媒体库 \(candidates.count) 项 · 原盘目录 \(discOptions.count) 项"
+      : PlaybackPanelItem.countText(files: candidates.count, discs: discOptions.count)
     return Group {
       if let disc {
         let option = discOptions.first { $0.value == disc.item }
@@ -469,7 +472,7 @@ struct EpisodeActionSheet: View {
     switch item {
     case .disc(let root): discs.choose(root)
     case .file(let id):
-      discs.chooseFile()
+      discs.chooseFile(stopSearch: true)
       guard let next = candidates.first(where: { $0.id == id }), next.id != current?.id else { return }
       pendingTrackRetry = nil
       file = nil

@@ -36,6 +36,16 @@ struct PanelDiscs: Equatable {
   var directRoots = Set<DiscPath>()
   var needsServerItem: Bool { requiredTarget != nil }
   var unchecked: Set<DiscPath> { inventory.uncheckedRoots?.intersection(entries.map(\.root)) ?? [] }
+  var hasSingleFreshEntry: Bool { entries.count == 1 && unchecked.isEmpty }
+
+  /// 整季清单还包含其他版本。恢复选盘记忆和弹窗确认都只能使用面板列出的目录。
+  var playbackInventory: DiscInventory {
+    guard entries != inventory.entries else { return inventory }
+    let roots = Set(entries.map(\.root))
+    return DiscInventory(work: inventory.work, entries: entries, partial: inventory.partial,
+      singleCandidate: inventory.singleCandidate, uncheckedRoots: inventory.uncheckedRoots?.intersection(roots),
+      confirmedDiscs: inventory.confirmedDiscs.filter { roots.contains($0.key) })
+  }
 
   /// 查找没读完时，保留同一作品上次可选的盘。跨编排的结果只适用于当次服务器文件。
   func retaining(_ previous: Self?) -> Self {
@@ -164,19 +174,22 @@ struct PlaybackFileMenu: View {
 }
 
 extension PanelDiscs {
-  var options: [PickerOption<PlaybackPanelItem>] { Self.options(for: entries, unchecked: unchecked, direct: directRoots) }
+  var options: [PickerOption<PlaybackPanelItem>] {
+    Self.options(for: entries, unchecked: unchecked, direct: directRoots, episode: inventory.work.season != nil)
+  }
 
   static func options(for entries: [DiscInventory.Entry], unchecked: Set<DiscPath> = [],
-    direct: Set<DiscPath> = []) -> [PickerOption<PlaybackPanelItem>] {
+    direct: Set<DiscPath> = [], episode: Bool = false) -> [PickerOption<PlaybackPanelItem>] {
     let labels = DiscLabel.list(entries, note: { root in
       if direct.contains(root) { return "通过 MoviePilot 读取媒体库原盘" }
-      return unchecked.contains(root) ? "上次找到，本次未核实" : nil
+      if unchecked.contains(root) { return "上次找到，本次未核实" }
+      return episode ? "通过 MoviePilot 读取原盘目录" : nil
     })
     return zip(entries, labels).map { PickerOption(title: $1.fileTitle, value: .disc($0.root), detail: $1.detail) }
   }
 }
 
-/// 面板里对原盘的选择。有媒体库文件时默认还用文件，没有时才默认选盘。
+/// 打开面板时优先保留媒体库文件。单集主动查找后，按本次找到的盘决定播放目标。
 struct DiscPanelSelection {
   enum Current: Equatable {
     case disc(DiscInventory.Entry)
@@ -199,8 +212,12 @@ struct DiscPanelSelection {
 
   func discs(_ search: DiscSearch?) -> PanelDiscs? {
     guard let search else { return nil }
-    if let target = found?.requiredTarget, target != search.episodeFile { return search.known }
-    return found ?? search.known
+    return searchResult(in: search) ?? search.known
+  }
+
+  private func searchResult(in search: DiscSearch) -> PanelDiscs? {
+    if let target = found?.requiredTarget, target != search.episodeFile { return nil }
+    return found
   }
 
   mutating func changeEpisodeFile() {
@@ -212,23 +229,29 @@ struct DiscPanelSelection {
 
   /// nil 表示当前选的是媒体库里的文件。
   @MainActor func current(in search: DiscSearch?, hasFile: Bool) -> Current? {
-    guard let search, let discs = discs(search) else { return nil }
+    guard let search else { return nil }
+    let result = searchResult(in: search)
+    guard let discs = result ?? search.known else { return nil }
     switch pick {
     case .file: return nil
     case .disc(let root), .suggested(let root):
       if let entry = discs.entries.first(where: { $0.root == root }) { return .disc(entry) }
     case .automatic: break
     }
-    guard !hasFile else { return nil }
+    // 唯一的目录还不能确认作品时，按「播放」再请用户确认，不能退回媒体库的原流。
+    guard !hasFile || (search.episode != nil && result?.hasSingleFreshEntry == true) else { return nil }
     return search.coordinator.defaultDisc(in: discs, episode: search.episode).map(Current.disc) ?? .undecided
   }
 
-  /// 没有点选时把几张盘都交给起播，分不清再请用户选。
+  /// 没有点选时，起播只在面板的候选盘里请用户确认。
   @MainActor func playback(in search: DiscSearch?, hasFile: Bool, movieFilesUnavailable: Bool = false) -> DiscPlayback? {
     guard let search, let discs = discs(search), let current = current(in: search, hasFile: hasFile) else { return nil }
-    var inventory = discs.inventory
-    if case .disc(let entry) = current {
-      inventory = inventory.selecting(entry, explicitly: pick == .disc(entry.root))
+    var inventory: DiscInventory
+    switch current {
+    case .disc(let entry):
+      inventory = discs.inventory.selecting(entry, explicitly: pick == .disc(entry.root))
+    case .undecided:
+      inventory = discs.playbackInventory
     }
     inventory.asksAgain = search.episode != nil && manualTitle
     // 电影默认保留关联进度。文件列表尚未返回或读取失败时，本人可读的盘无需再等服务器。
@@ -240,7 +263,8 @@ struct DiscPanelSelection {
     pick = .disc(root)
     message = nil
   }
-  mutating func chooseFile() {
+  mutating func chooseFile(stopSearch: Bool = false) {
+    if stopSearch { isSearching = false }
     pick = .file
     manualTitle = false
     message = nil
@@ -274,14 +298,17 @@ struct DiscPanelSelection {
     finish(PanelDiscs(inventory: inventory, entries: inventory.entries))
   }
 
-  /// 没有可播文件时查到唯一已核实的盘，保留这次结果，晚到的文件不能改变「播放」的目标。
+  /// 保留本次选中的唯一目录，晚到的媒体库文件不能改变「播放」的目标。
   @MainActor mutating func finish(_ result: PanelDiscs, in search: DiscSearch, hasFile: Bool) -> Bool {
     finish(result)
     allowsFolderEntry = search.episode == nil && result.inventory.partial
-    let selected = current(in: search, hasFile: hasFile)?.item
-    message = DiscSearchButton.summary(result, isSelected: selected != nil)
-    guard !hasFile, result.entries.count == 1, result.unchecked.isEmpty, case .disc(let root) = selected else { return false }
-    if pick == .automatic { pick = .suggested(root) }
+    if search.episode != nil, result.hasSingleFreshEntry, pick == .file { pick = .automatic }
+    let selected = current(in: search, hasFile: hasFile)
+    message = DiscSearchButton.summary(result, selection: selected)
+    guard result.hasSingleFreshEntry, let selected else { return false }
+    if search.episode != nil { return true }
+    guard !hasFile, case .disc(let entry) = selected else { return false }
+    if pick == .automatic { pick = .suggested(entry.root) }
     return true
   }
 }
@@ -305,7 +332,7 @@ struct DiscSearchNotice: View {
 struct DiscSearchButton: View {
   let search: DiscSearch
   @Binding var selection: DiscPanelSelection
-  /// 找到盘以后，媒体库里没有能播的文件，默认会选中它。
+  /// 查找完成时，面板是否已有媒体库播放入口。
   let hasFile: () -> Bool
   var isDisabled = false
   let focusPlay: () -> Void
@@ -338,19 +365,22 @@ struct DiscSearchButton: View {
     let hadSource = hasFile() || selection.current(in: search, hasFile: false) != nil
     do {
       let discs = try await search.find(retaining: selection.discs(search))
-      try Task.checkCancellation()
-      if selection.finish(discs, in: search, hasFile: hasFile()), !hadSource { focusPlay() }
+      guard !Task.isCancelled, selection.isSearching else { return }
+      if selection.finish(discs, in: search, hasFile: hasFile()), search.episode != nil || !hadSource { focusPlay() }
     } catch {
-      guard !Task.isCancelled else { return }
+      guard !Task.isCancelled, selection.isSearching else { return }
       selection.searchFailed(error, isEpisode: search.episode != nil)
     }
   }
 
-  static func summary(_ discs: PanelDiscs, isSelected: Bool) -> String {
+  static func summary(_ discs: PanelDiscs, selection: DiscPanelSelection.Current?) -> String {
     let matches = discs.entries.count - discs.unchecked.count
     guard matches > 0 else { return "有些目录没读到，仍显示上次找到的原盘。" }
     let count = "找到 \(matches) 张蓝光原盘"
-    let next = isSelected && discs.entries.count == 1 ? "\(count)，按“播放”观看。" : "\(count)，可在“文件”里选择。"
+    let next: String
+    if discs.entries.count == 1, selection == .undecided { next = "\(count)，按“播放”确认原盘。" }
+    else if discs.entries.count == 1, selection != nil { next = "\(count)，按“播放”观看。" }
+    else { next = "\(count)，可在“文件”里选择。" }
     return discs.inventory.partial ? next + "有些目录没读到，可能还有别的盘。" : next
   }
 
