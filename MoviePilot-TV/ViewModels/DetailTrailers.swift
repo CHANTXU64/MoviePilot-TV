@@ -109,6 +109,21 @@ struct TrailerPlan: Identifiable {
   let source: Source
   let snapshot: APIServiceSessionSnapshot
   var libraryDestination: PlaybackServer.Destination?
+  #if MPTV_YOUTUBE_IN_APP
+  var youtubeResolver: YouTubeTrailerResolver? = .appDefault
+  var activeYouTubeResolver: YouTubeTrailerResolver? {
+    PlaybackPreferences.forceYouTubeApp ? nil : youtubeResolver
+  }
+  #endif
+
+  /// 只有直接交给外部 App 的预告片才跳过应用内播放器。
+  var externalOnlyURL: URL? {
+    guard case .youtube(let video) = source else { return nil }
+    #if MPTV_YOUTUBE_IN_APP
+    if activeYouTubeResolver != nil { return nil }
+    #endif
+    return video.appURL
+  }
 
   /// 媒体库提供的是整剧预告片，剧集行补齐季号不影响它。TMDB 预告片和花絮兜底须按季重新判断。
   @MainActor
@@ -158,30 +173,45 @@ struct TrailerPlan: Identifiable {
     playFile: (PlaybackRoute, PlaybackServer.Destination?) async -> FileResult
   ) async -> Result {
     func active() -> Bool { !Task.isCancelled && canPlay(using: api) }
+    func attempt(_ route: PlaybackRoute, destination: PlaybackServer.Destination?) async -> Result? {
+      guard active() else { return .cancelled }
+      let result = await playFile(route, destination)
+      guard active() else { return .cancelled }
+      switch result {
+      case .finished: return .finished
+      case .cancelled: return .cancelled
+      case .interrupted: return .interrupted
+      case .failedToStart: return nil
+      }
+    }
     guard active() else { return .cancelled }
+    let video: TrailerVideoID
     switch source {
-    case .youtube(let video):
-      return .youtube(video.appURL)
+    case .youtube(let id):
+      video = id
     case .local(let isExtra, let fallback, let load):
       if let (routes, destination) = await load() {
         for route in routes {
-          guard active() else { return .cancelled }
-          let result = await playFile(route, destination)
-          guard active() else { return .cancelled }
-          switch result {
-          case .finished: return .finished
-          case .cancelled: return .cancelled
-          case .interrupted: return .interrupted
-          case .failedToStart: continue
-          }
+          if let result = await attempt(route, destination: destination) { return result }
         }
       }
       guard active() else { return .cancelled }
       if isExtra { return .unavailable }
-      let video = await fallback(request)
+      let id = await fallback(request)
       guard active() else { return .cancelled }
-      guard let video else { return .unavailable }
-      return .youtube(video.appURL)
+      guard let id else { return .unavailable }
+      video = id
     }
+    #if MPTV_YOUTUBE_IN_APP
+    if let resolver = activeYouTubeResolver {
+      if let url = await resolver.resolve(video) {
+        let route = PlaybackRoute(payload: .init(media: .url(url)))
+        if let result = await attempt(route, destination: nil) { return result }
+      }
+      guard active() else { return .cancelled }
+      Logger.info("[Trailer] 应用内未能起播，尝试打开 YouTube")
+    }
+    #endif
+    return .youtube(video.appURL)
   }
 }

@@ -40,6 +40,7 @@ Run it from the repository root, or set PROJECT_DIR to your checkout path.
 Configure with environment variables:
   PROJECT_DIR, PROJECT_FILE, WORKSPACE, SCHEME, CONFIGURATION
   BUNDLE_ID, APP_GROUP_IDENTIFIER, DEVELOPMENT_TEAM, DEVICE_ID, DEVICE_NAME_CONTAINS
+  MPTV_YOUTUBE_IN_APP=YES (set NO to use YouTube app links only)
   CLEAR_PROFILE_CACHE=1, MIN_VALID_SECONDS=432000
   CODESIGN_ENV_REPORT=1, KEYCHAIN_PATH
 
@@ -62,6 +63,11 @@ PROJECT_FILE="${PROJECT_FILE:-}"
 WORKSPACE="${WORKSPACE:-}"
 SCHEME="${SCHEME:-}"
 CONFIGURATION="${CONFIGURATION:-Release}"
+MPTV_YOUTUBE_IN_APP="${MPTV_YOUTUBE_IN_APP:-YES}"
+case "$MPTV_YOUTUBE_IN_APP" in
+  YES|NO) ;;
+  *) echo "ERROR: MPTV_YOUTUBE_IN_APP must be YES or NO" >&2; exit 1 ;;
+esac
 BUNDLE_ID="${BUNDLE_ID:-}"
 [ -n "$BUNDLE_ID" ] || {
   cat >&2 <<'EOF'
@@ -164,6 +170,7 @@ set_build_args() {
   fi
   build_args_common+=("-scheme" "$SCHEME" "-configuration" "$CONFIGURATION")
   build_args_common+=("APP_BUNDLE_IDENTIFIER=$BUNDLE_ID")
+  build_args_common+=("MPTV_YOUTUBE_IN_APP=$MPTV_YOUTUBE_IN_APP")
   build_args_common+=("CODE_SIGNING_ALLOWED=YES" "CODE_SIGNING_REQUIRED=YES")
   if [ -n "${APP_GROUP_IDENTIFIER:-}" ]; then
     build_args_common+=("APP_GROUP_IDENTIFIER=$APP_GROUP_IDENTIFIER")
@@ -244,6 +251,18 @@ print(json.dumps({"path": str(Path(app["TARGET_BUILD_DIR"]) / app["FULL_PRODUCT_
   EFFECTIVE_TEAM=$(printf '%s\n' "$product" | python3 -c 'import json,sys; print(json.load(sys.stdin)["team"])')
 }
 
+trailer_build_matches() {
+  python3 - "$APP_PATH/Info.plist" "$MPTV_YOUTUBE_IN_APP" <<'PY'
+import plistlib, sys
+try:
+    with open(sys.argv[1], "rb") as file:
+        actual = plistlib.load(file).get("MPTVYouTubeInApp")
+except (OSError, plistlib.InvalidFileException):
+    sys.exit(1)
+sys.exit(0 if actual == sys.argv[2] else 1)
+PY
+}
+
 profile_seconds_remaining() {
   python3 - "$1" <<'PY'
 import json, sys
@@ -282,13 +301,14 @@ log "Project dir: $PROJECT_DIR"
 log "Project file: ${WORKSPACE:-$PROJECT_FILE}"
 log "Scheme: $SCHEME"
 log "Configuration: $CONFIGURATION"
+log "In-app YouTube trailers: $MPTV_YOUTUBE_IN_APP"
 log "Development team: ${DEVELOPMENT_TEAM:-<project/default>}"
 log "Bundle ID override: ${BUNDLE_ID:-<project default>}"
 log "Force renew: $FORCE_RENEW"
 codesign_environment_report
 
 if [ "$FORCE_RENEW" != "1" ]; then
-  if load_app_product && [ -d "$APP_PATH" ]; then
+  if load_app_product && [ -d "$APP_PATH" ] && trailer_build_matches; then
     profile_json="$(profile_info_for_app "$APP_PATH")"
     if [ "$(profile_ok "$profile_json")" = "yes" ]; then
       remaining="$(profile_seconds_remaining "$profile_json")"
@@ -299,7 +319,7 @@ if [ "$FORCE_RENEW" != "1" ]; then
       log "Existing app or extension does not match the signing, App Group, or profile requirements; renewing."
     fi
   else
-    log "Existing app product not found; renewing."
+    log "Existing app product missing or trailer build setting changed; renewing."
   fi
 fi
 
@@ -336,6 +356,7 @@ xcodebuild clean build "${build_args[@]}" 2>&1 | tee -a "$LOG_FILE" || fail "bui
 log "=== Locate app product ==="
 load_app_product || fail "unable to resolve app product and signing configuration"
 [ -d "$APP_PATH" ] || fail "app product not found: $APP_PATH"
+trailer_build_matches || fail "built app does not match MPTV_YOUTUBE_IN_APP=$MPTV_YOUTUBE_IN_APP"
 log "App path: $APP_PATH"
 log "=== Validate all embedded provisioning profiles before installation ==="
 profile_json=$(profile_info_for_app "$APP_PATH")

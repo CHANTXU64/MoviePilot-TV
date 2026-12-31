@@ -1810,9 +1810,10 @@ struct MediaDetailView: View {
         if let trailerPlan {
           Button {
             guard presentedTrailer == nil, scenePhase == .active, trailerPlan.canPlay(using: apiService) else { return }
-            switch trailerPlan.source {
-            case .local: presentedTrailer = trailerPlan
-            case .youtube(let video): handleTrailerResult(trailerPlan, .youtube(video.appURL))
+            if let url = trailerPlan.externalOnlyURL {
+              handleTrailerResult(trailerPlan, .youtube(url))
+            } else {
+              presentedTrailer = trailerPlan
             }
           } label: {
             Label(trailerPlan.title, systemImage: AppSymbol.trailer).foregroundStyle(.primary)

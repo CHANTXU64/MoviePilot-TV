@@ -42,7 +42,7 @@ extension TrailerPlan {
   var accessibilityHint: String {
     switch source {
     case .local: isExtra ? "在应用内播放制作花絮" : "本地预告片无法播放时会尝试打开 YouTube"
-    case .youtube: "在 YouTube 中打开预告片"
+    case .youtube: externalOnlyURL == nil ? "在应用内播放，无法起播时尝试打开 YouTube" : "在 YouTube 中打开预告片"
     }
   }
 }

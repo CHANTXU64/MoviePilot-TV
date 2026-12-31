@@ -75,13 +75,20 @@ Plex 等媒体库可能没有收录原盘。有媒体库通过 MoviePilot 中转
 
 ### 预告片
 
-开启应用内播放后，电影和剧集详情页找到可用来源时会显示「预告片」。优先用内置播放器播放媒体库里的本地预告片，不影响正片观看进度。如果没有本地预告片，或本地线路都无法起播，找到 YouTube 链接后会尝试打开 YouTube App。已经出画面后播放中断，应用会提示重试，不会自动重播或跳转。
+开启应用内播放后，电影和剧集详情页找到可用来源时会显示「预告片」。优先用内置播放器播放媒体库里的本地预告片，不影响正片观看进度。已经出画面后播放中断，应用会提示重试，不会自动重播或跳转。
+
+没有本地预告片或本地线路都无法起播时，应用会使用找到的 YouTube 链接。GitHub 发布的 IPA、续签脚本安装版和 Xcode Debug 版默认先尝试在应用内播放，无法起播时再打开 YouTube App，无需自建服务。
+
+想直接打开 YouTube App，可在「设置 → 关于 → 高级」开启「预告片强制跳转 YouTube」。这个开关默认关闭，不影响本地预告片和花絮。普通 Xcode Release 构建默认直接打开 YouTube App，不显示这个开关。
 
 - Emby 直连和 Jellyfin 可提供本地预告片和 YouTube 链接。Plex 可提供本地预告片。找不到本地和 YouTube 预告片时，有幕后制作、特辑或访谈的作品会显示「花絮」。Plex Pass 的授权在线花絮不在支持范围内。
 - Jellyfin 和 Plex 的预告片需要 MoviePilot 管理员账号能读取服务器配置，且 Apple TV 能直连该服务器。开启「只使用 MoviePilot 播放」时不直连查询。
 - 管理员账号还可用 MoviePilot 中配置的 TMDB 查询 YouTube 预告片。剧集先查当前季，再查整剧。
 
 ## 安装指南
+
+> [!TIP]
+> 想在应用内播放 YouTube 预告片，推荐安装项目发布的 IPA，或按方式三使用项目自带的脚本安装。手动构建自用 Release 版时，请在编译前设置 `MPTV_YOUTUBE_IN_APP=YES`。
 
 ### 方式一：下载 IPA 并自签侧载
 
@@ -104,6 +111,8 @@ MoviePilot-TV-unsigned.ipa
 
 ### 方式二：社区 TestFlight 苹果测试渠道
 
+考虑到审核风险，社区 TestFlight 版可能未启用 YouTube 预告片的应用内播放。按项目默认配置，YouTube 链接会通过 YouTube App 打开，本地预告片和花絮仍可在应用内播放。
+
 社区用户 [EricCartman9969](https://github.com/EricCartman9969) 提供了个人 TestFlight，可通过以下链接加入：
 
 https://testflight.apple.com/join/UK3qEnVU
@@ -123,22 +132,32 @@ https://testflight.apple.com/join/UK3qEnVU
 1. 克隆项目代码：
    ```sh
    git clone --filter=blob:none https://github.com/CHANTXU64/MoviePilot-TV.git
+   cd MoviePilot-TV
 
-   # 切到最新 tag (例如 v0.101.0)
-   git checkout tags/v0.101.0
+   # 如需指定版本，可切换到对应的 tag，例如
+   # git checkout tags/v0.101.0
    ```
 2. 使用 Xcode 打开 `MoviePilot-TV.xcodeproj`。
 3. 选择你的真实 Apple TV 设备（需在同一局域网并已配对）。
 4. 为主 App 和 Top Shelf 扩展在 **Signing & Capabilities** 中选择自己的同一开发者团队，并在项目 **Build Settings** 中设置 `APP_BUNDLE_IDENTIFIER`（例如 `com.yourname.MoviePilotTV`）。主 App 使用此标识，扩展使用其 `.TopShelf` 子标识。
    项目级 `APP_GROUP_IDENTIFIER` 默认派生为 `group.$(APP_BUNDLE_IDENTIFIER)`，例如 `group.com.yourname.MoviePilotTV`；两个 target 的 entitlements、共享缓存和共享 Keychain 都使用这个值。确认该 Group 已[注册到自己的团队](https://developer.apple.com/help/account/identifiers/register-an-app-group)，并为两个 App ID 启用对应的 App Groups 授权；Xcode 自动签名可管理这些配置。已有自己团队的 Group 时，只需在项目级覆盖 `APP_GROUP_IDENTIFIER`，不要分别修改 entitlements 或 Swift 常量，也不要全局覆盖 `PRODUCT_BUNDLE_IDENTIFIER`。
-5. 点击 **Run** (或 `Cmd + R`) 编译并安装。
-6. 自动续签 (可选): 免费账号签名的应用有效期通常为 7 天，可使用 [Sideloadly](https://sideloadly.io/) 或项目内的 `scripts/apple-tv-renew.sh` 续签：
+5. 选择一种方式编译并安装。
+
+   - **使用项目自带脚本（推荐）**。脚本默认安装 Release 版，支持在应用内播放 YouTube 预告片。将 `com.yourname.MoviePilotTV` 换成第 4 步设置的 Bundle ID，在项目根目录运行以下命令。
+
+     ```sh
+     BUNDLE_ID="com.yourname.MoviePilotTV" bash scripts/apple-tv-renew.sh --force
+     ```
+
+   - **使用 Xcode**。默认的 Debug 版支持在应用内播放 YouTube 预告片。若要在自用的 Release 版中启用此功能，请在项目的 **Build Settings** 中搜索 `MPTV_YOUTUBE_IN_APP`，将 **Release** 设为 `YES`。点击 **Run**（`Cmd + R`）安装。为 TestFlight 归档时，建议保留或恢复默认值 `NO`。
+
+6. **续签（可选）**。免费账号签名的应用有效期通常为 7 天，可使用 [Sideloadly](https://sideloadly.io/) 或运行项目自带的脚本续签。
+
    ```sh
    BUNDLE_ID="com.yourname.MoviePilotTV" bash scripts/apple-tv-renew.sh
-   BUNDLE_ID="com.yourname.MoviePilotTV" bash scripts/apple-tv-renew.sh --force
    ```
 
-   脚本会检查本机已有构建中主 App 和 Top Shelf 的签名，全部有效时会跳过。需要重新构建和安装时加上 `--force`；重新构建不保证延长签名有效期。高级配置见[签名与打包说明](docs/signing-and-packaging.md#源码构建与续签)。
+   本机构建配置匹配、主 App 和 Top Shelf 签名都有效时，脚本会跳过安装。需要重新构建和安装时加上 `--force`。重新构建不保证延长签名有效期。高级配置见[签名与打包说明](docs/signing-and-packaging.md#源码构建与续签)。
 
 ## 开发与测试
 

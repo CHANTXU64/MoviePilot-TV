@@ -45,6 +45,8 @@ def write_products(app_id, extension_id, group, team):
         info = {"CFBundleIdentifier": identifier, "TopShelfAppGroupIdentifier": group}
         if bundle == extension:
             info["NSExtension"] = {"NSExtensionPointIdentifier": "com.apple.tv-top-shelf"}
+        else:
+            info["MPTVYouTubeInApp"] = os.environ.get("RENEW_TEST_TRAILER_MARKER", values.get("MPTV_YOUTUBE_IN_APP", "NO"))
         (bundle / "Info.plist").write_bytes(plistlib.dumps(info))
         entitlements = {"application-identifier": "PREFIX." + identifier,
                         "com.apple.developer.team-identifier": team,
@@ -200,6 +202,7 @@ class AppleTVRenewTests(unittest.TestCase):
             "PATH": str(self.bin) + os.pathsep + env["PATH"],
             "PROJECT_DIR": str(REPO), "PROJECT_FILE": "MoviePilot-TV.xcodeproj",
             "WORKSPACE": "", "SCHEME": "MoviePilot-TV", "CONFIGURATION": "Release",
+            "MPTV_YOUTUBE_IN_APP": "",
             "BUNDLE_ID": self.bundle_id, "DEVELOPMENT_TEAM": "TEAM",
             "APP_GROUP_IDENTIFIER": app_group,
             "DEVICE_ID": "fixture-device", "CODESIGN_ENV_REPORT": "0",
@@ -230,6 +233,7 @@ class AppleTVRenewTests(unittest.TestCase):
         lookup = next(c for c in calls if "-showBuildSettings" in c["args"])
         for call in (build, lookup):
             self.assertIn("APP_BUNDLE_IDENTIFIER=" + self.bundle_id, call["args"])
+            self.assertIn("MPTV_YOUTUBE_IN_APP=YES", call["args"])
             self.assertFalse(any(a.startswith("PRODUCT_BUNDLE_IDENTIFIER=") for a in call["args"]))
         install = next(c for c in calls if c["tool"] == "xcrun")
         self.assertEqual(install["args"][-1], str(self.root / "Products/MoviePilot-TV.app"))
@@ -440,6 +444,24 @@ class AppleTVRenewTests(unittest.TestCase):
         build = next(call for call in self.calls() if "build" in call["args"])
         self.assertIn("CODE_SIGNING_ALLOWED=YES", build["args"])
         self.assertIn("CODE_SIGNING_REQUIRED=YES", build["args"])
+
+    def test_switching_youtube_mode_rebuilds_even_with_valid_profiles(self):
+        self.assertEqual(self.run_renew().returncode, 0)
+        (self.root / "calls.jsonl").write_text("")
+        mode = {"MPTV_YOUTUBE_IN_APP": "NO"}
+        result = self.run_renew(force=False, overrides=mode)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        build = next(c for c in self.calls() if "build" in c["args"])
+        self.assertIn("MPTV_YOUTUBE_IN_APP=NO", build["args"])
+        result = self.run_renew(force=False, overrides=mode)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("skipping", result.stdout)
+
+    def test_wrong_youtube_build_is_not_installed(self):
+        result = self.run_renew(overrides={"RENEW_TEST_TRAILER_MARKER": "NO"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("MPTV_YOUTUBE_IN_APP=YES", result.stdout + result.stderr)
+        self.assertFalse(any("install" in call["args"] for call in self.calls()))
 
     def test_only_all_valid_profiles_allow_skipping(self):
         self.assertEqual(self.run_renew().returncode, 0)

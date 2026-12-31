@@ -81,7 +81,7 @@ struct TrailerPlayerView: View {
     let current = makePlayer()
     player = current
     let payload = route.payload
-    let secrets = PlaybackEngineLog.register(secretsIn: payload, routeKind: route.kind)
+    let secrets = PlaybackEngineLog.register(secretsIn: payload, routeKind: route.kind, redactPath: destination == nil)
     let (events, continuation) = AsyncStream<AetherPlayer.Event>.makeStream()
     let observation = current.observe { [weak current] event, generation in
       guard current?.generation == generation else { return }
@@ -90,7 +90,18 @@ struct TrailerPlayerView: View {
     let removal = destination.map { target in
       coordinator.destinationRemoved(target).sink { continuation.finish() }
     }
+    #if MPTV_YOUTUBE_IN_APP
+    // 远端清单可能一直停在打开阶段，尚未进入引擎的首帧等待。
+    let openingTimeout: Task<Void, Never>? = destination == nil && plan.activeYouTubeResolver != nil ? Task {
+      guard (try? await Task.sleep(for: .seconds(10))) != nil, !Task.isCancelled,
+        !ready, current.firstFrameAt == nil else { return }
+      continuation.yield(.failed(PlaybackFailure(kind: "timeout", message: "预告片起播超时")))
+    } : nil
+    #endif
     defer {
+      #if MPTV_YOUTUBE_IN_APP
+      openingTimeout?.cancel()
+      #endif
       removal?.cancel()
       observation.cancel()
       continuation.finish()
