@@ -270,10 +270,11 @@ class SystemViewModel: ObservableObject {
       return
     }
     let kinds = dates.filter { Calendar.current.isDate($0.value, inSameDayAs: latest) }
-    let labels: [(AccountPreferenceID, String)] = [
-      (.trackMemory, "选轨"), (.playbackVersionMemory, "选版"), (.seriesSkipMemory, "片头片尾"),
+    let labels: [([AccountPreferenceID], String)] = [
+      ([.trackMemory], "选轨"), ([.playbackVersionMemory], "选版"), ([.seriesSkipMemory], "片头片尾"),
+      ([.episodeFileMemory, .movieFileMemory], "首选文件"),
     ]
-    let names = labels.compactMap { kinds[$0.0] == nil ? nil : $0.1 }
+    let names = labels.compactMap { ids, name in ids.contains { kinds[$0] != nil } ? name : nil }
     let name = names.joined(separator: names.count == 2 ? "和" : "、")
     let date = latest.formatted(.dateTime.year().month().day().locale(Locale(identifier: "zh_CN")))
     playbackMemoryStatusLine = "\(date)发现\(name)记忆丢失"

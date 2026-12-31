@@ -447,6 +447,88 @@ final class AccountDataStoreTests: XCTestCase {
     }
   }
 
+  private func episodeRecord(_ id: String) throws -> EpisodeFileMemory.Record {
+    let item = ServerMediaItem(id: id, kind: .episode, seasonNumber: 1, episodeNumber: 1, seriesID: "s1")
+    let candidate = EpisodeFileCandidate(
+      id: ServerFileRef(server: "mp", itemID: id), destination: .init(), series: 100, episode: 101,
+      item: item, coverage: [], match: nil, remembered: false)
+    return try XCTUnwrap(EpisodeFileMemory.Record(candidate, owner: .init(key: "owner", instance: nil), fresh: item))
+  }
+
+  func testPreferredFilesMoveFromDefaultsOnLaunchAndKeepWorking() async throws {
+    await configureAdmin(owner: ownerA)
+    let manager = launch()
+    _ = try await manager.login(username: "admin", password: "secret", serverURL: server)
+    let profile = try XCTUnwrap(manager.current.profileKey)
+    let movie = LibraryItemExpectation(mediaType: "电影", externalIDs: ["tmdb": "222"])
+    let movieFile = MovieFilePreference(
+      file: .init(server: "mp", itemID: "m1"), owner: .init(key: "owner", instance: nil))
+    let record = try episodeRecord("e1")
+    XCTAssertTrue(EpisodeFileMemory(data: manager.current.accountData).remember(record))
+    XCTAssertTrue(MovieFileMemory(data: manager.current.accountData).setPreferred(movieFile, for: movie))
+    // 还原成旧版：同样的内容只在偏好库里。
+    let files = manager.accountData.playbackMemory
+    let kinds: [AccountPreferenceID] = [.episodeFileMemory, .movieFileMemory]
+    let old = try kinds.map { ($0, try XCTUnwrap(try files.read($0, profile: profile))) }
+    try files.clear(profile: profile)
+    for (kind, data) in old { defaults.set(data, forKey: kind.storageKey(profileKey: profile)) }
+
+    let restarted = launch()
+    for (kind, data) in old {
+      XCTAssertNil(defaults.object(forKey: kind.storageKey(profileKey: profile)))
+      XCTAssertEqual(try Data(contentsOf: files.file(kind, profile: profile)), data)
+    }
+    let account = restarted.current.accountData
+    XCTAssertEqual(EpisodeFileMemory(data: account).records(for: 100), [record])
+    XCTAssertEqual(MovieFileMemory(data: account).preferredFile(for: movie), movieFile)
+    let settings = SystemViewModel(apiService: restarted.current)
+    settings.reloadPlaybackSettings()
+    XCTAssertNil(settings.playbackMemoryStatusLine)
+
+    // 搬过来后没再改过的首选，被系统清理时两类都要能发现。
+    try FileManager.default.removeItem(at: files.directory)
+    settings.reloadPlaybackSettings()
+    XCTAssertEqual(Set(account.playbackMemoryLossDates().keys), Set(kinds))
+    XCTAssertTrue(try XCTUnwrap(settings.playbackMemoryStatusLine).hasSuffix("发现首选文件记忆丢失"))
+  }
+
+  func testLostPreferredFilesAreReportedButCancellingTheLastOneIsNot() async throws {
+    await configureAdmin(owner: ownerA)
+    let manager = launch()
+    _ = try await manager.login(username: "admin", password: "secret", serverURL: server)
+    let api = manager.current
+    let settings = SystemViewModel(apiService: api)
+    let episodes = EpisodeFileMemory(data: api.accountData)
+    let movies = MovieFileMemory(data: api.accountData)
+    let movie = LibraryItemExpectation(mediaType: "电影", externalIDs: ["tmdb": "222"])
+    let movieFile = MovieFilePreference(
+      file: .init(server: "mp", itemID: "m1"), owner: .init(key: "owner", instance: nil))
+    let record = try episodeRecord("e1")
+    let directory = manager.accountData.playbackMemory.directory
+
+    XCTAssertTrue(episodes.remember(record))
+    XCTAssertTrue(movies.setPreferred(movieFile, for: movie))
+    XCTAssertTrue(episodes.remove(record, policy: .userIntent))
+    XCTAssertTrue(movies.setPreferred(nil, for: movie))
+    XCTAssertNil(try api.accountData.readData(for: .episodeFileMemory))
+    XCTAssertNil(try api.accountData.readData(for: .movieFileMemory))
+    try FileManager.default.removeItem(at: directory)
+    settings.reloadPlaybackSettings()
+    XCTAssertNil(settings.playbackMemoryStatusLine)
+
+    XCTAssertTrue(episodes.remember(record))
+    XCTAssertTrue(movies.setPreferred(movieFile, for: movie))
+    try FileManager.default.removeItem(at: directory)
+    settings.reloadPlaybackSettings()
+    XCTAssertTrue(try XCTUnwrap(settings.playbackMemoryStatusLine).hasSuffix("发现首选文件记忆丢失"))
+    XCTAssertTrue(episodes.records(for: 100).isEmpty)
+    XCTAssertNil(movies.preferredFile(for: movie))
+
+    settings.clearPlaybackMemory(for: api.sessionSnapshot())
+    XCTAssertNil(settings.playbackMemoryStatusLine)
+    XCTAssertTrue(api.accountData.playbackMemoryLossDates().isEmpty)
+  }
+
   func testUnreadablePlaybackFilesPreserveChoicesAndPendingEvictionsUntilRetry() async throws {
     let manager = try await makePendingVerifiedSession()
     let api = manager.current
@@ -469,6 +551,13 @@ final class AccountDataStoreTests: XCTestCase {
     let series = try XCTUnwrap(TrackMemoryStore.Identity(
       item: ServerMediaItem(id: "1", kind: .episode, seriesID: "s"), server: "emby", workTMDBID: nil))
     XCTAssertTrue(skips.setMode(.manual, for: series))
+    let episodes = EpisodeFileMemory(data: scope)
+    let movies = MovieFileMemory(data: scope)
+    let movie = LibraryItemExpectation(mediaType: "电影", externalIDs: ["tmdb": "222"])
+    let movieFile = MovieFilePreference(file: file, owner: .init(key: "owner", instance: nil))
+    let episode = try episodeRecord("e1")
+    XCTAssertTrue(episodes.remember(episode))
+    XCTAssertTrue(movies.setPreferred(movieFile, for: movie))
     let saved = try PlaybackMemoryFiles.kinds.map { kind in
       let url = scope.store.playbackMemory.file(kind, profile: profile)
       return (url, try Data(contentsOf: url))
@@ -493,10 +582,15 @@ final class AccountDataStoreTests: XCTestCase {
       tracks.remember(.subtitle(nil), for: .tmdb(.init(type: "movie", id: 2)), serverKey: other)
       XCTAssertThrowsError(try skips.selection(for: series).mode)
       XCTAssertFalse(skips.setMode(.off, for: series))
+      XCTAssertFalse(episodes.remember(try episodeRecord("e2")))
+      XCTAssertFalse(movies.setPreferred(.init(file: otherFile, owner: movieFile.owner), for: movie))
+      XCTAssertFalse(movies.setPreferred(nil, for: movie))
       XCTAssertTrue(scope.playbackMemoryLossDates().isEmpty)
     }
     for (url, original) in saved { XCTAssertEqual(try Data(contentsOf: url), original) }
     XCTAssertEqual(try skips.selection(for: series).mode, .manual)
+    XCTAssertEqual(episodes.records(for: 100), [episode])
+    XCTAssertEqual(movies.preferredFile(for: movie), movieFile)
     let diskTracks = TrackMemoryStore(profile: profile, defaults: defaults)
     let diskVersions = PlaybackVersionStore(profile: profile, defaults: defaults)
     XCTAssertEqual(diskTracks.memory(for: key).audio, TrackFeatures(audio))
@@ -1205,7 +1299,7 @@ final class AccountDataStoreTests: XCTestCase {
     XCTAssertTrue(FileManager.default.fileExists(atPath: historyURL.path))
     XCTAssertNil(defaults.data(forKey: AccountPreferenceID.lastPlayedMovieFiles.storageKey(profileKey: profile)))
     let snapshot = api.sessionSnapshot()
-    defaults.refusedRemoval = AccountPreferenceID.movieFileMemory.storageKey(profileKey: try XCTUnwrap(api.profileKey))
+    defaults.refusedRemoval = "saved." + AccountPreferenceID.movieFileMemory.storageKey(profileKey: profile)
     settings.clearPlaybackMemory(for: snapshot)
     XCTAssertEqual(settings.playbackMemoryStatusLine, "清除首选文件记忆未完成，请重试")
     XCTAssertEqual(memory.preferredFile(for: movie), file)
@@ -1241,11 +1335,13 @@ final class AccountDataStoreTests: XCTestCase {
     XCTAssertTrue(memory.remember(try XCTUnwrap(EpisodeFileMemory.Record(candidate, owner: owner, fresh: item))))
     memory.recordPlayback(series: 200, server: "mp", owner: owner)
     XCTAssertEqual(memory.lastServer(for: 200)?.server, "mp")
-    let key = failing.storageKey(profileKey: try XCTUnwrap(api.profileKey))
+    var key = failing.storageKey(profileKey: try XCTUnwrap(api.profileKey))
     let historyFails = failing == .lastPlayedSeriesServers
     if historyFails {
       // 文件存储先清除同名旧值，旧值删不掉时应保留文件并报告失败。
       defaults.set(try XCTUnwrap(try api.accountData.readData(for: failing)), forKey: key)
+    } else {
+      key = "saved." + key
     }
     defaults.refusedRemoval = key
     var changed: [Int] = []
@@ -1296,7 +1392,8 @@ final class AccountDataStoreTests: XCTestCase {
     defer { observer.cancel() }
 
     let snapshot = api.sessionSnapshot()
-    defaults.refusedRemoval = AccountPreferenceID.episodeFileMemory.storageKey(profileKey: try XCTUnwrap(api.profileKey))
+    defaults.refusedRemoval = "saved."
+      + AccountPreferenceID.episodeFileMemory.storageKey(profileKey: try XCTUnwrap(api.profileKey))
     settings.clearPlaybackMemory(for: snapshot)
     XCTAssertEqual(settings.playbackMemoryStatusLine, "清除首选文件记忆未完成，请重试")
     XCTAssertEqual(memory.records(for: 100), [choice])
@@ -1347,12 +1444,15 @@ final class AccountDataStoreTests: XCTestCase {
     let scope = manager.current.accountData
     XCTAssertNil(scope.transferRecords(for: "100|show"), "换票待核实时不使用历史文件")
     let key = AccountPreferenceID.episodeFileMemory.storageKey(profileKey: row.profileKey)
+    let file = manager.accountData.playbackMemory.file(.episodeFileMemory, profile: row.profileKey)
     XCTAssertTrue(scope.save(["chosen"], for: .episodeFileMemory, policy: .userIntent))
-    let stored = try XCTUnwrap(defaults.data(forKey: key))
-    XCTAssertFalse(scope.save(["other"], for: .episodeFileMemory, policy: .maintenance))
-    XCTAssertEqual(defaults.data(forKey: key), stored)
-    XCTAssertTrue(manager.removeAccount(row))
+    let stored = try Data(contentsOf: file)
     XCTAssertNil(defaults.object(forKey: key))
+    XCTAssertFalse(scope.save(["other"], for: .episodeFileMemory, policy: .maintenance))
+    XCTAssertEqual(try Data(contentsOf: file), stored)
+    XCTAssertTrue(manager.removeAccount(row))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    XCTAssertNil(defaults.object(forKey: "saved." + key))
     XCTAssertFalse(scope.save(["stale"], for: .episodeFileMemory, policy: .userIntent))
     XCTAssertNil(scope.data(for: .episodeFileMemory))
   }
