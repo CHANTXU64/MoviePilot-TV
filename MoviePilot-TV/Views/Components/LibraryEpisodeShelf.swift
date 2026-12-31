@@ -65,7 +65,7 @@ struct LibraryEpisodeShelf: View {
 
   private var status: EpisodeShelfContent {
     if model.loadingEpisodes { return .status(.loading("正在读取剧集"), retry: nil) }
-    if let error = model.episodeError { return .status(.failed(error), retry: retry) }
+    if let error = model.episodeError { return .status(.failed(error), retry: model.needsBrowseUpgrade ? nil : retry) }
     return .status(.empty("这一季暂无剧集"), retry: nil)
   }
 

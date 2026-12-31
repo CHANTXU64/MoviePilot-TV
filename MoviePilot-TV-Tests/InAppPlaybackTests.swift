@@ -21803,7 +21803,10 @@ extension PlaybackCoordinatorTests {
     let card = try XCTUnwrap(home.latestMedia.first)
     let entry = LibraryMovie(server: folder.server, itemID: "42", card: card, library: saved)
     let model = LibraryMovieDetailModel(api: api, movie: entry)
+    XCTAssertNil(model.watchMarkTarget)
+    XCTAssertFalse(model.background(allowsRequests: true).revealsPosterWithoutBackdrop)
     await model.load()
+    XCTAssertEqual(model.watchMarkTarget?.tmdbID, 222)
     await model.readProgress()
     XCTAssertTrue(model.progress?.resumes == true)
     XCTAssertEqual(model.progress?.watchedSeconds, 61)
@@ -21837,6 +21840,14 @@ extension PlaybackCoordinatorTests {
     XCTAssertTrue(mpReads.isEmpty)
     XCTAssertNotNil(model.playbackTarget)
     XCTAssertEqual(model.title, own.title)
+    PlaybackPreferences.setInAppPlaybackEnabled(false)
+    let series = MediaServerPlayItem(id: "s1", title: "剧集", type: "电视剧", server_type: .emby,
+      item_id: FlexibleString("s1"), item_type: "Series")
+    let old = LibraryMovieDetailModel(api: api, movie: .init(server: folder.server, itemID: "s1", card: series, library: nil))
+    await old.load()
+    XCTAssertTrue(old.needsBrowseUpgrade)
+    XCTAssertTrue(old.episodeError?.contains("v3.2.10") == true)
+    XCTAssertTrue(mpReads.isEmpty)
     XCTAssertNil(model.similarSource)
     let invalid = LibraryMovie(server: .init(name: "other", destination: folder.server.destination),
       itemID: "731", card: own, library: folder)
@@ -34631,7 +34642,7 @@ extension PlaybackCoordinatorTests {
       $0.browse["mp|playing"] = cards
       $0.browse["mp|detail|fn-guid"] = episode ? """
         {"item_id":"fn-guid","server_type":"trimemedia","item_type":"Episode","title":"单集","series_name":"剧名",
-         "season_number":1,"episode_number":1,"tmdb_id":"987","parent_id":"folder-guid",
+         "season_number":1,"episode_number":1,"tmdb_id":"987","parent_id":"folder-guid","people":[{"name":"演员甲","type":"Actor"}],
          "can_play":true,"duration_ms":7200000,"resume_position_ms":61000,"media_sources":[]}
         """ : """
         {"item_id":"fn-guid","server_type":"trimemedia","item_type":"Movie","title":"电影",
@@ -34656,6 +34667,11 @@ extension PlaybackCoordinatorTests {
     let target = try XCTUnwrap(model.playbackTarget)
     if episode {
       XCTAssertEqual(model.standalone?.id, "fn-guid")
+      XCTAssertEqual(model.cast.first?.name, "演员甲")
+      let before = mpReads.count
+      coordinator.invalidateItemDetails()
+      await model.load()
+      XCTAssertEqual(mpReads.count, before)
       XCTAssertNil(model.serverTMDBID)
       XCTAssertNil(model.similarSource)
       XCTAssertNil(model.directory)
@@ -35935,6 +35951,37 @@ extension PlaybackCoordinatorTests {
     PlaybackPreferences.setInAppPlaybackEnabled(false)
     XCTAssertNil(model.playbackTarget)
     XCTAssertEqual(home.continueWatchingAction(for: resume, server: "mp"), .detail)
+  }
+
+  func testLibrarySeriesReactivationCompletesCancelledMetadataWithoutReloadingSeasons() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let (coordinator, api, _) = mpPlayback()
+    _ = try await mpConnection(coordinator)
+    let server = try XCTUnwrap(coordinator.favoriteCatalog?.server(named: "mp"))
+    let origin = MediaLibraryServer(name: "mp", destination: server.destination)
+    let card = MediaServerPlayItem(id: "s1", title: "片段", type: "电视剧", server_type: .jellyfin,
+      item_id: FlexibleString("s1"), item_type: "Series")
+    let model = LibraryMovieDetailModel(api: api, movie: .init(server: origin, itemID: "s1", card: card, library: nil))
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    _ = try mpSeriesFixture()
+    PlaybackURLProtocol.stub.configure { $0.browseGates["mp|detail|s1"] = gate }
+    let first = Task { await model.load(revision: 0) }
+    try await waitUntil { model.directory != nil && self.mpReads.contains { $0.url.lastPathComponent == "detail" } }
+    XCTAssertFalse(model.loadingEpisodes)
+    XCTAssertNil(model.detail)
+    first.cancel()
+    PlaybackURLProtocol.stub.configure { $0.browseGates["mp|detail|s1"] = nil }
+    gate.signal()
+    await first.value
+    XCTAssertNil(model.detail)
+    await model.load(revision: 0)
+    XCTAssertEqual(model.title, "长风渡")
+    XCTAssertEqual(model.serverTMDBID, 100)
+    XCTAssertEqual(mpReads.filter { $0.url.lastPathComponent == "seasons" }.count, 1)
+    await model.load(revision: 1)
+    await model.load(revision: 1)
+    XCTAssertEqual(mpReads.filter { $0.url.lastPathComponent == "seasons" }.count, 2)
   }
 
   func testLibrarySeriesRefreshKeepsOnlyConfirmedOwnersAndPlayableEpisodes() async throws {

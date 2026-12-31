@@ -13,8 +13,8 @@ final class LibraryMovieDetailModel: ObservableObject {
   @Published private(set) var failed = false
   @Published private(set) var standalone: ServerMediaItem?
   @Published private(set) var directory: LibraryEpisodeDirectory?
-  @Published private(set) var loadingEpisodes = false
   @Published private(set) var episodeError: String?
+  private var completedRevision = 0
   private(set) var requestedSeason: LibraryEpisodeDirectory.Season?
   private(set) var requestedEpisode: String?
   private var seriesTitle: String?
@@ -74,6 +74,22 @@ final class LibraryMovieDetailModel: ObservableObject {
       for: presentation, useSharedMapping: false, refreshRecognition: true, source: source)
   }
 
+  var loadingEpisodes: Bool {
+    movie.isSeries && standalone == nil && directory == nil && episodeError == nil
+  }
+
+  var needsBrowseUpgrade: Bool {
+    movie.isSeries && !canPlayEpisodes && api.backendVersion.readable != nil && !api.playbackAvailability.canBrowseLibraries
+  }
+
+  var problem: String? { episodeError ?? (failed ? "媒体库详情读取失败" : nil) }
+
+  /// 同一个播放或重试事件只强刷一次。离开时取消的读取留给下次激活补齐。
+  func load(revision: Int) async {
+    await load(refresh: revision != completedRevision)
+    if !Task.isCancelled, isCurrent { completedRevision = revision }
+  }
+
   func load(refresh: Bool = false) async {
     if movie.isSeries {
       await loadSeries(refresh: refresh)
@@ -95,16 +111,27 @@ final class LibraryMovieDetailModel: ObservableObject {
 
   /// 季、集入口只认服务器给出的所属剧。单集的 TMDB ID 不能用来查整剧。
   private func loadSeries(refresh: Bool) async {
-    guard isCurrent, directory == nil || directory?.partial == true || refresh else { return }
+    guard isCurrent else { return }
+    let canBrowse = api.canBrowseLibrary(on: movie.server)
+    if !refresh {
+      if standalone != nil { return }
+      if let directory, !directory.partial {
+        if detail == nil, canBrowse {
+          await loadSeriesInfo(directory.series.id, known: nil, canBrowse: true, refresh: false)
+        }
+        return
+      }
+    }
     guard let id = movie.itemID, let server = coordinator.libraryMovieServer(movie) else {
       episodeError = "服务器没有提供可用的剧集编号"
       return
     }
-    loadingEpisodes = true
+    if needsBrowseUpgrade {
+      episodeError = "浏览剧集需要 MoviePilot \(InAppPlaybackAvailability.libraryBrowseMinimumVersion) 或更高版本"
+      return
+    }
     episodeError = nil
-    defer { if !Task.isCancelled { loadingEpisodes = false } }
     let kind = movie.card.playbackKind
-    let canBrowse = api.canBrowseLibrary(on: movie.server)
     var series = kind == .series ? id : movie.card.browseSeriesID?.nilIfBlank
     var number = movie.card.browseSeason
     var seasonID = kind == .season ? id : nil
@@ -126,6 +153,8 @@ final class LibraryMovieDetailModel: ObservableObject {
             directory = nil
             standalone = file
             detail = actual
+            failed = false
+            setCredits(actual.people)
             return
           }
           seasonID = type == "season" ? id : actual.season_id
@@ -142,6 +171,8 @@ final class LibraryMovieDetailModel: ObservableObject {
             directory = nil
             standalone = file
             detail = nil
+            failed = false
+            setCredits([])
             return
           }
           number = file.seasonNumber
@@ -245,9 +276,15 @@ final class LibraryMovieDetailModel: ObservableObject {
     return movie.playbackTarget
   }
 
-  /// 详情按钮会一直留在屏幕上，需要读取真实状态并接收播放结束、手动标记的更新。
+  private var awaitingDetail: Bool {
+    detail == nil && standalone == nil && !failed && episodeError == nil
+      && movie.itemID != nil && api.canBrowseLibrary(on: movie.server)
+  }
+
+  /// 等详情首次返回后再核对版本，避免按钮在读取过程中换成另一份作品身份。
   var watchMarkTarget: WatchMarkTarget? {
-    guard isCurrent, let item = FavoriteTarget(server: movie.server.name, itemID: movie.isSeries && standalone == nil ? seriesID : movie.itemID,
+    guard isCurrent, !awaitingDetail,
+      let item = FavoriteTarget(server: movie.server.name, itemID: movie.isSeries && standalone == nil ? seriesID : movie.itemID,
       serverType: movie.card.serverType, destination: movie.server.destination) else { return nil }
     if let standalone { return .libraryEpisode(item, file: standalone) }
     return .detail(item, kind: movie.isSeries ? .series : .movie, media: presentation)
@@ -284,7 +321,7 @@ final class LibraryMovieDetailModel: ObservableObject {
     MediaDetailBackgroundRequest(
       configuration: api.imageConfigurationIdentity, backdropURL: image(detail?.backdrop) ?? image(detail?.thumb),
       posterURLs: [image(detail?.poster), movie.card.imageURLs(using: api).image].compactMap { $0 },
-      allowsRequests: allowsRequests, hasResolvedDetail: true, detailFailed: failed)
+      allowsRequests: allowsRequests, hasResolvedDetail: !awaitingDetail, detailFailed: failed)
   }
 
   func portrait(_ person: Person) -> URL? { image(portraits[person.id]) }

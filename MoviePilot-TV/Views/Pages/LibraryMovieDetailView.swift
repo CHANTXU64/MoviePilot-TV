@@ -30,6 +30,7 @@ struct LibraryMovieDetailView: View {
   }
 
   @State private var retry = 0
+  @State private var retrying = false
   @State private var progressRevision = 0
   @State private var tmdbTask: Task<Void, Never>?
 
@@ -72,7 +73,25 @@ struct LibraryMovieDetailView: View {
     return DetailContentLayout(rows: rows)
   }
 
+  private struct ProgressRead: Equatable {
+    let target: PlaybackTarget
+    let revision: Int
+  }
+
+  private var progressRead: ProgressRead? {
+    guard active, !model.movie.isSeries, let target = model.playbackTarget else { return nil }
+    return ProgressRead(target: target, revision: progressRevision)
+  }
+
+  private func retryLoading() {
+    guard active, !retrying else { return }
+    if accessory == .retry { button = model.playbackTarget == nil ? .otherInfo : .play }
+    retrying = true
+    retry += 1
+  }
+
   var body: some View {
+    let revision = retry + (model.movie.isSeries ? progressRevision : 0)
     DetailPageShell(
       routeID: routeID, imageLifecycle: imageLifecycle, background: model.background(allowsRequests: allowsRequests),
       allowsRequests: allowsRequests, isHeaderLoading: showsEpisodes && model.directory == nil && model.episodeError == nil,
@@ -86,18 +105,22 @@ struct LibraryMovieDetailView: View {
     } rows: { page in
       rows(page)
     }
-    .task(id: active ? retry + (model.movie.isSeries ? progressRevision : 0) : nil) {
-      if active { await model.load(refresh: retry > 0 || (model.movie.isSeries && progressRevision > 0)) }
+    .task(id: active ? revision : nil) {
+      guard active else { return }
+      await model.load(revision: revision)
+      if !Task.isCancelled { retrying = false }
     }
-    .task(id: active ? progressRevision : nil) {
-      if active { await model.readProgress() }
+    .task(id: progressRead) {
+      if progressRead != nil { await model.readProgress() }
     }
     .task(id: active ? model.similarSource?.tmdb_id : nil) {
       guard active, model.similarSource != nil, model.similar.items.isEmpty else { return }
       await model.similar.refresh()
     }
     .task(id: active ? card?.favoriteTarget(using: api)?.requestID : nil) {
-      if active { await card?.prepareFavorite(using: api) }
+      if active, let target = card?.favoriteTarget(using: api) {
+        await api.sessionScope.favorites.refresh(target)
+      }
     }
     .onReceive(coordinator.watchStateUpdates) { change in
       guard change.serverName == nil || change.serverName == model.movie.server.name else { return }
@@ -156,8 +179,9 @@ struct LibraryMovieDetailView: View {
 
   private var hero: some View {
     DetailHero(
-      title: model.title, primaryFacts: model.facts, overview: model.detail?.overview, secondaryFacts: model.source,
-      credits: model.credits, isLoading: false, isFailed: model.failed, statusMessage: model.episodeError, isVerifyingSignIn: false
+      title: model.title, primaryFacts: model.facts, overview: model.detail?.overview,
+      secondaryFacts: model.source + [retrying ? "正在重试…" : model.problem].compactMap { $0 },
+      credits: model.credits, isLoading: false, isFailed: model.failed, statusMessage: nil, isVerifyingSignIn: false
     ) {
       HStack(spacing: 20) {
         if waitingForEpisode || model.playbackTarget != nil {
@@ -198,8 +222,9 @@ struct LibraryMovieDetailView: View {
           .accessibilityHint("手动识别并打开 TMDB 详情")
           .focused($accessory, equals: .tmdb)
         }
-        if model.failed || model.episodeError != nil {
-          Button { retry += 1 } label: { Image(systemName: AppSymbol.retry) }
+        if (model.problem != nil || retrying) && !model.needsBrowseUpgrade {
+          Button(action: retryLoading) { LoadingIcon(systemImage: AppSymbol.retry, isLoading: retrying) }
+            .disabled(retrying)
             .buttonBorderShape(.circle)
             .accessibilityLabel("重新读取媒体库详情")
             .focused($accessory, equals: .retry)
@@ -247,7 +272,7 @@ struct LibraryMovieDetailView: View {
     if showsEpisodes {
       page.row("episodes") { header in
         LibraryEpisodeShelf(model: model, ownerID: routeID, showsHeader: header, active: active,
-          retry: { retry += 1 }, play: { play($0, returningTo: $1) },
+          retry: retryLoading, play: { play($0, returningTo: $1) },
           options: { episodeSheet = EpisodeSheet(id: $0, focus: $1) })
       }
     }
