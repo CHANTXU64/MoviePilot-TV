@@ -262,6 +262,23 @@ final class LibraryMovieDetailModel: ObservableObject {
     return .libraryEpisode(.init(directory: directory, id: id), pick: pick)
   }
 
+  /// 面板收起期间只允许优先季补齐为完整目录，普通刷新后需要重选。
+  func playbackTarget(for selected: LibraryQueuedEpisode, pick: EpisodeFilePick?) -> PlaybackTarget? {
+    guard let directory else { return nil }
+    if selected.directory !== directory {
+      guard selected.directory.partial, !directory.partial, selected.series == directory.series,
+        let previous = selected.file, let current = directory.file(selected.id),
+        ServerEpisodeIndex.matchesSummary(previous, current.keepingEpisodes(of: previous))
+      else { return nil }
+    }
+    return episodeTarget(selected.id, pick: pick)
+  }
+
+  func episodeWatchMarkTarget(_ item: FavoriteTarget) -> WatchMarkTarget? {
+    guard let directory, !directory.partial, let file = directory.file(item.itemID) else { return nil }
+    return .libraryEpisode(item, file: file)
+  }
+
   var playbackTarget: PlaybackTarget? {
     if let standalone {
       guard canPlayEpisodes, standalone.hasFile else { return nil }
@@ -336,8 +353,8 @@ final class LibraryMovieDetailModel: ObservableObject {
       let actor = ["actor", "actress", "cast", "gueststar", "演员"].contains(type ?? "actor")
       let job = ["director": "导演", "writer": "编剧", "producer": "制片人", "composer": "作曲"][type ?? ""]
       let person = Person(
-        source: nil, raw_id: nil, name: name, latin_name: nil, character: actor ? credit.role : nil,
-        job: actor ? nil : job ?? credit.role?.nilIfBlank ?? credit.type, roles: nil, profile_path: nil,
+        source: nil, raw_id: nil, name: name, latin_name: nil, character: actor ? credit.role?.nilIfBlank : nil,
+        job: actor ? nil : job ?? credit.role?.nilIfBlank ?? credit.type?.nilIfBlank, roles: nil, profile_path: nil,
         original_name: nil, known_for_department: nil, place_of_birth: nil, popularity: nil,
         biography: nil, birthday: nil, also_known_as: nil, avatar: nil, images: nil, id: "credit-\(index)")
       portraits[person.id] = credit.image
@@ -360,7 +377,7 @@ final class LibraryMovieDetailModel: ObservableObject {
     if let ms = detail?.duration_ms, ms >= 60_000, ms < 1e12 {
       facts.append("\(Int(ms / 60_000)) 分钟")
     }
-    if let rating = detail?.rating, (0...10).contains(rating) {
+    if let rating = detail?.rating, rating > 0, rating <= 10 {
       facts.append(String(format: "%.1f 分", rating))
     }
     return facts + (detail?.genres.prefix(3).map { $0 } ?? [])

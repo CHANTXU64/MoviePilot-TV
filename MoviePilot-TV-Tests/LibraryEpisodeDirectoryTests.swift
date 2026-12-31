@@ -26,6 +26,11 @@ final class LibraryEpisodeDirectoryTests: XCTestCase {
   }
 
   func testCombinedAndMissingFilesAreDifferent() throws {
+    let preview = LibraryEpisodeDirectory(series: series, read: .init(items: [
+      file("a", 1, 1), file("c", 1, 3), file("d", 1, 4)
+    ]), partial: true)
+    XCTAssertNotNil(preview.file("c"))
+    XCTAssertNil(try preview.neighbor(.next, of: "a"))
     let list = LibraryEpisodeDirectory(series: series, read: .init(items: [
       file("a", 1, 1, end: 3, played: true), file("c", 1, 3), file("d", 1, 4), file("f", 1, 6)
     ]))
@@ -44,6 +49,29 @@ final class LibraryEpisodeDirectoryTests: XCTestCase {
     XCTAssertNotNil(list.file("c"))
     XCTAssertThrowsError(try list.neighbor(.next, of: "a"))
     XCTAssertThrowsError(try list.neighbor(.previous, of: "c"))
+  }
+
+  @MainActor
+  func testSeasonIdentityAndPagingAcrossTwoSeasonsWithTheSameNumber() async throws {
+    var first = file("first", 1, 1)
+    first.episodeSeasonID = "1"
+    let second = file("second", 1, 1)
+    let gap = ServerEpisodeRead.Gap(season: 1, reason: "可能有下一页", kind: .possibleNextPage)
+    let list = LibraryEpisodeDirectory(series: series, read: .init(items: [first, second], gaps: [gap]))
+    XCTAssertNil(try list.neighbor(.previous, of: first.id))
+    XCTAssertThrowsError(try list.neighbor(.next, of: first.id))
+    let one = try XCTUnwrap(BaseItemDto.library(first, in: list).seasonID)
+    let two = try XCTUnwrap(BaseItemDto.library(second, in: list).seasonID)
+    XCTAssertNotEqual(one, two)
+  }
+
+  func testEmptyUnnumberedSeasonsKeepServerOrder() {
+    let order = ["empty", "second", "last"].map { LibraryEpisodeDirectory.Season(id: $0, number: nil) }
+    var episode = file("e1", nil, nil)
+    episode.episodeSeasonID = "second"
+    let list = LibraryEpisodeDirectory(series: series, read: .init(items: [episode], seasonOrder: order))
+    XCTAssertEqual(list.seasons, order)
+    XCTAssertEqual(list.rows.first?.season, order[1])
   }
 
   func testUnnumberedItemsKeepListingOrderAndConflictsCannotQueue() throws {

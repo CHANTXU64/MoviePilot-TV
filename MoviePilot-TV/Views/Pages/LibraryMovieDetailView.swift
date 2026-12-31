@@ -138,15 +138,11 @@ struct LibraryMovieDetailView: View {
       defer { pendingPlayback = nil; pendingReturn = nil }
       if let pendingPlayback, let pendingReturn { play(pendingPlayback, returningTo: pendingReturn) }
     }) { sheet in
-      if let row = model.directory?.row(containing: sheet.id) {
-        LibraryEpisodeOptions(model: model, api: api, row: row, play: { target in
-          pendingPlayback = target
-          pendingReturn = sheet.focus
-          episodeSheet = nil
-        }, fileID: sheet.id)
-      } else {
-        ReadingSheet(title: model.title, blocks: [ReadingBlock("这一集已不在当前目录中")])
-      }
+      LibraryEpisodeOptions(model: model, api: api, play: { target in
+        pendingPlayback = target
+        pendingReturn = sheet.focus
+        episodeSheet = nil
+      }, fileID: sheet.id)
     }
     .sheet(item: $reading) { content in
       ReadingSheet(title: content.title, blocks: content.blocks)
@@ -333,14 +329,19 @@ struct LibraryMovieDetailView: View {
     reading = Reading(title: model.title, blocks: blocks)
   }
 
-  private func play(_ target: PlaybackTarget, returningTo focus: PlaybackFocusTarget? = nil) {
+  private func play(_ selected: PlaybackTarget, returningTo focus: PlaybackFocusTarget? = nil) {
     guard active, navigation.topEntryID == routeID else { return }
-    if case .libraryEpisode(let entry, _) = target {
-      guard model.canPlayEpisodes, entry.directory === model.directory else {
+    let target: PlaybackTarget
+    if case .libraryEpisode(let entry, let pick) = selected {
+      guard let current = model.playbackTarget(for: entry, pick: pick) else {
         coordinator.inform("剧集已变化，请重新选择")
         return
       }
-    } else if model.playbackTarget == nil { return }
+      target = current
+    } else {
+      guard model.playbackTarget != nil else { return }
+      target = selected
+    }
     handoff.play(returningTo: focus ?? .detailHeader(routeID: routeID), on: coordinator) {
       coordinator.play(target, media: model.movie.isSeries ? nil : model.presentation)
     }

@@ -21797,7 +21797,7 @@ extension PlaybackCoordinatorTests {
     PlaybackURLProtocol.stub.configure {
       $0.mediaDetails["/api/v1/mediaserver/latest"] = cards
       $0.browse["mp|detail|42"] = String(Self.mpMovie.dropLast())
-        + #","tmdb_id":"222","genres":["科幻",null],"people":[{"name":"甲","type":"Actor","role":"主角"},null,{"name":"乙","type":"Director"}],"backdrop":"https://images.example/bg.jpg"}"#
+        + #","tmdb_id":"222","rating":0,"genres":["科幻",null],"people":[{"name":"甲","type":"Actor","role":"主角"},null,{"name":"乙","type":"Director"},{"name":"丙","type":"Actor","role":" "}],"backdrop":"https://images.example/bg.jpg"}"#
       $0.mediaDetails["/api/v1/tmdb/similar/222/电影"] = #"[{"tmdb_id":444,"title":"类似影片","type":"电影","source":"themoviedb"}]"#
     }
     let home = HomeViewModel(apiService: api)
@@ -21815,6 +21815,9 @@ extension PlaybackCoordinatorTests {
     XCTAssertTrue(model.progress?.resumes == true)
     XCTAssertEqual(model.progress?.watchedSeconds, 61)
     XCTAssertEqual(model.cast.first?.character, "主角")
+    XCTAssertEqual(model.cast.last?.name, "丙")
+    XCTAssertNil(model.cast.last?.character)
+    XCTAssertFalse(model.facts.contains("0.0 分"))
     XCTAssertEqual(model.crew.first?.job, "导演")
     XCTAssertTrue(model.facts.contains("科幻"))
     XCTAssertTrue(model.fileSummary.first?.contains("H264") == true)
@@ -26318,7 +26321,11 @@ extension PlaybackCoordinatorTests {
     let loading = Task { await model.load() }
     defer { loading.cancel(); gate.signal(); gate.signal(); coordinator.endCurrentSession() }
     try await waitUntil { model.directory?.partial == true }
-    await run(coordinator, try XCTUnwrap(model.playbackTarget))
+    let selected = try XCTUnwrap(model.playbackTarget)
+    guard case .libraryEpisode(let preview, let pick) = selected else { return XCTFail("应允许手选优先季") }
+    let mark = try XCTUnwrap(FavoriteTarget(server: "mp", itemID: "e2", destination: origin.destination))
+    XCTAssertNil(model.episodeWatchMarkTarget(mark))
+    await run(coordinator, selected)
     let session = try XCTUnwrap(coordinator.session)
     let (screen, _) = partScreen(coordinator, session)
     defer { screen.stop() }
@@ -26328,6 +26335,12 @@ extension PlaybackCoordinatorTests {
     gate.signal()
     await loading.value
     await session.episodeContextLoad?.value
+    XCTAssertNotNil(model.episodeWatchMarkTarget(mark))
+    guard case .libraryEpisode(let current, _) = model.playbackTarget(for: preview, pick: pick) else {
+      return XCTFail("关面板时目录恰好补齐，仍应播放选中的文件")
+    }
+    XCTAssertTrue(current.directory === model.directory)
+    XCTAssertEqual(current.id, preview.id)
     XCTAssertEqual(session.playback.libraryEpisode?.directory.partial, false)
     try await waitUntil { screen.queue?.previousItem?.item.id == "e1" }
     XCTAssertEqual(session.item.id, "e2")
@@ -36051,6 +36064,15 @@ extension PlaybackCoordinatorTests {
     await model.load(refresh: true)
     XCTAssertNil(model.episodeTarget("e1"))
     XCTAssertEqual(model.heroEpisode?.id, "e2")
+    let resumed = #"{"item_id":"e2","item_type":"Episode","series_id":"s1","season_number":1,"episode_number":2,"title":"新一集","duration_ms":3600000,"resume_position_ms":150000}"#
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|season-episodes|s1|season1"] = "[\(Self.mpEpisode),\(Self.mpEpisode),\(resumed)]"
+    }
+    await model.load(refresh: true)
+    XCTAssertTrue(model.directory?.file("e2")?.watchState.resumes == true)
+    XCTAssertNil(model.episodeTarget("e1"))
+    XCTAssertNotNil(model.episodeTarget("e2"))
+    XCTAssertNil(model.heroEpisode, "重复编号不能据此推断整剧续播点")
     XCTAssertEqual(titleSearchCount(), 0)
     XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.contains("/tmdb/") })
   }

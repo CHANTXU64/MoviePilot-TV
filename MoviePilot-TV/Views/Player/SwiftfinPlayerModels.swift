@@ -142,7 +142,8 @@ nonisolated struct BaseItemDto: Identifiable {
   private mutating func attachLibrary(_ entry: LibraryQueuedEpisode) {
     libraryEpisode = entry
     seriesID = "library-" + entry.series.id
-    seasonID = "library-" + (entry.file?.episodeSeasonID ?? entry.file?.seasonNumber.map(String.init) ?? "unsorted")
+    let season = entry.directory.row(containing: entry.id)?.season
+    seasonID = season.flatMap { entry.directory.seasons.firstIndex(of: $0) }.map { "library-season-\($0)" }
   }
 
   static func library(_ item: ServerMediaItem, in directory: LibraryEpisodeDirectory) -> BaseItemDto {

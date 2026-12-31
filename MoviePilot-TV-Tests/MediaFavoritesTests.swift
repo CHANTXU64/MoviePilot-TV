@@ -487,7 +487,7 @@ final class MediaFavoritesTests: XCTestCase {
        "season_number":2,"episode_number":2,"tmdb_id":"202"}
       """
     let detail = try await api.sessionScope.favorites.detail(of: item)
-    let favorite = try XCTUnwrap(WatchMarkTarget.favoriteEpisode(item, detail: detail))
+    let favorite = try XCTUnwrap(WatchMarkTarget.libraryEpisode(item, file: XCTUnwrap(detail.item())))
     let card = LibraryCardFocus(item: .init(id: "both", title: "单集", type: "电视剧", server_type: .jellyfin,
       item_id: "both"), server: server.name, origin: server.destination)
     let marks = api.sessionScope.watchMarks
@@ -1513,7 +1513,7 @@ final class MediaFavoritesTests: XCTestCase {
          "season_number":2,"episode_number":2,"tmdb_id":"202"}
         """
       let detail = try await api.sessionScope.favorites.detail(of: item)
-      let target = try XCTUnwrap(WatchMarkTarget.favoriteEpisode(item, detail: detail))
+      let target = try XCTUnwrap(WatchMarkTarget.libraryEpisode(item, file: XCTUnwrap(detail.item())))
       backend.directItems = ["""
         {"Id":"both","Name":"合并集","Type":"Episode","SeriesId":"s1","ParentIndexNumber":2,
          "IndexNumber":2,"IndexNumberEnd":3,"ProviderIds":{"Tmdb":"202"}}
@@ -3024,13 +3024,22 @@ final class MediaFavoritesTests: XCTestCase {
     let item = try XCTUnwrap(model.paginator.items.first)
     let favorites = service.sessionScope.favorites
     XCTAssertEqual(favorites.status(of: item.target), .known(true))
+    backend.episodeLists = [1: [.init("e1", 1, 101)]]
+    let server = try XCTUnwrap(service.sessionScope.playbackCoordinator.favoriteServers.first {
+      $0.name == item.target.server
+    })
+    let movie = LibraryMovie(server: server, itemID: item.target.itemID, card: MediaServerPlayItem(item),
+      library: .init(server: server, info: .favorites))
+    let detail = LibraryMovieDetailModel(api: service, movie: movie)
+    await detail.load()
+    XCTAssertNotNil(detail.episodeTarget("e1"))
     backend.missing = ["e1"]
     let gate = backend.holdNext("/favorites/status")
     let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
     let previous = scene.windows.first(where: \.isKeyWindow)
     let window = UIWindow(windowScene: scene)
-    window.rootViewController = UIHostingController(rootView: FavoriteEpisodeSheet(
-      viewModel: model, favorites: favorites, favorite: item, onPlay: { XCTFail("不能自动播放") }))
+    window.rootViewController = UIHostingController(rootView: LibraryEpisodeOptions(
+      model: detail, api: service, play: { _ in XCTFail("不能自动播放") }, fileID: item.target.itemID))
     window.makeKeyAndVisible()
     defer {
       gate.signal()

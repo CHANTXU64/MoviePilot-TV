@@ -850,7 +850,7 @@ struct MoviePilotMediaClient: Sendable {
     if capped(seasons.count) { gaps.append(gap(nil, "季列表可能还有下一页", kind: .possibleNextPage)) }
     var seen = Set<String>()
     let duplicates = Set(files.compactMap { seen.insert($0.id).inserted ? nil : $0.id })
-    if !duplicates.isEmpty { gaps.append(gap(nil, "单集编号重复")) }
+    if !duplicates.isEmpty { gaps.append(gap(nil, "单集编号重复", kind: .conflictingIDs)) }
     var unique = files.filter { !duplicates.contains($0.id) }
     for index in unique.indices {
       let key = PlaybackItemCache.Key(server: server, itemID: unique[index].id)

@@ -29,7 +29,7 @@ struct LibraryEpisodeShelf: View {
     let page = episodes[start..<min(episodes.count, start + pageSize)]
     let choices = seasons.enumerated().map { offset, value in
       EpisodeSeasonOption(id: offset, title: directory?.titles[value]?.nilIfBlank ??
-        value.number.map { $0 == 0 ? "特别篇" : "第 \($0) 季" } ?? "未编号季 \(offset + 1)")
+        value.number.map { $0 == 0 ? "特别篇" : "第 \($0) 季" } ?? "未编号季 \(offset + 1)", number: value.number)
     }
     EpisodeShelf(
       seasons: choices, season: season.flatMap { seasons.firstIndex(of: $0) },
@@ -90,26 +90,37 @@ struct LibraryEpisodeShelf: View {
 
 /// 面板只允许在本集的副本中选择文件，版本、音轨和字幕沿用普通详情控件。
 struct LibraryEpisodeOptions: View {
+  @Environment(\.dismiss) private var dismiss
   @ObservedObject var model: LibraryMovieDetailModel
   let api: APIService
-  let row: LibraryEpisodeDirectory.Row
   let play: (PlaybackTarget) -> Void
   @State var fileID: String
   @State private var selection: EpisodeFileSelection?
   @State private var failed = false
   @FocusState private var focusesPlay: Bool
-
-  private var file: ServerMediaItem { row.copies.first { $0.id == fileID } ?? row.item }
-  private var target: PlaybackTarget? {
-    model.episodeTarget(file.id, pick: selection?.details.file.itemID == file.id ? selection?.pick : nil)
-  }
+  @FocusState private var focusesFavorite: Bool
 
   var body: some View {
+    if let directory = model.directory, let row = directory.row(containing: fileID), let file = directory.file(fileID) {
+      options(row: row, file: file)
+    } else {
+      ReadingSheet(title: model.title, blocks: [ReadingBlock("这一集已不在当前目录中")])
+    }
+  }
+
+  private func options(row: LibraryEpisodeDirectory.Row, file: ServerMediaItem) -> some View {
     let episode = MoviePilotEpisode(library: row, index: 0)
     let copies = row.copies.filter(\.hasFile)
-    ReadingSheet(
+    let item = FavoriteTarget(server: model.movie.server.name, itemID: file.id,
+      serverType: model.movie.card.serverType, destination: model.movie.server.destination)
+    let saved = model.movie.library?.isFavorites == true && model.movie.itemID == file.id
+    let status = item.map { api.sessionScope.favorites.status(of: $0) }
+    let missing = saved && status == .missing
+    let pick = selection?.details.file.itemID == file.id ? selection?.pick : nil
+    let target = missing ? nil : model.episodeTarget(file.id, pick: pick)
+    return ReadingSheet(
       title: episode.cardTitle, blocks: EpisodeActionSheet.blocks(for: episode),
-      focusesBodyByDefault: target == nil, size: target == nil ? .compact : .expanded,
+      focusesBodyByDefault: target == nil && !missing, size: target == nil ? .compact : .expanded,
       minimumReadingHeight: target == nil ? nil : 160
     ) {
       VStack(alignment: .leading, spacing: 20) {
@@ -120,10 +131,10 @@ struct LibraryEpisodeOptions: View {
           SheetActionButton(title: file.watchState.resumes ? "继续播放" : "播放",
             systemImage: AppSymbol.play, loadingTitle: "", isLoading: false, focus: $focusesPlay) { play(target) }
         }
-        if let item = FavoriteTarget(server: model.movie.server.name, itemID: file.id,
-          serverType: model.movie.card.serverType, destination: model.movie.server.destination) {
-          SheetFavoriteButton(favorites: api.sessionScope.favorites, itemID: item, target: "这一集")
-          if let mark = WatchMarkTarget.libraryEpisode(item, file: file),
+        if let item {
+          SheetFavoriteButton(favorites: api.sessionScope.favorites, itemID: item, target: "这一集",
+            allowsRemovingMissing: saved, focus: $focusesFavorite)
+          if !missing, let mark = model.episodeWatchMarkTarget(item),
             selection == nil || selection?.watchMarkItemID == file.id {
             WatchMarkButton(marks: api.sessionScope.watchMarks, target: mark)
           }
@@ -136,9 +147,9 @@ struct LibraryEpisodeOptions: View {
             PickerOption(title: "\(index + 1) · \(copy.path?.nilIfBlank ?? copy.name ?? copy.id)", value: copy.id)
           })
         }
-        if let visible = selection, visible.details.file.itemID == file.id {
+        if target != nil, let visible = selection, visible.details.file.itemID == file.id {
           EpisodeFileSection(selection: Binding(get: { visible }, set: { selection = $0 }))
-        } else if failed {
+        } else if target != nil, failed {
           Text("无法读取版本和轨道，可尝试直接播放").font(.caption)
         } else if target != nil {
           PlaybackFileLoading(message: "正在读取版本和轨道")
@@ -146,8 +157,13 @@ struct LibraryEpisodeOptions: View {
       }
       .padding(.top, 24)
     }
-    .defaultFocus($focusesPlay, true)
-    .task(id: file.id) {
+    .defaultFocus(missing ? $focusesFavorite : $focusesPlay, true)
+    .onChange(of: status) { previous, current in
+      guard saved else { return }
+      if current == .missing { focusesFavorite = true }
+      if previous == .missing, current == .known(false) { dismiss() }
+    }
+    .task(id: target == nil ? nil : file.id) {
       selection = nil
       failed = false
       guard case .libraryEpisode(let entry, _) = target else { return }

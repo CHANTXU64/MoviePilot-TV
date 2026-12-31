@@ -360,7 +360,7 @@ private struct EpisodeBrowser: View {
 
   private var seasonOptions: [EpisodeSeasonOption] {
     seasons.compactMap { season in
-      season.season_number.map { EpisodeSeasonOption(id: $0, title: seasonName(season, number: $0)) }
+      season.season_number.map { EpisodeSeasonOption(id: $0, title: seasonName(season, number: $0), number: $0) }
     }
   }
 
@@ -1384,21 +1384,26 @@ enum MediaDetailEpisodeSeasons {
     titles.count <= maxChipCount && titles.reduce(0) { $0 + $1.count } <= maxChipCharacters
   }
 
-  static func menuGroups(_ options: [PickerOption<Int>]) -> [ShelfMenuOptionGroup<Int>] {
+  static func menuGroups(_ options: [EpisodeSeasonOption]) -> [ShelfMenuOptionGroup<Int>] {
     let size = 50
     guard options.count > size else { return [] }
 
     // 特别篇在最后（见 `SeasonDisplayOrder`），单独成组，不计入季号范围。
-    let regular = options.filter { $0.value != 0 }
+    let regular = options.filter { $0.number != 0 }
     var groups: [ShelfMenuOptionGroup<Int>] = []
     for range in DetailPageRanges.ranges(count: regular.count, size: size) {
-      let first = regular[range.lowerBound].value
-      let last = regular[range.upperBound - 1].value
-      let title = first == last ? "第 \(first) 季" : "第 \(first)–\(last) 季"
-      groups.append(ShelfMenuOptionGroup(id: first, title: title, options: Array(regular[range])))
+      let first = regular[range.lowerBound]
+      let last = regular[range.upperBound - 1]
+      let title: String
+      if let start = first.number, let end = last.number, start != end || range.count == 1 {
+        title = start == end ? "第 \(start) 季" : "第 \(start)–\(end) 季"
+      } else {
+        title = range.count == 1 ? first.title : "\(first.title) – \(last.title)"
+      }
+      groups.append(ShelfMenuOptionGroup(id: first.id, title: title, options: regular[range].map(\.choice)))
     }
-    if let specials = options.first(where: { $0.value == 0 }) {
-      groups.append(ShelfMenuOptionGroup(id: specials.value, title: nil, options: [specials]))
+    for special in options where special.number == 0 {
+      groups.append(ShelfMenuOptionGroup(id: special.id, title: nil, options: [special.choice]))
     }
     return groups
   }
