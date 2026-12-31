@@ -13,7 +13,9 @@ final class LibraryMovieDetailModel: ObservableObject {
   @Published private(set) var failed = false
   @Published private(set) var standalone: ServerMediaItem?
   @Published private(set) var directory: LibraryEpisodeDirectory?
-  @Published private(set) var episodeError: String?
+  @Published private var seriesResolutionError: String?
+  @Published private var directoryError: String?
+  var episodeError: String? { seriesResolutionError ?? directoryError }
   private var completedRevision = 0
   private(set) var requestedSeason: LibraryEpisodeDirectory.Season?
   private(set) var requestedEpisode: String?
@@ -122,15 +124,16 @@ final class LibraryMovieDetailModel: ObservableObject {
         return
       }
     }
+    directoryError = nil
     guard let id = movie.itemID, let server = coordinator.libraryMovieServer(movie) else {
-      episodeError = "服务器没有提供可用的剧集编号"
+      seriesResolutionError = "服务器没有提供可用的剧集编号"
       return
     }
     if needsBrowseUpgrade {
-      episodeError = "浏览剧集需要 MoviePilot \(InAppPlaybackAvailability.libraryBrowseMinimumVersion) 或更高版本"
+      seriesResolutionError = "浏览剧集需要 MoviePilot \(InAppPlaybackAvailability.libraryBrowseMinimumVersion) 或更高版本"
       return
     }
-    episodeError = nil
+    seriesResolutionError = nil
     let kind = movie.card.playbackKind
     var series = kind == .series ? id : movie.card.browseSeriesID?.nilIfBlank
     var number = movie.card.browseSeason
@@ -142,7 +145,7 @@ final class LibraryMovieDetailModel: ObservableObject {
         guard !Task.isCancelled, isCurrent else { return }
         let type = actual.item_type.lowercased()
         guard kind == .unspecifiedTV || (type == "season" && kind == .season) || (type == "episode" && kind == .episode)
-        else { episodeError = "媒体条目已变化，请重新打开"; return }
+        else { seriesResolutionError = "媒体条目已变化，请重新打开"; return }
         if type == "series" {
           series = id
           parent = actual
@@ -181,7 +184,7 @@ final class LibraryMovieDetailModel: ObservableObject {
       }
     }
     guard !Task.isCancelled, isCurrent else { return }
-    guard let series else { episodeError = "无法确定所属剧集，请重试"; return }
+    guard let series else { seriesResolutionError = "无法确定所属剧集，请重试"; return }
     let ref = LibrarySeries(server: movie.server, id: series)
     if standalone != nil || (seriesID != nil && seriesID != series) {
       standalone = nil
@@ -201,12 +204,12 @@ final class LibraryMovieDetailModel: ObservableObject {
       }
       guard !Task.isCancelled, isCurrent else { return }
       directory = result
-      if requestedEpisode != nil, result.file(id) == nil { episodeError = "所选分集已不在当前目录中" }
-      else if kind == .season, anchoredSeason == nil { episodeError = "所选季已不在当前目录中" }
-      else if !result.gaps.isEmpty { episodeError = "部分剧集读取失败，请重试" }
+      if requestedEpisode != nil, result.file(id) == nil { directoryError = "所选分集已不在当前目录中" }
+      else if kind == .season, anchoredSeason == nil { directoryError = "所选季已不在当前目录中" }
+      else if !result.gaps.isEmpty { directoryError = "部分剧集读取失败，请重试" }
     } catch {
       guard !Task.isCancelled, isCurrent else { return }
-      episodeError = "剧集读取失败，请重试"
+      directoryError = "剧集读取失败，请重试"
     }
     await metadata
   }
@@ -294,7 +297,8 @@ final class LibraryMovieDetailModel: ObservableObject {
   }
 
   private var awaitingDetail: Bool {
-    detail == nil && standalone == nil && !failed && episodeError == nil
+    // 确定所属剧后，目录读取失败不代表并行加载的整剧资料已经返回。
+    detail == nil && standalone == nil && !failed && seriesResolutionError == nil
       && movie.itemID != nil && api.canBrowseLibrary(on: movie.server)
   }
 

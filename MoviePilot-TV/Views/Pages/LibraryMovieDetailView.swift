@@ -163,6 +163,7 @@ struct LibraryMovieDetailView: View {
   }
 
   private func cancelRequests() {
+    retrying = false
     tmdbTask?.cancel()
     tmdbTask = nil
     model.similar.cancel()
@@ -220,7 +221,7 @@ struct LibraryMovieDetailView: View {
         }
         if (model.problem != nil || retrying) && !model.needsBrowseUpgrade {
           Button(action: retryLoading) { LoadingIcon(systemImage: AppSymbol.retry, isLoading: retrying) }
-            .disabled(retrying)
+            .disabled(!active || retrying)
             .buttonBorderShape(.circle)
             .accessibilityLabel("重新读取媒体库详情")
             .focused($accessory, equals: .retry)

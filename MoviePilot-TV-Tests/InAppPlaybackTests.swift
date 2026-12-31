@@ -36008,6 +36008,49 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(home.continueWatchingAction(for: resume, server: "mp"), .detail)
   }
 
+  func testLibrarySeriesDirectoryErrorDoesNotFinishPendingMetadata() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let (coordinator, api, _) = mpPlayback()
+    _ = try await mpConnection(coordinator)
+    let server = try XCTUnwrap(coordinator.favoriteCatalog?.server(named: "mp"))
+    let origin = MediaLibraryServer(name: "mp", destination: server.destination)
+    let card = MediaServerPlayItem(id: "s1", title: "片段", type: "电视剧", server_type: .jellyfin,
+      item_id: FlexibleString("s1"), item_type: "Series")
+    let model = LibraryMovieDetailModel(api: api, movie: .init(server: origin, itemID: "s1", card: card, library: nil))
+    let gate = DispatchSemaphore(value: 0)
+    let second = #"{"item_id":"season2","item_type":"Season","title":"第二季","season_number":2,"series_id":"s1","child_count":1}"#
+    _ = try mpSeriesFixture()
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|seasons|s1"] = "[\(Self.mpSeason),\(second)]"
+      $0.browse["mp|season-episodes|s1|season2"] = "[]"
+      $0.browse["mp|detail|s1"] = String(Self.mpSeries.dropLast()) + #","backdrop":"https://images.example/bg.jpg"}"#
+      $0.browseGates["mp|detail|s1"] = gate
+    }
+    let load = Task { await model.load(revision: 0) }
+    defer { load.cancel(); gate.signal() }
+    try await waitUntil { model.episodeError != nil && self.mpReads.contains { $0.url.lastPathComponent == "detail" } }
+    XCTAssertNotNil(model.episodeTarget("e1"))
+    XCTAssertNil(model.detail)
+    XCTAssertNil(model.watchMarkTarget)
+    XCTAssertFalse(model.background(allowsRequests: true).revealsPosterWithoutBackdrop)
+    gate.signal()
+    await load.value
+    XCTAssertNotNil(model.episodeError)
+    XCTAssertEqual(model.watchMarkTarget?.tmdbID, 100)
+    XCTAssertNotNil(model.background(allowsRequests: true).backdrop.url)
+
+    let season = MediaServerPlayItem(id: "orphan", title: "第一季", type: "电视剧", server_type: .jellyfin,
+      item_id: FlexibleString("orphan"), item_type: "Season")
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|orphan"] = #"{"item_id":"orphan","item_type":"Season","title":"第一季","season_number":1}"#
+    }
+    let orphan = LibraryMovieDetailModel(api: api, movie: .init(server: origin, itemID: "orphan", card: season, library: nil))
+    await orphan.load()
+    XCTAssertNotNil(orphan.episodeError)
+    XCTAssertNil(orphan.watchMarkTarget)
+    XCTAssertTrue(orphan.background(allowsRequests: true).revealsPosterWithoutBackdrop, "无法定位整剧时应结束等待")
+  }
+
   func testLibrarySeriesReactivationCompletesCancelledMetadataWithoutReloadingSeasons() async throws {
     enableInAppPlaybackPreferenceForTest()
     let (coordinator, api, _) = mpPlayback()
@@ -36034,9 +36077,19 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(model.title, "长风渡")
     XCTAssertEqual(model.serverTMDBID, 100)
     XCTAssertEqual(mpReads.filter { $0.url.lastPathComponent == "seasons" }.count, 1)
+    let retryGate = DispatchSemaphore(value: 0)
+    defer { retryGate.signal() }
+    PlaybackURLProtocol.stub.configure { $0.browseGates["mp|seasons|s1"] = retryGate }
+    let retry = Task { await model.load(revision: 1) }
+    try await waitUntil { self.mpReads.filter { $0.url.lastPathComponent == "seasons" }.count == 2 }
+    retry.cancel()
+    PlaybackURLProtocol.stub.configure { $0.browseGates["mp|seasons|s1"] = nil }
+    retryGate.signal()
+    await retry.value
     await model.load(revision: 1)
+    XCTAssertEqual(mpReads.filter { $0.url.lastPathComponent == "seasons" }.count, 3, "取消的重试应在回页后补读")
     await model.load(revision: 1)
-    XCTAssertEqual(mpReads.filter { $0.url.lastPathComponent == "seasons" }.count, 2)
+    XCTAssertEqual(mpReads.filter { $0.url.lastPathComponent == "seasons" }.count, 3, "补读成功后不再强刷")
   }
 
   func testLibrarySeriesRefreshKeepsOnlyConfirmedOwnersAndPlayableEpisodes() async throws {
