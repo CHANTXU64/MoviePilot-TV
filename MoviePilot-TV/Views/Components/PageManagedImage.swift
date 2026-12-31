@@ -22,6 +22,8 @@ struct PageManagedImage: View {
   var fadeDuration: TimeInterval = 0.25
   /// 按比例完整显示（留空的地方透明）；默认按比例填满、裁掉多出的部分。
   var fitsWholeImage = false
+  /// 动图是否播放，需要搭配 `AnimatedImageProcessor`。关掉时停在当前这一帧。
+  var playsAnimation = false
   var onSuccess: (() -> Void)?
   var onFailure: (() -> Void)?
 
@@ -37,6 +39,7 @@ struct PageManagedImage: View {
       loadsDiskFileSynchronously: loadsDiskFileSynchronously,
       fadeDuration: fadeDuration,
       fitsWholeImage: fitsWholeImage,
+      playsAnimation: playsAnimation,
       onSuccess: onSuccess,
       onFailure: onFailure,
       lifecycle: pageImageLifecycle,
@@ -60,6 +63,7 @@ private struct PageManagedImageSurface: UIViewRepresentable {
   let loadsDiskFileSynchronously: Bool
   let fadeDuration: TimeInterval
   let fitsWholeImage: Bool
+  let playsAnimation: Bool
   let onSuccess: (() -> Void)?
   let onFailure: (() -> Void)?
   let lifecycle: PageImageLifecycle?
@@ -79,6 +83,7 @@ private struct PageManagedImageSurface: UIViewRepresentable {
   ) {
     guard let imageView = uiView as? PageManagedImageView else { return }
     imageView.contentMode = fitsWholeImage ? .scaleAspectFit : .scaleAspectFill
+    imageView.playsAnimation = playsAnimation
     imageView.configure(
       url: url,
       processor: processor,
@@ -358,6 +363,10 @@ final class PageImageSlot: PageImageResource, GridImageDemandResource {
     guard let service, service.isValid else { isRetrieving = false; return }
     var options = service.imageOptions(for: url)
     options.append(.processor(processor))
+    if let serializer = processor as? any CacheSerializer {
+      // 等写进磁盘再显示：动图要从缓存文件里读。
+      options += [.cacheSerializer(serializer), .waitForCache]
+    }
     if let scaleFactor {
       options.append(.scaleFactor(scaleFactor))
     }
@@ -413,6 +422,12 @@ final class PageImageSlot: PageImageResource, GridImageDemandResource {
       }
       surface.notifySuccess(for: key)
     }
+  }
+
+  /// 读出动图的帧；静态图返回 nil。
+  func loadAnimation() async -> AnimatedImageFrames? {
+    guard let processor = processor as? AnimatedImageProcessor, let service else { return nil }
+    return await processor.frames(cacheKey: service.imageSource(for: url).cacheKey, scale: scaleFactor ?? 1)
   }
 
   /// 接收一次失败结果。下载回调与状态机测试共用同一生产转换入口。
@@ -571,6 +586,15 @@ final class PageManagedImageView: UIImageView {
   private var failureHandler: (() -> Void)?
   private(set) var lastInstallFadeDuration: TimeInterval?
 
+  /// 关掉时停在当前这一帧，再打开时接着播。
+  var playsAnimation = false {
+    didSet { if playsAnimation != oldValue { updatePlayback() } }
+  }
+  /// 图片已经完整显示出来（淡入结束），可以开始换帧。
+  private var isImageSettled = false
+  private var frameIndex = 0
+  private var playback: Task<Void, Never>?
+
   func configure(
     url: URL?,
     processor: any ImageProcessor,
@@ -683,23 +707,62 @@ final class PageManagedImageView: UIImageView {
   fileprivate func install(_ image: UIImage, fadeDuration: TimeInterval, replacesCurrentImage: Bool = false) {
     layer.removeAllAnimations()
     lastInstallFadeDuration = fadeDuration
+    isImageSettled = false
+    frameIndex = 0
+    updatePlayback()
     guard fadeDuration > 0, self.image == nil || replacesCurrentImage else {
       self.image = image
+      isImageSettled = true
+      updatePlayback()
       return
     }
     UIView.transition(
       with: self,
       duration: fadeDuration,
       options: .transitionCrossDissolve,
-      animations: { self.image = image }
+      animations: { self.image = image },
+      completion: { [weak self] _ in
+        // 淡入时换帧看不到，淡入完再播，免得一下跳过好几帧。
+        guard let self, self.image === image else { return }
+        self.isImageSettled = true
+        self.updatePlayback()
+      }
     )
   }
 
   fileprivate func clearRenderedImage() {
     layer.removeAllAnimations()
     lastInstallFadeDuration = nil
+    isImageSettled = false
+    updatePlayback()
     image = nil
     layer.contents = nil
+  }
+
+  override func didMoveToWindow() {
+    super.didMoveToWindow()
+    updatePlayback()
+  }
+
+  /// 每次播放现读动图，停下就释放。封面要一直动，不看文件里写的循环次数。
+  private func updatePlayback() {
+    playback?.cancel()
+    playback = nil
+    guard playsAnimation, isImageSettled, window != nil, let slot else { return }
+    playback = Task { [weak self, weak slot, frameIndex] in
+      guard let animation = await slot?.loadAnimation() else { return }
+      var index = frameIndex % animation.delays.count
+      while !Task.isCancelled {
+        let due = ContinuousClock.now + .seconds(animation.delays[index])
+        index = (index + 1) % animation.delays.count
+        // 趁上一帧还在显示先解好下一帧；解不出来就停在当前画面。
+        guard let frame = await animation.frame(at: index) else { return }
+        try? await Task.sleep(until: due, clock: .continuous)
+        guard !Task.isCancelled, let self else { return }
+        self.image = frame
+        self.frameIndex = index
+      }
+    }
   }
 
   fileprivate func notifySuccess(for key: String) {

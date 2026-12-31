@@ -16,10 +16,13 @@ struct MediaLibraryCard: View {
   private static let blurredSize = CGSize(width: 64, height: 96)
 
   @EnvironmentObject private var apiService: APIService
+  @Environment(\.accessibilityReduceMotion) private var reduceMotion
+  @Environment(\.accessibilityPlayAnimatedImages) private var playsAnimatedImages
   let library: MediaLibrary
   /// 多台服务器时才写服务器名。
   let showsServerName: Bool
   let loadsImage: Bool
+  var isPageActive = true
   let action: () -> Void
 
   @FocusState private var isFocused: Bool
@@ -86,11 +89,13 @@ struct MediaLibraryCard: View {
     PageManagedImage(
       url: imageURL,
       processor: hasCover
-        ? DownsamplingImageProcessor(size: Self.size)
+        ? AnimatedImageProcessor(size: Self.size)
         : DownsamplingImageProcessor(size: Self.blurredSize) |> BlurImageProcessor(blurRadius: 5),
       isEnabled: loadsImage || isFocused,
       participatesInPageLifecycle: true,
       skipsMemoryCache: true,
+      // 一屏有好几张卡，只播选中的那张。
+      playsAnimation: isFocused && isPageActive && !reduceMotion && playsAnimatedImages,
       onFailure: {
         if let coverImage { unavailableCover = coverImage }
       }

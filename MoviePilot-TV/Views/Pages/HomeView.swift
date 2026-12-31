@@ -111,6 +111,7 @@ struct HomeView: View {
                 let rows = libraryList.visibleLibraries.filter { !libraryRows.isHidden($0) }
                 MediaLibraryCardsSection(
                   list: libraryList, rowScroll: rowScroll,
+                  isPageActive: isPageActive,
                   focusedRow: $focusedRow,
                   onOpen: openLibrary,
                   onRetry: { libraryListRetries += 1 })
@@ -545,6 +546,7 @@ struct MediaLibraryCardRows<Card: View>: View {
 private struct MediaLibraryCardsSection: View {
   @ObservedObject var list: MediaLibraryListModel
   let rowScroll: FocusRowScroll
+  let isPageActive: Bool
   let focusedRow: FocusState<HomeRow?>.Binding
   let onOpen: (MediaLibrary) -> Void
   let onRetry: () -> Void
@@ -562,7 +564,10 @@ private struct MediaLibraryCardsSection: View {
 
         if !libraries.isEmpty {
           MediaLibraryCardRows(libraries: libraries, rowScroll: rowScroll) { library, nearby in
-            MediaLibraryCard(library: library, showsServerName: list.hasMultipleServers, loadsImage: nearby) {
+            MediaLibraryCard(
+              library: library, showsServerName: list.hasMultipleServers, loadsImage: nearby,
+              isPageActive: isPageActive
+            ) {
               onOpen(library)
             }
             .focused(focusedRow, equals: .libraryCard(library.id))
