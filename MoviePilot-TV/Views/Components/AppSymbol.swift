@@ -69,6 +69,7 @@ nonisolated enum AppSymbol {
   static let aiReorganize = "wand.and.stars"
   /// 应用内播放影片；订阅的“恢复”用 `resume`，两者不混用。
   static let play = "play.fill"
+  static let trailer = "movieclapper"
   /// 遥控器上的播放/暂停键。
   static let playPauseButton = "playpause.fill"
   static let openInLibrary = "arrow.up.right.square"

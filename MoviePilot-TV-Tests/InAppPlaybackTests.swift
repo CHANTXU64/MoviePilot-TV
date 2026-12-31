@@ -2587,6 +2587,492 @@ final class PlaybackCoordinatorTests: XCTestCase {
     }
   }
 
+  func testDetailTrailerUsesBoundEmbyUserAndSeparateFileOnly() async throws {
+    configureBinding(Self.validBinding)
+    PlaybackURLProtocol.stub.configure {
+      $0.items["\(Self.lan)|m1"] = """
+        {"Id":"m1","Type":"Movie","ProviderIds":{"Tmdb":"123"},"LocalTrailerCount":1,
+          "RemoteTrailers":[{},{"Url":"https://youtu.be/aBC1234_-XY"}]}
+        """
+      $0.localTrailers["\(Self.lan)|m1"] = """
+        [{},{"Id":"m1","Type":"Trailer"},{"Id":"m2","Type":"Movie"},{"Id":"tr1","Type":"Trailer"}]
+        """
+    }
+    let api = makeService()
+    let coordinator = makeCoordinator(api)
+    let target = PlaybackTarget.libraryItem(
+      itemID: "m1", expected: LibraryItemExpectation(media: MediaInfo(tmdb_id: 123, type: "电影")), owner: "emby")
+    let result = await coordinator.trailerInfo(for: target)
+    let source = try XCTUnwrap(result)
+    XCTAssertTrue(source.hasLocal)
+    XCTAssertEqual(source.video?.value, "aBC1234_-XY")
+    let routes = await coordinator.localTrailer(source)
+    XCTAssertEqual(routes?.first?.payload.url?.path, "/Videos/tr1/stream.mp4")
+    let requests = PlaybackURLProtocol.stub.requests()
+    XCTAssertTrue(requests.contains { $0.url.path == "/Users/u-guest/Items/m1/LocalTrailers" })
+    XCTAssertFalse(requests.contains { $0.url.path.contains("/Sessions/") || $0.url.path.contains("/m1/PlaybackInfo") })
+    PlaybackURLProtocol.stub.configure { $0.items["\(Self.lan)|m1"] = #"{"Id":"m1","Type":"Movie","ProviderIds":{"Tmdb":"999"}}"# }
+    let changed = await coordinator.localTrailer(source)
+    XCTAssertNil(changed)
+    XCTAssertEqual(PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/LocalTrailers") }.count, 1)
+  }
+
+  private func detailTrailerPlan(
+    itemID: String = "m1", owner: String = "emby", media: MediaInfo = MediaInfo(tmdb_id: 123, type: "电影")
+  ) async throws -> (APIService, TrailerPlan) {
+    enableInAppPlaybackPreferenceForTest()
+    let service = makeService()
+    services.append(service)
+    service.makePlaybackCoordinatorForTesting = {
+      PlaybackCoordinator(
+        apiService: $0, mediaServerSession: PlaybackURLProtocol.session, isEnabledInSettings: { true },
+        tmdbDirectory: OfflineTmdbDirectory())
+    }
+    let target = PlaybackTarget.libraryItem(itemID: itemID, expected: LibraryItemExpectation(media: media), owner: owner)
+    let request = try XCTUnwrap(TrailerRequest(media: media, season: nil, target: target))
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [PlaybackURLProtocol.self]
+    let store = TmdbLookupStore(fileURL: nil, transport: URLSessionTmdbTransport(configuration: config))
+    let found = await request.discover(using: service, store: store)
+    return (service, try XCTUnwrap(found))
+  }
+
+  func testRemoteTrailerOpensYouTubeWithoutMediaRequest() async throws {
+    configureBinding(Self.validBinding)
+    PlaybackURLProtocol.stub.configure {
+      $0.items["\(Self.lan)|m1"] = """
+        {"Id":"m1","Type":"Movie","ProviderIds":{"Tmdb":"123"},"RemoteTrailers":[{"Url":"https://youtu.be/aBC1234_-XY"}]}
+        """
+    }
+    let (api, plan) = try await detailTrailerPlan()
+    guard case .youtube(let video) = plan.source else { return XCTFail("应直接跳转 YouTube") }
+    XCTAssertEqual(video.appURL.absoluteString, "youtube://watch/aBC1234_-XY")
+    XCTAssertTrue(plan.canPlay(using: api))
+    XCTAssertNil(api.sessionScope.playbackCoordinator.session)
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains {
+      $0.url.path.hasSuffix("/LocalTrailers") || $0.url.path.contains("PlaybackInfo") || $0.url.path.contains("/Sessions/")
+    })
+  }
+
+  func testEmbySeriesTrailerStaysVisibleWhenSeasonArrives() async throws {
+    configureBinding(Self.validBinding)
+    PlaybackURLProtocol.stub.configure {
+      $0.items["\(Self.lan)|m1"] = """
+        {"Id":"m1","Type":"Series","ProviderIds":{"Tmdb":"123"},"RemoteTrailers":[{"Url":"https://youtu.be/aBC1234_-XY"}]}
+        """
+    }
+    let media = MediaInfo(tmdb_id: 123, type: "电视剧")
+    let (api, initial) = try await detailTrailerPlan(media: media)
+    func libraryReads() -> [String] {
+      PlaybackURLProtocol.stub.requests().map(\.url.path).filter { $0.hasSuffix("/Items") || $0.hasSuffix("/Items/m1") }
+    }
+    let beforeSeason = libraryReads()
+    XCTAssertTrue(beforeSeason.contains { $0.hasSuffix("/Items/m1") })
+    let request = try XCTUnwrap(TrailerRequest(media: media, season: 1, target: initial.request.target))
+    let visible = try XCTUnwrap(initial.matching(request, using: api))
+    XCTAssertEqual(visible.id, initial.id)
+    XCTAssertEqual(visible.request.season, 1)
+    let result = await visible.play(using: api) { _, _ in XCTFail("整剧链接不应请求本地文件"); return .failedToStart }
+    XCTAssertEqual(result, .youtube(URL(string: "youtube://watch/aBC1234_-XY")!))
+
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+    var plan: TrailerPlan? = initial
+    let binding = Binding<TrailerPlan?>(get: { plan }, set: { plan = $0 })
+    let view = Color.clear.modifier(TrailerPresentation(
+      api: api, request: request, plan: binding, presented: .constant(nil), onResult: { _, _ in }))
+    window.rootViewController = UIHostingController(rootView: view)
+    window.makeKeyAndVisible()
+    try await waitUntil { plan?.request == request }
+    XCTAssertEqual(plan?.id, initial.id)
+    XCTAssertEqual(libraryReads(), beforeSeason, "补齐季号时不应重新定位或读取整剧预告片")
+    let other = PlaybackTarget.libraryItem(itemID: "m2", expected: LibraryItemExpectation(media: media), owner: "emby")
+    XCTAssertNil(initial.matching(TrailerRequest(media: media, season: 1, target: other), using: api))
+    api.invalidate()
+    XCTAssertNil(initial.matching(request, using: api))
+  }
+
+  func testLocalSeriesTrailerFallbackUsesLatestSeason() async throws {
+    configureBinding(Self.validBinding)
+    PlaybackURLProtocol.stub.configure {
+      $0.items["\(Self.lan)|m1"] = #"{"Id":"m1","Type":"Series","ProviderIds":{"Tmdb":"123"},"LocalTrailerCount":1}"#
+      $0.localTrailers["\(Self.lan)|m1"] = #"[{"Id":"tr1","Type":"Trailer"}]"#
+      $0.mediaDetails["/api/v1/system/env"] =
+        #"{"success":true,"data":{"TMDB_API_KEY":"fixture","TMDB_API_DOMAIN":"tmdb.playback-tests.local"}}"#
+      $0.trailerVideos = #"{"results":[{"site":"YouTube","type":"Trailer","key":"aBC1234_-XY"}]}"#
+    }
+    let media = MediaInfo(tmdb_id: 123, type: "电视剧")
+    let (api, initial) = try await detailTrailerPlan(media: media)
+    let request = try XCTUnwrap(TrailerRequest(media: media, season: 2, target: initial.request.target))
+    let updated = try XCTUnwrap(initial.matching(request, using: api))
+    let result = await updated.play(using: api) { _, _ in .failedToStart }
+    XCTAssertEqual(result, .youtube(URL(string: "youtube://watch/aBC1234_-XY")!))
+    XCTAssertTrue(PlaybackURLProtocol.stub.requests().contains { $0.url.path == "/3/tv/123/season/2/videos" })
+  }
+
+  func testTMDBTrailerMustBeRecheckedWhenSeasonChanges() async throws {
+    configureBinding(Self.validBinding)
+    PlaybackURLProtocol.stub.configure {
+      $0.items["\(Self.lan)|m1"] = #"{"Id":"m1","Type":"Series","ProviderIds":{"Tmdb":"123"}}"#
+      $0.mediaDetails["/api/v1/system/env"] =
+        #"{"success":true,"data":{"TMDB_API_KEY":"fixture","TMDB_API_DOMAIN":"tmdb.playback-tests.local"}}"#
+      $0.trailerVideos = #"{"results":[{"site":"YouTube","type":"Trailer","key":"aBC1234_-XY"}]}"#
+    }
+    let media = MediaInfo(tmdb_id: 123, type: "电视剧")
+    let (api, initial) = try await detailTrailerPlan(media: media)
+    guard case .youtube = initial.source else { return XCTFail("应查到整剧 TMDB 预告") }
+    XCTAssertNil(initial.matching(TrailerRequest(media: media, season: 1, target: initial.request.target), using: api))
+  }
+
+  func testTrailerFindsSecondCopyAndTriesEmbyRelayBeforeYouTube() async throws {
+    configureBinding(Self.validBinding)
+    PlaybackURLProtocol.stub.configure {
+      $0.providerSearch["\(Self.lan)|tmdb.123"] = """
+        {"Id":"m1","Type":"Movie","ProviderIds":{"Tmdb":"123"}},
+        {"Id":"m2","Type":"Movie","ProviderIds":{"Tmdb":"123"}}
+        """
+      $0.items["\(Self.lan)|m1"] = """
+        {"Id":"m1","Type":"Movie","ProviderIds":{"Tmdb":"123"},"RemoteTrailers":[{"Url":"https://youtu.be/aBC1234_-XY"}]}
+        """
+      $0.items["\(Self.lan)|m2"] = """
+        {"Id":"m2","Type":"Movie","ProviderIds":{"Tmdb":"123"},"LocalTrailerCount":1}
+        """
+      $0.localTrailers["\(Self.lan)|m2"] = #"[{"Id":"tr2","Type":"Trailer","Path":"/library/trailer.strm"}]"#
+      $0.playbackInfo = Self.strmPlaybackInfo
+    }
+    let (api, plan) = try await detailTrailerPlan()
+    guard case .local = plan.source else { return XCTFail("应优先使用第二份副本的本地预告片") }
+    var played: [PlaybackRoute] = []
+    let result = await plan.play(using: api) { route, destination in
+      XCTAssertNotNil(destination)
+      played.append(route)
+      return route.kind == .mediaServer ? .finished : .failedToStart
+    }
+    XCTAssertEqual(result, .finished)
+    XCTAssertEqual(played.map(\.kind), [.strmDirect, .mediaServer])
+    XCTAssertEqual(played.first?.payload.url?.host, "media.example.com")
+    XCTAssertEqual(played.last?.payload.url?.path, "/Videos/tr2/stream.mkv")
+    XCTAssertNil(api.sessionScope.playbackCoordinator.session)
+    let failed = await plan.play(using: api) { _, _ in .failedToStart }
+    XCTAssertEqual(failed, .youtube(URL(string: "youtube://watch/aBC1234_-XY")!))
+  }
+
+  func testTrailerDefersLaterCopiesUntilLocalRoutesFail() async throws {
+    configureBinding(Self.validBinding)
+    PlaybackURLProtocol.stub.configure {
+      $0.providerSearch["\(Self.lan)|tmdb.123"] = """
+        {"Id":"m2","Type":"Movie","ProviderIds":{"Tmdb":"123"}},
+        {"Id":"wrong","Type":"Movie","ProviderIds":{"Tmdb":"123"}},
+        {"Id":"m1","Type":"Movie","ProviderIds":{"Tmdb":"123"}}
+        """
+      $0.items["\(Self.lan)|m2"] = #"{"Id":"m2","Type":"Movie","ProviderIds":{"Tmdb":"123"},"LocalTrailerCount":1}"#
+      $0.items["\(Self.lan)|wrong"] = """
+        {"Id":"wrong","Type":"Movie","ProviderIds":{"Tmdb":"999"},"RemoteTrailers":[{"Url":"https://youtu.be/abcdefghijk"}]}
+        """
+      $0.items["\(Self.lan)|m1"] = """
+        {"Id":"m1","Type":"Movie","ProviderIds":{"Tmdb":"123"},"RemoteTrailers":[{"Url":"https://youtu.be/aBC1234_-XY"}]}
+        """
+      $0.localTrailers["\(Self.lan)|m2"] = #"[{"Id":"tr2","Type":"Trailer","Path":"/library/trailer.strm"}]"#
+      $0.playbackInfo = Self.strmPlaybackInfo
+    }
+    let (api, plan) = try await detailTrailerPlan()
+    let success = await plan.play(using: api) { _, _ in .finished }
+    XCTAssertEqual(success, .finished)
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/Items/m1") })
+    var played: [PlaybackRoute] = []
+    let result = await plan.play(using: api) { route, _ in
+      played.append(route)
+      XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/Items/m1") })
+      return .failedToStart
+    }
+    XCTAssertEqual(played.map(\.kind), [.strmDirect, .mediaServer])
+    XCTAssertEqual(result, .youtube(URL(string: "youtube://watch/aBC1234_-XY")!))
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/system/env") })
+  }
+
+  func testTrailerFindsRemoteOnLaterServerWithoutSwitchingLocalFile() async throws {
+    configureBinding(Self.validBinding)
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = "[\(Self.embyServer(name: "emby", host: Self.lan)),\(Self.embyServer(name: "other", host: Self.wan))]"
+      $0.items["\(Self.lan)|m1"] = #"{"Id":"m1","Type":"Movie","ProviderIds":{"Tmdb":"123"},"LocalTrailerCount":1}"#
+      $0.localTrailers["\(Self.lan)|m1"] = #"[{"Id":"tr1","Type":"Trailer"}]"#
+      $0.providerSearch["\(Self.wan)|tmdb.123"] = #"{"Id":"other1","Type":"Movie","ProviderIds":{"Tmdb":"123"}}"#
+      $0.items["\(Self.wan)|other1"] = """
+        {"Id":"other1","Type":"Movie","ProviderIds":{"Tmdb":"123"},"LocalTrailerCount":1,
+         "RemoteTrailers":[{"Url":"https://youtu.be/aBC1234_-XY"}]}
+        """
+    }
+    let (api, plan) = try await detailTrailerPlan()
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.host == Self.wan })
+    var hosts: [String] = []
+    let result = await plan.play(using: api) { route, _ in
+      hosts.append(route.payload.url?.host ?? "")
+      return .failedToStart
+    }
+    XCTAssertEqual(hosts, [Self.lan])
+    XCTAssertEqual(result, .youtube(URL(string: "youtube://watch/aBC1234_-XY")!))
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/other1/LocalTrailers") })
+  }
+
+  func testTrailerUsesVerifiedEmbyTMDBWhenPageOnlyHasIMDb() async throws {
+    try await checkEmbyTrailerTMDB(hasLocal: false)
+  }
+
+  func testTrailerUsesVerifiedEmbyTMDBWhenLocalFails() async throws {
+    try await checkEmbyTrailerTMDB(hasLocal: true)
+  }
+
+  private func checkEmbyTrailerTMDB(hasLocal: Bool) async throws {
+    configureBinding(Self.validBinding)
+    PlaybackURLProtocol.stub.configure {
+      if hasLocal {
+        $0.providerSearch["\(Self.lan)|imdb.tt123456"] =
+          #"{"Id":"m1","Type":"Movie","ProviderIds":{"Imdb":"tt123456","Tmdb":"222"}}"#
+      }
+      let ids = hasLocal ? #"{"Imdb":"tt123456"}"# : #"{"Imdb":"tt123456","Tmdb":"222"}"#
+      $0.items["\(Self.lan)|m1"] = """
+        {"Id":"m1","Type":"Movie","ProviderIds":\(ids),"LocalTrailerCount":\(hasLocal ? 1 : 0)}
+        """
+      $0.localTrailers["\(Self.lan)|m1"] = #"[{"Id":"tr1","Type":"Trailer"}]"#
+      $0.mediaDetails["/api/v1/system/env"] =
+        #"{"success":true,"data":{"TMDB_API_KEY":"fixture","TMDB_API_DOMAIN":"tmdb.playback-tests.local"}}"#
+      $0.trailerVideos = #"{"results":[{"site":"YouTube","type":"Trailer","key":"aBC1234_-XY"}]}"#
+    }
+    let (api, plan) = try await detailTrailerPlan(media: MediaInfo(tmdb_id: 0, imdb_id: "tt123456", type: "电影"))
+    if hasLocal {
+      guard case .local = plan.source else { return XCTFail("应先尝试本地预告片") }
+      XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/system/env") })
+    }
+    var attempts = 0
+    let result = await plan.play(using: api) { _, _ in attempts += 1; return .failedToStart }
+    XCTAssertEqual(attempts, hasLocal ? 1 : 0)
+    XCTAssertEqual(result, .youtube(URL(string: "youtube://watch/aBC1234_-XY")!))
+    XCTAssertTrue(PlaybackURLProtocol.stub.requests().contains { $0.url.path == "/3/movie/222/videos" })
+  }
+
+  private static let jellyMovie = "aaaa1111bbbb2222cccc3333dddd4444"
+  private static let jellyViewer = "bbbb1111bbbb2222cccc3333dddd4444"
+  private static let jellyTrailer = "cccc1111bbbb2222cccc3333dddd4444"
+
+  private func configureTrailerLibrary(type: String, item: String) {
+    backendVersion = "v3.3.9"
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = """
+        [{"name":"library","type":"\(type)","enabled":true,
+         "config":{"host":"https://\(Self.lan)/prefix","\(type == "plex" ? "token" : "apikey")":"trailer-token"}}]
+        """
+      $0.bindings = """
+        [{"server":"library","server_type":"\(type)","status":"bound","remote_username":"viewer","updated_at":1}]
+        """
+      $0.browse["library|detail|\(item)"] = """
+        {"item_id":"\(item)","server":"library","server_type":"\(type)","item_type":"Movie",
+         "title":"电影","tmdb_id":"123","can_play":true}
+        """
+      $0.users = """
+        [{"Id":"11111111bbbb2222cccc3333dddd4444","Name":"admin","Policy":{"IsAdministrator":true}},
+         {"Id":"\(Self.jellyViewer)","Name":"viewer"}]
+        """
+      $0.items["\(Self.lan)|\(item)"] = """
+        {"Id":"\(item)","Type":"Movie","ProviderIds":{"Tmdb":"123"},
+         "RemoteTrailers":[{"Url":"https://youtu.be/aBC1234_-XY"}]}
+        """
+    }
+  }
+
+  func testJellyfinTrailerUsesBoundUserAndFallsBackToYouTube() async throws {
+    configureTrailerLibrary(type: "jellyfin", item: Self.jellyMovie)
+    PlaybackURLProtocol.stub.configure {
+      $0.localTrailers["\(Self.lan)|\(Self.jellyMovie)"] = """
+        [{"Id":"\(Self.jellyMovie)","Type":"Trailer"},{"Type":"Trailer","Id":"\(Self.jellyTrailer)"}]
+        """
+    }
+    let (api, plan) = try await detailTrailerPlan(itemID: Self.jellyMovie, owner: "library")
+    guard case .local = plan.source else { return XCTFail("应播放 Jellyfin 本地预告片") }
+    var paths: [String] = []
+    let result = await plan.play(using: api) { route, _ in
+      paths.append(route.payload.url?.path ?? "")
+      XCTAssertEqual(route.payload.url?.query, "static=true")
+      XCTAssertEqual(route.payload.headers["Authorization"], #"MediaBrowser Token="trailer-token""#)
+      return .failedToStart
+    }
+    XCTAssertEqual(paths, ["/prefix/Videos/\(Self.jellyTrailer)/stream"])
+    XCTAssertEqual(result, .youtube(URL(string: "youtube://watch/aBC1234_-XY")!))
+    let requests = PlaybackURLProtocol.stub.requests().filter { $0.url.path.contains("/prefix/Items/") }
+    XCTAssertFalse(requests.isEmpty)
+    XCTAssertTrue(requests.allSatisfy { $0.url.query == "userId=" + Self.jellyViewer })
+    XCTAssertNil(api.sessionScope.playbackCoordinator.session)
+  }
+
+  func testJellyfinRemoteOnlyUsesAppLinkWithoutStartingPlayback() async throws {
+    configureTrailerLibrary(type: "jellyfin", item: Self.jellyMovie)
+    let (_, plan) = try await detailTrailerPlan(itemID: Self.jellyMovie, owner: "library")
+    guard case .youtube(let id) = plan.source else { return XCTFail("应直接打开 YouTube") }
+    XCTAssertEqual(id.value, "aBC1234_-XY")
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.contains("/Videos/") })
+  }
+
+  func testPlexEmptyExtrasWithoutMetadataIsAnOrdinaryMiss() async throws {
+    configureTrailerLibrary(type: "plex", item: "42")
+    PlaybackURLProtocol.stub.configure {
+      $0.localTrailers["\(Self.lan)|42"] = #"{"MediaContainer":{"size":0}}"#
+    }
+    let coordinator = makeCoordinator(makeService())
+    let pool = coordinator.serverPoolForTesting
+    let expected = expectation(tmdb: "123")
+    try await pool.withCatalog { catalog in
+      let server = try XCTUnwrap(catalog.playableServer(named: "library"))
+      try await pool.withConnection(to: server) { connection in
+        let mp = try XCTUnwrap(connection as? MoviePilotServerConnection)
+        let adapter = try XCTUnwrap(pool.trailerAdapter(for: mp.client))
+        let detail = try await mp.client.detail("42")
+        let item = try XCTUnwrap(detail?.item())
+        let match = try await adapter.lookup(item: item, expected: expected)
+        XCTAssertNil(match)
+      }
+    }
+    XCTAssertTrue(PlaybackURLProtocol.stub.requests().contains { $0.url.path == "/prefix/library/metadata/42/extras" })
+  }
+
+  func testPlexTrailerOnlyPlaysLocalTrailerPartAndRechecksMovie() async throws {
+    configureTrailerLibrary(type: "plex", item: "42")
+    PlaybackURLProtocol.stub.configure {
+      $0.localTrailers["\(Self.lan)|42"] = #"""
+        {"MediaContainer":{"Metadata":[null,
+          {"type":"clip","subtype":"behindTheScenes","Media":[{"Part":[{"id":1,"key":"/library/parts/1/file.mp4"}]}]},
+          {"type":"clip","subtype":"trailer","guid":"iva://asset","Media":[{"Part":[{"id":2,"key":"/library/parts/2/file.mp4"}]}]},
+          {"type":"clip","subtype":"trailer","Media":[{"Part":[{"id":3,"key":"https://elsewhere.invalid/library/parts/3/file.mp4"}]}]},
+          {"type":"clip","subtype":"trailer","Media":[{"Part":[{"id":3,"key":"/library/parts/33/file.mp4"}]}]},
+          {"type":"clip","ratingKey":"43","subtype":"trailer","Media":[{"Part":[{"id":4,"key":"/library/parts/4/123/file.mp4"}]}]}
+        ]}}
+        """#
+    }
+    let (api, plan) = try await detailTrailerPlan(itemID: "/library/metadata/42", owner: "library")
+    guard case .local = plan.source else { return XCTFail("应播放 Plex 本地预告片") }
+    var urls: [String] = []
+    let result = await plan.play(using: api) { route, _ in
+      urls.append(route.payload.url?.absoluteString ?? "")
+      XCTAssertEqual(route.payload.headers, ["X-Plex-Token": "trailer-token"])
+      return .finished
+    }
+    XCTAssertEqual(urls, ["https://\(Self.lan)/prefix/library/parts/4/123/file.mp4"])
+    XCTAssertEqual(result, .finished)
+    let requests = PlaybackURLProtocol.stub.requests().filter { $0.url.host == Self.lan }
+    XCTAssertTrue(requests.allSatisfy { $0.url.path == "/prefix/library/metadata/42/extras" && $0.url.query == nil })
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["library|detail|42"] = #"{"item_id":"42","item_type":"Movie","title":"另一部","tmdb_id":"888","can_play":true}"#
+    }
+    let changed = await plan.play(using: api) { _, _ in XCTFail("条目已替换"); return .finished }
+    XCTAssertEqual(changed, .unavailable)
+    XCTAssertNil(api.sessionScope.playbackCoordinator.session)
+  }
+
+  private func configurePlexExtrasOnly() {
+    configureTrailerLibrary(type: "plex", item: "42")
+    PlaybackURLProtocol.stub.configure {
+      $0.localTrailers["\(Self.lan)|42"] = #"""
+        {"MediaContainer":{"Metadata":[
+          {"type":"clip","subtype":"deletedScene","Media":[{"Part":[{"id":3,"key":"/library/parts/3/file.mp4"}]}]},
+          {"type":"clip","subtype":"interview","Media":[{"Part":[{"id":5,"key":"/library/parts/5/file.mp4"}]}]},
+          {"type":"clip","subtype":"behindTheScenes","Media":[{"Part":[{"id":7,"key":"/library/parts/7/file.mkv"}]}]}
+        ]}}
+        """#
+      $0.mediaDetails["/api/v1/system/env"] =
+        #"{"success":true,"data":{"TMDB_API_KEY":"fixture","TMDB_API_DOMAIN":"tmdb.playback-tests.local"}}"#
+      $0.trailerVideos = #"{"results":[]}"#
+    }
+  }
+
+  func testPlexExtrasFallbackChoosesMakingOfWhenNoTrailerExists() async throws {
+    configurePlexExtrasOnly()
+    let (api, plan) = try await detailTrailerPlan(itemID: "42", owner: "library")
+    XCTAssertEqual(plan.title, "花絮")
+    var paths: [String] = []
+    let result = await plan.play(using: api) { route, _ in
+      paths.append(route.payload.url?.path ?? "")
+      return .finished
+    }
+    XCTAssertEqual(paths, ["/prefix/library/parts/7/file.mkv"])
+    XCTAssertEqual(result, .finished)
+    XCTAssertTrue(PlaybackURLProtocol.stub.requests().contains { $0.url.path == "/3/movie/123/videos" })
+    XCTAssertNil(api.sessionScope.playbackCoordinator.session)
+  }
+
+  func testPlexYouTubeTrailerPrecedesLocalExtras() async throws {
+    configurePlexExtrasOnly()
+    PlaybackURLProtocol.stub.configure {
+      $0.trailerVideos = #"{"results":[{"site":"YouTube","type":"Trailer","key":"aBC1234_-XY"}]}"#
+    }
+    let (api, plan) = try await detailTrailerPlan(itemID: "42", owner: "library")
+    XCTAssertEqual(plan.title, "预告片")
+    guard case .youtube(let video) = plan.source else { return XCTFail("应先打开 YouTube 预告片") }
+    XCTAssertEqual(video.value, "aBC1234_-XY")
+    XCTAssertNil(api.sessionScope.playbackCoordinator.session)
+  }
+
+  func testJellyfinTrailerNeverBorrowsAnotherUserAfterBindingLoss() async throws {
+    configureTrailerLibrary(type: "jellyfin", item: Self.jellyMovie)
+    PlaybackURLProtocol.stub.configure {
+      $0.localTrailers["\(Self.lan)|\(Self.jellyMovie)"] = """
+        [{"Type":"Trailer","Id":"\(Self.jellyTrailer)"}]
+        """
+    }
+    let (api, plan) = try await detailTrailerPlan(itemID: Self.jellyMovie, owner: "library")
+    guard case .local = plan.source else { return XCTFail("应有可播文件") }
+    PlaybackURLProtocol.stub.configure {
+      $0.bindings = #"[{"server":"library","server_type":"jellyfin","status":"invalid","remote_username":"viewer"}]"#
+    }
+    let result = await plan.play(using: api) { _, _ in XCTFail("绑定失效后不能改用管理员"); return .finished }
+    XCTAssertEqual(result, .youtube(URL(string: "youtube://watch/aBC1234_-XY")!))
+    XCTAssertEqual(PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/LocalTrailers") }.count, 1)
+  }
+
+  func testJellyfinBindingLostWhileLocalTrailersAreInFlightRejectsLateRoute() async throws {
+    configureTrailerLibrary(type: "jellyfin", item: Self.jellyMovie)
+    PlaybackURLProtocol.stub.configure {
+      $0.localTrailers["\(Self.lan)|\(Self.jellyMovie)"] = """
+        [{"Type":"Trailer","Id":"\(Self.jellyTrailer)"}]
+        """
+    }
+    let (api, plan) = try await detailTrailerPlan(itemID: Self.jellyMovie, owner: "library")
+    guard case .local = plan.source else { return XCTFail("应先找到本地预告片") }
+    let coordinator = api.sessionScope.playbackCoordinator
+    let server = try XCTUnwrap(coordinator.serverPoolForTesting.currentServer(named: "library"))
+    let path = "/prefix/Items/\(Self.jellyMovie)/LocalTrailers"
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure { $0.browseGates[path] = gate }
+    let playback = Task {
+      await plan.play(using: api) { _, _ in XCTFail("绑定已失效，不能使用晚到的播放地址"); return .finished }
+    }
+    try await waitUntil { PlaybackURLProtocol.stub.requests().filter { $0.url.path == path }.count == 2 }
+    coordinator.updateBindingInvalid(true, for: server)
+    gate.signal()
+    let result = await playback.value
+    XCTAssertEqual(result, .youtube(URL(string: "youtube://watch/aBC1234_-XY")!))
+  }
+
+  func testPlexAndJellyfinTrailerLookupRespectsMoviePilotOnly() async throws {
+    let key = PlaybackPreferences.moviePilotOnlyKey
+    let saved = UserDefaults.standard.object(forKey: key)
+    defer { UserDefaults.standard.set(saved, forKey: key) }
+    UserDefaults.standard.set(true, forKey: key)
+    for (type, id) in [("jellyfin", Self.jellyMovie), ("plex", "42")] {
+      configureTrailerLibrary(type: type, item: id)
+      let coordinator = makeCoordinator(makeService())
+      let target = PlaybackTarget.libraryItem(itemID: id, expected: expectation(tmdb: "123"), owner: "library")
+      let source = await coordinator.trailerInfo(for: target)
+      XCTAssertNil(source?.file)
+      XCTAssertEqual(source?.tmdbID, 123)
+    }
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.host == Self.lan })
+  }
+
   private var bindingRequests: [PlaybackStub.Recorded] {
     PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/account-bindings") }
   }
@@ -28330,6 +28816,8 @@ private final class PlaybackStub: @unchecked Sendable {
     var playbackInfo = #"{"MediaSources":[]}"#
     /// `host|itemID` → 这个条目自己的 PlaybackInfo（没有时用 `playbackInfo`）
     var playbackInfoByItem: [String: String] = [:]
+    var localTrailers: [String: String] = [:]
+    var trailerVideos: String?
     var additionalParts: [String: String] = [:]
     var partsGate: DispatchSemaphore?
     /// `host|seriesID` → 剧集列表 JSON
@@ -28611,7 +29099,9 @@ private final class PlaybackURLProtocol: URLProtocol {
     }
 
     let path = url.path
-    if path.hasSuffix("/System/Info/Public") {
+    if host == "tmdb.playback-tests.local", let videos = scenario.trailerVideos {
+      respond(200, videos)
+    } else if path.hasSuffix("/System/Info/Public") {
       respond(200, scenario.publicSystemInfo[host] ?? #"{"Id":"srv","Version":"4.8.0.0"}"#)
     } else if path.hasSuffix("/Users") {
       respond(scenario.usersStatus, scenario.users, after: scenario.usersGate)
@@ -28623,6 +29113,9 @@ private final class PlaybackURLProtocol: URLProtocol {
         return
       }
       respond(200, scenario.episodes["\(host)|\(seriesID)"] ?? #"{"Items":[]}"#, after: scenario.episodesGates[host])
+    } else if path.hasSuffix("/LocalTrailers") || path.hasSuffix("/extras") {
+      let itemID = url.deletingLastPathComponent().lastPathComponent
+      respond(200, scenario.localTrailers["\(host)|\(itemID)"] ?? "[]", after: scenario.browseGates[path])
     } else if path.hasSuffix("/AdditionalParts") {
       let itemID = url.deletingLastPathComponent().lastPathComponent
       let parts = scenario.additionalParts["\(host)|\(itemID)"]

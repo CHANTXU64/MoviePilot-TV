@@ -39,6 +39,9 @@ struct SystemView: View {
   @State private var updateNotice: AppChangelogEntry?
   @State private var showLogoutConfirmation = false
   @State private var revokingPlaintext: APIServiceSessionSnapshot?
+  #if MPTV_YOUTUBE_IN_APP
+  @AppStorage(PlaybackPreferences.forceYouTubeAppKey) private var forceYouTubeApp = false
+  #endif
   #if DEBUG || TESTING
   @AppStorage(PlaybackPreferences.discScanDiagnosticsKey) private var discScanDiagnostics = false
   @AppStorage(PlaybackPreferences.nativeVideoFrameDiagnosticsKey) private var nativeVideoFrameDiagnostics = false
@@ -1993,6 +1996,10 @@ struct SystemView: View {
       }
       .font(.body.bold())
       .focused($focusedItem, equals: .moviePilotOnly)
+    #if MPTV_YOUTUBE_IN_APP
+    case .forceYouTubeApp:
+      playbackToggle("预告片强制跳转 YouTube", isOn: $forceYouTubeApp, focus: .forceYouTubeApp)
+    #endif
     #if DEBUG || TESTING
     case .discScanDiagnostics:
       playbackToggle("显示蓝光扫描", isOn: $discScanDiagnostics, focus: .discScanDiagnostics)
@@ -2423,7 +2430,11 @@ struct SystemView: View {
     case .bluRay:
       return "通过 MoviePilot 读取本地媒体库中的蓝光文件夹。"
     case .moviePilotOnly:
-      return "由 MoviePilot 提供播放信息，跳过 Emby 专用连接。视频可能从媒体服务器或 STRM 直链播放，也可能经 MoviePilot 中转。更改后请重启 App。"
+      return "仅用 MoviePilot 提供的播放信息，无法获取媒体库的预告片和花絮。管理员仍可查找 TMDB 预告片。视频可能直连或中转。更改后请重启 App。"
+    #if MPTV_YOUTUBE_IN_APP
+    case .forceYouTubeApp:
+      return "仅影响 YouTube 预告片。开启后直接打开 YouTube App，关闭后优先在应用内播放。本地预告片和花絮不受影响。"
+    #endif
     case .memoryOptimizationMode(.automatic):
       return "能在应用内播放时关闭，其他情况下开启。"
     case .memoryOptimizationMode(.disabled):
@@ -2822,6 +2833,10 @@ enum SystemSettingsFocus: Hashable {
     case .selectAccountAtLaunch, .preloadTMDBDetails, .memoryOptimization, .logRecording, .losslessSurroundAudio,
       .moviePilotOnly, .fastStart:
       return true
+    #if MPTV_YOUTUBE_IN_APP
+    case .forceYouTubeApp:
+      return true
+    #endif
     #if DEBUG || TESTING
     case .discScanDiagnostics, .nativeVideoFrameDiagnostics:
       return true
@@ -2902,6 +2917,9 @@ enum SystemSettingsFocus: Hashable {
   case audioLanguage, subtitleLanguage, subtitleMode, defaultTextStyle
   case clearMemory
   case moviePilotOnly
+  #if MPTV_YOUTUBE_IN_APP
+  case forceYouTubeApp
+  #endif
   case bluRay
   case defaultOpenTMDBDetail
   case preloadTMDBDetails

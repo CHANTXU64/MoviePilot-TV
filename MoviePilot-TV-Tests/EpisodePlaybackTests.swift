@@ -367,7 +367,11 @@ final class EpisodePlaybackModelTests: XCTestCase {
       .init(title: "片头片尾", rows: [.skip(.intro), .skip(.credits)]),
     ]
     XCTAssertEqual(SystemViewModel.playbackPreferenceSections(availability: old, inAppPlaybackEnabled: true), [])
+    #if MPTV_YOUTUBE_IN_APP
+    let diagnostics: [SystemViewModel.PlaybackSettingRow] = [.forceYouTubeApp, .discScanDiagnostics, .nativeVideoFrameDiagnostics]
+    #else
     let diagnostics: [SystemViewModel.PlaybackSettingRow] = [.discScanDiagnostics, .nativeVideoFrameDiagnostics]
+    #endif
     XCTAssertEqual(SystemViewModel.advancedSettingRows(availability: old, inAppPlaybackEnabled: true), [])
     for admin in [true, false] {
       let account = playback(BackendVersion("v3.3.2").pending, admin: admin)

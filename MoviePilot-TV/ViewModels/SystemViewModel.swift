@@ -322,6 +322,9 @@ class SystemViewModel: ObservableObject {
     case clearMemory
     /// 强制经 MoviePilot 中转。只在后端支持经 MoviePilot 播放时列出，所有账号都能看到。
     case moviePilotOnly
+    #if MPTV_YOUTUBE_IN_APP
+    case forceYouTubeApp
+    #endif
     #if DEBUG || TESTING
     case discScanDiagnostics, nativeVideoFrameDiagnostics
     #endif
@@ -388,6 +391,9 @@ class SystemViewModel: ObservableObject {
     if availability.backendVersion.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) {
       rows.append(.moviePilotOnly)
     }
+    #if MPTV_YOUTUBE_IN_APP
+    rows.append(.forceYouTubeApp)
+    #endif
     #if DEBUG || TESTING
     rows += [.discScanDiagnostics, .nativeVideoFrameDiagnostics]
     #endif

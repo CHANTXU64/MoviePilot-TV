@@ -161,6 +161,12 @@ nonisolated struct EmbyItem: Decodable, Sendable {
   let type: String?
   let partCount: Int?
   let runTimeTicks: Int64?
+  let localTrailerCount: Int?
+  let remoteTrailer: TrailerVideoID?
+  private struct RemoteTrailer: Decodable {
+    let url: String
+    enum CodingKeys: String, CodingKey { case url = "Url" }
+  }
   /// 正片时长。明确属于花絮的条目时长不能用来计算续播点，即使正片尚未探测。
   private let playbackRuntimeTicks: Int64?
   /// 版本列表里属于别的条目的版本，记那些条目的 ID。
@@ -199,6 +205,8 @@ nonisolated struct EmbyItem: Decodable, Sendable {
     case id = "Id"
     case name = "Name"
     case type = "Type"
+    case localTrailerCount = "LocalTrailerCount"
+    case remoteTrailers = "RemoteTrailers"
     case runTimeTicks = "RunTimeTicks"
     case mediaSources = "MediaSources"
     case mediaSourceCount = "MediaSourceCount"
@@ -238,6 +246,9 @@ nonisolated struct EmbyItem: Decodable, Sendable {
       originalTitle: try? container.decode(String.self, forKey: .originalTitle),
       year: (try? container.decode(FlexibleString.self, forKey: .productionYear))?.value,
       denied: access.map { $0.lowercased() != "full" } ?? false)
+    localTrailerCount = try? container.decode(Int.self, forKey: .localTrailerCount)
+    let remote = try? LossyDecodable<RemoteTrailer>.decodeArray(in: container, forKey: .remoteTrailers)
+    remoteTrailer = remote?.lazy.compactMap { TrailerVideoID(link: $0.url) }.first
     runTimeTicks = try? container.decodeIfPresent(Int64.self, forKey: .runTimeTicks)
     let sources = try? LossyDecodable<EmbyMediaSource>.decodeArray(in: container, forKey: .mediaSources)
     linkedItemIDs = Set((sources ?? []).compactMap { $0.itemID?.nilIfBlank }).subtracting([id])

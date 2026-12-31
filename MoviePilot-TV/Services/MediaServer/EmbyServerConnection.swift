@@ -161,6 +161,29 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
       .serverItem(usesUserData: usesUserData, image: imageURL)
   }
 
+  func trailerInfo(for itemID: String, expected: LibraryItemExpectation, strict: Bool) async throws -> EmbyItem? {
+    guard let detail = try await perform(.readItem, {
+      try await client.item(id: itemID, userID: userID, timeout: EmbyClient.quickTimeout)
+    }), expected.accepts(detail.serverItem(), strict: strict), !detail.serverItem().discMetadata.denied else { return nil }
+    return detail
+  }
+
+  func localTrailer(for itemID: String) async throws -> [PlaybackRoute]? {
+    let trailers = try await perform(.readItem) {
+      try await client.localTrailers(itemID: itemID, userID: userID)
+    }
+    for trailer in trailers.prefix(3) {
+      try Task.checkCancellation()
+      do {
+        let stream = try await prepareStream(for: trailer.serverItem(usesUserData: false), version: .automatic)
+        return stream.allRoutes
+      } catch {
+        try PlaybackServerPool.rethrowIfInterrupted(error)
+      }
+    }
+    return nil
+  }
+
   func additionalParts(itemID: String, sourceID: String?) async throws -> [PlaybackPart] {
     try await perform(.readItem) {
       try await client.additionalParts(itemID: itemID, userID: userID)

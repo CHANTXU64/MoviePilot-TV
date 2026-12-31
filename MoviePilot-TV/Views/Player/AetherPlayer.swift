@@ -566,8 +566,6 @@ final class AetherPlayer {
     var discReader: MoviePilotDiscDirectoryReader?
     var validatingDisc = false
     var startTime: Double?
-    /// 同片重载延续最近的播放意图，载入中、跳转和出错都不改变它。
-    var autoplay = true
     var preferences: LoadPreferences?
     var selection = TrackSelectionPolicy()
     /// 已交给引擎。引擎载入开头会先停掉上一条目；在那之前引擎还停在上一条目上，它发来的都不属于这次载入（见 `receive`）。
@@ -632,6 +630,8 @@ final class AetherPlayer {
 
   /// 一次载入里界面要跟着变的状态（字幕选择、丢音频、光盘标题），与 `ActiveLoad` 同时换新。
   private struct LoadPresentation {
+    /// 同片重载延续最近的播放意图，载入中、跳转和出错都不改变它。
+    var wantsPlayback = true
     var startupStage: StartupStage?
     var subtitleMode: TrackSettings.Mode = .off
     var selectedSubtitleTrackID: Int?
@@ -649,6 +649,7 @@ final class AetherPlayer {
 
   @ObservationIgnored private var active = ActiveLoad(generation: 0)
   private var presentation = LoadPresentation()
+  var wantsPlayback: Bool { presentation.wantsPlayback }
 
   private let playbackID = UUID()
   @ObservationIgnored var diagnosticLog: PlaybackDiagnostics.Log = { level, line in
@@ -992,10 +993,9 @@ final class AetherPlayer {
       next.deferredSubtitles[track.menuID(at: offset)] = track
     }
     next.startTime = startTime
-    next.autoplay = autoplay
     next.preferences = preferences
     next.selection = selection
-    var nextPresentation = LoadPresentation()
+    var nextPresentation = LoadPresentation(wantsPlayback: autoplay)
     if let reload {
       next.failedAudioTrackIDs = active.failedAudioTrackIDs
       next.previousAudioLanguage = active.previousAudioLanguage
@@ -1073,7 +1073,7 @@ final class AetherPlayer {
             self?.active.validatingDisc = false
             if case .ended = engine.state {
               self?.engineStateWillChange(to: .ended)
-            } else if self?.active.autoplay == true { engine.play() } else { self?.setStatus(.paused) }
+            } else if self?.wantsPlayback == true { engine.play() } else { self?.setStatus(.paused) }
           case .url(let url, _):
             if !url.isFileURL, payload.checksSTRMRedirects || self?.routeCredentials != nil
               || !options.httpHeaders.isEmpty || !payload.otherVersionSizes.isEmpty {
@@ -1164,7 +1164,7 @@ final class AetherPlayer {
 
   func retryRoute(_ payload: PlaybackPayload) {
     load(payload, startTime: active.startTime, selection: active.selection,
-      autoplay: active.autoplay, restarting: restartSettings)
+      autoplay: wantsPlayback, restarting: restartSettings)
   }
 
   private func videoRenewal(for loadGeneration: UInt64) -> ProtectedVideoReader.Renewal? {
@@ -1203,8 +1203,12 @@ final class AetherPlayer {
     return engine?.needsForegroundVideoRestore == true
   }
 
+  func togglePlayPause() {
+    if wantsPlayback { pause() } else { play() }
+  }
+
   func play() {
-    active.autoplay = true
+    presentation.wantsPlayback = true
     guard !active.validatingDisc else { return }
     guard needsVideoRestore || resumeTask != nil || routeCredentials?.needsRenewal == true else {
       engine?.play()
@@ -1215,7 +1219,7 @@ final class AetherPlayer {
   }
 
   func pause() {
-    active.autoplay = false
+    presentation.wantsPlayback = false
     if active.resumeIntent != nil || resumeTask != nil { active.resumeIntent = false }
     engine?.pause()
   }
@@ -1396,7 +1400,7 @@ final class AetherPlayer {
       subtitle: active.isReturned ? active.subtitleIntent : .automatic(excluding: []),
       disabledSubtitleID: disabledSubtitleTrackID,
       subtitleDelay: subtitles.delay)
-    load(payload, startTime: position > 0 ? position : nil, selection: selection, autoplay: active.autoplay, restoring: state)
+    load(payload, startTime: position > 0 ? position : nil, selection: selection, autoplay: wantsPlayback, restoring: state)
   }
 
   #if TESTING
@@ -2204,7 +2208,9 @@ final class AetherPlayer {
 
   private func setStatus(_ next: Status) {
     if active.validatingDisc && (next == .playing || next == .paused || next == .ended) { return }
-    if next == .playing || next == .paused { active.autoplay = next == .playing }
+    if next == .playing || next == .paused, wantsPlayback != (next == .playing) {
+      presentation.wantsPlayback = next == .playing
+    }
     guard status != next else { return }
     status = next
     isPlaying = next == .playing
@@ -2773,8 +2779,8 @@ enum PlaybackEngineLog {
 
   /// 引擎写系统日志时只认得出 `api_key` 这类常见密钥名，服务器主机名、设备标识和请求头里的凭据会原样留下。
   /// 起播时把播放内容里这几样登记给引擎遮盖，返回登记成功的值，停止或换条目时交回 `unregister`。
-  static func register(secretsIn payload: PlaybackPayload, routeKind: PlaybackRouteKind) -> [String] {
-    secrets(in: payload, routeKind: routeKind).filter { EngineLog.registerSecret($0) }
+  static func register(secretsIn payload: PlaybackPayload, routeKind: PlaybackRouteKind, redactPath: Bool = false) -> [String] {
+    secrets(in: payload, routeKind: routeKind, redactPath: redactPath).filter { EngineLog.registerSecret($0) }
   }
 
   static func unregister(_ secrets: [String]) {
@@ -2787,7 +2793,7 @@ enum PlaybackEngineLog {
 
   /// 遮盖视频和字幕的主机名、敏感参数和请求头凭据，以及可能携带凭据的 STRM 路径。
   /// 普通请求头（`User-Agent`、`Referer` 等）不是密钥，不登记。
-  nonisolated static func secrets(in payload: PlaybackPayload, routeKind: PlaybackRouteKind) -> [String] {
+  nonisolated static func secrets(in payload: PlaybackPayload, routeKind: PlaybackRouteKind, redactPath: Bool = false) -> [String] {
     var seen = Set<String>()
     var values: [String] = []
     func add(_ next: [String]) {
@@ -2797,16 +2803,19 @@ enum PlaybackEngineLog {
     switch payload.media {
     case .discDirectory: break
     case .url(let url, _):
-      switch routeKind {
-      case .strmDirect:
-        // STRM 的访问令牌可能只在路径里。引擎既记录完整地址，也会单独输出文件名。
+      let includesPath = switch routeKind {
+      case .strmDirect: true
+      case .mediaServer, .moviePilotProxy: redactPath
+      }
+      if includesPath {
+        // STRM 和临时播放清单的访问令牌可能只在路径里。引擎也会单独输出文件名。
         add([url.absoluteString])
         let path = url.path(percentEncoded: true)
         if !path.isEmpty, path != "/" {
           add([path, url.path(percentEncoded: false), url.lastPathComponent])
         }
-      case .mediaServer, .moviePilotProxy:
-        if url.query != nil { add([url.absoluteString]) }
+      } else if url.query != nil {
+        add([url.absoluteString])
       }
       add(secrets(in: url))
     }

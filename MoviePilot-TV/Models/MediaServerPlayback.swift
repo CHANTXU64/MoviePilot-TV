@@ -311,6 +311,13 @@ nonisolated enum PlaybackPreferences {
     NotificationCenter.default.post(name: inAppPlaybackDidChangeNotification, object: nil)
   }
 
+  #if MPTV_YOUTUBE_IN_APP
+  static let forceYouTubeAppKey = "playback.forceYouTubeApp"
+  static var forceYouTubeApp: Bool {
+    bool(forKey: forceYouTubeAppKey, default: false)
+  }
+  #endif
+
   #if DEBUG || TESTING
   static let discScanDiagnosticsKey = "playback.discScanDiagnostics"
   static let nativeVideoFrameDiagnosticsKey = "playback.nativeVideoFrameDiagnostics"

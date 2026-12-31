@@ -63,6 +63,29 @@ class PackageIPATests(unittest.TestCase):
         self.assertTrue((self.app / "embedded.mobileprovision").exists())
         self.assertFalse((self.app / "_CodeSignature").exists())
 
+    def test_release_packaging_checks_youtube_mode_before_replacing_ipa(self):
+        output = self.root / "Existing.ipa"
+        output.write_bytes(b"previous package")
+        path = self.app / "Info.plist"
+        info = plistlib.loads(path.read_bytes())
+        for actual in (None, "NO", "YES"):
+            if actual is not None:
+                info["MPTVYouTubeInApp"] = actual
+                path.write_bytes(plistlib.dumps(info))
+            result = subprocess.run([
+                sys.executable, str(SCRIPTS / "package-ipa.py"), "--app", str(self.app),
+                "--output", str(output), "--expect-youtube-in-app", "YES",
+            ], capture_output=True, text=True)
+            if actual == "YES":
+                self.assertEqual(result.returncode, 0, result.stderr)
+                with zipfile.ZipFile(output) as archive:
+                    packaged = plistlib.loads(archive.read("Payload/MoviePilot TV.app/Info.plist"))
+                self.assertEqual(packaged["MPTVYouTubeInApp"], "YES")
+            else:
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("MPTV_YOUTUBE_IN_APP=YES", result.stderr)
+                self.assertEqual(output.read_bytes(), b"previous package")
+
     def test_missing_extension_or_mismatched_group_cannot_replace_an_existing_ipa(self):
         output = self.root / "Existing.ipa"
         output.write_bytes(b"previous package")

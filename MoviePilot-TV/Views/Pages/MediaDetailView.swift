@@ -442,13 +442,28 @@ struct MediaDetailView: View {
   }
   @FocusState private var focusedButton: ButtonField?
   @State private var singleSeasonAction: Task<Void, Never>?
-  /// Hero 里另外几个可聚焦按钮：播放选项、收藏、TMDB、豆瓣、来源条目（Bangumi / AniList）、跳转媒体库。
+  /// Hero 里的辅助按钮，包括收藏、已看标记和预告片。
   ///
   /// 它们不进 `ButtonField`：那个枚举是「首选焦点 / 播放后焦点恢复」的目标集合，TMDB 识别期与
   /// 播放返回都不该把焦点写到这些按钮上。但判断「焦点是否还在头部按钮上」时必须算上它们，
   /// 否则焦点停在这些按钮上时第二页会被误锁。
   enum AuxiliaryHeaderField {
-    case playbackOptions, favorite, watchMark, discSearch, tmdb, douban, source, library
+    case playbackOptions, favorite, watchMark, trailer, discSearch, tmdb, douban, source, library
+  }
+  @State private var trailerSeason: Int?
+  @State private var loadedTrailer: TrailerPlan?
+  @State private var presentedTrailer: TrailerPlan?
+
+  private var trailerPlan: TrailerPlan? {
+    loadedTrailer?.matching(trailerRequest, using: apiService)
+  }
+
+  private var trailerRequest: TrailerRequest? {
+    guard pageRequestsAllowed, !isEntryLoading, viewModel.hasCheckedTrailerLibrary,
+      apiService.playbackAvailability.offers(mediaType: viewModel.detail.type) else { return nil }
+    return TrailerRequest(
+      media: viewModel.detail, season: trailerSeason,
+      target: viewModel.inAppPlaybackTarget ?? viewModel.movieDiscSearchTarget)
   }
   @FocusState private var focusedAuxiliaryHeader: AuxiliaryHeaderField?
   @Environment(\.playbackFocusHandoff) private var playbackFocusHandoff
@@ -800,6 +815,7 @@ struct MediaDetailView: View {
   private var heroButtonsAnimationKey: HeroButtonsAnimationKey {
     HeroButtonsAnimationKey(
       showsPlay: showsHeaderPlay,
+      showsTrailer: trailerPlan != nil,
       playLabel: heroPlayLabel,
       showsFavorite: heroFavorite != nil,
       showsLibraryApp: viewModel.libraryJumpState != .hidden,
@@ -853,6 +869,8 @@ struct MediaDetailView: View {
     self.pageMediaID = pageMediaID
     self.imageLifecycle = imageLifecycle
     self.initialEpisodeSeason = initialEpisodeSeason
+    _trailerSeason = State(initialValue: initialEpisodeSeason
+      ?? MediaDetailEpisodeSeasons.initialSeason(for: detail, routeMedia: routeMedia ?? detail))
     self.presentationStyle = presentationStyle
     self.isContentPageLoading = isEntryLoading
     self.entryStatusMessage = entryStatusMessage
@@ -1010,6 +1028,7 @@ struct MediaDetailView: View {
                             showsHeader: showContentPage || firstVisibleRow != "episodes",
                             onExpand: { navigationCoordinator.push($0) },
                             onSeasonChange: {
+                              trailerSeason = $0
                               viewModel.doubanSeasonDidChange($0, allowsRequests: allowsRequests)
                             },
                             onCannotReportSeasonChange: {
@@ -1298,6 +1317,9 @@ struct MediaDetailView: View {
         }
       }
     }
+    .modifier(TrailerPresentation(
+      api: apiService, request: trailerRequest, plan: $loadedTrailer, presented: $presentedTrailer,
+      onResult: handleTrailerResult))
     .sheet(item: $sheetSubscribe) { subscribe in
       SubscribeSheet(apiService: apiService, subscribe: subscribe, isNewSubscription: true) {
         // 订阅完成后刷新订阅状态（通过 ViewModel 代理到 preloadTask）
@@ -1721,6 +1743,7 @@ struct MediaDetailView: View {
 
   struct HeroButtonsAnimationKey: Equatable {
     let showsPlay: Bool
+    let showsTrailer: Bool
     let playLabel: HeroPlayLabel?
     let showsFavorite: Bool
     let showsLibraryApp: Bool
@@ -1745,6 +1768,33 @@ struct MediaDetailView: View {
     return HeroPlayLabel(title: "播放", accessibilityLabel: "播放")
   }
 
+  private func handleTrailerResult(_ plan: TrailerPlan, _ result: TrailerPlan.Result) {
+    guard navigationCoordinator.topEntryID == routeID, scenePhase == .active, plan.canPlay(using: apiService) else { return }
+    switch result {
+    case .youtube(let url, let inAppFailed):
+      let reason: String
+      if inAppFailed {
+        reason = "YouTube 预告片未能在应用内起播，也无法打开 YouTube App"
+      } else {
+        switch plan.source {
+        case .local: reason = "本地预告片无法起播，也无法打开 YouTube App"
+        case .youtube: reason = "无法打开 YouTube App"
+        }
+      }
+      openURL(url) { accepted in
+        if !accepted && apiService.isSessionUnchanged(from: plan.snapshot) {
+          Logger.warning("[Trailer] \(reason)")
+          notificationManager.show(message: "\(reason)。请确认已安装 YouTube App。", type: .error)
+        }
+      }
+    case .interrupted:
+      notificationManager.show(message: "\(plan.title)播放中断，请重试。", type: .error)
+    case .unavailable:
+      notificationManager.show(message: "\(plan.title)暂时无法播放，请稍后重试。", type: .error)
+    case .finished, .cancelled: break
+    }
+  }
+
   /// 首位查询期间只有一个可聚焦的加载按钮。结果出来时原位换标签，避免删除焦点再创建按钮。
   private func heroActionRow<Other: View>(@ViewBuilder other: () -> Other) -> some View {
     let loadingButtonBecameSubscription = presentationStyle == .standard && viewModel.cardButtonState == .fallback
@@ -1767,6 +1817,21 @@ struct MediaDetailView: View {
             disabled: !pageRequestsAllowed || isEntryLoading)
             .focused($focusedAuxiliaryHeader, equals: .watchMark)
             .transition(.opacity)
+        }
+        if let trailerPlan {
+          Button {
+            guard presentedTrailer == nil, scenePhase == .active, trailerPlan.canPlay(using: apiService) else { return }
+            if let url = trailerPlan.externalOnlyURL {
+              handleTrailerResult(trailerPlan, .youtube(url))
+            } else {
+              presentedTrailer = trailerPlan
+            }
+          } label: {
+            Label(trailerPlan.title, systemImage: AppSymbol.trailer).foregroundStyle(.primary)
+          }
+          .accessibilityHint(trailerPlan.accessibilityHint)
+          .focused($focusedAuxiliaryHeader, equals: .trailer)
+          .transition(.opacity)
         }
         if !showsHeaderPlay, let movieSearch {
           DiscSearchButton(search: movieSearch, compact: true)

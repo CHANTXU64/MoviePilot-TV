@@ -39,3 +39,11 @@ jobs:
 
       - name: Build and test on a disposable tvOS 27.2 simulator
         run: python3 scripts/test-tvos.py --full --runtime 27.2
+
+      - name: Test trailers without the in-app YouTube resolver
+        run: |
+          config="$RUNNER_TEMP/ExternalTrailers.xcconfig"
+          printf '%s\n' 'MPTV_YOUTUBE_IN_APP = NO' > "$config"
+          XCODE_XCCONFIG_FILE="$config" python3 scripts/test-tvos.py --runtime 27.2 \
+            --only-testing MoviePilot-TV-Tests/TrailerTests \
+            --only-testing MoviePilot-TV-Tests/EpisodePlaybackModelTests/testPlaybackSettingRowsFollowBackendVersionAndToggle

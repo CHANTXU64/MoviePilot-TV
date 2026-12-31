@@ -14,10 +14,10 @@ REPO = Path(__file__).resolve().parents[2]
 CONFIGURATIONS = ("Debug", "Release", "Testing")
 
 
-def settings(configuration, project):
+def settings(configuration, project, *overrides):
     result = subprocess.run([
         "xcodebuild", "-project", str(project), "-alltargets", "-configuration", configuration,
-        "-showBuildSettings", "-json", "-skipPackagePluginValidation",
+        "-showBuildSettings", "-json", "-skipPackagePluginValidation", *overrides,
     ], capture_output=True, text=True, timeout=120)
     if result.returncode:
         raise RuntimeError(result.stderr)
@@ -52,6 +52,27 @@ class SharedBuildConfigurationTests(unittest.TestCase):
                     self.assertIn("TESTING", app["SWIFT_ACTIVE_COMPILATION_CONDITIONS"].split())
                 else:
                     self.assertNotIn("TESTING", app.get("SWIFT_ACTIVE_COMPILATION_CONDITIONS", "").split())
+
+    def test_youtube_resolver_is_opt_in_for_release_and_excluded_from_top_shelf(self):
+        flag = "MPTV_YOUTUBE_IN_APP"
+        for configuration, override, expected in (
+            ("Debug", None, "YES"), ("Testing", None, "YES"), ("Release", None, "NO"),
+            ("Release", "YES", "YES"), ("Debug", "NO", "NO"), ("Testing", "NO", "NO"),
+        ):
+            with self.subTest(configuration=configuration, override=override):
+                targets = (current_settings(configuration) if override is None else
+                           settings(configuration, REPO / "MoviePilot-TV.xcodeproj", f"{flag}={override}"))
+                app = targets["MoviePilot-TV"]
+                self.assertEqual(app[flag], expected)
+                conditions = app.get("SWIFT_ACTIVE_COMPILATION_CONDITIONS", "").split()
+                self.assertEqual(flag in conditions, expected == "YES")
+                self.assertEqual("DEBUG" in conditions, configuration in ("Debug", "Testing"))
+                self.assertEqual("TESTING" in conditions, configuration == "Testing")
+                tests = targets["MoviePilot-TV-Tests"]
+                self.assertEqual(flag in tests.get("SWIFT_ACTIVE_COMPILATION_CONDITIONS", "").split(),
+                                 expected == "YES")
+                shelf = targets["MoviePilot-TV-TopShelf"]
+                self.assertNotIn(flag, shelf.get("SWIFT_ACTIVE_COMPILATION_CONDITIONS", "").split())
 
     def test_changing_only_base_version_updates_app_and_extension_in_every_configuration(self):
         with tempfile.TemporaryDirectory(prefix="moviepilot-version-settings-") as directory:

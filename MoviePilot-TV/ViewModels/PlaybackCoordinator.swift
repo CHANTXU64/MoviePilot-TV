@@ -1296,6 +1296,126 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     return (nil, catalog.rejectsLibraryItem(owner: ref.server, origin: ref.origin, rejectedBy: rejectedBy))
   }
 
+  /// 首次查到本地预告就显示按钮。起播失败后，只补查当时还没读过的副本和服务器的远端链接。
+  func trailerInfo(for target: PlaybackTarget, after local: LibraryTrailer? = nil) async -> LibraryTrailer? {
+    guard case .libraryItem = target, scope.canContinue, allowsPlayback else { return nil }
+    return try? await serverPool.withCatalog { catalog in
+      guard let lookup = try LibraryLookup(target, in: catalog) else { return nil }
+      var online: LibraryTrailer?
+      var extra: LibraryTrailer?
+      let servers = lookup.servers.filter { server in
+        if let local {
+          return server.destination == local.server.destination
+            ? !local.remainingCopies.isEmpty : local.remainingServers.contains(server.destination)
+        }
+        let type = MediaServerType(rawValue: server.type.lowercased())
+        return server.access == .embyDirect || type == .jellyfin || type == .plex
+      }
+      for (index, server) in servers.enumerated() {
+        do {
+          guard var match = try await self.trailerInfo(on: server, lookup: lookup, catalog: catalog, after: local)
+          else { continue }
+          if local != nil, match.video != nil { return match }
+          if match.file?.isExtra == true {
+            if extra == nil { extra = match }
+          } else if match.hasLocal {
+            match.video = match.video ?? online?.video
+            match.tmdbID = match.tmdbID ?? online?.tmdbID ?? extra?.tmdbID
+            if match.video == nil { match.remainingServers = servers.dropFirst(index + 1).map(\.destination) }
+            return match
+          } else if online == nil || (online?.video == nil && match.video != nil) {
+            online = match
+          }
+        } catch {
+          try PlaybackServerPool.rethrowIfInterrupted(error)
+          Logger.warning("[Trailer] 未能读取媒体库预告片信息")
+        }
+      }
+      if var extra, online?.video == nil {
+        extra.tmdbID = extra.tmdbID ?? online?.tmdbID
+        return extra
+      }
+      return online
+    }
+  }
+
+  private func trailerInfo(
+    on server: PlaybackServer, lookup: LibraryLookup, catalog: PlaybackServerCatalog, after local: LibraryTrailer?
+  ) async throws -> LibraryTrailer? {
+    guard let expected = lookup.expected else { return nil }
+    return try await serverPool.withConnection(to: server) { connection in
+      if let mp = connection as? MoviePilotServerConnection {
+        guard self.apiService?.canRequestSuperUserEndpoints == true,
+          let item = try await self.libraryItems(lookup, catalog: catalog, on: mp).items.first else { return nil }
+        var match: ServerTrailerAdapter.Match?
+        if let adapter = try self.serverPool.trailerAdapter(for: mp.client) {
+          let result = try await self.serverPool.recovering {
+            try await adapter.lookup(item: item, expected: expected, remoteOnly: local != nil)
+          }
+          match = try? result.get()
+        }
+        let copy = LibraryTrailer.Copy(item, expected: expected)
+        guard match?.file != nil || match?.video != nil || copy.tmdbID != nil else { return nil }
+        return LibraryTrailer(
+          server: server, itemID: copy.id, expected: expected, strict: copy.strict,
+          file: match?.file, video: match?.video, tmdbID: copy.tmdbID)
+      }
+      guard let emby = connection as? EmbyServerConnection else { return nil }
+      let copies: [LibraryTrailer.Copy]
+      if let local, server.destination == local.server.destination {
+        copies = local.remainingCopies
+      } else {
+        let found = try await self.libraryItems(lookup, catalog: catalog, on: emby)
+        copies = found.items.map { LibraryTrailer.Copy($0, expected: expected) }
+      }
+      var remote: LibraryTrailer?
+      for (offset, item) in copies.enumerated() {
+        let result = try await self.serverPool.recovering {
+          try await emby.trailerInfo(for: item.id, expected: expected, strict: item.strict)
+        }
+        guard case .success(let detail?) = result else { continue }
+        let verified = LibraryTrailer.Copy(detail.serverItem(), expected: expected)
+        var entry = LibraryTrailer(
+          server: server, itemID: item.id, expected: expected, strict: verified.strict,
+          file: local == nil && (detail.localTrailerCount ?? 0) > 0 ? .emby : nil,
+          video: detail.remoteTrailer, tmdbID: verified.tmdbID ?? item.tmdbID)
+        if entry.hasLocal {
+          entry.video = entry.video ?? remote?.video
+          entry.tmdbID = entry.tmdbID ?? remote?.tmdbID
+          if entry.video == nil { entry.remainingCopies = Array(copies.dropFirst(offset + 1)) }
+          return entry
+        }
+        if local != nil, entry.video != nil { return entry }
+        if remote?.video == nil, entry.video != nil || (remote == nil && entry.tmdbID != nil) { remote = entry }
+      }
+      return remote
+    }
+  }
+
+  /// 按下播放时按原服务器和条目编号复核，不能改用同一作品的另一份副本。
+  func localTrailer(_ source: LibraryTrailer) async -> [PlaybackRoute]? {
+    guard source.hasLocal, scope.canContinue, allowsPlayback else { return nil }
+    return try? await serverPool.withNamedConnection(to: source.server) { connection in
+      if let mp = connection as? MoviePilotServerConnection {
+        guard let adapter = try self.serverPool.trailerAdapter(for: mp.client),
+          let item = try await mp.client.detail(source.itemID, timeout: MediaServerHTTP.quickTimeout, forceRefresh: true)?.item(),
+          source.expected.accepts(item, strict: source.strict),
+          let match = try await adapter.lookup(item: item, expected: source.expected),
+          match.file == source.file, let route = match.route, self.allowsPlayback else { return nil }
+        return [route]
+      }
+      guard source.file == .emby, let emby = connection as? EmbyServerConnection,
+        let item = try await emby.trailerInfo(for: source.itemID, expected: source.expected, strict: source.strict)
+      else { return nil }
+      try self.scope.check()
+      let routes = try await emby.localTrailer(for: item.id)
+      try self.scope.check()
+      try emby.validateForReading()
+      guard self.isCurrentDestination(source.server.destination), self.allowsPlayback else { return nil }
+      return routes
+    }
+  }
+
   /// 读详情页这部剧（`target` 是入库查询找到的整剧条目）在可播放服务器上的集和观看记录，第一台找到这部剧的为准。
   /// 刚播完回到详情页时，先等进度写回发完（最多 `pendingReportWait`），读到的才是刚看到的位置。
   /// 应用内播放不可用、哪台都没找到或都读不到时为 nil：详情页照常显示「播放」，集列表按默认的季。
