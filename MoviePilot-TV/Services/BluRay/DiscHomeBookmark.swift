@@ -107,13 +107,15 @@ nonisolated struct DiscHomeBookmark: Codable, Sendable {
     return record
   }
 
+  var movieRoot: DiscPath? { work.season == nil && episodeID == nil ? entry.root : nil }
+
   @MainActor static func movie(for context: LocalWatchPositions.Context, in store: LocalWatchPositions,
     positions: [String: LocalWatchPositions.Position]) -> (inventory: DiscInventory, position: LocalWatchPositions.Position)? {
     guard let bookmark = context.discBookmark, context.partition == store.server else { return nil }
     for (key, position) in positions {
       guard let saved = position.context, saved.itemID == context.itemID, saved.identity == context.identity,
         let data = saved.discBookmark, let record = current(bookmark, key: key, position: position, in: store),
-        record.work.season == nil, record.episodeID == nil else { continue }
+        record.movieRoot != nil else { continue }
       return (record.inventory(partition: store.server, key: key, data: data), position)
     }
     return nil

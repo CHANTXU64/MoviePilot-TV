@@ -76,13 +76,28 @@ nonisolated struct DiscWatchProgress: Sendable {
 
   @MainActor static func latest(_ item: ServerMediaItem, on connection: any MediaServerConnection,
     scope: PlaybackScope) async -> LocalWatchPositions.Position? {
-    guard let identity = identity(of: item), hasHistory(server: connection.serverName, scope: scope) else { return nil }
+    await history(item, on: connection, scope: scope, includeBookmarks: false).latest
+  }
+
+  @MainActor static func history(_ item: ServerMediaItem, on connection: any MediaServerConnection,
+    scope: PlaybackScope, includeBookmarks: Bool) async -> (latest: LocalWatchPositions.Position?, bookmarks: [MovieFileOption.Bookmark]) {
+    guard let identity = identity(of: item), hasHistory(server: connection.serverName, scope: scope) else { return (nil, []) }
     await checkBinding(on: connection, scope: scope)
-    guard scope.canContinue, (try? connection.validateForReading()) != nil else { return nil }
-    guard let position = positions(on: connection, scope: scope)?.latest(for: item.id, identity: identity),
-      position.context?.discBookmark == nil || scope.apiService?.canOfferDiscSearch == true,
-      shouldDisplay(position, for: item) else { return nil }
-    return position
+    guard scope.canContinue, (try? connection.validateForReading()) != nil,
+      let store = positions(on: connection, scope: scope) else { return (nil, []) }
+    let matches = store.matching(item.id, identity: identity)
+    let canRead = scope.apiService?.canOfferDiscSearch == true
+    let latest = matches.values.max { ($0.updatedAt ?? .distantPast) < ($1.updatedAt ?? .distantPast) }
+    let displayed = latest.flatMap { position in
+      (position.context?.discBookmark == nil || canRead) && shouldDisplay(position, for: item) ? position : nil
+    }
+    guard includeBookmarks, canRead, item.kind == .movie else { return (displayed, []) }
+    let bookmarks = matches.compactMap { key, position -> MovieFileOption.Bookmark? in
+      guard let data = position.context?.discBookmark,
+        let root = DiscHomeBookmark.current(data, key: key, position: position, in: store)?.movieRoot else { return nil }
+      return .init(root: root, key: key, state: .init(local: position))
+    }
+    return (displayed, bookmarks)
   }
 
   /// 独立盘不能套用电影的共享时钟。同步单盘仅在服务器没有更权威的位置时补本机记录。

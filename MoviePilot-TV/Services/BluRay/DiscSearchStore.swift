@@ -212,9 +212,10 @@ final class DiscSearchStore {
       uncheckedRoots: manual?.uncheckedRoots, confirmedDiscs: discs)
   }
 
-  func remember(_ inventory: DiscInventory, api: APIService) {
+  func remember(_ result: DiscInventory, api: APIService, addingFolder: Bool = false) {
     guard var data = load(api) else { return }
-    let previous = data.searches.last { $0.work == inventory.work }
+    let previous = data.searches.last { $0.work == result.work }
+    let inventory = addingFolder ? result.addingMovieFolder(to: previous) : result
     if inventory.partial, inventory.entries.isEmpty, previous == nil { return }
     if !inventory.partial {
       confirmed.removeAll { disc in
@@ -228,10 +229,11 @@ final class DiscSearchStore {
     }
     let old = inventory.uncheckedEntries(from: previous?.entries ?? []).prefix(max(0, 16 - inventory.entries.count))
     let entries = Array(inventory.entries.prefix(16)) + Array(old)
+    let unchecked = (inventory.uncheckedRoots ?? []).union(old.map(\.root)).intersection(entries.map(\.root))
     data.searches.removeAll { $0.work == inventory.work }
     if !entries.isEmpty {
       data.searches.append(DiscInventory(work: inventory.work, entries: entries, partial: inventory.partial,
-        uncheckedRoots: old.isEmpty ? nil : Set(old.map(\.root))))
+        uncheckedRoots: unchecked.isEmpty ? nil : unchecked))
       data.searches = Array(data.searches.suffix(128))
     }
     archive = data

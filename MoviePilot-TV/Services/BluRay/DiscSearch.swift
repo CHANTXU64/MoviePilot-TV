@@ -1,12 +1,38 @@
 import SwiftUI
 
+/// 单集找盘只依赖当前编排、媒体库副本和指定的视频版本。音轨、字幕和其他集不参与匹配。
+struct DiscEpisodeFile: Equatable {
+  let series: Int
+  let group: String?
+  let episode: Int?
+  let season: Int
+  let number: Int?
+  let file: ServerFileRef?
+  let destination: PlaybackServer.Destination?
+  let library: MediaServerItemRef?
+  let sourceID: String?
+
+  init(_ queued: QueuedEpisode) {
+    series = queued.context.tmdbID
+    group = queued.context.episodeGroup
+    episode = queued.episode.tmdbEpisodeID
+    season = queued.episode.seasonNumber
+    number = queued.episode.episodeNumber
+    let candidate = queued.intent.candidate
+    file = candidate?.id ?? queued.preferredFile
+    destination = candidate?.destination ?? queued.availableDestination
+    library = candidate == nil ? queued.context.libraryItem : nil
+    sourceID = queued.pick?.isVersionChosen == true ? queued.pick?.sourceID : nil
+  }
+}
+
 /// 播放面板「文件」列表里的蓝光原盘。
 struct PanelDiscs: Equatable {
   let inventory: DiscInventory
   /// 这部片或这一集能用的盘。
   let entries: [DiscInventory.Entry]
   /// 跨编排或直接路径只能沿用查找时的文件和版本。
-  var requiredTarget: PlaybackTarget?
+  var requiredTarget: DiscEpisodeFile?
   var directRoots = Set<DiscPath>()
   var needsServerItem: Bool { requiredTarget != nil }
   var unchecked: Set<DiscPath> { inventory.uncheckedRoots?.intersection(entries.map(\.root)) ?? [] }
@@ -35,6 +61,10 @@ struct DiscSearch {
   let canSearch: Bool
   /// 本人媒体库里的条目。借用管理员登录时只能从它查找和播放。
   let serverTarget: PlaybackTarget?
+  var episodeFile: DiscEpisodeFile? {
+    guard case .episode(let queued, _) = serverTarget else { return nil }
+    return DiscEpisodeFile(queued)
+  }
   private let readsOwnDiscs: Bool
 
   init?(_ api: APIService, media: MediaInfo, episode: MoviePilotEpisode? = nil, group: String? = nil,
@@ -163,12 +193,13 @@ struct DiscPanelSelection {
   private(set) var found: PanelDiscs?
   private var pick = Pick.automatic
   var manualTitle = false
+  private(set) var allowsFolderEntry = false
   fileprivate var isSearching = false
   fileprivate var message: String?
 
   func discs(_ search: DiscSearch?) -> PanelDiscs? {
     guard let search else { return nil }
-    if let target = found?.requiredTarget, target != search.serverTarget { return search.known }
+    if let target = found?.requiredTarget, target != search.episodeFile { return search.known }
     return found ?? search.known
   }
 
@@ -221,9 +252,32 @@ struct DiscPanelSelection {
     if case .disc(let root) = pick, discs?.entries.contains(where: { $0.root == root }) != true { pick = .automatic }
   }
 
+  mutating func searchFailed(_ error: Error, isEpisode: Bool) {
+    let reason = error as? DiscError
+    if reason == .missing { finish(nil) }
+    switch reason {
+    case .missing, .incompleteSearch, .interrupted, .http(404), .http(500...599):
+      allowsFolderEntry = !isEpisode
+    default:
+      allowsFolderEntry = !isEpisode && MoviePilotDiscLocator.temporaryCheckFailure(error)
+    }
+    message = DiscSearchButton.message(for: error, isEpisode: isEpisode)
+  }
+
+  func canEnterFolder(in search: DiscSearch) -> Bool {
+    search.episode == nil && search.canSearch && allowsFolderEntry && !isSearching
+  }
+
+  mutating func includeFolder(_ result: DiscInventory, in search: DiscSearch) {
+    guard result.work == DiscWork(search.media), search.episode == nil else { return }
+    let inventory = result.addingMovieFolder(to: discs(search)?.inventory)
+    finish(PanelDiscs(inventory: inventory, entries: inventory.entries))
+  }
+
   /// 没有可播文件时查到唯一已核实的盘，保留这次结果，晚到的文件不能改变「播放」的目标。
   @MainActor mutating func finish(_ result: PanelDiscs, in search: DiscSearch, hasFile: Bool) -> Bool {
     finish(result)
+    allowsFolderEntry = search.episode == nil && result.inventory.partial
     let selected = current(in: search, hasFile: hasFile)?.item
     message = DiscSearchButton.summary(result, isSelected: selected != nil)
     guard !hasFile, result.entries.count == 1, result.unchecked.isEmpty, case .disc(let root) = selected else { return false }
@@ -288,8 +342,7 @@ struct DiscSearchButton: View {
       if selection.finish(discs, in: search, hasFile: hasFile()), !hadSource { focusPlay() }
     } catch {
       guard !Task.isCancelled else { return }
-      if error as? DiscError == .missing { selection.finish(nil) }
-      selection.message = Self.message(for: error, isEpisode: search.episode != nil)
+      selection.searchFailed(error, isEpisode: search.episode != nil)
     }
   }
 

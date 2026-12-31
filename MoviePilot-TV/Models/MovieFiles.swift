@@ -120,11 +120,19 @@ nonisolated struct MovieFileOption: Equatable, Sendable, Identifiable {
   var file: MovieFile
   var details: EpisodeFileDetails?
   var isReadingDetails = false
-  /// 只用于在文件菜单标出实际续播的原盘。起播仍走书签校验。
-  var resumeRoot: DiscPath?
+  struct Bookmark: Equatable, Sendable {
+    let root: DiscPath
+    let key: String
+    let state: PlaybackWatchState
+  }
+  /// 同一条目的普通版更新后，已核实的原盘仍可从菜单选择。
+  var bookmarks: [Bookmark] = []
+  var resumeRoot: DiscPath? {
+    guard let data = file.localWatchState?.localDisc?.discBookmark else { return nil }
+    return bookmarks.first { $0.state.localDisc?.discBookmark == data }?.root
+  }
   var serverOption: Self {
     var selected = self
-    selected.resumeRoot = nil
     selected.file.localWatchState = nil
     return selected
   }

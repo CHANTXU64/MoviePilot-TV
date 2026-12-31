@@ -15,11 +15,23 @@ struct PlaybackFileLoading: View {
   }
 }
 
+struct DiscTitlePicker: View {
+  @Binding var manual: Bool
+  let isDisabled: Bool
+
+  var body: some View {
+    SheetPicker(title: "标题", selection: $manual, options: [
+      PickerOption(title: "自动", value: false), PickerOption(title: "播放时手动选择", value: true)
+    ])
+    .disabled(isDisabled)
+  }
+}
+
 /// 单集面板右栏底部：这一集会播的文件的视频、音频和字幕，各占一行。每行写当前的选择和它的参数，
 /// 有得选时整行是一个菜单按钮，没得选时只显示。只显示的行不接焦点，所以不能并排，否则旁边那格很难移过去。
 struct EpisodeFileSection: View {
   @Binding var selection: EpisodeFileSelection
-  var showsTracks = true
+  var discTitle: DiscTitlePicker?
 
   var body: some View {
     let source = selection.source
@@ -41,7 +53,8 @@ struct EpisodeFileSection: View {
             selection: Binding { selection.sourceID } set: { selection.selectVersion($0) })
         }
       }
-      if showsTracks {
+      if let discTitle { discTitle }
+      if discTitle?.manual != true {
         if !selection.canPickTracks && (!selection.audioTracks.isEmpty || !selection.subtitleTracks.isEmpty) {
           Text("媒体服务器的版本编号无法区分这份文件，请在播放时选择音轨和字幕。")
             .font(.caption).foregroundStyle(.secondary)

@@ -3919,6 +3919,16 @@ extension AccountSwitchingTests {
     app.discPicker.finish(request.id, cancelled: true)
     await app.resolvingTask?.value
     XCTAssertNil(app.session)
+    let manual = try await app.checkMovieDisc(root, for: media)
+    var selected = DiscPanelSelection()
+    selected.includeFolder(manual, in: search)
+    selected.choose(root)
+    await stub.respond("/mediaserver/detail", status: 404)
+    app.invalidateItemDetails()
+    try XCTUnwrap(selected.playback(in: search, hasFile: false, movieFilesUnavailable: true)).start()
+    await app.resolvingTask?.value
+    XCTAssertNil(app.session, "手动指定目录也必须核实本人媒体库的电影")
+    XCTAssertNotNil(app.failure)
     defaults.set("hide", forKey: key)
     XCTAssertNil(DiscSearch(api, media: media, known: nil, serverTarget: target))
   }

@@ -612,7 +612,7 @@ struct MoviePilotDiscLocator {
 
   /// 只有用户发起的查找才允许在具体目标之外枚举媒体库。
   static func inventory(_ work: DiscWork, scope: PlaybackScope, search: Bool = true,
-    additionalIDs: [String: String] = [:],
+    additionalIDs: [String: String] = [:], enteredRoot: DiscPath? = nil,
     mappedRoots: (@MainActor @Sendable (DiscSettings) async throws -> [DiscPath])? = nil) async throws -> DiscInventory {
     guard let owner = scope.apiService else { throw DiscError.unavailable }
     return try await owner.readingDiscs(retry: search) { api in
@@ -621,6 +621,15 @@ struct MoviePilotDiscLocator {
         additionalIDs: additionalIDs)
       let access = DiscAccess(api: api, owner: owner, target: target, proxy: api === owner ? nil : owner.adminSessionProxy,
         settings: api.verifiedDiscSettings, verify: {})
+      if let root = enteredRoot {
+        let libraries = try await access.nfoLibraries()
+        guard work.season == nil, libraries.contains(where: { root.inside($0) }) else { throw DiscError.mapping }
+        guard let loader = try await MoviePilotDiscDirectoryLoader.locate(root, access: access) else { throw DiscError.missing }
+        let evidence = try await access.nfoFinder(for: target).inspect(root, libraries: libraries, loaded: loader)
+        guard evidence != .rejected else { throw DiscError.missing }
+        try await access.checkAuthorization()
+        return DiscInventory(work: work, entries: [.init(root: root, range: nil, verified: evidence == .identified)], partial: true)
+      }
       let settings = access.settings
       var paths: [DiscPath]? = []
       if let mappedRoots, work.season == nil, !settings.mappings.isEmpty {

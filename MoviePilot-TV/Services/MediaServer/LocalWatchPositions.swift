@@ -66,9 +66,8 @@ struct LocalWatchPositions {
   }
   var all: [String: Position] { saved[server] ?? [:] }
 
-  func latest(for itemID: String, identity: String) -> Position? {
-    all.values.filter { $0.context?.itemID == itemID && $0.context?.identity == identity }
-      .max { ($0.updatedAt ?? .distantPast) < ($1.updatedAt ?? .distantPast) }
+  func matching(_ itemID: String, identity: String) -> [String: Position] {
+    all.filter { $0.value.context?.itemID == itemID && $0.value.context?.identity == identity }
   }
 
   @discardableResult

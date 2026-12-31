@@ -492,15 +492,17 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     let request: DiscRequest?
     let localDisc: LocalWatchPositions.Context?
 
-    func allows(_ error: Error) -> Bool {
+    func retryableError(_ error: Error) -> Error? {
       let local: Bool
       if case .localDisc = target { local = true } else { local = false }
       guard local || request != nil || localDisc != nil || target.movieFile?.localDisc != nil || error is DiscError
-      else { return false }
+      else { return nil }
+      // MP 的目录接口会直接抛出 APIError。限流只提供手动重试，不进入读盘的自动重连循环。
+      if DiscError.sanitized(error) == .http(429) { return DiscError.http(429) }
       switch error {
-      case DiscError.probeTimeout, DiscError.seriesUnavailable, DiscError.http(500), DiscError.http(408),
-        PlaybackError.unreachable(_, false): return true
-      default: return DiscError.canRetryRead(error) || MoviePilotDiscLocator.temporaryCheckFailure(error)
+      case DiscError.probeTimeout, DiscError.seriesUnavailable, DiscError.incompleteSearch,
+        DiscError.http(500), DiscError.http(408), PlaybackError.unreachable(_, false): return error
+      default: return DiscError.canRetryRead(error) || MoviePilotDiscLocator.temporaryCheckFailure(error) ? error : nil
       }
     }
   }
@@ -800,6 +802,18 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     return result
   }
 
+  /// 手输目录只检查这一张盘，不能把它当作整部电影的完整查找结果。
+  func checkMovieDisc(_ root: DiscPath, for media: MediaInfo) async throws -> DiscInventory {
+    guard let api = scope.apiService, api.canOfferDiscSearch, let work = DiscWork(media) else { throw DiscError.unavailable }
+    let found = try await withPlaybackAccess {
+      try await MoviePilotDiscLocator.inventory(work, scope: self.scope, enteredRoot: root)
+    }
+    try Task.checkCancellation()
+    guard api.canReadDiscs else { throw DiscError.unavailable }
+    discSearch.remember(found, api: api, addingFolder: true)
+    return found
+  }
+
   /// 单集面板里从本人媒体库的这一集查找。只列出找到的盘，不起播。集号和详情页一致时按这一季记住，下次打开面板直接列出。
   func searchDiscs(from target: PlaybackTarget, media: MediaInfo) async throws -> PanelDiscs {
     guard let api = scope.apiService, api.canOfferDiscSearch, case .episode(let queued, let acceptance) = target
@@ -817,7 +831,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     else { throw DiscError.unavailable }
     var result = PanelDiscs(
       inventory: DiscInventory(work: found.work ?? work, entries: found.entries, partial: found.partial),
-      entries: found.entries, requiredTarget: target, directRoots: found.directRoots)
+      entries: found.entries, requiredTarget: DiscEpisodeFile(queued), directRoots: found.directRoots)
     if let season = found.season {
       // 和按详情页查找的结果一起记，之前读到的整理记录不能再补回这次已排除的盘。
       let inventory = DiscInventory(work: work, entries: season.entries, partial: season.partial)
@@ -1290,7 +1304,11 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       fail(PlaybackError.episodeUnavailable(Self.seriesFileChangedMessage))
       return
     }
-    phase = failurePhase(error, retry: retry?.allows(error) == true ? retry : nil)
+    if let retry, let reason = retry.retryableError(error) {
+      phase = failurePhase(reason, retry: retry)
+    } else {
+      phase = failurePhase(error)
+    }
     if error is PlaybackServerPool.CatalogChange {
       switch target {
       case .seriesFile(_, _, let tmdbID, _, _):
@@ -2043,17 +2061,12 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
               let id = ServerFileRef(server: server.name, itemID: item.id)
               let verified = lookup.expected.map { !$0.externalIDs.isEmpty && $0.accepts(item, strict: true) } ?? false
               let current = read.applying(to: item, on: connection)
-              let local = await DiscWatchProgress.latest(current, on: connection, scope: read.scope)
+              let history = await DiscWatchProgress.history(current, on: connection, scope: read.scope, includeBookmarks: panel != nil)
               let file = MovieFile(
                 id: id, destination: server.destination, item: current,
                 memoryOwner: owner, requiresExternalMatch: verified,
-                localWatchState: local.map(PlaybackWatchState.init(local:)))
-              var option = MovieFileOption(file: file, details: nil, isReadingDetails: panel != nil)
-              if panel != nil, let context = local?.context, context.discBookmark != nil,
-                let store = DiscWatchProgress.positions(on: connection, scope: read.scope) {
-                option.resumeRoot = DiscHomeBookmark.movie(for: context, in: store, positions: store.all)?.inventory.entries.first?.root
-              }
-              result.append(option)
+                localWatchState: history.latest.map(PlaybackWatchState.init(local:)))
+              result.append(MovieFileOption(file: file, details: nil, isReadingDetails: panel != nil, bookmarks: history.bookmarks))
             }
             return result
           }

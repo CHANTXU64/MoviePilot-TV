@@ -372,6 +372,7 @@ nonisolated enum DiscError: LocalizedError, Equatable, Sendable {
     case .interrupted: "读取蓝光原盘时中断，请重试"
     case .fileMismatch: "蓝光原盘有变化，请重新查找"
     case .http(403): "没有权限读取这张蓝光原盘"
+    case .http(429): "读取蓝光原盘的请求过于频繁，请稍后重试"
     case .http: "没能读取蓝光原盘，请稍后重试"
     }
   }

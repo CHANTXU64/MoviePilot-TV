@@ -717,8 +717,10 @@ final class EpisodeFileSelectionTests: XCTestCase {
     var request = original.request
     request.retry += 1
     let refreshed = EpisodePanelFile(request)
+    XCTAssertEqual(original.restoringSelection(for: request)?.pick?.sourceID, "b")
     var reads = 0
     await refreshed.load(preserving: original) { _ in
+      XCTAssertEqual(refreshed.restoringSelection(for: request)?.pick?.sourceID, "b")
       reads += 1
       return details
     }

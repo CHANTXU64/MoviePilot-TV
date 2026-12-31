@@ -156,6 +156,15 @@ nonisolated struct DiscInventory: Codable, Equatable, Sendable {
     return previous.filter { !checked.contains($0.root) }.map { Entry(root: $0.root, range: $0.range, verified: false) }
   }
 
+  /// 手动补查只更新输入的目录，其他目录沿用本轮查找的核实状态。
+  func addingMovieFolder(to previous: Self?) -> Self {
+    guard work.season == nil, let previous, previous.work == work, let entry = entries.first else { return self }
+    var unchecked = previous.uncheckedRoots ?? []
+    unchecked.remove(entry.root)
+    return Self(work: work, entries: [entry] + previous.entries.filter { $0.root != entry.root },
+      partial: true, uncheckedRoots: unchecked)
+  }
+
   func candidates(for episode: MoviePilotEpisode?) -> [Entry] {
     guard let episode else { return work.season == nil ? entries : [] }
     guard episode.seasonNumber == work.season, let number = episode.episodeNumber,

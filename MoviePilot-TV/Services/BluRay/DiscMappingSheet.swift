@@ -266,17 +266,18 @@ struct DiscMappingSheet: View {
         HStack(spacing: 16) {
           SheetInlineTextField(title: "MoviePilot 目录", text: $to)
             .textInputAutocapitalization(.never).autocorrectionDisabled()
-          if !directories.isEmpty {
-            Menu {
-              ForEach(directories, id: \.self) { path in
-                Button(path.value) { to = path.value; problem = nil }
-              }
-            } label: {
-              Image(systemName: AppSymbol.discMappingDirectory)
+          Menu {
+            ForEach(directories, id: \.self) { path in
+              Button(path.value) { to = path.value; problem = nil }
             }
-            .menuStyle(.button)
-            .accessibilityLabel("选择 MoviePilot 媒体库目录")
+          } label: {
+            Image(systemName: AppSymbol.discMappingDirectory)
           }
+          .menuStyle(.button)
+          .accessibilityLabel("选择 MoviePilot 媒体库目录")
+          .disabled(directories.isEmpty)
+          .accessibilityHidden(directories.isEmpty)
+          .opacity(directories.isEmpty ? 0 : 1)
         }
       }
       SheetRetryingMessage(

@@ -48,9 +48,13 @@ final class EpisodePanelFile {
   private var draft: EpisodeFileSelection?
 
   /// 刷新同一文件时，保留人工改过的选择直到版本和轨道核对完毕。
+  func restoringSelection(for next: Request?) -> EpisodeFileSelection? {
+    guard let next, request.hasSameFile(as: next) else { return nil }
+    return draft ?? (request != next ? selection : nil)
+  }
+
   func isRestoringPick(for next: Request?) -> Bool {
-    guard let next, request.hasSameFile(as: next) else { return false }
-    return draft?.pick != nil || (request != next && selection?.pick != nil)
+    restoringSelection(for: next)?.pick != nil
   }
 
   init(_ request: Request) { self.request = request }
@@ -262,7 +266,8 @@ struct EpisodeActionSheet: View {
 
   private var searchDisc: DiscSearch? {
     let choice = presentation.choice
-    return discSearch?(.init(file: choice.file, isFileChosen: choice.file != nil, pick: choice.pick))
+    return discSearch?(.init(file: choice.file, isFileChosen: choice.file != nil,
+      pick: choice.pick ?? file?.restoringSelection(for: fileRequest)?.pick))
   }
 
   private var titlePick: EpisodeFilePick? {
@@ -356,11 +361,11 @@ struct EpisodeActionSheet: View {
     }
     .onChange(of: awaitingUpdate) { _, _ in reconcileSelection() }
     .onChange(of: candidates) { _, _ in reconcileSelection() }
-    .onChange(of: searchDisc?.serverTarget) { old, _ in
+    .onChange(of: searchDisc?.episodeFile) { old, _ in
       if old != nil { discs.changeEpisodeFile() }
     }
-    .onChange(of: activeFile?.sourceID) { old, _ in
-      if old != nil && selectedDisc == nil { discs.manualTitle = false }
+    .onChange(of: (activeFile ?? file?.restoringSelection(for: fileRequest))?.sourceID) { old, new in
+      if old != nil && new != nil && selectedDisc == nil { discs.manualTitle = false }
     }
     // 挂在整个面板上：只挂在左栏时，打开面板的默认焦点仍会落到右上的正文。
     .defaultFocus($focusedButton, focus)
@@ -379,6 +384,7 @@ struct EpisodeActionSheet: View {
   private var fileControls: some View {
     let usesDisc = selectedDisc != nil
     let manualTitle = titlePick != nil && discs.manualTitle
+    let titlePicker = DiscTitlePicker(manual: $discs.manualTitle, isDisabled: saving != nil || isRechecking)
     return VStack(alignment: .leading, spacing: 16) {
       if isSearching { PlaybackFileLoading(message: "正在查找其他文件") }
       if !isSearching && !isRechecking && !incompleteServers.isEmpty {
@@ -386,29 +392,21 @@ struct EpisodeActionSheet: View {
           .font(.caption).foregroundStyle(.secondary)
       }
       if !candidates.isEmpty || discs.discs(searchDisc) != nil { fileMenu }
-      if usesDisc || titlePick != nil {
-        SheetPicker(title: "标题", selection: $discs.manualTitle, options: [
-          PickerOption(title: "自动", value: false), PickerOption(title: "播放时手动选择", value: true)
-        ])
-        .disabled(saving != nil || isRechecking)
-        .applySheetStyles()
-      }
-      if usesDisc || manualTitle {
-        // 音轨和字幕要打开盘才知道。
-        Text("音轨和字幕在播放时选择。").font(.caption).foregroundStyle(.secondary)
-      } else if let problem = fileProblem {
-        Text(problem).font(.caption).foregroundStyle(.secondary)
-      }
       if usesDisc {
-        EmptyView()
+        titlePicker.applySheetStyles()
       } else if let file, let visible = activeFile {
         EpisodeFileSection(selection: Binding { file.selection ?? visible } set: { value in
           guard file.request == fileRequest else { return }
           pin = file.update(value, pin: pin)
-        }, showsTracks: !manualTitle)
+        }, discTitle: titlePick == nil ? nil : titlePicker)
           .transition(.opacity)
       } else if fileRequest != nil, fileProblem == nil, !isRechecking {
         PlaybackFileLoading(message: "正在读取版本和轨道")
+      }
+      if usesDisc || manualTitle {
+        Text("音轨和字幕在播放时选择。").font(.caption).foregroundStyle(.secondary)
+      } else if let problem = fileProblem {
+        Text(problem).font(.caption).foregroundStyle(.secondary)
       }
     }
     .animation(.default, value: activeFile != nil && !usesDisc)
@@ -603,6 +601,7 @@ struct EpisodeActionSheet: View {
 
   private var canPlay: Bool {
     guard selectedPanel.buttons.contains(.play), !isRechecking, saving == nil else { return false }
+    if selectedDisc == nil, discs.manualTitle, file?.restoringSelection(for: fileRequest)?.discTitlePick != nil { return false }
     return selectedDisc != nil || Self.canStartPlayback(
       chosen: chosen, current: current, needsConfirmation: entry.uncertainMatch?.match.requiresManualConfirmation == true,
       file: file, request: fileRequest)
