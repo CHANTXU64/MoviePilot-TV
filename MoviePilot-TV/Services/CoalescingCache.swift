@@ -264,6 +264,13 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
     return interest
   }
 
+  #if TESTING
+    /// 正在等同一次在途加载的调用者数。
+    func waitingCallers(for key: Key) -> Int {
+      latest(for: FlightKey(item: key, group: nil))?.completion.waiterCount ?? 0
+    }
+  #endif
+
   /// 取得此刻在途加载的等待入口。稍后开始等时，即使加载已结束或作废，也不会发起新加载。
   /// 只等待该次加载结束，结果仍须通过 cachedValue 读取，以遵守缓存的有效期与作废规则。
   func pendingLoad(for key: Key) -> (@MainActor @Sendable () async throws -> Void)? {

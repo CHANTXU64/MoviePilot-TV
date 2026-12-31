@@ -194,8 +194,9 @@ final class DynamicSourceBehaviorTests: XCTestCase {
           "navigationCoordinator.push(",
           "target, loadingPosterURL: loadingPosterURL,",
           "ifCurrent: navigationSource)",
-          "case .play(let target):",
+          "case .libraryMovie(let movie):",
           "guard navigationCoordinator.isCurrent(navigationSource) else { return }",
+          "navigationCoordinator.push(movie)",
         ]
       )
     )

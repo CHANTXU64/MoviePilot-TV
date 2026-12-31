@@ -4578,6 +4578,10 @@ extension SessionAccountOwnershipTests {
     await stub.waitForRequest(path: "/api/v1/system/global", count: 2)
     let concurrent = Task { try await api.fetchSearchableSites() }
     XCTAssertEqual(api.token, "viewer")
+    // 凭据被拒时站点来源已变，两次读取各自等换票。让新列表等到两者都加入，才能确定只读一次。
+    await stub.resumeHeld(holdingNext: "/site")
+    await stub.waitForRequest(path: "/api/v1/site")
+    try await waitForState { api.sessionScope.searchableSites.waitingCallers(for: "search") == 2 }
     await stub.resumeHeld()
     for load in [search, concurrent] {
       let scope = try await load.value
