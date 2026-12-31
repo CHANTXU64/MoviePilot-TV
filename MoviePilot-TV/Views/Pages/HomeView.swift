@@ -221,7 +221,7 @@ struct HomeView: View {
   /// 行进入显示范围时复用预读结果，再按需补齐播放信息。
   private func libraryRow(_ library: MediaLibrary, nearby: Bool) -> some View {
     let row = libraryRows.row(for: library)
-    let server = viewModel.playableServer(for: library.server)
+    let server = viewModel.recognitionServer(for: library)
     return MediaSectionView(
       content: .library(library),
       title: library.latestTitle,
@@ -994,7 +994,7 @@ private struct MediaSectionView: View {
           Label("详情", systemImage: AppSymbol.details)
         }
       }
-      if case .play = action, viewModel.canOpenMediaLibrary(item) {
+      if viewModel.canOpenMediaLibrary(item) {
         Button {
           openMediaItem(item)
         } label: {

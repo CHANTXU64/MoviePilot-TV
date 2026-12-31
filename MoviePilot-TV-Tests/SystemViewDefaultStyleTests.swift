@@ -340,6 +340,16 @@ final class SystemViewDefaultStyleTests: XCTestCase {
 
     XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .root, availability: full), .accounts)
     XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .displayAndPages, availability: full), .mediaLibraries)
+    XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .libraryRecognition, availability: full), .legacyRecognition)
+    XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .libraryRecognition, availability: full,
+      firstLibraryID: "server|movies"), .libraryFolder("server|movies"))
+    XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .libraryRecognition, to: .displayAndPages,
+      availability: full), .autoRecognizeLibraryItems)
+    for (row, shared) in [(SystemSettingsFocus.autoRecognizeLibraryItems, false), (.legacyRecognition, false),
+      (.libraryFolder("movies"), true), (.defaultLibraryDetail, true)] {
+      XCTAssertEqual(row.showsSharedIndicator(accountCount: 2, tmdbDetailSupported: true,
+        playbackSupported: true, upscaleSupported: true), shared)
+    }
     XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .detail, availability: full), .defaultOpenTMDBDetail)
     XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .search, availability: full), .mediaSourceSelection)
     XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .about, availability: full), .appInfo)
@@ -353,6 +363,8 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .root, availability: narrowed), .connection)
 
     narrowed.canConfigureMediaLibraries = false
+    XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .libraryRecognition, availability: narrowed,
+      firstLibraryID: "server|movies"), .legacyRecognition)
     XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .displayAndPages, availability: narrowed), .autoRecognizeLibraryItems)
     narrowed.canConfigureLibraryRecognition = false
     XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .displayAndPages, availability: narrowed), .recommendation)

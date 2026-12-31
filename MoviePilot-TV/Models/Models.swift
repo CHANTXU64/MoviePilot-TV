@@ -1772,8 +1772,8 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
   var browseSeriesID: String?
   var browseSeason: Int?
   var browseEpisode: Int?
-  /// 收藏的单集标题是集名，不能像首页的剧名一样直接用来识别整剧。
-  var titleIsEpisodeName = false
+  /// 只有季名或集名时，识别和搜索需先取得所属剧名。
+  var needsSeriesTitle = false
   /// 本地投影只存在于继续观看行，不进入媒体服务器协议。
   var localDisc: LocalWatchPositions.Context?
   var discHomeCard: DiscHomeCard?

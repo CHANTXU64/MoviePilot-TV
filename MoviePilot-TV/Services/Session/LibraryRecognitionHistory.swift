@@ -12,7 +12,7 @@ struct LibraryRecognitionInput {
   }
 
   init(_ item: MediaServerPlayItem, resume: Bool = false, seriesTitle: String? = nil) {
-    if item.titleIsEpisodeName {
+    if item.needsSeriesTitle {
       title = seriesTitle ?? ""
       year = nil
       type = item.type

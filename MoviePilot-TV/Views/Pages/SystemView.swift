@@ -739,7 +739,7 @@ struct SystemView: View {
               mediaLibraries.restartEditingSession()
               push(.libraryRecognition)
             } label: {
-              row("影视信息识别", isShared: isShared(.autoRecognizeLibraryItems), showsDisclosure: true)
+              row("影视信息识别", showsDisclosure: true)
             }
             .focused($focusedItem, equals: .autoRecognizeLibraryItems)
             Toggle(isOn: $moviePreferences.opensLibraryDetail) {
@@ -2245,7 +2245,9 @@ struct SystemView: View {
   }
 
   private func firstItem(on page: SystemSettingsPage) -> SystemSettingsFocus {
-    if let staticTarget = SystemSettingsNavigation.firstFocus(on: page, availability: settingsAvailability) {
+    if let staticTarget = SystemSettingsNavigation.firstFocus(
+      on: page, availability: settingsAvailability,
+      firstLibraryID: page == .libraryRecognition ? mediaLibraries.orderedLibraries.first?.id : nil) {
       return staticTarget
     }
 
@@ -2400,6 +2402,8 @@ struct SystemView: View {
       return SystemSettingsNavigation.rootCategorySummary(for: focusedItem, availability: settingsAvailability)
     case .memoryOptimization:
       return pageDescription(for: .memoryOptimization)
+    case .autoRecognizeLibraryItems where !canConfigureMediaLibraries:
+      return "控制最近添加和继续观看中未刮削条目的自动片名识别。已知编号和手动识别仍可用。"
     case .autoRecognizeLibraryItems, .libraryFolder:
       return "按文件夹设置影视信息识别。关闭后，该库的电影和剧集直接进入媒体库详情，不自动匹配或补图。最近添加和继续观看不受文件夹设置影响。"
     case .defaultLibraryDetail:
@@ -2648,7 +2652,7 @@ enum SystemSettingsNavigation {
 
   static func firstFocus(
     on page: SystemSettingsPage,
-    availability: SystemSettingsAvailability
+    availability: SystemSettingsAvailability, firstLibraryID: String? = nil
   ) -> SystemSettingsFocus? {
     switch page {
     case .root:
@@ -2684,7 +2688,8 @@ enum SystemSettingsNavigation {
     case .exploreContent:
       return .exploreContentOrdering
     case .libraryRecognition:
-      return nil
+      if availability.canConfigureMediaLibraries, let firstLibraryID { return .libraryFolder(firstLibraryID) }
+      return .legacyRecognition
     case .mediaLibraries:
       return .mediaLibrariesOrdering
     case .playback:
@@ -2886,7 +2891,7 @@ enum SystemSettingsFocus: Hashable {
     guard accountCount > 1 else { return false }
     switch self {
     case .selectAccountAtLaunch, .preloadTMDBDetails, .memoryOptimization, .logRecording, .losslessSurroundAudio,
-      .moviePilotOnly, .fastStart, .defaultLibraryDetail, .autoRecognizeLibraryItems, .libraryFolder:
+      .moviePilotOnly, .fastStart, .defaultLibraryDetail, .libraryFolder:
       return true
     #if MPTV_YOUTUBE_IN_APP
     case .forceYouTubeApp:

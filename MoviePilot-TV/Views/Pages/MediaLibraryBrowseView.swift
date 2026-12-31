@@ -24,7 +24,7 @@ struct MediaLibraryBrowseView: View {
   var body: some View {
     let paginator = viewModel.paginator
     let itemIDs = paginator.items.map(\.id)
-    let server = homeViewModel.playableServer(for: library.server)
+    let server = homeViewModel.recognitionServer(for: library)
     PosterGrid(
       imageLifecycle: imageLifecycle,
       listIdentity: paginator.listIdentity,

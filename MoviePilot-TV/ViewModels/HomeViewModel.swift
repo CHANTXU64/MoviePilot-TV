@@ -732,7 +732,11 @@ class HomeViewModel: ObservableObject {
     return current
   }
 
-  func allowsLibraryRecognition(_ item: MediaServerPlayItem, in library: MediaLibrary?) -> Bool {
+  func recognitionServer(for library: MediaLibrary) -> PlaybackServer? {
+    allowsLibraryRecognition(in: library) ? playableServer(for: library.server) : nil
+  }
+
+  func allowsLibraryRecognition(in library: MediaLibrary?) -> Bool {
     guard let library else { return true }
     return LibraryMoviePreferences.shared.recognizes(library, baseURL: apiService.baseURL)
   }
@@ -740,10 +744,10 @@ class HomeViewModel: ObservableObject {
   /// 列表只批量读取媒体服务器的元数据，不按标题搜索。
   @discardableResult
   func loadLibraryLinks(for items: [MediaServerPlayItem], on server: PlaybackServer, library: MediaLibrary? = nil) async -> Bool {
-    guard !Task.isCancelled, apiService.accessPolicy.canViewDetails,
+    guard !Task.isCancelled, apiService.accessPolicy.canViewDetails, allowsLibraryRecognition(in: library),
       mediaCatalog?.playableServer(named: server.name)?.destination == server.destination else { return false }
     let cards = items.compactMap { item -> (id: String, item: MediaServerPlayItem)? in
-      guard allowsLibraryRecognition(item, in: library), item.playbackKind != .episode,
+      guard item.playbackKind != .episode,
         let id = inAppPlaybackItemID(item, server: server.name) else { return nil }
       return (id, item)
     }
@@ -792,7 +796,8 @@ class HomeViewModel: ObservableObject {
   ) async throws -> LibraryCardResolver.Result {
     guard let server = mediaCatalog?.server(named: name), origin == nil || server.destination == origin
     else { throw CancellationError() }
-    let usesServerIdentity = resume || item.playbackKind == .movie || (item.playbackKind == .episode && trigger.isExplicit)
+    let usesServerIdentity = resume || item.playbackKind == .movie || item.needsSeriesTitle
+      || (item.playbackKind == .episode && trigger.isExplicit)
     let id = usesServerIdentity ? serverItemID(item, server: name) : inAppPlaybackItemID(item, server: name)
     let result = try await cardResolver.resolve(item, on: server, itemID: id, resume: resume, library: library, trigger: trigger)
     if resume, needsResumeArtwork(item, server: name), let id = result.link.tmdbID {
@@ -874,15 +879,16 @@ class HomeViewModel: ObservableObject {
   ) async -> MediaInfo? {
     let input = LibraryRecognitionInput(item, resume: resume)
     let byTitle = MediaInfo(title: input.title, type: input.type, year: input.year)
+    let fallback = byTitle.hasResourceSearchTarget ? byTitle : nil
     guard let itemID = serverItemID(item, server: server),
       let destination = origin ?? mediaServerDestination(named: server)
-    else { return byTitle }
+    else { return fallback }
     let snapshot = apiService.sessionSnapshot()
     let work = await apiService.sessionScope.playbackCoordinator.lookupServerWork(
       serverName: server, itemID: itemID, destination: destination)
     guard apiService.isSessionUnchanged(from: snapshot) else { return nil }
     if let identity = work?.identity { return identity }
-    guard let work, let title = work.title else { return byTitle }
+    guard let work, let title = work.title else { return fallback }
     let year = title == byTitle.resourceSearchTitle && work.type == input.type ? input.year : nil
     return MediaInfo(title: title, type: work.type, year: year)
   }
@@ -906,7 +912,7 @@ class HomeViewModel: ObservableObject {
       let entry = LibraryMovie(
         server: MediaLibraryServer(name: server, destination: destination),
         itemID: serverItemID(item, server: server), card: item.favoriteSnapshot(continuing: resume), library: library)
-      if LibraryMoviePreferences.shared.opensLibraryDetail || !allowsLibraryRecognition(item, in: library)
+      if LibraryMoviePreferences.shared.opensLibraryDetail || !allowsLibraryRecognition(in: library)
         || !apiService.accessPolicy.canViewDetails {
         return .libraryMovie(entry)
       }
@@ -920,6 +926,7 @@ class HomeViewModel: ObservableObject {
       if let owner = item.browseSeriesID {
         lookup = MediaServerPlayItem(id: owner, title: item.title, type: "电视剧", server_type: item.serverType,
           item_id: FlexibleString(owner), item_type: "Series", server: server)
+        lookup.needsSeriesTitle = item.needsSeriesTitle
       } else {
         let detail = try? await apiService.sessionScope.playbackCoordinator.libraryMovieDetail(movie)
         guard !Task.isCancelled, source?.isCurrent ?? true,

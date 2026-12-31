@@ -96,7 +96,7 @@ final class LibraryCardResolver: ObservableObject {
     let session = api.sessionSnapshot()
     let library = MediaLibraryServer(name: server.name, destination: server.destination)
     let input = LibraryRecognitionInput(item, resume: resume)
-    guard !item.isCollection, !item.titleIsEpisodeName, isCurrent(server, session: session),
+    guard !item.isCollection, !item.needsSeriesTitle, isCurrent(server, session: session),
       let namespace = api.sessionScope.playbackCoordinator.recognitionNamespace(for: library),
       let id = api.sessionScope.libraryRecognition.match(input.key(namespace), account: api.accountData),
       !(await isRejected(id, for: input)), isCurrent(server, session: session) else { return nil }
@@ -192,12 +192,13 @@ final class LibraryCardResolver: ObservableObject {
 
     if let result = confirmed() { return result }
     var addedAt = batchItems[key]?.addedAt
-    if resume || item.playbackKind == .episode || (item.playbackKind == .movie && !api.playbackAvailability.isEnabled()) {
+    if resume || item.needsSeriesTitle || item.playbackKind == .episode ||
+      (item.playbackKind == .movie && !api.playbackAvailability.isEnabled()) {
       let work = await workLink(itemID: itemID, on: server, type: input.type, resume: resume, trigger: trigger)
       try validate()
       if let result = confirmed() { return result }
       if let work, work.isConfirmedByItem { return publish(work) }
-      if item.titleIsEpisodeName {
+      if item.needsSeriesTitle {
         guard let title = work?.seriesTitle else { return Result(link: .libraryOnly, isConfirmedByItem: false) }
         input = LibraryRecognitionInput(item, seriesTitle: title)
       }
@@ -254,7 +255,7 @@ final class LibraryCardResolver: ObservableObject {
     }
     let result = Result(
       link: match.map { .detail(tmdbID: $0, mediaType: input.type ?? "") } ?? .libraryOnly,
-      isConfirmedByItem: false, input: input.origin, seriesTitle: item.titleIsEpisodeName ? input.title : nil)
+      isConfirmedByItem: false, input: input.origin, seriesTitle: item.needsSeriesTitle ? input.title : nil)
     // 本次可直接播放不代表已经确认无匹配。跳过查询时保留原来的卡片状态。
     guard shouldSearch || match != nil || history.hasConfirmedMiss(historyKey) else { return result }
     return publish(result)

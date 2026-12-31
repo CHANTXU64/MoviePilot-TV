@@ -797,6 +797,8 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     XCTAssertEqual(viewModel.continueWatchingAction(for: emby, server: "emby"), .detail)
     PlaybackPreferences.setInAppPlaybackEnabled(false)
     XCTAssertEqual(viewModel.continueWatchingAction(for: emby, server: "emby"), .detail)
+    XCTAssertTrue(viewModel.canOpenMediaLibrary(emby))
+    XCTAssertTrue(viewModel.canOpenMediaLibrary(plex))
   }
 
   func testPressOpensDetailWhenServerHasNoDeepLink() async throws {

@@ -27,7 +27,9 @@ struct MediaFavoritesView: View {
   var body: some View {
     let paginator = viewModel.paginator
     let itemIDs = paginator.items.map(\.id)
-    let servers = homeViewModel.mediaLibraryServers.compactMap { homeViewModel.playableServer(for: $0) }
+    let servers = homeViewModel.mediaLibraryServers.compactMap {
+      homeViewModel.recognitionServer(for: .init(server: $0, info: .favorites))
+    }
     PosterGrid(
       imageLifecycle: imageLifecycle,
       listIdentity: paginator.listIdentity,

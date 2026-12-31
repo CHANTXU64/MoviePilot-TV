@@ -1661,6 +1661,11 @@ struct MediaDetailView: View {
       if let libraryMovie, apiService.playbackAvailability.canReadMediaRows {
         Button {
           guard allowsRequests else { return }
+          let coordinator = apiService.sessionScope.playbackCoordinator
+          guard coordinator.libraryMovieServer(libraryMovie) != nil else {
+            coordinator.inform("媒体库已变更，请返回后重新打开")
+            return
+          }
           navigationCoordinator.push(libraryMovie)
         } label: {
           Label("媒体库详情", systemImage: AppSymbol.details)

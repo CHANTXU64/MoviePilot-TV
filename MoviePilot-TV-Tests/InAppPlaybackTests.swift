@@ -21720,7 +21720,9 @@ extension PlaybackCoordinatorTests {
       let count = titleSearchCount()
       let reads = embyItemReadCount()
       let server = try XCTUnwrap(home.playableServer(for: library.server))
-      await home.loadLibraryLinks(for: [own, guessed], on: server, library: library)
+      XCTAssertNil(home.recognitionServer(for: library))
+      let loaded = await home.loadLibraryLinks(for: [own, guessed], on: server, library: library)
+      XCTAssertFalse(loaded, "关闭识别跳过的条目不能记为已预读")
       for card in [own, guessed] {
         await home.focusCard(card, server: "a", origin: server.destination, library: library)
         let entry = try libraryMovie(await home.cardDestination(
@@ -21733,6 +21735,8 @@ extension PlaybackCoordinatorTests {
       let aggregate = try detailTarget(await home.cardDestination(for: own, server: "a", using: handler, source: nil))
       XCTAssertEqual(aggregate.tmdb_id, 222)
       XCTAssertEqual(aggregate.libraryMovie?.itemID, own.playbackItemID)
+      preferences.setRecognition(true, for: library, baseURL: api.baseURL)
+      XCTAssertEqual(home.recognitionServer(for: library), server)
     }
   }
 
@@ -22187,6 +22191,44 @@ extension PlaybackCoordinatorTests {
     XCTAssertNil(target.libraryJumpSnapshot)
     XCTAssertEqual(target.libraryCardServer, "a")
     XCTAssertNil(target.nameRecognitionCheck)
+  }
+
+  func testLibraryBrowseDoesNotSearchSeasonOrEpisodeNamesWithoutSeriesTitle() async throws {
+    let (home, _, _) = try await makeLatestCardHome(listsLatestItems: false)
+    let api = try XCTUnwrap(services.last)
+    let folder = try movieFolder(home)
+    let settings = LibraryMoviePreferences.shared
+    let old = settings.opensLibraryDetail
+    let enabled = settings.recognizes(folder, baseURL: api.baseURL)
+    defer {
+      settings.opensLibraryDetail = old
+      settings.setRecognition(enabled, for: folder, baseURL: api.baseURL)
+    }
+    settings.opensLibraryDetail = false
+    settings.setRecognition(true, for: folder, baseURL: api.baseURL)
+    PlaybackURLProtocol.stub.configure {
+      $0.items["\(Self.lan)|s1"] = #"{"Id":"s1","Type":"Series"}"#
+      $0.items["\(Self.lan)|e1"] = #"{"Id":"e1","Type":"Episode","SeriesId":"s1"}"#
+    }
+    let handler = MediaActionHandler(apiService: api)
+    for (kind, id, name) in [("Season", "season", "第一季"), ("Episode", "e1", "重逢")] {
+      let data = #"{"item_type":"\#(kind)","item_id":"\#(id)","title":"\#(name)","series_id":"s1","season_number":1}"#
+      let item = try JSONDecoder().decode(MediaServerBrowseItem.self, from: Data(data.utf8))
+      let card = try XCTUnwrap(MediaServerPlayItem(item, in: folder.info))
+      let entry = try libraryMovie(await home.cardDestination(for: card, server: "a", using: handler,
+        source: nil, library: folder))
+      XCTAssertEqual(entry.itemID, id)
+      XCTAssertEqual(titleSearchCount(), 0)
+      let saved = MediaServerPlayItem(try JSONDecoder().decode(MediaFavorite.self, from: Data(
+        #"{"server":"a","server_type":"emby","item_id":"\#(id)","item_type":"\#(kind)","title":"\#(name)"}"#.utf8)))
+      let menu = MediaServerSearchMenuItems(viewModel: home, item: saved, server: "a", origin: folder.server.destination)
+      XCTAssertNil(menu.info.resourceSearchTitle)
+      if kind == "Season" { XCTAssertFalse(menu.canAttemptSearch) }
+      else {
+        let resolved = await menu.resolveIdentity?()
+        XCTAssertNil(resolved)
+      }
+    }
   }
 
   func testFavoriteEpisodeRecognizesOnlyItsParentAndRetainsOriginalItem() async throws {

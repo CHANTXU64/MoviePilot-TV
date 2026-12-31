@@ -22,7 +22,7 @@ struct MediaServerPosterCard: View {
   var library: MediaLibrary? = nil
   /// 收藏可以把剧名和季集号拼在一起展示，识别只使用原始卡片。
   var displayTitle: String? = nil
-  private var recognizes: Bool { viewModel.allowsLibraryRecognition(item, in: library) }
+  private var recognizes: Bool { viewModel.allowsLibraryRecognition(in: library) }
   /// 打开这个合集；不会出现合集的地方不传。
   var onOpenCollection: (() -> Void)? = nil
   /// 收藏页的卡片才有「取消收藏」。
@@ -88,7 +88,9 @@ struct MediaServerPosterCard: View {
         if recognizes && item.playbackKind != .season && navigationCoordinator.canViewDetails {
           LibraryRecognitionButton(viewModel: viewModel, item: item, server: server, origin: origin)
         }
-        MediaServerSearchMenuItems(viewModel: viewModel, item: item, server: server, origin: origin)
+        if item.playbackKind != .season || !item.needsSeriesTitle {
+          MediaServerSearchMenuItems(viewModel: viewModel, item: item, server: server, origin: origin)
+        }
       }
     }
   }

@@ -409,6 +409,7 @@ extension MediaServerPlayItem {
       favorite: item.favorite, year: year, server: item.server)
     played = item.playedFlag
     if playbackKind == .season || playbackKind == .episode {
+      needsSeriesTitle = item.seriesName?.nilIfBlank == nil
       browseSeriesID = item.seriesID
       browseSeason = item.seasonNumber
       if playbackKind == .episode { browseEpisode = item.episodeNumber }

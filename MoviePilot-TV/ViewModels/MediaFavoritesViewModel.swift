@@ -273,7 +273,7 @@ extension MediaServerPlayItem {
       server_type: favorite.serverType, item_id: FlexibleString(favorite.target.itemID), item_type: favorite.itemType,
       watchText: favorite.watchText, favorite: true, year: favorite.year, server: favorite.target.server)
     played = favorite.playedFlag
-    titleIsEpisodeName = favorite.kind == .episode
+    needsSeriesTitle = favorite.kind == .episode || favorite.kind == .season
   }
 
   /// 收藏的单季所属的整剧。
