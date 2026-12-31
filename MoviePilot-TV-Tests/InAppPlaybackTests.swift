@@ -29635,6 +29635,7 @@ private final class PlaybackStub: @unchecked Sendable {
   struct Scenario {
     var mediaServers = "[]"
     var clients = "[]"
+    var clientsGate: DispatchSemaphore?
     /// MP 浏览接口。按配置名、条目和季区分响应，便于核对同号隔离。
     var browse: [String: String] = [:]
     var browseStatus: [String: Int] = [:]
@@ -29827,7 +29828,7 @@ private final class PlaybackURLProtocol: URLProtocol {
       if url.path == "/api/v1/system/setting/MediaServers" {
         respond(200, #"{"value":\#(scenario.mediaServers)}"#, after: scenario.mediaServersGate)
       } else if url.path == "/api/v1/mediaserver/clients" {
-        respond(200, scenario.clients)
+        respond(200, scenario.clients, after: scenario.clientsGate)
       } else if url.path == "/api/v1/mediaserver/playing", let name = URLComponents(
         url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "server" })?.value,
         let body = scenario.browse[name + "|playing"] {
@@ -35964,6 +35965,84 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(count("playing"), 3)
     XCTAssertEqual(count("clients"), 3)
     assertNoAdministrativePlaybackRequests()
+  }
+
+  func testAdminPlaybackUsesWarmCatalogDuringSlowHomeRefresh() async throws {
+    let (coordinator, _, _) = mpPlayback(version: "v3.4.1")
+    let initial = try await coordinator.playbackServerCatalog()
+    XCTAssertEqual(initial.readableServerNames, ["mp"])
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = #"[{"name":"new","type":"jellyfin","enabled":true}]"#
+      $0.mediaServersGate = gate
+    }
+    let refresh = Task { try await coordinator.playbackServerCatalog(forceRefresh: true, waitForConnections: false) }
+    try await waitUntil {
+      PlaybackURLProtocol.stub.requests().filter { $0.url.lastPathComponent == "MediaServers" }.count == 2
+    }
+    let cached = await PlaybackMetadataLookup.withinTimeout(.seconds(2)) {
+      try? await coordinator.playbackServerCatalog()
+    }
+    XCTAssertEqual(cached, initial)
+    gate.signal()
+    let updated = try await refresh.value
+    XCTAssertEqual(updated.readableServerNames, ["new"])
+    XCTAssertEqual(coordinator.favoriteCatalog, updated)
+  }
+
+  func testCatalogOnlyHomeKeepsNewServersWhenOldLocalLookupFinishesLast() async throws {
+    try await checkCatalogOnlyHomeRefresh(newConfigFails: false)
+  }
+
+  func testCatalogOnlyHomeKeepsNewFailureWhenOldLocalLookupFinishesLast() async throws {
+    try await checkCatalogOnlyHomeRefresh(newConfigFails: true)
+  }
+
+  private func checkCatalogOnlyHomeRefresh(newConfigFails: Bool) async throws {
+    let (coordinator, api, _) = mpPlayback(version: "v3.4.1")
+    api.accountData.setBool(false, for: .showLatestMedia)
+    api.accountData.setBool(false, for: .showContinueWatching)
+    let gate = DispatchSemaphore(value: 0)
+    defer {
+      gate.signal()
+      api.accountData.setData(nil, for: .showContinueWatching)
+      api.accountData.setData(nil, for: .showLatestMedia)
+    }
+    let home = HomeViewModel(apiService: api)
+    XCTAssertTrue(home.mediaRowScope.loadsCatalogOnly)
+    XCTAssertTrue(api.supportsLocalMediaServer)
+    PlaybackURLProtocol.stub.configure { $0.clientsGate = gate }
+    let first = Task { await home.loadData() }
+    // 旧配置已返回，第一轮仍在等本地库。这时再强刷才能测出两份回包跨轮拼接的问题。
+    try await waitUntil {
+      api.mediaServerConfigCache.cachedValue(for: "MediaServers")?.first?.name == "mp"
+        && PlaybackURLProtocol.stub.requests().contains { $0.url.lastPathComponent == "clients" }
+    }
+    PlaybackURLProtocol.stub.configure {
+      $0.clientsGate = nil
+      $0.mediaServers = newConfigFails ? "false" : #"[{"name":"new","type":"jellyfin","enabled":true}]"#
+      $0.clients = #"[{"name":"MoviePilot Local","type":"local"}]"#
+    }
+    await home.refreshData()
+    let updated = home.mediaLibraryServers
+    let catalog = coordinator.favoriteCatalog
+    let failure = home.catalogFailureReason
+    if newConfigFails {
+      XCTAssertNotNil(failure?.nilIfBlank)
+      XCTAssertTrue(updated.isEmpty)
+      XCTAssertNil(catalog)
+    } else {
+      XCTAssertNil(failure)
+      XCTAssertEqual(updated.map(\.name), ["new", "MoviePilot Local"])
+      XCTAssertEqual(catalog?.browsableServers, updated)
+    }
+    gate.signal()
+    await first.value
+    XCTAssertEqual(home.mediaLibraryServers, updated)
+    XCTAssertEqual(coordinator.favoriteCatalog, catalog)
+    XCTAssertEqual(home.catalogFailureReason, failure)
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { ["playing", "latest"].contains($0.url.lastPathComponent) })
   }
 
   func testMountedHomeWithOnlyVideoLibraryKeepsFocusAndStartsNoGlobalFeeds() async throws {

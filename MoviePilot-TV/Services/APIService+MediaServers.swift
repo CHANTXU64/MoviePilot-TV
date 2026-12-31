@@ -108,11 +108,28 @@ extension APIService {
       let servers = try await fetchMediaServerClients(forceRefresh: forceRefresh)
       return supportsLocalMediaServer ? servers : servers.filter { !isLocal($0) }
     }
-    // 内置本地库不在系统设置的服务器列表里，管理员也要从 /clients 补上。读不到时不影响其他服务器。
-    async let clients = supportsLocalMediaServer ? localLibraryClients(forceRefresh: forceRefresh) : []
-    let configured = try await fetchCachedMediaServers(forceRefresh: forceRefresh)
-    let local = try await clients.filter(isLocal)
-    return configured.filter { !isLocal($0) } + (supportsLocalMediaServer ? local : [])
+    guard supportsLocalMediaServer else {
+      return try await fetchCachedMediaServers(forceRefresh: forceRefresh).filter { !isLocal($0) }
+    }
+    // 内置本地库只从 /clients 补上。两份缓存都有效时，起播不必等首页强刷完成。
+    func merged(_ configured: [MediaServerConf], _ clients: [MediaServerConf]) -> [MediaServerConf] {
+      configured.filter { !isLocal($0) } + clients.filter(isLocal)
+    }
+    if !forceRefresh, let configured = mediaServerConfigCache.cachedValue(for: "MediaServers"),
+      let clients = mediaServerConfigCache.cachedValue(for: "clients") {
+      guard isValid, !Task.isCancelled else { throw CancellationError() }
+      return merged(configured, clients)
+    }
+    // 两份回包一起被强刷取代，避免旧配置等到新 /clients 后重新发布。
+    return try await sessionCachedValue(
+      sessionScope.playbackServerReads, key: "catalog", forceRefresh: forceRefresh
+    ) { [weak self] in
+      guard let self else { throw CancellationError() }
+      async let clients = self.supportsLocalMediaServer ? self.localLibraryClients(forceRefresh: forceRefresh) : []
+      let configured = try await self.fetchCachedMediaServers(forceRefresh: forceRefresh)
+      let local = try await clients
+      return merged(configured, self.supportsLocalMediaServer ? local : [])
+    }
   }
 
   private func localLibraryClients(forceRefresh: Bool) async throws -> [MediaServerConf] {
