@@ -1743,6 +1743,12 @@ final class APIRequestRedirectTests: XCTestCase {
     XCTAssertEqual(requests.compactMap { $0.url?.scheme }, ["https"], "令牌不能随 http 那一跳明文发出")
   }
 
+  /// 外层下载句柄会先返回。等两个订阅者都绑定到底层下载后，才允许首个请求返回跳转。
+  private func releaseMergedImageRedirect(for service: APIService) async throws {
+    defer { APIRequestRedirectURLProtocol.releaseRequestStart() }
+    try await waitUntil { service.imageRedirectCoordinator.bindingsForTesting == 2 }
+  }
+
   func testMergedProtectedImageRedirectUsesTheStartingCookieAfterRenewal() async throws {
     let service = makeService(timeout: 5)
     defer { clearSession(service) }
@@ -1773,7 +1779,7 @@ final class APIRequestRedirectTests: XCTestCase {
     try install("renewed")
     XCTAssertTrue(service.imageDownloader(for: url) === downloader)
     download()
-    APIRequestRedirectURLProtocol.releaseRequestStart()
+    try await releaseMergedImageRedirect(for: service)
     await fulfillment(of: [done], timeout: 5)
     let requests = APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local")
     XCTAssertEqual(requests.map { query(of: $0) }, ["renew", "3"])
@@ -1813,7 +1819,7 @@ final class APIRequestRedirectTests: XCTestCase {
     _ = downloader.downloadImage(with: url, options: secondOptions) { _ in
       secondFulfillment.fulfill()
     }
-    APIRequestRedirectURLProtocol.releaseRequestStart()
+    try await releaseMergedImageRedirect(for: service)
     for _ in 0..<500 {
       if !APIRequestRedirectURLProtocol.requests(host: "cdn-redirect-tests.local").isEmpty {
         break
@@ -1885,7 +1891,7 @@ final class APIRequestRedirectTests: XCTestCase {
     let secondTask = downloader.downloadImage(with: url, options: secondOptions) { _ in
       secondFulfillment.fulfill()
     }
-    APIRequestRedirectURLProtocol.releaseRequestStart()
+    try await releaseMergedImageRedirect(for: service)
     for _ in 0..<500 {
       if !APIRequestRedirectURLProtocol.requests(host: "cdn-redirect-tests.local").isEmpty {
         break

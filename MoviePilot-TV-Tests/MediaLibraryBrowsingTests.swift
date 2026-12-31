@@ -557,7 +557,7 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     stub.respond("/browse/index", nil)
     try await withIndexBar { model, window, probe in
       let system = try XCTUnwrap(UIFocusSystem.focusSystem(for: window))
-      try await self.waitUntil { window.targets.count == 2 && probe.loading == nil }
+      try await self.waitUntil { window.targets.count == 2 && probe.renderedAction == .idle }
       let retry = try XCTUnwrap(window.targets.max { $0.frame.midY < $1.frame.midY })
       let beginning = try XCTUnwrap(window.targets.first { $0 !== retry })
       probe.press = nil
@@ -565,17 +565,17 @@ final class MediaLibraryBrowsingTests: XCTestCase {
       try await self.waitUntil { system.focusedItem === retry && probe.press != nil }
       let gate = self.stub.holdNextBrowse()
       defer { gate.signal() }
-      let press = try XCTUnwrap(probe.press)
-      press()
-      try await self.waitUntil { self.stub.queries("/browse/index").count == 2 }
+      try XCTUnwrap(probe.press)()
+      try await self.waitUntil { self.stub.queries("/browse/index").count == 2 && probe.renderedAction == .refresh }
       XCTAssertEqual(probe.loading, "正在重新读取首字母索引")
       XCTAssertTrue(system.focusedItem === retry)
       gate.signal()
-      try await self.waitUntil { probe.loading == nil }
+      // 等索引栏渲染完这次失败，确保下一次重试会触发新的 .task(id:)。
+      try await self.waitUntil { probe.renderedAction == .idle }
       XCTAssertTrue(system.focusedItem === retry)
       XCTAssertNil(model.nameIndex)
       self.stub.respond("/browse/index", #"{"entries":[{"letter":"Z","offset":48,"item_id":"48"}]}"#)
-      press()
+      try XCTUnwrap(probe.press)()
       try await self.waitUntil { model.nameIndex != nil && probe.loading == nil && system.focusedItem === beginning }
       XCTAssertEqual(self.stub.queries("/browse/index").map { $0["refresh"] }, [nil, "true", "true"])
     }
@@ -2083,6 +2083,7 @@ final class MediaLibraryBrowsingTests: XCTestCase {
 private final class IndexProbe: ObservableObject {
   nonisolated deinit {}
   @Published var indexRequest: MediaLibraryIndexBar.Request?
+  var renderedAction: MediaLibraryIndexBar.Action?
   var loading: String? { (indexRequest?.action ?? .load).loadingLabel }
   var press: (() -> Void)?
   var entered: [String] = []
@@ -2107,6 +2108,9 @@ private struct IndexBarHost: View {
           })
           .id(query)
           .buttonStyle(FocusedButtonTrigger { probe.press = $0 })
+          .onChange(of: MediaLibraryIndexBar.action(for: query, request: probe.indexRequest), initial: true) { _, action in
+            probe.renderedAction = action
+          }
       }
       if showPosters {
         LazyVGrid(columns: MediaCard.defaultGridColumns) {
