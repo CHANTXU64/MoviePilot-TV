@@ -1504,6 +1504,54 @@ final class MediaFavoritesTests: XCTestCase {
     }
   }
 
+  func testLibraryEpisodeMarksOnlyTheSelectedVersionAndShowsTheChosenCopy() async throws {
+    let key = PlaybackPreferences.inAppPlaybackKey
+    let previous = UserDefaults.standard.object(forKey: key)
+    UserDefaults.standard.set(true, forKey: key)
+    defer { UserDefaults.standard.set(previous, forKey: key) }
+    try await withDirectLibrary { api, server in
+      let origin = MediaLibraryServer(name: server.name, destination: server.destination)
+      let card = MediaServerPlayItem(id: "s1", title: "测试剧", type: "电视剧", server_type: .emby,
+        item_id: FlexibleString("s1"), item_type: "Series")
+      let model = LibraryMovieDetailModel(api: api, movie: .init(server: origin, itemID: "s1", card: card, library: nil))
+      backend.markBindings = #"[{"server":"家里","server_type":"emby","status":"bound","remote_username":"viewer"}]"#
+      backend.detailOverride = #"{"item_id":"s1","item_type":"Series","title":"测试剧"}"#
+      backend.directItems = [
+        #"{"Id":"e1","Name":"原版","Overview":"原版简介","Type":"Episode","SeriesId":"s1","ParentIndexNumber":1,"IndexNumber":1}"#,
+        #"{"Id":"copy","Name":"加长版","Overview":"加长版简介","Type":"Episode","SeriesId":"s1","ParentIndexNumber":1,"IndexNumber":1}"#
+      ]
+      await model.load()
+      let row = try XCTUnwrap(model.directory?.row(containing: "e1"))
+      let copy = try XCTUnwrap(model.directory?.file("copy"))
+      let episode = MoviePilotEpisode(library: row, index: 0, selectedFile: copy)
+      XCTAssertEqual(episode.name, "加长版")
+      XCTAssertEqual(episode.overview, "加长版简介")
+      let main = try XCTUnwrap(FavoriteTarget(server: server.name, itemID: "e1")?.bound(to: server))
+      XCTAssertNotNil(model.episodeTarget("e1"))
+      XCTAssertNil(model.episodeWatchMarkTarget(main, selection: nil))
+      var selection = EpisodeFileSelection(.init(file: .init(server: server.name, itemID: "e1"),
+        sources: [.init(id: "v1", itemID: "e1"), .init(id: "v2", itemID: "alt"), .init(id: "v3")],
+        defaultChoice: .init(index: 1, role: .regular, reason: .serverOrder), settings: .init(), memory: .init()))
+      let target = try XCTUnwrap(model.episodeWatchMarkTarget(main, selection: selection))
+      XCTAssertEqual(target.item.itemID, "alt")
+      XCTAssertEqual(target.primaryItem, "e1")
+      XCTAssertNil(model.episodeWatchMarkTarget(try XCTUnwrap(main.child("copy")), selection: selection))
+      selection.selectVersion("v1")
+      XCTAssertEqual(model.episodeWatchMarkTarget(main, selection: selection)?.item.itemID, "e1")
+      selection.selectVersion("v3")
+      XCTAssertNil(model.episodeWatchMarkTarget(main, selection: selection))
+      backend.directItems = [#"{"Id":"alt","Name":"原版","Type":"Episode","SeriesId":"s1","ParentIndexNumber":1,"IndexNumber":1}"#]
+      backend.detailOverride = #"{"item_id":"alt","item_type":"Episode","title":"原版","played":false,"series_id":"s1","season_number":1,"episode_number":1}"#
+      let marks = api.sessionScope.watchMarks
+      let preview = try await marks.read(target)
+      XCTAssertEqual(preview.change.itemIDs, ["s1", "e1", "alt"])
+      try await marks.save(preview, played: true)
+      XCTAssertEqual(backend.requests("/played").compactMap { $0.body?["item_id"] as? String }, ["alt"])
+      UserDefaults.standard.set(false, forKey: key)
+      XCTAssertEqual(model.episodeWatchMarkTarget(main, selection: nil)?.item.itemID, "e1")
+    }
+  }
+
   func testDirectMarkChecksEpisodeEndEvenWhenTheFavoriteHasOnlyTheFirstNumber() async throws {
     try await withDirectLibrary { api, server in
       let item = try XCTUnwrap(FavoriteTarget(server: server.name, itemID: "both")?.bound(to: server))
@@ -3483,7 +3531,7 @@ private final class FavoritesBackend: @unchecked Sendable {
       case "/Items/movie/PlaybackInfo":
         if let info = state.movieInfo { return (200, info) }
         return (200, #"{"MediaSources":[{"Id":"main","ItemId":"movie","Container":"mkv"},{"Id":"alternate","ItemId":"other","Container":"mp4"}]}"#)
-      case "/Users/u1/Items":
+      case "/Users/u1/Items", "/Shows/s1/Episodes":
         return (200, #"{"Items":[\#((state.directItems ?? []).joined(separator: ","))]}"#)
       case "/exists":
         return (200, #"{"success":true,"data":{"item":{"id":"localSeries","server":"MoviePilot Local"}}}"#)

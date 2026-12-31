@@ -85,8 +85,8 @@ nonisolated struct MoviePilotEpisode: Equatable, Sendable, Identifiable {
   var id: String { libraryID ?? "\(seasonNumber)-\(index)" }
 
   /// 仅用于共享卡片展示，不参与 TMDB 匹配。
-  init(library row: LibraryEpisodeDirectory.Row, index: Int) {
-    let file = row.item
+  init(library row: LibraryEpisodeDirectory.Row, index: Int, selectedFile: ServerMediaItem? = nil) {
+    let file = selectedFile ?? row.item
     libraryID = row.id
     seasonNumber = file.seasonNumber ?? 0
     episodeNumber = file.episodeNumber

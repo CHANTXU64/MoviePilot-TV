@@ -90,9 +90,12 @@ nonisolated struct WatchMarkTarget: Equatable {
     return Self.episode(resolved.target, parent: parent, recorded: recorded, expectedID: id)
   }
 
-  static func libraryEpisode(_ item: FavoriteTarget, file: ServerMediaItem) -> Self? {
+  static func libraryEpisode(_ item: FavoriteTarget, file: ServerMediaItem, versionItemID: String? = nil) -> Self? {
     guard file.id == item.itemID, file.kind == .episode else { return nil }
-    return episode(item, parent: file.seriesID, recorded: file, expectedID: file.tmdbEpisodeID)
+    // 独立版本不一定出现在集目录中。按目录文件核对集号，按选中版本读写观看状态。
+    guard let selected = item.child(versionItemID ?? file.id) else { return nil }
+    return episode(selected, parent: file.seriesID, recorded: file, expectedID: file.tmdbEpisodeID,
+      primaryItem: versionItemID == nil ? nil : file.id)
   }
 
   private static func episode(

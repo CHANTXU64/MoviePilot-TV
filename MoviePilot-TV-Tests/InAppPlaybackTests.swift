@@ -26324,7 +26324,9 @@ extension PlaybackCoordinatorTests {
     let selected = try XCTUnwrap(model.playbackTarget)
     guard case .libraryEpisode(let preview, let pick) = selected else { return XCTFail("应允许手选优先季") }
     let mark = try XCTUnwrap(FavoriteTarget(server: "mp", itemID: "e2", destination: origin.destination))
-    XCTAssertNil(model.episodeWatchMarkTarget(mark))
+    let version = EpisodeFileSelection(.init(file: .init(server: "mp", itemID: "e2"), sources: [.init(id: "v2")],
+      defaultChoice: .init(index: 0, role: .regular, reason: .serverOrder), settings: .init(), memory: .init()))
+    XCTAssertNil(model.episodeWatchMarkTarget(mark, selection: version))
     await run(coordinator, selected)
     let session = try XCTUnwrap(coordinator.session)
     let (screen, _) = partScreen(coordinator, session)
@@ -26335,7 +26337,7 @@ extension PlaybackCoordinatorTests {
     gate.signal()
     await loading.value
     await session.episodeContextLoad?.value
-    XCTAssertNotNil(model.episodeWatchMarkTarget(mark))
+    XCTAssertNotNil(model.episodeWatchMarkTarget(mark, selection: version))
     guard case .libraryEpisode(let current, _) = model.playbackTarget(for: preview, pick: pick) else {
       return XCTFail("关面板时目录恰好补齐，仍应播放选中的文件")
     }

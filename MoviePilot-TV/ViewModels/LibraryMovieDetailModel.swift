@@ -277,9 +277,12 @@ final class LibraryMovieDetailModel: ObservableObject {
     return episodeTarget(selected.id, pick: pick)
   }
 
-  func episodeWatchMarkTarget(_ item: FavoriteTarget) -> WatchMarkTarget? {
+  func episodeWatchMarkTarget(_ item: FavoriteTarget, selection: EpisodeFileSelection?) -> WatchMarkTarget? {
     guard let directory, !directory.partial, let file = directory.file(item.itemID) else { return nil }
-    return .libraryEpisode(item, file: file)
+    guard episodeTarget(file.id) != nil else { return .libraryEpisode(item, file: file) }
+    guard let selection, selection.details.file == ServerFileRef(server: item.server, itemID: file.id),
+      let id = selection.watchMarkItemID else { return nil }
+    return .libraryEpisode(item, file: file, versionItemID: id)
   }
 
   var playbackTarget: PlaybackTarget? {

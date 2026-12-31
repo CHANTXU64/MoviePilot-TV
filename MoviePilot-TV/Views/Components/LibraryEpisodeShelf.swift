@@ -109,7 +109,7 @@ struct LibraryEpisodeOptions: View {
   }
 
   private func options(row: LibraryEpisodeDirectory.Row, file: ServerMediaItem) -> some View {
-    let episode = MoviePilotEpisode(library: row, index: 0)
+    let episode = MoviePilotEpisode(library: row, index: 0, selectedFile: file)
     let copies = row.copies.filter(\.hasFile)
     let item = FavoriteTarget(server: model.movie.server.name, itemID: file.id,
       serverType: model.movie.card.serverType, destination: model.movie.server.destination)
@@ -134,8 +134,7 @@ struct LibraryEpisodeOptions: View {
         if let item {
           SheetFavoriteButton(favorites: api.sessionScope.favorites, itemID: item, target: "这一集",
             allowsRemovingMissing: saved, focus: $focusesFavorite)
-          if !missing, let mark = model.episodeWatchMarkTarget(item),
-            selection == nil || selection?.watchMarkItemID == file.id {
+          if !missing, let mark = model.episodeWatchMarkTarget(item, selection: selection) {
             WatchMarkButton(marks: api.sessionScope.watchMarks, target: mark)
           }
         }
