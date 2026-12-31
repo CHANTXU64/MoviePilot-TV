@@ -1711,7 +1711,7 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
     return snapshot
   }
 
-  nonisolated enum PlaybackKind: Equatable, Sendable { case movie, series, season, episode, unspecifiedTV }
+  nonisolated enum PlaybackKind: Equatable, Sendable { case movie, video, series, season, episode, unspecifiedTV }
 
   /// 这两类条目的编号直接指向作品，关闭应用内播放后仍可按编号读取刮削结果。
   var isMovieOrSeries: Bool { playbackKind == .movie || playbackKind == .series }
@@ -1719,6 +1719,7 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
   var playbackKind: PlaybackKind? {
     switch (type, item_type?.nilIfBlank?.lowercased()) {
     case ("电影", nil), ("电影", "movie"): .movie
+    case ("视频", "video"): .video
     case ("电视剧", "series"), ("电视剧", "show"): .series
     case ("电视剧", "season"): .season
     case ("电视剧", "episode"): .episode

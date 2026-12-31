@@ -19,6 +19,7 @@ nonisolated enum BaseItemKind: String {
   init(_ kind: ServerMediaItem.Kind) {
     switch kind {
     case .movie: self = .movie
+    case .video: self = .video
     case .episode: self = .episode
     case .series: self = .series
     case .other: self = .other

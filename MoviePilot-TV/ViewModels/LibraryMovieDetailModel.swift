@@ -56,7 +56,7 @@ final class LibraryMovieDetailModel: ObservableObject {
   }
   var year: String? { detail?.discMetadata.year?.nilIfBlank ?? movie.card.favoriteYear }
   var serverTMDBID: Int? {
-    guard standalone == nil else { return nil }
+    guard !movie.isVideo, standalone == nil else { return nil }
     return MediaIdentifier.validNumericIdentifier(detail?.tmdb_id?.nilIfBlank.flatMap(Int.init))
   }
 

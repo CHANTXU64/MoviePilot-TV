@@ -32,7 +32,10 @@ nonisolated struct MediaServerLibrary: Decodable, Hashable, Sendable {
   let storageHints: [DiscPath]
   /// MoviePilot 的媒体类型文字：电影、电视剧、合集、音乐、未知。
   let type: String?
-  let itemCount: Int?
+  private let reportedCount: Int?
+  fileprivate(set) var includesVideos = false
+  // MoviePilot 的数量只统计电影和剧集，包含独立视频的库按实际浏览结果判断是否为空。
+  var itemCount: Int? { includesVideos ? nil : reportedCount }
   let indexState: IndexState?
   let serverType: MediaServerType?
   let serverID: String?
@@ -66,7 +69,7 @@ nonisolated struct MediaServerLibrary: Decodable, Hashable, Sendable {
     name = "我的收藏"
     storageHints = []
     type = nil
-    itemCount = nil
+    reportedCount = nil
     indexState = nil
     serverType = nil
     serverID = nil
@@ -92,7 +95,7 @@ nonisolated struct MediaServerLibrary: Decodable, Hashable, Sendable {
     type = try container.decodeIfPresent(String.self, forKey: .type)
     let paths = (try? container.decode([String?].self, forKey: .path)) ?? [try? container.decode(String.self, forKey: .path)]
     storageHints = paths.compactMap(DiscPath.init)
-    itemCount = try? container.decodeIfPresent(Int.self, forKey: .item_count)
+    reportedCount = try? container.decodeIfPresent(Int.self, forKey: .item_count)
     serverType = try container.decodeIfPresent(MediaServerType.self, forKey: .server_type)
       .map { MediaServerType(rawValue: $0.rawValue.lowercased()) }
     // 有的响应省略服务器类型，由请求所属的服务器判定。明确为外部库时忽略同名字段。
@@ -133,6 +136,13 @@ nonisolated struct MediaLibrary: Identifiable, Hashable, Sendable {
   /// 首页那一行的标题。库名以英文或数字开头时隔一个空格。
   var latestTitle: String { name.first?.isASCII == true ? "最新 \(name)" : "最新\(name)" }
 
+  func includingIndependentVideos(_ enabled: Bool) -> Self {
+    var updated = info
+    updated.includesVideos = enabled && info.kind == .mixed && !isFavorites
+      && (info.serverType == .emby || info.serverType == .jellyfin)
+    return Self(server: server, info: updated)
+  }
+
   /// 飞牛的浏览接口不支持搜索、排序和筛选。
   var supportsFiltering: Bool { info.serverType != .trimemedia }
 
@@ -150,7 +160,7 @@ nonisolated struct MediaLibrary: Identifiable, Hashable, Sendable {
     case .movie: "Movie"
     case .series: "Series"
     case .collection: "BoxSet"
-    case .mixed, nil: "Movie,Series"
+    case .mixed, nil: info.includesVideos ? "Movie,Series,Video" : "Movie,Series"
     }
   }
 }
@@ -159,6 +169,7 @@ nonisolated struct MediaLibrary: Identifiable, Hashable, Sendable {
 nonisolated struct MediaServerBrowseItem: Decodable, Equatable, Sendable {
   let itemID: String
   let itemType: String?
+  let isExtra: Bool
   let mediaType: String?
   let serverType: MediaServerType?
   let title: String
@@ -176,7 +187,7 @@ nonisolated struct MediaServerBrowseItem: Decodable, Equatable, Sendable {
 
   private enum CodingKeys: String, CodingKey {
     case server, favorite, item_id, item_type, media_type, server_type, title, series_name, year, poster, played, unplayed_count,
-      use_cookies, series_id, season_number, episode_number
+      use_cookies, series_id, season_number, episode_number, thumb, backdrop, extra_type, ExtraType
   }
 
   init(from decoder: Decoder) throws {
@@ -197,7 +208,11 @@ nonisolated struct MediaServerBrowseItem: Decodable, Equatable, Sendable {
     seasonNumber = try? container.decodeIfPresent(Int.self, forKey: .season_number)
     episodeNumber = try? container.decodeIfPresent(Int.self, forKey: .episode_number)
     year = try container.decodeIfPresent(FlexibleString.self, forKey: .year)?.value.nilIfBlank
-    poster = try container.decodeIfPresent(String.self, forKey: .poster)
+    isExtra = [CodingKeys.extra_type, .ExtraType].contains {
+      (try? container.decode(String.self, forKey: $0))?.nilIfBlank != nil
+    }
+    let images: [CodingKeys] = itemType?.lowercased() == "video" ? [.poster, .thumb, .backdrop] : [.poster]
+    poster = images.lazy.compactMap { (try? container.decode(String.self, forKey: $0))?.nilIfBlank }.first
     // 观看状态只用来画角标，给不出时不画。
     playedFlag = (try? container.decodeIfPresent(FlexibleBool.self, forKey: .played))?.value
     unplayedCount = try? container.decodeIfPresent(Int.self, forKey: .unplayed_count)
@@ -373,7 +388,7 @@ nonisolated struct MediaLibraryBrowseRequest: Hashable, Sendable {
 }
 
 extension MediaServerPlayItem {
-  /// 只有飞牛把未归类的单个影片标为 Video，其他服务器的 Video 可能是分卷后续段。
+  /// 飞牛的 Video 按电影处理。其他服务器保留原始类型，由所在库决定是否接收。
   nonisolated static func libraryItemType(_ raw: String?, server: MediaServerType?) -> String? {
     raw?.lowercased() == "video" && server == .trimemedia ? "Movie" : raw
   }
@@ -387,6 +402,9 @@ extension MediaServerPlayItem {
     let itemType = Self.libraryItemType(item.itemType, server: serverType)
     let mediaType: String
     switch itemType?.lowercased() {
+    case "video":
+      guard library.includesVideos, serverType == library.serverType, !item.isExtra else { return nil }
+      mediaType = "视频"
     case "movie":
       mediaType = "电影"
     case "series", "show":

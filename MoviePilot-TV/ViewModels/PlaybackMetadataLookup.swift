@@ -71,7 +71,7 @@ enum PlaybackMetadataLookup {
           return context.resolution(api: api)
         }
         return Resolution(metadata: lookup.metadata(api: api), workTMDBID: seriesID)
-      case .series, .other:
+      case .series, .video, .other:
         return nil
       }
     }

@@ -47,6 +47,9 @@ final class MediaLibraryListModel: ObservableObject {
   init(apiService: APIService) {
     self.apiService = apiService
     loadPreferences()
+    LibraryMoviePreferences.shared.objectWillChange
+      .sink { [weak self] in self?.objectWillChange.send() }
+      .store(in: &cancellables)
     apiService.localMediaServerAvailabilityChanges
       .sink { [weak self] in
         guard let self else { return }
@@ -162,7 +165,10 @@ final class MediaLibraryListModel: ObservableObject {
   /// 按用户保存的顺序排好的全部库，新出现的排在最后。
   var orderedLibraries: [MediaLibrary] {
     let byID = Dictionary(libraries.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-    return ContentOrdering.orderedVisibleIDs(stored: order, current: libraries.map(\.id)).compactMap { byID[$0] }
+    let videos = LibraryMoviePreferences.shared.showsIndependentVideos
+    return ContentOrdering.orderedVisibleIDs(stored: order, current: libraries.map(\.id)).compactMap {
+      byID[$0]?.includingIndependentVideos(videos)
+    }
   }
 
   /// 首页要显示的库。
@@ -232,10 +238,12 @@ final class MediaLibraryRowsModel: ObservableObject {
   private struct Key: Hashable {
     let server: MediaLibraryServer
     let libraryID: String
+    let includesVideos: Bool
 
     init(_ library: MediaLibrary) {
       server = library.server
       libraryID = library.info.id
+      includesVideos = library.info.includesVideos
     }
   }
 
@@ -342,7 +350,7 @@ final class MediaLibraryRowsModel: ObservableObject {
       self.loadedGenerations[key] = generation
       row.libraryCount = targetCount
       if row.failure == nil {
-        self.apiService.accountData.collectSearchNames(row.items.map(\.title), tier: .discovery)
+        self.apiService.accountData.collectSearchNames(row.items.filter { $0.playbackKind != .video }.map(\.title), tier: .discovery)
       }
       if self.rows[key] != row { self.rows[key] = row }
     }

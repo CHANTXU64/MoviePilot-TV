@@ -430,7 +430,7 @@ nonisolated enum ExternalMediaID {
 nonisolated struct ServerMediaItem: Equatable, Sendable {
   var discMetadata = BluRayMetadata()
   enum Kind: Equatable, Sendable {
-    case movie, series, episode, other
+    case movie, series, episode, video, other
   }
 
   /// 服务器自己的条目 ID
@@ -572,6 +572,7 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
 
   /// 在选版、换源时沿用初次起播的单集判断，防止同条目重刮削后换到另一集。
   func admitsDetail(_ detail: Self) -> Bool {
+    if kind == .video { return detail.kind == .video && detail.id == id && detail.hasFile }
     if isEpisodeSummary || hasEpisodeListing {
       guard ServerEpisodeIndex.matchesSummary(self, detail) else { return false }
     }
@@ -1065,7 +1066,7 @@ nonisolated enum LibraryItemLink: Equatable, Sendable {
     switch item.kind {
     case .movie: mediaType = "电影"
     case .series: mediaType = "电视剧"
-    case .episode, .other: return nil
+    case .episode, .video, .other: return nil
     }
     if let id = MediaIdentifier.validNumericIdentifier(item.externalID(for: "tmdb").flatMap { Int($0) }) {
       self = .detail(tmdbID: id, mediaType: mediaType)

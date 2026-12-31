@@ -9,6 +9,7 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
   let server: String?
   private(set) var server_type: String?
   let item_type, title: String
+  private let isExtra: Bool
   let series_name, overview, premiere_date, official_rating: String?
   let season_number, episode_number, part_count, child_count: Int?
   let rating, duration_ms, resume_position_ms: Double?
@@ -30,7 +31,7 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
 
   private enum CodingKeys: String, CodingKey {
     case item_id, series_id, season_id, server, server_type, item_type, title, series_name, overview
-    case original_title, year, media_source, media_id
+    case original_title, year, media_source, media_id, extra_type, ExtraType
     case premiere_date, official_rating, season_number, episode_number, part_count, child_count, rating
     case duration_ms, resume_position_ms, played, can_play, tmdb_id, tvdb_id, imdb_id, douban_id
     case media_sources, chapters, parts, poster, backdrop, thumb, use_cookies, genres, people
@@ -44,6 +45,9 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
     season_id = try fields.decodeIfPresent(String.self, forKey: .season_id)
     server = try fields.decodeIfPresent(String.self, forKey: .server)
     server_type = try fields.decodeIfPresent(String.self, forKey: .server_type)
+    isExtra = [CodingKeys.extra_type, .ExtraType].contains {
+      (try? fields.decode(String.self, forKey: $0))?.nilIfBlank != nil
+    }
     item_type = fields.contains(.item_type) ? try fields.decode(String.self, forKey: .item_type) : "Movie"
     title = try fields.decode(String.self, forKey: .title)
     series_name = try? fields.decode(String.self, forKey: .series_name)
@@ -193,7 +197,7 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
   ) -> ServerMediaItem? {
     guard let id = item_id?.nilIfBlank else { return nil }
     // 飞牛未归类的单个视频在详情接口返回 Video 且允许直接播放；
-    // Emby 的后续分卷段也可能是 Video，不能作为独立正片，只能由分卷列表点名（partSourceID != nil）。
+    // 分卷点名的 Video 保留原有的分段身份。独立视频只能从明确的媒体库入口播放。
     let isStandaloneTrimemediaVideo =
       partSourceID == nil && item_type.lowercased() == "video"
       && server_type?.lowercased() == MediaServerType.trimemedia.rawValue
@@ -202,6 +206,7 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
     case "series": .series
     case "episode": .episode
     case "video" where isStandaloneTrimemediaVideo: .movie
+    case "video" where partSourceID == nil && !isExtra && ["emby", "jellyfin"].contains(server_type?.lowercased() ?? ""): .video
     default: .other
     }
     // 预览、取流和原位重试都要核对同一片源，避免按另一剪辑的片长判断这段已完成。
@@ -226,7 +231,7 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
       id: id, kind: kind, name: title, seriesName: series_name, seasonNumber: season_number ?? season,
       episodeNumber: episode_number, episodeNumberEnd: lastEpisode, runtimeSeconds: seconds,
       resumePositionSeconds: max(0, resume_position_ms ?? 0) / 1000, played: played == true,
-      hasFile: (kind == .movie || kind == .episode || partVideo) && can_play != false,
+      hasFile: (kind == .movie || kind == .episode || kind == .video || partVideo) && can_play != false,
       externalIDs: workIDs ?? normalizedIDs,
       premiereDate: premiere_date, seriesID: series_id ?? seriesID, overview: overview,
       communityRating: rating, officialRating: official_rating)

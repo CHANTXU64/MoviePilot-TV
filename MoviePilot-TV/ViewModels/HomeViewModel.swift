@@ -779,7 +779,7 @@ class HomeViewModel: ObservableObject {
     guard !Task.isCancelled, apiService.accessPolicy.canViewDetails, allowsLibraryRecognition(in: library),
       mediaCatalog?.playableServer(named: server.name)?.destination == server.destination else { return false }
     let cards = items.compactMap { item -> (id: String, item: MediaServerPlayItem)? in
-      guard item.playbackKind != .episode,
+      guard item.playbackKind != .episode, item.playbackKind != .video,
         let id = inAppPlaybackItemID(item, server: server.name) else { return nil }
       return (id, item)
     }
@@ -792,7 +792,7 @@ class HomeViewModel: ObservableObject {
     _ item: MediaServerPlayItem, server: String, origin: PlaybackServer.Destination?, resume: Bool = false,
     library: MediaLibrary? = nil
   ) async {
-    guard !item.isCollection, !Task.isCancelled, apiService.isValid,
+    guard !item.isCollection, item.playbackKind != .video, !Task.isCancelled, apiService.isValid,
       let destination = mediaServerDestination(named: server), origin == nil || origin == destination else { return }
     let coordinator = apiService.sessionScope.playbackCoordinator
     guard coordinator.isCurrentDestination(destination) else { return }
@@ -826,7 +826,7 @@ class HomeViewModel: ObservableObject {
     _ item: MediaServerPlayItem, server name: String, origin: PlaybackServer.Destination?,
     resume: Bool = false, library: MediaLibrary? = nil, trigger: LibraryCardResolver.Trigger
   ) async throws -> LibraryCardResolver.Result {
-    guard let server = mediaCatalog?.server(named: name), origin == nil || server.destination == origin
+    guard item.playbackKind != .video, let server = mediaCatalog?.server(named: name), origin == nil || server.destination == origin
     else { throw CancellationError() }
     let usesServerIdentity = resume || item.isMovieOrSeries || item.needsSeriesTitle
       || (item.playbackKind == .episode && trigger.isExplicit)
@@ -937,6 +937,7 @@ class HomeViewModel: ObservableObject {
   ) async -> CardDestination? {
     guard source?.isCurrent ?? true, !Task.isCancelled else { return nil }
     let destination = origin ?? mediaServerDestination(named: server)
+    if item.playbackKind == .video && destination == nil { return nil }
     var movie: LibraryMovie?
     if item.playbackKind != nil, let destination {
       guard canReadMediaRows, mediaServerDestination(named: server) == destination,
@@ -944,7 +945,7 @@ class HomeViewModel: ObservableObject {
       let entry = LibraryMovie(
         server: MediaLibraryServer(name: server, destination: destination),
         itemID: serverItemID(item, server: server), card: item.favoriteSnapshot(continuing: resume), library: library)
-      if LibraryMoviePreferences.shared.opensLibraryDetail || !allowsLibraryRecognition(in: library)
+      if entry.isVideo || LibraryMoviePreferences.shared.opensLibraryDetail || !allowsLibraryRecognition(in: library)
         || !apiService.accessPolicy.canViewDetails {
         return .libraryMovie(entry)
       }
@@ -1061,6 +1062,7 @@ class HomeViewModel: ObservableObject {
 
   /// 「最近添加」补图的可重算来源；配置切换后详情页按原始 TMDB 海报路径重算地址。
   func posterFallbackSource(for item: MediaServerPlayItem, server: String) -> MediaDetailEntryPosterSource? {
+    guard item.playbackKind != .video else { return nil }
     let key = Self.itemKey(server: server, itemID: item.id)
     if let path = posterFallbacks.path(for: key) {
       return .mediaPoster(path)
@@ -1071,6 +1073,7 @@ class HomeViewModel: ObservableObject {
   /// 缺图只用已有编号或历史匹配。批量编号和聚焦识别发布后都会补齐待取的图。
   @discardableResult
   func loadPosterFallback(for item: MediaServerPlayItem, server: String) -> Task<Void, Never>? {
+    guard item.playbackKind != .video else { return nil }
     let key = Self.itemKey(server: server, itemID: item.id)
     let link = posterLink(for: item, server: server)
     let identity = PosterRequestIdentity(item: item, server: server, link: link)

@@ -2,6 +2,20 @@ import SwiftUI
 
 /// 一个库的浏览页：搜索排序筛选一行、六列海报墙。打开合集时显示合集里的内容，没有控件行。
 struct MediaLibraryBrowseView: View {
+  let apiService: APIService
+  let request: MediaLibraryBrowseRequest
+  let imageLifecycle: PageImageLifecycle
+  @ObservedObject private var preferences = LibraryMoviePreferences.shared
+
+  var body: some View {
+    let library = request.library.includingIndependentVideos(preferences.showsIndependentVideos)
+    let current = request.collectionID == nil ? MediaLibraryBrowseRequest(library: library) : request
+    MediaLibraryBrowseContent(apiService: apiService, request: current, imageLifecycle: imageLifecycle)
+      .id(current.library.itemTypes)
+  }
+}
+
+private struct MediaLibraryBrowseContent: View {
   @ObservedObject private var apiService: APIService
   @ObservedObject private var imageLifecycle: PageImageLifecycle
   @EnvironmentObject private var homeViewModel: HomeViewModel

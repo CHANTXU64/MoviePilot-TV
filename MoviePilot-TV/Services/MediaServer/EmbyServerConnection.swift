@@ -536,7 +536,7 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
     case .movie: "Movie"
     case .series: "Series"
     case .episode: "Episode"
-    case .other, nil: nil
+    case .video, .other, nil: nil
     }
   }
 

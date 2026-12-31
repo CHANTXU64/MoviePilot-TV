@@ -21689,6 +21689,10 @@ extension PlaybackCoordinatorTests {
     defer { defaults.removePersistentDomain(forName: suite) }
     let settings = LibraryMoviePreferences(defaults: defaults)
     XCTAssertFalse(settings.opensLibraryDetail)
+    XCTAssertFalse(settings.showsIndependentVideos)
+    settings.showsIndependentVideos = true
+    XCTAssertTrue(LibraryMoviePreferences(defaults: defaults).showsIndependentVideos)
+    XCTAssertFalse(settings.opensLibraryDetail)
     XCTAssertTrue(settings.recognizes(first, baseURL: "mp1"))
     settings.opensLibraryDetail = true
     settings.setRecognition(false, for: first, baseURL: "mp1")
@@ -35759,6 +35763,66 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(count("playing"), 3)
     XCTAssertEqual(count("clients"), 3)
     assertNoAdministrativePlaybackRequests()
+  }
+
+  func testMountedHomeWithOnlyVideoLibraryKeepsFocusAndStartsNoGlobalFeeds() async throws {
+    try await checkMountedVideoLibrary(upgrading: false)
+  }
+
+  func testMountedHomeLoadsLibrariesWhenBrowseBecomesAvailableWithBothRowsHidden() async throws {
+    try await checkMountedVideoLibrary(upgrading: true)
+  }
+
+  private func checkMountedVideoLibrary(upgrading: Bool) async throws {
+    let (_, api, _) = mpPlayback(admin: upgrading, version: upgrading ? "v3.2.9" : "v3.3.7", canExplore: true)
+    let prefs = LibraryMoviePreferences.shared
+    let old = prefs.showsIndependentVideos
+    defer {
+      prefs.showsIndependentVideos = old
+      api.accountData.setData(nil, for: .showContinueWatching)
+      api.accountData.setData(nil, for: .showLatestMedia)
+    }
+    prefs.showsIndependentVideos = true
+    api.accountData.setBool(false, for: .showLatestMedia)
+    api.accountData.setBool(false, for: .showContinueWatching)
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|library"] = #"[{"id":"clips","name":"短片","server_type":"jellyfin","type":"未知","item_count":0}]"#
+      $0.mediaDetails["/api/v1/mediaserver/browse"] =
+        #"{"items":[{"item_id":"42","item_type":"Video","title":"短片","media_type":"电影"}],"has_more":false}"#
+    }
+    var page = HomeView(apiService: api)
+    var polling = false
+    page.pollingChangedForTesting = { _, active in if active { polling = true } }
+    let host = UIHostingController(rootView: page
+      .environmentObject(api)
+      .environmentObject(MediaActionHandler(apiService: api))
+      .environmentObject(NotificationManager(manager: api.fixtureManager))
+      .environment(\.scenePhase, .active))
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+    let system = try XCTUnwrap(UIFocusSystem.focusSystem(for: window))
+    if upgrading {
+      try await waitUntilStubRequestsSettle()
+      XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains {
+        ["MediaServers", "library", "browse"].contains($0.url.lastPathComponent)
+      })
+      api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.2.10")
+    }
+    try await waitUntil {
+      system.focusedItem != nil && PlaybackURLProtocol.stub.requests().contains { $0.url.lastPathComponent == "browse" }
+    }
+    let requests = PlaybackURLProtocol.stub.requests()
+    XCTAssertEqual(requests.filter { $0.url.lastPathComponent == "browse" }.map(mpQuery).first?["item_type"], "Movie,Series,Video")
+    XCTAssertFalse(requests.contains { ["latest", "playing", "detail"].contains($0.url.lastPathComponent) })
+    XCTAssertFalse(polling)
   }
 
   func testMountedHomeReadsRecoveredLocalLibraryOnReturnFromBrowse() async throws {

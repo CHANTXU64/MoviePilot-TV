@@ -755,6 +755,11 @@ struct SystemView: View {
             .focused($focusedItem, equals: .showLatestMedia)
         }
         if canConfigureMediaLibraries {
+          Toggle(isOn: $moviePreferences.showsIndependentVideos) {
+            SettingTitle("显示独立视频", isShared: isShared(.showIndependentVideos))
+          }
+          .font(.body.bold())
+          .focused($focusedItem, equals: .showIndependentVideos)
           Button {
             openMediaLibrariesPage()
           } label: {
@@ -2439,6 +2444,8 @@ struct SystemView: View {
       return "控制最近添加和继续观看中未刮削条目的自动片名识别。已知编号和手动识别仍可用。"
     case .autoRecognizeLibraryItems, .libraryFolder:
       return "按文件夹设置影视信息识别。关闭后，该库的电影和剧集直接进入媒体库详情，不自动匹配或补图。最近添加和继续观看不受文件夹设置影响。"
+    case .showIndependentVideos:
+      return "在 Emby 和 Jellyfin 的混合媒体库中显示独立视频。点按直接打开媒体库详情，不自动识别影视信息。"
     case .showContinueWatching:
       return "在媒体库页显示继续观看。关闭后仍会记录播放进度。"
     case .showLatestMedia:
@@ -2939,7 +2946,7 @@ enum SystemSettingsFocus: Hashable {
     guard accountCount > 1 else { return false }
     switch self {
     case .selectAccountAtLaunch, .preloadTMDBDetails, .memoryOptimization, .logRecording, .losslessSurroundAudio,
-      .moviePilotOnly, .fastStart, .defaultLibraryDetail, .libraryFolder:
+      .moviePilotOnly, .fastStart, .defaultLibraryDetail, .showIndependentVideos, .libraryFolder:
       return true
     #if MPTV_YOUTUBE_IN_APP
     case .forceYouTubeApp:
@@ -3013,6 +3020,7 @@ enum SystemSettingsFocus: Hashable {
   case autoSearch
   case showContinueWatching
   case showLatestMedia
+  case showIndependentVideos
   case autoRecognizeLibraryItems
   case defaultLibraryDetail
   case libraryFolder(String)

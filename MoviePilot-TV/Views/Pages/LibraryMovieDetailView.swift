@@ -222,7 +222,7 @@ struct LibraryMovieDetailView: View {
           .focused($accessory, equals: .playbackOptions)
         }
         Button(action: showInformation) {
-          Label("影片信息", systemImage: AppSymbol.details)
+          Label(model.movie.isVideo ? "视频信息" : "影片信息", systemImage: AppSymbol.details)
         }
         .focused($button, equals: .otherInfo)
         favorite
@@ -339,7 +339,7 @@ struct LibraryMovieDetailView: View {
 
   private func showInformation() {
     var blocks = [ReadingBlock.field("媒体库", model.source.joined(separator: " · "))]
-    if !model.facts.isEmpty { blocks.append(.field("影片", model.facts.joined(separator: " · "))) }
+    if !model.facts.isEmpty { blocks.append(.field(model.movie.isVideo ? "视频" : "影片", model.facts.joined(separator: " · "))) }
     if let overview = model.detail?.overview { blocks += ReadingSheetLayout.paragraphs(overview).map { ReadingBlock($0) } }
     for summary in model.fileSummary {
       blocks.append(.divider)
@@ -362,7 +362,7 @@ struct LibraryMovieDetailView: View {
       target = selected
     }
     handoff.play(returningTo: focus ?? .detailHeader(routeID: routeID), on: coordinator) {
-      coordinator.play(target, media: model.movie.isSeries ? nil : model.presentation)
+      coordinator.play(target, media: model.movie.isSeries || model.movie.isVideo ? nil : model.presentation)
     }
   }
 

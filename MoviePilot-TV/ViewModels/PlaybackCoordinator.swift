@@ -919,7 +919,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     }
     try scope.check()
     guard let detail, detail.belongs(to: server), detail.item_id == id,
-      movie.isSeries ? ["episode", "series", "season"].contains(detail.item_type.lowercased()) : detail.item()?.kind == .movie,
+      movie.isSeries ? ["episode", "series", "season"].contains(detail.item_type.lowercased())
+        : detail.item()?.kind == (movie.isVideo ? .video : .movie),
       libraryMovieServer(movie)?.identity == server.identity else { throw PlaybackError.notFound }
     return detail
   }
@@ -2196,7 +2197,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         case .episode:
           return await PlaybackMetadataLookup.seriesItem(for: item, on: connection, scope: self.scope)
         case .movie, .series: return item
-        case .other: return nil
+        case .video, .other: return nil
         }
       }
       guard let work, self.scope.canContinue else { return nil }

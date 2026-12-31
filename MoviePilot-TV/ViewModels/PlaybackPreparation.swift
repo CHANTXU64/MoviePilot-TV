@@ -419,7 +419,7 @@ enum PlaybackPreparation {
       guard let first = PlaybackEpisodeProgress.upNext(in: episodes)?.episode ?? PlaybackEpisodeOrder.firstEpisode(in: episodes)
       else { throw PlaybackError.noEpisodes }
       return first
-    case .other:
+    case .video, .other:
       throw PlaybackError.unsupportedItemType
     }
   }

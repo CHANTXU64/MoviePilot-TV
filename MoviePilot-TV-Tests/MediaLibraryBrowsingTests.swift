@@ -147,6 +147,72 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     XCTAssertEqual(fnVideo.playbackKind, .movie, "飞牛没归类的视频按影片处理，缺或未知媒体类型时兜底电影")
   }
 
+  func testIndependentVideosOptIntoMixedLibrariesOnly() throws {
+    let item = try decode(MediaServerBrowseItem.self,
+      #"{"item_id":"v","item_type":"Video","media_type":"电影","title":"片段","thumb":"/thumb"}"#)
+    let extra = try decode(MediaServerBrowseItem.self,
+      #"{"item_id":"t","item_type":"Video","extra_type":"Trailer","title":"预告片"}"#)
+    for server in ["emby", "jellyfin"] {
+      let mixed = try library(type: "未知", serverType: server, count: 0)
+      XCTAssertNil(MediaServerPlayItem(item, in: mixed.info))
+      let enabled = mixed.includingIndependentVideos(true)
+      XCTAssertEqual(enabled.itemTypes, "Movie,Series,Video")
+      XCTAssertNil(enabled.info.itemCount)
+      let video = try XCTUnwrap(MediaServerPlayItem(item, in: enabled.info))
+      XCTAssertEqual(video.playbackKind, .video)
+      XCTAssertEqual(video.image, "/thumb")
+      XCTAssertEqual(video.playbackItemID, "v")
+      XCTAssertNil(MediaServerPlayItem(extra, in: enabled.info))
+      XCTAssertEqual(enabled.includingIndependentVideos(false), mixed)
+    }
+    for library in try [library(), library(type: "电视剧"), library(type: "合集"), library(type: "未知", serverType: "plex")] {
+      XCTAssertEqual(library.includingIndependentVideos(true), library)
+      XCTAssertNil(MediaServerPlayItem(item, in: library.info))
+    }
+  }
+
+  func testVideoPreferenceUpdatesLoadedLibraryAndBrowseRequest() async throws {
+    let preferences = LibraryMoviePreferences.shared
+    let previous = preferences.showsIndependentVideos
+    defer { preferences.showsIndependentVideos = previous }
+    preferences.showsIndependentVideos = false
+    let api = makeService()
+    let list = MediaLibraryListModel(apiService: api)
+    stub.respond("/library", #"[{"id":"clips","name":"短片","type":"未知","server_type":"emby","item_count":0}]"#)
+    await list.load([server()])
+    let original = try XCTUnwrap(list.visibleLibraries.first)
+    XCTAssertEqual(original.itemTypes, "Movie,Series")
+    preferences.showsIndependentVideos = true
+    let current = try XCTUnwrap(list.visibleLibraries.first)
+    XCTAssertEqual(current.id, original.id)
+    stub.respond("/browse", Self.page(1..<3, type: "Video", hasMore: false))
+    let browse = MediaLibraryBrowseViewModel(request: .init(library: current), apiService: api)
+    await browse.paginator.refresh()
+    XCTAssertEqual(stub.queries("/browse").last?["item_type"], "Movie,Series,Video")
+    XCTAssertEqual(browse.paginator.items.map(\.playbackKind), [.video, .video])
+    preferences.showsIndependentVideos = false
+    XCTAssertEqual(list.visibleLibraries.first, original)
+    XCTAssertEqual(stub.queries("/library").count, 1)
+  }
+
+  func testIndependentVideoShelfIgnoresMovieCountAndSeparatesCachedRows() async throws {
+    let model = MediaLibraryRowsModel(apiService: makeService())
+    let mixed = try library(type: "未知", count: 0)
+    let enabled = mixed.includingIndependentVideos(true)
+    XCTAssertTrue(model.isHidden(mixed))
+    XCTAssertFalse(model.isHidden(enabled))
+    stub.respond("/browse", Self.page(0..<1, type: "Video", hasMore: false))
+    await model.load(enabled)
+    XCTAssertEqual(stub.queries("/browse").last?["item_type"], "Movie,Series,Video")
+    XCTAssertEqual(model.row(for: enabled).items.first?.playbackKind, .video)
+    XCTAssertTrue(model.row(for: mixed).items.isEmpty)
+    XCTAssertTrue(model.isHidden(mixed))
+    stub.respond("/browse", Self.page(0..<0, hasMore: false))
+    model.setNeedsReload()
+    await model.load(enabled)
+    XCTAssertTrue(model.isHidden(enabled))
+  }
+
   func testVersionGateOpensFromBrowseRelease() {
     func canBrowse(_ version: String?, admin: Bool = true) -> Bool {
       InAppPlaybackAvailability(canRequestSuperUserEndpoints: admin, backendVersion: BackendVersion(version))

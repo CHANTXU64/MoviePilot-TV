@@ -159,6 +159,7 @@ nonisolated struct EmbyItem: Decodable, Sendable {
   let id: String
   let name: String?
   let type: String?
+  private let extraType: String?
   let partCount: Int?
   let runTimeTicks: Int64?
   let localTrailerCount: Int?
@@ -205,6 +206,7 @@ nonisolated struct EmbyItem: Decodable, Sendable {
     case id = "Id"
     case name = "Name"
     case type = "Type"
+    case extraType = "ExtraType"
     case localTrailerCount = "LocalTrailerCount"
     case remoteTrailers = "RemoteTrailers"
     case runTimeTicks = "RunTimeTicks"
@@ -240,6 +242,7 @@ nonisolated struct EmbyItem: Decodable, Sendable {
     id = try container.decode(String.self, forKey: .id)
     name = try? container.decodeIfPresent(String.self, forKey: .name)
     type = try? container.decodeIfPresent(String.self, forKey: .type)
+    extraType = try? container.decodeIfPresent(String.self, forKey: .extraType)
     partCount = try? container.decodeIfPresent(Int.self, forKey: .partCount)
     let access = try? container.decode(String.self, forKey: .playAccess)
     var disc = BluRayMetadata(
@@ -322,6 +325,7 @@ nonisolated struct EmbyItem: Decodable, Sendable {
     let kind: ServerMediaItem.Kind
     switch type {
     case "Movie": kind = .movie
+    case "Video" where extraType?.nilIfBlank == nil: kind = .video
     case "Series": kind = .series
     case "Episode": kind = .episode
     case nil: kind = defaultKind

@@ -14,6 +14,7 @@ struct LibraryMovie: Hashable {
     hasher.combine(library?.id)
   }
 
+  var isVideo: Bool { card.playbackKind == .video }
   var isSeries: Bool { card.type == "电视剧" }
 
   var playbackTarget: PlaybackTarget? {
@@ -32,6 +33,14 @@ final class LibraryMoviePreferences: ObservableObject {
   private let detailKey = "defaultOpenLibraryDetail"
 
   init(defaults: UserDefaults = .standard) { self.defaults = defaults }
+
+  var showsIndependentVideos: Bool {
+    get { defaults.bool(forKey: "showIndependentVideos") }
+    set {
+      objectWillChange.send()
+      defaults.set(newValue, forKey: "showIndependentVideos")
+    }
+  }
 
   var opensLibraryDetail: Bool {
     get { defaults.bool(forKey: detailKey) }

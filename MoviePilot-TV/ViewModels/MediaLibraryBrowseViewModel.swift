@@ -74,7 +74,7 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
       },
       onReset: { @MainActor in reader.restart() },
       onPageLoaded: { @MainActor items in
-        apiService.accountData.collectSearchNames(items.map(\.title), tier: .discovery)
+        apiService.accountData.collectSearchNames(items.filter { $0.playbackKind != .video }.map(\.title), tier: .discovery)
       }
     )
     // 网格在错误终态后由分页器按冷却补一次恢复检查。
