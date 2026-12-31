@@ -280,6 +280,31 @@ final class FocusScrollTests: XCTestCase {
     }
   }
 
+  func testSearchReturnsToTopWhenFocusComesBackToFirstRow() async throws {
+    // 减弱动态效果时不改系统的滚动终点，由页面自己滚回。
+    for reduceMotion in [false, true] {
+      let model = SearchMotionFixture()
+      let host = SearchMotionHost(model: model, inset: 360)
+        .environment(\._accessibilityReduceMotion, reduceMotion)
+      try await withWindow(host) { window in
+        try await wait { model.focus == 0 && !model.moving && focusFrame(in: window) != nil }
+        let top = try XCTUnwrap(focusFrame(in: window)).midY
+        for lower in [2, 6] {
+          model.request = lower
+          try await wait("目标 \(lower)，减弱动态效果 \(reduceMotion)，偏移 \(model.y)") {
+            guard model.focus == lower, !model.moving, let frame = focusFrame(in: window) else { return false }
+            return abs(frame.midY - window.bounds.midY) <= 1
+          }
+          model.request = 0
+          try await wait("从 \(lower) 返回，减弱动态效果 \(reduceMotion)，偏移 \(model.y)，焦点 \(String(describing: focusFrame(in: window)))") {
+            guard model.focus == 0, !model.moving, let frame = focusFrame(in: window) else { return false }
+            return abs(frame.midY - top) <= 1
+          }
+        }
+      }
+    }
+  }
+
   func testSearchShelvesExposeNextScreenBeforeScrolling() async throws {
     let api = APIService.isolatedTestingInstance()
     let coordinator = ImageNavigationCoordinator(apiService: api)
