@@ -668,21 +668,21 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     // 但 action 门禁忽略按下；只有第二页内容用 disabled 挡焦点。
     XCTAssertTrue(source.contains("guard allowsRequests, !isEntryLoading else { return }"))
     // 第二页内容在加载期、以及第一页显示时焦点不在头部按钮上（例如停在 Tab 栏）时退出焦点树。
-    // 头部按钮有两个焦点来源，TMDB 和播放选项走 `focusedAuxiliaryHeader`，漏一个就会锁死第二页。
+    // 头部按钮有两个焦点来源，跳转链接和播放选项走 `focusedAuxiliaryHeader`，漏一个就会锁死第二页。
     XCTAssertTrue(shell.contains("isContentLoading || (!showsContentPage && !isHeaderFocused)"))
     XCTAssertTrue(shell.contains("focusedButton.wrappedValue != nil || focusedAccessory.wrappedValue != nil"))
     XCTAssertTrue(source.contains("focusedButton: $focusedButton,\n      focusedAccessory: $focusedAuxiliaryHeader,"))
-    XCTAssertTrue(source.contains(".focused($focusedAuxiliaryHeader, equals: .tmdb)"))
+    XCTAssertTrue(source.contains(".focused($focusedAuxiliaryHeader, equals: .links)"))
     XCTAssertTrue(source.contains(".focused($focusedAuxiliaryHeader, equals: .playbackOptions)"))
     XCTAssertFalse(source.contains(".focused($focusedAuxiliaryHeader, equals: .library)"))
-    // 加载期被 disabled 的位置逐条登记：订阅、搜索菜单按钮和 TMDB 按钮保持可聚焦，焦点照样能进详情页。
+    // 加载期被 disabled 的位置逐条登记：订阅、搜索菜单、链接菜单和 TMDB 按钮保持可聚焦，焦点照样能进详情页。
     // 按 `.disabled(...)` 的完整参数比对，不依赖条件的书写顺序或换行；新增一处就会失败。
     XCTAssertEqual(
-      Self.disabledArguments(in: source).filter { $0.contains("isEntryLoading") }.sorted(),
+      Self.disabledArguments(in: source).filter { $0.contains("isEntryLoading") || $0.contains("isReady") }.sorted(),
       [
         "playbackTarget == nil || isEntryLoading || !allowsRequests",  // 播放选项（只有电影有）
-        "!isDoubanButtonReady || isEntryLoading",  // 豆瓣
-        "isEntryLoading || !allowsRequests",  // 来源跳转
+        "!link.isReady && link.id != .tmdb",  // 只有一个跳转链接时的按钮，TMDB 仍可聚焦
+        "!link.isReady",  // 链接菜单里的菜单项，菜单按钮本身仍可聚焦
         "!allowsRequests || isEntryLoading",  // 搜索菜单里的菜单项，菜单按钮本身仍可聚焦
       ].sorted(),
       "加载期新增 disabled 前先确认焦点仍能进详情页，再登记到这里")
@@ -702,7 +702,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertTrue(afterSearchItems.hasPrefix("} label: {"), "disabled 必须紧接在搜索菜单内容的末尾")
     XCTAssertTrue(
       afterSearchItems.dropFirst("} label: {".count).drop(while: { $0.isWhitespace })
-        .hasPrefix("Image(systemName: AppSymbol.searchMenu)"),
+        .hasPrefix("HeroMenuLabel(systemImage: AppSymbol.search)"),
       "紧随其后的是搜索菜单按钮本身")
     XCTAssertTrue(containerSource.contains("isEntryLoading: !isReady"))
     XCTAssertFalse(containerSource.contains(".allowsHitTesting(!isReady)"))
