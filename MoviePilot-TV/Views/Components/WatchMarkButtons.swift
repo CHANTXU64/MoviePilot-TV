@@ -168,6 +168,17 @@ final class WatchMarkInteraction {
           problem = reason
         } else if sent {
           problem = APIError.failureText(error, fallback: "未能确认观看状态，请刷新后核对")
+        } else if let failure = error as? MediaServerError {
+          problem = failure.localizedDescription
+        } else if let failure = error as? PlaybackError {
+          switch failure {
+          case .server, .episodeUnavailable, .unsupported:
+            problem = "媒体服务器未能提供可核对的版本，请重新选择"
+          default:
+            problem = failure.localizedDescription
+          }
+        } else if (error as? APIError)?.isNotFound == true {
+          problem = "找不到媒体库条目，请刷新后重新选择"
         } else {
           problem = APIError.readFailureText(error, fallback: "无法核对观看状态，请检查媒体库条目和账号绑定")
         }

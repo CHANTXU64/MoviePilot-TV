@@ -226,6 +226,7 @@ struct OpenAPISchema: Equatable, Sendable {
   var deprecated: Bool
   var defaultValue: JSONValue?
   var additionalPropertiesAllowed: Bool
+  var additionalPropertySchema: OpenAPISchemaItem?
   var format: String?
   var ref: String?
   var combinator: String?
@@ -481,12 +482,14 @@ enum OpenAPISchemaResolver {
     }
 
     let additional: Bool
+    var additionalSchema: OpenAPISchemaItem?
     if let additionalProperties = object["additionalProperties"] {
       switch additionalProperties {
       case .bool(let value):
         additional = value
       case .object:
         additional = true
+        additionalSchema = OpenAPISchemaItem(resolve(additionalProperties, document: document, depth: depth + 1, stack: stack))
       default:
         additional = true
       }
@@ -515,6 +518,7 @@ enum OpenAPISchemaResolver {
       deprecated: object["deprecated"]?.boolValue == true,
       defaultValue: object["default"],
       additionalPropertiesAllowed: additional,
+      additionalPropertySchema: additionalSchema,
       format: format,
       ref: nil,
       combinator: nil

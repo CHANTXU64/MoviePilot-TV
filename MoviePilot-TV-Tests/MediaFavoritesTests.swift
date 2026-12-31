@@ -248,6 +248,16 @@ final class MediaFavoritesTests: XCTestCase {
     XCTAssertEqual(backend.requests("/played").compactMap { $0.body?["played"] as? Bool }, [true, false])
   }
 
+  private func watchMarkProblem(_ target: WatchMarkTarget, using marks: ManualWatchMarks) async throws -> String {
+    let bound = try XCTUnwrap(marks.bound(target))
+    let state = WatchMarkInteraction()
+    state.select(bound)
+    state.activate(bound, displayed: nil, played: nil, using: marks) { XCTFail("核对失败不能写入") }
+    try await waitUntil { !state.busy }
+    XCTAssertNil(state.pending)
+    return try XCTUnwrap(state.problem)
+  }
+
   func testWatchReadFailureUsesNetworkFeedbackAndNeverClaimsAnUnknownWrite() async throws {
     let api = makeService()
     _ = try await makeModel(api)
@@ -320,10 +330,15 @@ final class MediaFavoritesTests: XCTestCase {
     let marks = api.sessionScope.watchMarks
     for target in [favorite, try XCTUnwrap(WatchMarkTarget.card(card, continuing: true)),
       try XCTUnwrap(WatchMarkTarget.card(card, continuing: false))] {
-      for map in [#"{"2":"both","3":"both"}"#, "{}", #"{"2":"different"}"#] {
+      for map in [#"{"2":"both","3":"both"}"#, "{}", #"{"2":"different"}"#, #"{"4":"both"}"#] {
         backend.episodeMap = map
-        do { _ = try await marks.read(target); XCTFail("不能将合并或未确认的文件作为单集") }
-        catch APIError.requestRejected {}
+        let reason = try await watchMarkProblem(target, using: marks)
+        if map.contains(#""3":"both""#) {
+          XCTAssertTrue(reason.contains("包含多集"), reason)
+        } else {
+          XCTAssertTrue(reason.contains("无法核实"), reason)
+          XCTAssertFalse(reason.contains("多集"), reason)
+        }
       }
     }
     backend.episodeMap = #"{"2":"both"}"#
@@ -1140,17 +1155,73 @@ final class MediaFavoritesTests: XCTestCase {
     try await body(api, server)
   }
 
+  private func directMovieHeader(_ api: APIService, server: PlaybackServer) -> MediaDetailViewModel {
+    backend.markBindings = #"[{"server":"家里","server_type":"emby","status":"bound","remote_username":"viewer"}]"#
+    let card = LibraryJumpSnapshot(server: server.name, serverType: .emby, itemID: "movie",
+      appLink: nil, isConfirmedByNavigation: true)
+    return MediaDetailViewModel(detail: MediaInfo(tmdb_id: 31, title: "电影", type: "电影"),
+      apiService: api, libraryJumpSnapshot: card)
+  }
+
+  func testDirectHeaderCanMarkOnlyAnIndependentlyVerifiedUnplayableMovie() async throws {
+    try await withDirectLibrary { api, server in
+      let marks = api.sessionScope.watchMarks
+      let model = directMovieHeader(api, server: server)
+      let target = try XCTUnwrap(model.watchMarkTarget)
+      let version = #"{"Id":"disc","ItemId":"movie","Container":"iso"}"#
+      let alternate = #"{"Id":"version","ItemId":"other","Container":"mkv"}"#
+      func row(_ sources: String, count: Int = 1) -> String {
+        """
+        {"Id":"movie","Name":"电影","Type":"Movie","ProviderIds":{"Tmdb":"31"},
+         "MediaSourceCount":\(count),"MediaSources":[\(sources)]}
+        """
+      }
+      let empty = #"{"ErrorCode":"NoCompatibleStream","MediaSources":[]}"#
+      backend.movieInfo = empty
+      backend.detailOverride = #"{"item_id":"movie","item_type":"Movie","title":"电影","played":false,"tmdb_id":"31"}"#
+      for invalid in [row(""), row(alternate), row(version, count: 2), row(version + "," + alternate),
+        row(version + ",null"), row(#"{"Id":"disc"}"#)] {
+        backend.directItems = [invalid]
+        let reason = try await watchMarkProblem(target, using: marks)
+        XCTAssertTrue(reason.contains("版本"), reason)
+      }
+      backend.directItems = [row(version)]
+      for invalid in [#"{"ErrorCode":"NoCompatibleStream"}"#, #"{"ErrorCode":"NoCompatibleStream","MediaSources":null}"#,
+        #"{"ErrorCode":"NoCompatibleStream","MediaSources":[{}]}"#, #"{"ErrorCode":"NotAllowed","MediaSources":[]}"#] {
+        backend.movieInfo = invalid
+        let reason = try await watchMarkProblem(target, using: marks)
+        XCTAssertFalse(reason.contains("NotAllowed"), reason)
+      }
+      XCTAssertTrue(backend.requests("/detail").isEmpty)
+      backend.movieInfo = empty
+      let preview = try await marks.read(target)
+      XCTAssertEqual(preview.itemID, "movie")
+      XCTAssertTrue(backend.requests("/Users/u1/Items").last?.query["Fields"]?.contains("MediaSources") == true)
+      backend.directItems = [row(version + "," + alternate, count: 2)]
+      do { try await marks.save(preview, played: true); XCTFail("新增独立版本后必须拒绝写入") }
+      catch APIError.requestRejected {}
+      backend.directItems = [row(version)]
+      let memory = api.sessionScope.playbackCoordinator.serverPoolForTesting.scope.versionStore
+      let file = ServerFileRef(server: server.name, itemID: "movie")
+      memory.remember("version", for: file)
+      let conflict = try await watchMarkProblem(target, using: marks)
+      XCTAssertTrue(conflict.contains("记忆"), conflict)
+      XCTAssertTrue(backend.requests("/played").isEmpty)
+      memory.remember("disc", for: file)
+      let current = try await marks.read(target)
+      try await marks.save(current, played: true)
+      XCTAssertEqual(backend.requests("/played").compactMap { $0.body?["item_id"] as? String }, ["movie"])
+      XCTAssertEqual(backend.requests("/Items/movie/PlaybackInfo").last?.query["IsPlayback"], "false")
+    }
+  }
+
   func testDirectHeaderUsesRememberedMovieItemAndRejectsChangedVersion() async throws {
     try await withDirectLibrary { api, server in
       let marks = api.sessionScope.watchMarks
       let versions = api.sessionScope.playbackCoordinator.serverPoolForTesting.scope.versionStore
       let file = ServerFileRef(server: server.name, itemID: "movie")
       backend.directItems = [#"{"Id":"movie","Name":"电影","Type":"Movie","ProviderIds":{"Tmdb":"31"}}"#]
-      backend.markBindings = #"[{"server":"家里","server_type":"emby","status":"bound","remote_username":"viewer"}]"#
-      let card = LibraryJumpSnapshot(server: server.name, serverType: .emby, itemID: "movie",
-        appLink: nil, isConfirmedByNavigation: true)
-      let model = MediaDetailViewModel(detail: MediaInfo(tmdb_id: 31, title: "电影", type: "电影"),
-        apiService: api, libraryJumpSnapshot: card)
+      let model = directMovieHeader(api, server: server)
       let target = try XCTUnwrap(model.watchMarkTarget)
       versions.remember("alternate", for: file)
       backend.detailOverride = #"{"item_id":"other","item_type":"Movie","title":"电影","played":false,"tmdb_id":"31"}"#
@@ -1165,7 +1236,9 @@ final class MediaFavoritesTests: XCTestCase {
       XCTAssertTrue(backend.requests("/played").isEmpty)
       versions.remember("alternate", for: file)
       backend.failingPaths = ["/Items/movie/PlaybackInfo"]
-      do { _ = try await marks.read(target); XCTFail("读取失败不能切回主条目") } catch {}
+      let failure = try await watchMarkProblem(target, using: marks)
+      XCTAssertTrue(failure.contains("502"), failure)
+      XCTAssertFalse(failure.contains("账号绑定"), failure)
       XCTAssertTrue(backend.requests("/played").isEmpty)
       backend.failingPaths = []
       backend.detailOverride = #"{"item_id":"other","item_type":"Movie","title":"电影","played":false,"tmdb_id":"31"}"#
@@ -1190,8 +1263,19 @@ final class MediaFavoritesTests: XCTestCase {
         {"Id":"both","Name":"合并集","Type":"Episode","SeriesId":"s1","ParentIndexNumber":2,
          "IndexNumber":2,"IndexNumberEnd":3,"ProviderIds":{"Tmdb":"202"}}
         """]
-      do { _ = try await api.sessionScope.watchMarks.read(target); XCTFail("合并条目不能只标记首集") }
-      catch APIError.requestRejected {}
+      let marks = api.sessionScope.watchMarks
+      let merged = try await watchMarkProblem(target, using: marks)
+      XCTAssertTrue(merged.contains("包含多集"), merged)
+      backend.directItems = [#"{"Id":"both","Name":"单集","Type":"Episode","SeriesId":"s2","ParentIndexNumber":2,"IndexNumber":2}"#]
+      let changed = try await watchMarkProblem(target, using: marks)
+      XCTAssertTrue(changed.contains("变化"), changed)
+      backend.directItems = []
+      let missing = try await watchMarkProblem(target, using: marks)
+      XCTAssertTrue(missing.contains("不可见"), missing)
+      backend.failingPaths = ["/Users/u1/Items"]
+      let network = try await watchMarkProblem(target, using: marks)
+      XCTAssertTrue(network.contains("稍后重试"), network)
+      XCTAssertFalse(network.contains("多集"), network)
       XCTAssertFalse(backend.requests("/Users/u1/Items").isEmpty)
       XCTAssertTrue(backend.requests("/played").isEmpty)
     }
@@ -3063,6 +3147,7 @@ private final class FavoritesBackend: @unchecked Sendable {
     var listOverride: String?
     var detailOverride: String?
     var seasonsOverride: String?
+    var movieInfo: String?
     var episodeMap = #"{"3":"s1-2-3"}"#
     var markBindings: String?
     var writeOverride: String?
@@ -3093,6 +3178,7 @@ private final class FavoritesBackend: @unchecked Sendable {
   var failingPaths: Set<String> { get { self[\.failingPaths] } set { self[\.failingPaths] = newValue } }
   var listOverride: String? { get { self[\.listOverride] } set { self[\.listOverride] = newValue } }
   var detailOverride: String? { get { self[\.detailOverride] } set { self[\.detailOverride] = newValue } }
+  var movieInfo: String? { get { self[\.movieInfo] } set { self[\.movieInfo] = newValue } }
   var episodeMap: String { get { self[\.episodeMap] } set { self[\.episodeMap] = newValue } }
   var seasonsOverride: String? { get { self[\.seasonsOverride] } set { self[\.seasonsOverride] = newValue } }
   var failedWriteID: String? { get { self[\.failedWriteID] } set { self[\.failedWriteID] = newValue } }
@@ -3131,6 +3217,7 @@ private final class FavoritesBackend: @unchecked Sendable {
       case "/episodes/s1/2":
         return (200, state.episodeMap)
       case "/Items/movie/PlaybackInfo":
+        if let info = state.movieInfo { return (200, info) }
         return (200, #"{"MediaSources":[{"Id":"main","ItemId":"movie","Container":"mkv"},{"Id":"alternate","ItemId":"other","Container":"mp4"}]}"#)
       case "/Users/u1/Items":
         return (200, #"{"Items":[\#((state.directItems ?? []).joined(separator: ","))]}"#)

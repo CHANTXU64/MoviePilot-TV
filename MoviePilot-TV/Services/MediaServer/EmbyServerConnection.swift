@@ -167,12 +167,17 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
     }.map { $0.part(usesUserData: usesUserData, image: chapterImageURL) }
   }
 
-  func items(ids: [String], includingMediaSources: Bool) async throws -> [ServerMediaItem] {
+  private func embyItems(ids: [String], includingMediaSources: Bool) async throws -> [EmbyItem] {
     guard !ids.isEmpty else { return [] }
     return try await perform(.readItem) {
       try await client.items(
         ids: ids, userID: userID, includingMediaSources: includingMediaSources, timeout: EmbyClient.quickTimeout)
-    }.map { $0.serverItem(usesUserData: usesUserData, image: imageURL) }
+    }
+  }
+
+  func items(ids: [String], includingMediaSources: Bool) async throws -> [ServerMediaItem] {
+    try await embyItems(ids: ids, includingMediaSources: includingMediaSources)
+      .map { $0.serverItem(usesUserData: usesUserData, image: imageURL) }
   }
 
   func searchItems(
@@ -248,6 +253,31 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
 
   func playbackVersions(for item: ServerMediaItem, isPlayback: Bool) async throws -> PlaybackVersions {
     versions(for: item, info: try await playbackInfo(for: item, isPlayback: isPlayback))
+  }
+
+  enum MovieMarkSource {
+    case selectable(ServerMediaItem, PlaybackVersions)
+    case solePrimary(sourceID: String)
+  }
+
+  /// 无兼容流只说明当前设备不能直放。条目清单须另行证明唯一版本归属，播放权限仍由服务器决定。
+  func movieMarkSource(id: String, expected: LibraryItemExpectation) async throws -> MovieMarkSource {
+    let rows = try await embyItems(ids: [id], includingMediaSources: true)
+    guard rows.count == 1, let row = rows.first, row.id == id else { throw PlaybackError.notFound }
+    let item = row.serverItem(usesUserData: usesUserData)
+    guard item.kind == .movie, item.hasFile, expected.accepts(item, strict: false) else { throw PlaybackError.notFound }
+    guard !item.discMetadata.denied else { throw APIError.requestRejected("当前媒体服务器账号无权访问这部电影") }
+    let info = try await requestPlaybackInfo(for: item, isPlayback: false)
+    if let code = info.errorCode?.nilIfBlank {
+      guard code.caseInsensitiveCompare("NoCompatibleStream") == .orderedSame else {
+        throw APIError.requestRejected("媒体服务器拒绝读取播放信息，无法核对电影版本")
+      }
+      guard info.explicitlyEmptySources, let source = row.solePrimarySourceID else {
+        throw APIError.requestRejected("无法确认不可直放的电影版本，请从媒体库选择具体条目")
+      }
+      return .solePrimary(sourceID: source)
+    }
+    return .selectable(item, versions(for: item, info: info))
   }
 
   /// 原盘续播和主动查找允许没有兼容单流，明确的访问限制仍然阻止读盘。

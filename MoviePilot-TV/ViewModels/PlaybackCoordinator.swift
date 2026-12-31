@@ -811,41 +811,59 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     guard allowsPlayback, server.access == .embyDirect else { return id }
     return try await withPlaybackAccess {
       try await serverPool.withNamedConnection(to: server) { connection in
-        guard let file = try await connection.items(ids: [id]).first(where: { $0.id == id }),
-          file.kind == .movie, expected.accepts(file, strict: false) else { throw PlaybackError.notFound }
-        let details = try await PlaybackPreparation.fileDetails(
-          of: file, on: connection, scope: scope, workTMDBID: tmdbID)
-        guard let selected = EpisodeFileSelection(details).watchMarkItemID else {
-          throw APIError.requestRejected("无法核对当前电影版本，请重新选择")
+        guard let emby = connection as? EmbyServerConnection else { throw PlaybackError.notFound }
+        switch try await emby.movieMarkSource(id: id, expected: expected) {
+        case .solePrimary(let sourceID):
+          let file = ServerFileRef(server: server.name, itemID: id)
+          if case .remembered(let preferred) = scope.versionStore.preference(for: file), preferred != sourceID {
+            throw APIError.requestRejected("记忆的电影版本与当前条目不符，请重新选择")
+          }
+          return id
+        case .selectable(let item, let versions):
+          let selection = try await PlaybackPreparation.selectForPlayback(
+            from: versions, item: item, on: connection, scope: scope, workTMDBID: tmdbID)
+          guard let selected = selection.version.source.watchMarkItemID(primary: id, sources: versions.sources) else {
+            throw APIError.requestRejected("无法核对当前电影版本，请重新选择")
+          }
+          return selected
         }
-        return selected
       }
     }
   }
 
   func directEpisode(_ id: String, on server: PlaybackServer) async throws -> ServerMediaItem? {
     guard let items = await libraryCardItems(server: server, itemIDs: [id])
-    else { throw APIError.serverMessage("暂时无法核对文件的集号范围，请稍后重试") }
+    else { throw APIError.requestRejected("暂时无法核对文件的集号范围，请稍后重试") }
     guard let file = items[id], file.kind == .episode, file.hasFile else { return nil }
     return file
   }
 
   /// 只核对本人详情中的条目。MP 的季映射用服务器配置账号读取，不能用它替换选中的文件。
-  func isSingleEpisode(
+  func verifySingleEpisode(
     _ id: String, on server: PlaybackServer, series: String, season: Int, number: Int,
     allowed: () -> Bool
-  ) async throws -> Bool {
+  ) async throws {
+    let combined = APIError.requestRejected("该文件包含多集，无法单独标记这一集")
+    let unknown = APIError.requestRejected("暂时无法核实该文件的单集范围，无法单独标记")
     if allowsPlayback, server.access == .embyDirect {
-      guard let file = try await directEpisode(id, on: server), file.seriesID == series,
-        file.seasonNumber == season, file.episodeNumber == number else { return false }
-      return file.episodeNumberEnd == nil || file.episodeNumberEnd == number
+      guard let file = try await directEpisode(id, on: server) else {
+        throw APIError.requestRejected("该单集已移除或当前账号不可见，请刷新媒体库")
+      }
+      guard file.seriesID == series, file.seasonNumber == season, file.episodeNumber == number else {
+        throw APIError.requestRejected("媒体库中的剧集或季集编号已变化，请重新选择")
+      }
+      if let end = file.episodeNumberEnd, end != number { throw end > number ? combined : unknown }
+      return
     }
-    guard !scope.items.isCombined(id, first: number, on: server), let api = scope.apiService else { return false }
+    guard let api = scope.apiService else { throw CancellationError() }
+    if scope.items.isCombined(id, first: number, on: server) { throw combined }
     let map = try await api.libraryEpisodeMap(series: series, season: season, on: server,
       timeout: MediaServerHTTP.quickTimeout) {
         guard allowed() else { throw CancellationError() }
       }
-    return map.numbersByItem[id] == [number] && !scope.items.isCombined(id, first: number, on: server)
+    if scope.items.isCombined(id, first: number, on: server) { throw combined }
+    guard let numbers = map.numbersByItem[id], numbers.contains(number) else { throw unknown }
+    guard numbers.count == 1 else { throw combined }
   }
 
   var favoriteServers: [MediaLibraryServer] {

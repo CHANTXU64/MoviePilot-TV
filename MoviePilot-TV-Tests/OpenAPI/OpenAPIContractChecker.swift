@@ -562,6 +562,15 @@ enum OpenAPIContractChecker {
       }
       return
     }
+    if let valueType = catalog.dictionaryValueType {
+      guard schema.kind == .object, let value = schema.additionalPropertySchema?.schema, !value.nullable,
+        typesCompatible(tv: valueType, schema: value, direction: .response) else {
+        report.findings.append(OpenAPIFinding(
+          severity: .failure, kind: .responseStructureChanged, operationID: catalog.operationID,
+          path: "response.additionalProperties", message: "响应字典的值类型与 TV 解码要求不符"))
+        return
+      }
+    }
     if catalog.isBatch && (schema.kind != .array || schema.items?.schema.kind != .object) {
       report.findings.append(OpenAPIFinding(
         severity: .failure, kind: .responseStructureChanged, operationID: catalog.operationID,

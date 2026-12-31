@@ -6,12 +6,17 @@ nonisolated struct MediaPlayedRequest: Encodable {
   let played: Bool
 }
 
-extension EpisodeFileSelection {
+extension ServerMediaSource {
   /// 中转版本可能共用主条目。已有独立版本但当前归属不明时，不能替用户选回主条目。
+  func watchMarkItemID(primary: String, sources: [ServerMediaSource]) -> String? {
+    if let id = itemID?.nilIfBlank { return id }
+    return sources.allSatisfy { ($0.itemID?.nilIfBlank ?? primary) == primary } ? primary : nil
+  }
+}
+
+extension EpisodeFileSelection {
   var watchMarkItemID: String? {
-    if let id = source?.itemID?.nilIfBlank { return id }
-    let primary = details.file.itemID
-    return details.sources.allSatisfy { ($0.itemID?.nilIfBlank ?? primary) == primary } ? primary : nil
+    source?.watchMarkItemID(primary: details.file.itemID, sources: details.sources)
   }
 }
 
@@ -335,11 +340,11 @@ final class ManualWatchMarks {
     else { throw APIError.requestRejected("媒体库条目已变化，请重新选择") }
     if kind == .episode, type == .emby || type == .jellyfin {
       guard let series = detail.series_id?.nilIfBlank, let season = detail.season_number, season >= 0,
-        let number = detail.episode_number, number >= 0,
-        try await coordinator.isSingleEpisode(itemID, on: server, series: series, season: season, number: number,
-          allowed: { self.bound(target) == target }) else {
-        throw APIError.requestRejected("该条目可能包含多集，无法单独标记这一集")
+        let number = detail.episode_number, number >= 0 else {
+        throw APIError.requestRejected("媒体库缺少剧集或季集编号，无法单独标记")
       }
+      try await coordinator.verifySingleEpisode(itemID, on: server, series: series, season: season, number: number,
+        allowed: { self.bound(target) == target })
       guard bound(target) == target else { throw CancellationError() }
     }
     if verifying {

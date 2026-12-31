@@ -821,33 +821,3 @@ struct MoviePilotMediaClient: Sendable {
     return result
   }
 }
-
-extension APIService {
-  /// 同一份按季映射用于补全播放清单和检查手动标记范围。空结果不证明文件只含一集。
-  func libraryEpisodeMap(
-    series id: String, season: Int, on server: PlaybackServer, timeout: TimeInterval?, validate: () throws -> Void
-  ) async throws -> PlaybackItemCache.SeasonMap {
-    let invalid = MediaServerError(server: server.name, operation: .readEpisodes, reason: .invalidResponse)
-    guard !id.isEmpty, id != ".", id != "..", let segment = encodeMediaIDPathSegment(id),
-      season >= 0, server.name.nilIfBlank == server.name else { throw invalid }
-    let base = try relativeBackendEndpoint(path: "/mediaserver/episodes", params: ["server": server.name])
-    guard var parts = URLComponents(string: base) else { throw APIError.invalidURL }
-    parts.percentEncodedPath += "/\(segment)/\(season)"
-    guard let endpoint = parts.string else { throw APIError.invalidURL }
-    let data = try await bearerRequest(semantics: .freshRead, timeoutInterval: timeout) {
-      try validate()
-      return endpoint
-    }
-    try validate()
-    let raw = try await decodeOrUnwrap([String: String].self, from: data)
-    try validate()
-    var entries: [Int: String] = [:]
-    for (key, value) in raw {
-      guard let number = Int(key), number >= 0, String(number) == key, value.nilIfBlank == value else {
-        throw invalid
-      }
-      entries[number] = server.playbackItemID(value)
-    }
-    return PlaybackItemCache.SeasonMap(entries)
-  }
-}

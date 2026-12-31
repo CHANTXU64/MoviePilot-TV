@@ -79,6 +79,8 @@ struct TVAPIOperation: Equatable {
   let notes: String?
   /// 请求和响应都是对象数组，字段目录对应每个元素。
   var isBatch = false
+  /// 响应按动态键读取时，校验字典中的值类型。
+  var dictionaryValueType: TVJSONType?
 
   var operationID: String {
     OpenAPIPathIndex.operationID(method: method, path: pathTemplate)
@@ -755,6 +757,14 @@ enum TVAPIContractCatalog {
     let file = [TVAPIFields.field("server", .string, required: true), TVAPIFields.field("item_id", .string, required: true)]
     if version.confirmedSupports(ManualWatchMarks.minimumVersion)
       || version.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) {
+      var episodeMap = TVAPIOperationBuilder.get(
+        "/mediaserver/episodes/{itemid}/{season}",
+        query: [TVAPIParam.query("server", alwaysSent: true)],
+        pathParams: [TVAPIParam.path("itemid"), TVAPIParam.path("season", type: .integer)],
+        coverage: [.urlProtocol, .unitDecoding],
+        notes: "集号到媒体库条目编号的映射，供手动标记和播放核对合并文件范围")
+      episodeMap.dictionaryValueType = .string
+      operations.append(episodeMap)
       operations.append(TVAPIOperationBuilder.get(
         "/mediaserver/seasons", query: target, requiredResponse: required,
         dependedResponse: browse, coverage: [.urlProtocol, .unitDecoding]))
