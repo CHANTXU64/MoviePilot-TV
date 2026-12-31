@@ -32,6 +32,8 @@ nonisolated struct ServerEpisodeRead: Sendable {
   var items: [ServerMediaItem]
   var seasonOrder: [LibraryEpisodeDirectory.Season] = []
   var seasonTitles: [LibraryEpisodeDirectory.Season: String] = [:]
+  /// 仅用于目录分组。保留分集自己的原始字段供播放、合并集和观看标记核对。
+  var seasonOverrides: [String: LibraryEpisodeDirectory.Season] = [:]
   var unreadSeasons: Set<UnreadSeason> = []
   var gaps: [Gap] = []
   var supplementalSeasons: [Season] = []

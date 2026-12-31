@@ -65,6 +65,23 @@ final class LibraryEpisodeDirectoryTests: XCTestCase {
     XCTAssertNotEqual(one, two)
   }
 
+  func testOnlyTheSamePreviewFileCanAdvanceToACompleteDirectory() {
+    func entry(_ owner: LibrarySeries, _ item: ServerMediaItem, preview: Bool = false) -> LibraryQueuedEpisode {
+      let directory = LibraryEpisodeDirectory(series: owner, read: .init(items: [item]), partial: preview)
+      return .init(directory: directory, id: item.id)
+    }
+    let original = file("e1", 1, 1)
+    let preview = entry(series, original, preview: true)
+    let full = entry(series, original)
+    XCTAssertTrue(full.continuesSelection(preview))
+    XCTAssertTrue(full.continuesSelection(full))
+    XCTAssertFalse(entry(series, original).continuesSelection(full))
+    XCTAssertFalse(entry(series, file("e2", 1, 1)).continuesSelection(preview))
+    XCTAssertFalse(entry(series, file("e1", 1, 2)).continuesSelection(preview))
+    let other = LibrarySeries(server: .init(name: "另一台", destination: .init()), id: series.id)
+    XCTAssertFalse(entry(other, original).continuesSelection(preview))
+  }
+
   func testEmptyUnnumberedSeasonsKeepServerOrder() {
     let order = ["empty", "second", "last"].map { LibraryEpisodeDirectory.Season(id: $0, number: nil) }
     var episode = file("e1", nil, nil)

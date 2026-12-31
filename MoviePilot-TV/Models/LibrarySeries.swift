@@ -61,7 +61,7 @@ nonisolated final class LibraryEpisodeDirectory: Equatable, Sendable {
       bySeason[season] = []
     }
     for file in files {
-      let season = Season(id: file.episodeSeasonID, number: file.seasonNumber)
+      let season = read.seasonOverrides[file.id] ?? Season(id: file.episodeSeasonID, number: file.seasonNumber)
       if bySeason[season] == nil { order.append(season) }
       bySeason[season, default: []].append(file)
     }

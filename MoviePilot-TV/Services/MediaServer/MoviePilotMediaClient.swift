@@ -806,6 +806,31 @@ struct MoviePilotMediaClient: Sendable {
     MediaServerType(rawValue: server.type.lowercased()) == .vyo && count >= 100
   }
 
+  /// 季列表和分集列表可能只在一边返回季编号或季号。只用本次按季查询的结果补齐分组。
+  private func recordSeason(_ season: MoviePilotMediaItem, files: [ServerMediaItem], in read: inout ServerEpisodeRead) {
+    typealias Season = LibraryEpisodeDirectory.Season
+    func record(_ key: Season) {
+      read.seasonOrder.append(key)
+      if season.belongs(to: server) { read.seasonTitles[key] = season.title.nilIfBlank }
+    }
+    let id = season.seasonItemID
+    let number = season.season_number
+    guard !files.isEmpty, id == nil || number == nil else {
+      record(Season(id: id, number: number))
+      return
+    }
+    // 只有本批分集一致时才能用其中一集补全另一集。不同原生编号的同号季仍然分开。
+    let ids = Set(files.compactMap(\.episodeSeasonID))
+    let numbers = Set(files.compactMap(\.seasonNumber))
+    var seen = Set<Season>()
+    for file in files {
+      let key = Season(id: file.episodeSeasonID ?? (ids.count == 1 ? ids.first : nil),
+        number: file.seasonNumber ?? (numbers.count == 1 ? numbers.first : nil))
+      if seen.insert(key).inserted { record(key) }
+      if file.episodeSeasonID != key.id || file.seasonNumber != key.number { read.seasonOverrides[file.id] = key }
+    }
+  }
+
   func episodes(
     seriesID: String, refresh: Bool = false, browseOnly: Bool = false,
     preferredSeason: Int? = nil, preview: (@MainActor (ServerEpisodeRead) -> Void)? = nil
@@ -813,11 +838,7 @@ struct MoviePilotMediaClient: Sendable {
     let seriesID = server.playbackItemID(seriesID)
     let seasons = try await listing("/mediaserver/seasons", seriesID: seriesID,
       semantics: refresh ? .freshRead : .read, browseOnly: browseOnly)
-    let keys = seasons.map { row in
-      LibraryEpisodeDirectory.Season(id: row.normalized(for: server).seasonItemID, number: row.season_number)
-    }
-    var names: [LibraryEpisodeDirectory.Season: String] = [:]
-    for (key, season) in zip(keys, seasons) where season.belongs(to: server) { names[key] = season.title.nilIfBlank }
+    let normalizedSeasons = seasons.map { $0.normalized(for: server) }
     let hasOtherSeasons = seasons.count > 1
     var lists = Array(repeating: ServerEpisodeRead(items: []), count: seasons.count)
     try await withThrowingTaskGroup(of: (Int, ServerEpisodeRead).self) { group in
@@ -830,14 +851,14 @@ struct MoviePilotMediaClient: Sendable {
         lists[index] = read
         if index == first, hasOtherSeasons, let preview, !read.items.isEmpty {
           var early = read
-          early.seasonTitles = names
+          recordSeason(normalizedSeasons[index], files: read.items, in: &early)
           preview(early)
         }
       }
       for (offset, index) in order.enumerated() {
         if offset >= Self.seasonConcurrency, let (index, read) = try await group.next() { try accept(index, read) }
         try checkListing(browseOnly)
-        let normalized = seasons[index].normalized(for: server)
+        let normalized = normalizedSeasons[index]
         group.addTask { (index, try await readSeason(normalized, seriesID: seriesID, hasOtherSeasons: hasOtherSeasons,
           refresh: refresh, browseOnly: browseOnly)) }
       }
@@ -859,11 +880,11 @@ struct MoviePilotMediaClient: Sendable {
       }
     }
     var result = ServerEpisodeRead(items: unique, unreadSeasons: Set(lists.flatMap(\.unreadSeasons)), gaps: gaps)
-    result.seasonTitles = names
-    result.seasonOrder = keys
+    for (season, list) in zip(normalizedSeasons, lists) {
+      recordSeason(season, files: list.items, in: &result)
+    }
     if MediaServerType(rawValue: server.type.lowercased()) == .vyo, duplicates.isEmpty {
-      result.supplementalSeasons = zip(seasons, lists).compactMap { raw, read in
-        let season = raw.normalized(for: server)
+      result.supplementalSeasons = zip(normalizedSeasons, lists).compactMap { season, read in
         guard season.belongs(to: server), season.item_type.lowercased() == "season",
           season.series_id == nil || season.series_id == seriesID,
           !read.items.isEmpty || read.gaps.isEmpty else { return nil }

@@ -26414,6 +26414,88 @@ extension PlaybackCoordinatorTests {
     XCTAssertNil(session.episode)
   }
 
+  func testLibraryQueueAdvancesWhenPreviewCompletesDuringEndLookup() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let (coordinator, _, streams) = mpPlayback()
+    _ = try await mpConnection(coordinator)
+    let server = try XCTUnwrap(coordinator.favoriteCatalog?.server(named: "mp"))
+    let series = LibrarySeries(server: .init(name: server.name, destination: server.destination), id: "s1")
+    let background = DispatchSemaphore(value: 0)
+    let ending = DispatchSemaphore(value: 0)
+    defer { background.signal(); ending.signal(); coordinator.endCurrentSession() }
+    let season = #"{"item_id":"season2","item_type":"Season","title":"第二季","season_number":2,"series_id":"s1"}"#
+    let next = #"{"item_id":"e2","item_type":"Episode","title":"第二季首集","series_id":"s1","season_number":2,"episode_number":1}"#
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|seasons|s1"] = "[\(Self.mpSeason),\(season)]"
+      $0.browse["mp|season-episodes|s1|season1"] = "[\(Self.mpEpisode)]"
+      $0.browse["mp|season-episodes|s1|season2"] = "[\(next)]"
+      $0.browse["mp|detail|e1"] = String(Self.mpEpisode.dropLast()) + #","media_sources":[{"id":"v1"}]}"#
+      $0.browse["mp|detail|e2"] = String(next.dropLast()) + #","media_sources":[{"id":"v2"}]}"#
+    }
+    var early: LibraryEpisodeDirectory?
+    _ = try await coordinator.libraryDirectory(series, preferredSeason: 1) { early = $0 }
+    let preview = try XCTUnwrap(early)
+    XCTAssertTrue(preview.partial)
+    PlaybackURLProtocol.stub.configure { $0.browseGates["mp|seasons|s1"] = background }
+    await run(coordinator, .libraryEpisode(.init(directory: preview, id: "e1")))
+    let session = try XCTUnwrap(coordinator.session)
+    let (screen, engine) = partScreen(coordinator, session)
+    defer { screen.stop() }
+    try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
+    engine.duration = 3600
+    engine.finishReading(chapters: [])
+    try await waitUntil { screen.canSeek && self.mpReads.filter { $0.url.lastPathComponent == "seasons" }.count == 2 }
+    XCTAssertNil(screen.queue?.nextItem)
+    XCTAssertTrue(screen.queue?.canLookUpNext == true)
+    PlaybackURLProtocol.stub.configure { $0.browseGates["mp|seasons|s1"] = ending }
+    engine.publishTransport(.ended)
+    try await waitUntil { self.mpReads.filter { $0.url.lastPathComponent == "seasons" }.count == 3 }
+    XCTAssertTrue(session.playback.libraryEpisode?.directory === preview)
+    background.signal()
+    await session.episodeContextLoad?.value
+    XCTAssertEqual(session.playback.libraryEpisode?.directory.partial, false)
+    XCTAssertEqual(session.item.id, "e1")
+    ending.signal()
+    try await waitUntil { session.item.id == "e2" || coordinator.session == nil }
+    XCTAssertTrue(coordinator.session === session)
+    XCTAssertEqual(session.playback.libraryEpisode?.id, "e2")
+    XCTAssertEqual(streams.selected, ["mp|e1|v1", "mp|e2|v2"])
+  }
+
+  func testLibraryDirectoryKeepsTitlesAndOrderWhenSeasonFieldsAreSparse() async throws {
+    let (coordinator, _, _) = mpPlayback()
+    _ = try await mpConnection(coordinator)
+    let server = try XCTUnwrap(coordinator.favoriteCatalog?.server(named: "mp"))
+    let series = LibrarySeries(server: .init(name: server.name, destination: server.destination), id: "s1")
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|seasons|s1"] = """
+        [{"item_id":"a","item_type":"Season","title":"第一部"},
+         {"item_id":"b","item_type":"Season","title":"另一版","season_number":1},
+         {"item_type":"Season","title":"第二部","season_number":2},
+         {"item_id":"empty","item_type":"Season","title":"待播"}]
+        """
+      $0.browse["mp|season-episodes|s1|a"] = """
+        [{"item_id":"a1","item_type":"Episode","title":"第一集","season_number":1,"episode_number":1},
+         {"item_id":"a2","item_type":"Episode","title":"第二集","episode_number":2}]
+        """
+      $0.browse["mp|season-episodes|s1|b"] =
+        #"[{"item_id":"b1","item_type":"Episode","title":"另一版","episode_number":1}]"#
+      $0.browse["mp|season-episodes|s1|2"] =
+        #"[{"item_id":"c1","item_type":"Episode","title":"第二部","season_id":"c","episode_number":1}]"#
+      $0.browse["mp|season-episodes|s1|empty"] = "[]"
+    }
+    var early: LibraryEpisodeDirectory?
+    let full = try await coordinator.libraryDirectory(series) { early = $0 }
+    let first = LibraryEpisodeDirectory.Season(id: "a", number: 1)
+    XCTAssertEqual(early?.seasons, [first])
+    XCTAssertEqual(early?.titles[first], "第一部")
+    XCTAssertEqual(full.seasons, [first, .init(id: "b", number: 1), .init(id: "c", number: 2), .init(id: "empty", number: nil)])
+    XCTAssertEqual(full.seasons.compactMap { full.titles[$0] }, ["第一部", "另一版", "第二部", "待播"])
+    XCTAssertEqual(full.rows.map(\.id), ["a1", "a2", "b1", "c1"])
+    XCTAssertEqual(full.row(containing: "a2")?.season, first)
+    XCTAssertNil(full.file("a2")?.seasonNumber, "分组时补齐的季号不能替代原始播放数据")
+  }
+
   func testLibraryQueueEmbyRefreshAcceptsNewIDAndRejectsSplitCombinedFile() async throws {
     for combined in [false, true] {
       configureResumableEpisode(seriesProviderIDs: "{}")

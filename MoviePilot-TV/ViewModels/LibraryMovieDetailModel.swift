@@ -265,15 +265,9 @@ final class LibraryMovieDetailModel: ObservableObject {
     return .libraryEpisode(.init(directory: directory, id: id), pick: pick)
   }
 
-  /// 面板收起期间只允许优先季补齐为完整目录，普通刷新后需要重选。
   func playbackTarget(for selected: LibraryQueuedEpisode, pick: EpisodeFilePick?) -> PlaybackTarget? {
-    guard let directory else { return nil }
-    if selected.directory !== directory {
-      guard selected.directory.partial, !directory.partial, selected.series == directory.series,
-        let previous = selected.file, let current = directory.file(selected.id),
-        ServerEpisodeIndex.matchesSummary(previous, current.keepingEpisodes(of: previous))
-      else { return nil }
-    }
+    guard let directory, LibraryQueuedEpisode(directory: directory, id: selected.id).continuesSelection(selected)
+    else { return nil }
     return episodeTarget(selected.id, pick: pick)
   }
 
