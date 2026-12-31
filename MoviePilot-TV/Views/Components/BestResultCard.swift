@@ -1,7 +1,8 @@
 import Kingfisher
 import SwiftUI
 
-/// 媒体结果卡片（搜索页「最佳结果」、查询媒体 ID 共用）：第一行片名，第二行「类型 · 年份 · 来源」。
+/// 媒体结果卡片（搜索页「最佳结果」、查询媒体 ID 共用）：片名下面是「类型 · 年份 · 来源」。
+/// 传了入库查询的，已入库时再加一行「已入库 · 服务器名」。
 struct BestResultCard: View {
   /// 第二行信息的统一写法，两处结果列表都用它。
   static func mediaSubtitle(for media: MediaInfo) -> String {
@@ -18,7 +19,9 @@ struct BestResultCard: View {
   let posterFallbackUrl: URL?
   let subtitle: String?
   let libraryQuery: MediaStatusQuery?
-  @State private var libraryHit: MediaStatusQuery?
+  let searchID: UUID?
+  let knownLibraryHit: LibraryCardHit?
+  @State private var libraryHit: LibraryCardHit?
   let loadsImage: Bool
   let action: () -> Void
 
@@ -33,6 +36,8 @@ struct BestResultCard: View {
     posterFallbackUrl: URL? = nil,
     subtitle: String? = nil,
     libraryQuery: MediaStatusQuery? = nil,
+    knownLibraryHit: LibraryCardHit? = nil,
+    searchID: UUID? = nil,
     loadsImage: Bool = true,
     action: @escaping () -> Void
   ) {
@@ -42,6 +47,10 @@ struct BestResultCard: View {
     self.posterFallbackUrl = posterFallbackUrl
     self.subtitle = subtitle
     self.libraryQuery = libraryQuery
+    // 排序时已经查过的，卡片一出现就带着提示，片名不会再被挤动。
+    self.knownLibraryHit = knownLibraryHit
+    _libraryHit = State(initialValue: knownLibraryHit)
+    self.searchID = searchID
     self.loadsImage = loadsImage
     self.action = action
   }
@@ -59,26 +68,31 @@ struct BestResultCard: View {
           Text(title)
             .font(.caption)
             .bold()
-            .lineLimit(3)
+            .lineLimit(libraryTitle == nil ? 3 : 2)
             .foregroundStyle(isFocused ? .primary : .secondary)
           if let subtitle = subtitle, !subtitle.isEmpty {
             Text(subtitle)
               .font(.caption2)
               .foregroundStyle(.secondary)
+              .lineLimit(libraryTitle == nil ? nil : 1)
+          }
+          if let libraryTitle {
+            HStack(spacing: 8) {
+              Image(systemName: AppSymbol.success)
+                .accessibilityHidden(true)
+              Text(libraryTitle)
+                .lineLimit(1)
+            }
+            .font(.caption2.weight(.semibold))
+            .foregroundStyle(.green)
           }
         }
-        .padding(.trailing, libraryQuery == nil ? 0 : 24)
       }
       .padding(20)
       .frame(width: 500, alignment: .leading)
       .background {
         if let libraryQuery {
-          CardLibraryLookup(query: libraryQuery, active: loadsImage, hit: $libraryHit)
-        }
-      }
-      .overlay(alignment: .topTrailing) {
-        if let libraryHit, libraryHit == libraryQuery {
-          LibraryCheckmark().padding(12)
+          CardLibraryLookup(query: libraryQuery, active: loadsImage, searchID: searchID, hit: $libraryHit)
         }
       }
     }
@@ -86,6 +100,13 @@ struct BestResultCard: View {
     .focused($isFocused)
     .frame(width: 500, height: 190)
     .animation(.easeInOut(duration: 0.2), value: isFocused)
+    // 留在原位的卡片不会重新初始化。先换成新一轮排序用的结果，屏幕外的旧提示也一起撤下，没查到的再由上面补查。
+    .onChange(of: searchID) { libraryHit = knownLibraryHit }
+  }
+
+  private var libraryTitle: String? {
+    guard let libraryHit, libraryHit.query == libraryQuery else { return nil }
+    return libraryHit.title
   }
 
   private var posterContent: some View {

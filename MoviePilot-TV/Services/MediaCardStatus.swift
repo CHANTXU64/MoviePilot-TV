@@ -55,6 +55,21 @@ nonisolated struct MediaCardStatus: Decodable, Equatable, Sendable {
   }
 }
 
+/// 卡片查到的入库结果，连同所查的条目一起保存。卡片换了条目后，旧结果不再显示。
+nonisolated struct LibraryCardHit: Equatable, Sendable {
+  let query: MediaStatusQuery
+  let server: String?
+
+  init?(query: MediaStatusQuery, status: MediaCardStatus?) {
+    guard let item = status?.item else { return nil }
+    self.query = query
+    server = item.server
+  }
+
+  /// v3.2.8 之前的后端不返回服务器名，只写「已入库」。
+  var title: String { ["已入库", server].compactMap { $0 }.joined(separator: " · ") }
+}
+
 /// 合并不同卡片的读取。同一查询的去重、在途交接、有效期和失效由会话缓存管理。
 @MainActor
 final class MediaStatusBatcher {
@@ -191,6 +206,12 @@ extension APIService {
     }
     guard canReadCardStatus else { throw CancellationError() }
     return cache.cachedValue(for: query)
+  }
+
+  /// 只读已经查到的结果，不发请求。
+  func cachedCardHit(for query: MediaStatusQuery) -> LibraryCardHit? {
+    guard canReadCardStatus else { return nil }
+    return LibraryCardHit(query: query, status: sessionScope.mediaCardStatuses.cachedValue(for: query))
   }
 
   func mediaCardStatus(for query: MediaStatusQuery, refresh: Bool = false) async throws -> MediaCardStatus {

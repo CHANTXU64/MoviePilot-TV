@@ -2203,7 +2203,9 @@ private final class CardFocusWindow: UIWindow {
 private final class FocusSearchService: APIService {
   nonisolated deinit {}
 
-  override func searchMedia(query: String, page: Int, source: MediaSearchSource?) async throws -> [MediaInfo] {
+  override func searchMedia(
+    query: String, page: Int, count: Int?, source: MediaSearchSource?
+  ) async throws -> [MediaInfo] {
     guard page == 1 else { return [] }
     let base = query == "第一批" ? 100 : 200
     return (0..<40).map { index in MediaInfo(tmdb_id: base + index, title: "\(query)\(index)", type: "电影") }

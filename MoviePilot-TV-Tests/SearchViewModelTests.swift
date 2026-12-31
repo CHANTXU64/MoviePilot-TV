@@ -1,5 +1,6 @@
 import Combine
 import Foundation
+import SwiftUI
 import XCTest
 
 @testable import MoviePilot_TV
@@ -2935,6 +2936,255 @@ extension SearchViewModelTests {
   }
 }
 
+// MARK: - 最佳结果里的入库影片
+
+extension SearchViewModelTests {
+  func testTitleMatchScoreIgnoresPunctuationButNotGaps() {
+    for (title, query, range) in [
+      ("流浪地球", "流浪地球", 1000...1000), ("流浪地球2", "流浪地球", 600...700), ("流浪地球", "地球", 300...400),
+      ("Spider-Man", "spider man", 1000...1000), ("蜘蛛侠：英雄无归", "蜘蛛侠英雄无归", 1000...1000),
+      ("莱昂纳多·迪卡普里奥", "莱昂纳多迪卡普里奥", 1000...1000), ("哈利波特", "哈利·波特", 1000...1000),
+      ("《流浪地球》", "流浪地球", 1000...1000), ("Mamma Mia!", "mamma mia", 1000...1000), ("#Alive", "alive", 1000...1000),
+      ("Spider-Man", "spiderman", 1000...1000), ("Spider-Man", "spider m", 600...700),
+      ("Mission: Impossible - Fallout", "mission impossible fall", 600...700),
+      ("哈利·波特与魔法石", "哈利波特", 600...700), ("新·哈利·波特", "哈利波特", 300...400),
+    ] {
+      XCTAssertTrue(range.contains(titleMatchScore(title, query: query)), "\(query) → \(title)")
+    }
+    for (title, query) in [
+      ("流浪地球", "流地球"), ("Hamilton", "hml"), ("You Promised", "up"),
+      ("I, Tonya", "it"), ("The Matrix", "them"), ("Car Story", "cars"),
+      ("流浪地球", "！"), ("流浪地球", ""),
+    ] {
+      XCTAssertLessThan(titleMatchScore(title, query: query), 300, "\(query) → \(title)")
+    }
+  }
+
+  private func makeLibraryRankingModel(
+    version: String = "v3.2.8", query: String, media: [MediaInfo], library: Set<Int>
+  ) -> (SearchViewModel, LibraryRankingService) {
+    let service = APIService.isolatedTestingInstance {
+      APIService.testingManager(configuration: $0, type: LibraryRankingService.self).current
+    } as! LibraryRankingService
+    service.baseURLForTesting = "http://search-tests.local"
+    configureDiscoveryPermissionSession(service)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: version)
+    service.media = media
+    service.library = library
+    let model = SearchViewModel(apiService: service)
+    model.mediaSearchSource = .themoviedb
+    model.query = query
+    return (model, service)
+  }
+
+  private static func movie(_ id: Int, _ title: String, popularity: Double) -> MediaInfo {
+    MediaInfo(tmdb_id: id, source: "themoviedb", title: title, type: "电影", popularity: popularity)
+  }
+
+  private static func people(_ names: [String], popularity: Double) throws -> [Person] {
+    let rows = names.enumerated().map {
+      #"{"id":\#($0.offset + 1),"source":"themoviedb","name":"\#($0.element)","profile_path":"/p.jpg","popularity":\#(popularity)}"#
+    }
+    return try JSONDecoder().decode([Person].self, from: Data("[\(rows.joined(separator: ","))]".utf8))
+  }
+
+  func testBestResultsRaiseLibraryItemsOnlyForContiguousTitlesWithinTheSameBand() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+    await SearchViewModelURLProtocol.stub.reset()
+
+    let (model, service) = makeLibraryRankingModel(
+      query: "地球",
+      media: [
+        Self.movie(5, "地动仪与球", popularity: 50), Self.movie(4, "地心引力球场", popularity: 1),
+        Self.movie(3, "我的地球", popularity: 60), Self.movie(2, "流浪地球", popularity: 5),
+        Self.movie(1, "地球", popularity: 1),
+      ],
+      library: [2, 4])
+    await model.autoSearch()
+
+    XCTAssertEqual(
+      Self.mediaTitles(of: model), ["地球", "流浪地球", "我的地球", "地动仪与球", "地心引力球场"],
+      "入库只在同一匹配档内提前，隔字匹配的不提前")
+    let query = try XCTUnwrap(MediaStatusQuery(service.media[3]))
+    XCTAssertEqual(service.cachedCardHit(for: query)?.title, "已入库 · Emby")
+    XCTAssertEqual(service.statusBatches, 1, "首批结果合成一次查询")
+    XCTAssertEqual(Set(service.counts), [20], "翻页要一直用同样的每页数量")
+  }
+
+  func testBestResultsRaiseLibraryItemWhenOnlyPunctuationDiffers() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+    await SearchViewModelURLProtocol.stub.reset()
+
+    let (model, _) = makeLibraryRankingModel(
+      query: "哈利波特",
+      media: [Self.movie(1, "哈利·波特与密室", popularity: 60), Self.movie(2, "哈利·波特与魔法石", popularity: 5)],
+      library: [2])
+    await model.autoSearch()
+
+    XCTAssertEqual(Self.mediaTitles(of: model), ["哈利·波特与魔法石", "哈利·波特与密室"])
+
+    // 没有海报、热度又低时，匹配分过低会被整条过滤。
+    let (english, _) = makeLibraryRankingModel(
+      query: "spider man",
+      media: [Self.movie(3, "Spider and Man", popularity: 60), Self.movie(4, "Spider-Man", popularity: 0.5)],
+      library: [])
+    await english.autoSearch()
+    XCTAssertEqual(Self.mediaTitles(of: english), ["Spider-Man", "Spider and Man"])
+  }
+
+  func testLargerFirstPageKeepsRoomForMatchingCollection() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+    await SearchViewModelURLProtocol.stub.reset()
+
+    let films = (1...20).map { Self.movie($0, "哈利·波特\($0)", popularity: 60) }
+    let (model, service) = makeLibraryRankingModel(query: "哈利波特", media: films, library: [20])
+    service.collections = [
+      MediaInfo(source: "themoviedb", title: "哈利·波特外传", type: "系列", poster_path: "/c.jpg", collection_id: 1)
+    ]
+    await model.autoSearch()
+
+    let titles = Self.mediaTitles(of: model)
+    XCTAssertEqual(titles.count, 12, "留给系列后，剩下的位置仍由影片补满")
+    XCTAssertEqual(titles.first, "哈利·波特20", "排在首批末尾的入库影片也能提前")
+    XCTAssertTrue(titles.contains("哈利·波特外传"), "首批影片变多后不能挤掉系列")
+
+    // 隔了字才对上的人物不能挤掉影片。
+    let (weak, weakService) = makeLibraryRankingModel(query: "哈利波特", media: films, library: [])
+    weakService.people = try Self.people(["哈大利波特"], popularity: 80)
+    await weak.autoSearch()
+    XCTAssertEqual(Self.mediaTitles(of: weak).count, 12)
+  }
+
+  /// 名字都对不上时完全按热度排，影片不能越过更热门的人物。
+  func testUnmatchedBestResultsKeepPopularityOrder() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+    await SearchViewModelURLProtocol.stub.reset()
+
+    let (model, service) = makeLibraryRankingModel(
+      query: "zzz", media: (1...10).map { Self.movie($0, "影片\($0)", popularity: 5) }, library: [])
+    service.people = try Self.people((1...6).map { "人物\($0)" }, popularity: 80)
+    await model.autoSearch()
+
+    let people = model.bestResults.prefix(6).filter { if case .person = $0 { true } else { false } }
+    XCTAssertEqual(people.count, 6)
+    XCTAssertEqual(Self.mediaTitles(of: model).count, 6)
+  }
+
+  /// 重搜同一个词时卡片留在原位，入库和删除都要按新一轮结果更新。
+  func testBestResultCardRefreshesLibraryTitleForNewSearchOfSameTerm() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+    await SearchViewModelURLProtocol.stub.reset()
+
+    let film = Self.movie(1, "流浪地球", popularity: 5)
+    let (model, service) = makeLibraryRankingModel(query: "地球", media: [film], library: [])
+    await model.submitCurrentSearch()
+    let query = try XCTUnwrap(MediaStatusQuery(film))
+    let firstID = try XCTUnwrap(model.moviePaginator?.listID)
+
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    window.rootViewController = UIHostingController(
+      rootView: SearchedLibraryCard(model: model, query: query)
+        .environmentObject(service as APIService)
+        .environment(\.scenePhase, .active))
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+
+    func showsLibraryTitle() throws -> Bool {
+      let format = UIGraphicsImageRendererFormat()
+      format.scale = 1
+      format.preferredRange = .standard
+      // 卡片居中，只截它那一块。逐像素检查整屏在未优化的测试构建里要十几秒。
+      let size = CGSize(width: 560, height: 240)
+      let image = UIGraphicsImageRenderer(size: size, format: format).image { _ in
+        window.drawHierarchy(in: window.bounds.offsetBy(
+          dx: size.width / 2 - window.bounds.midX, dy: size.height / 2 - window.bounds.midY), afterScreenUpdates: true)
+      }
+      let bitmap = try XCTUnwrap(image.cgImage)
+      guard bitmap.bitsPerPixel == 32 else { throw XCTSkip("需要 32 位图像采样") }
+      let data = try XCTUnwrap(bitmap.dataProvider?.data)
+      let bytes = try XCTUnwrap(CFDataGetBytePtr(data))
+      return stride(from: 0, to: bitmap.height * bitmap.bytesPerRow, by: 4).contains {
+        Int(bytes[$0 + 1]) > max(Int(bytes[$0]), Int(bytes[$0 + 2])) + 60
+      }
+    }
+    func waitForTitle(_ visible: Bool, _ message: String) async throws {
+      for _ in 0..<60 where try showsLibraryTitle() != visible { try await Task.sleep(for: .milliseconds(50)) }
+      XCTAssertEqual(try showsLibraryTitle(), visible, message)
+    }
+    try await Task.sleep(for: .milliseconds(300))
+    try await waitForTitle(false, "还没入库")
+
+    service.library = [1]
+    service.sessionScope.mediaCardStatuses.invalidateAll()
+    await model.submitCurrentSearch()
+    XCTAssertNotEqual(model.moviePaginator?.listID, firstID)
+    try await waitForTitle(true, "同一个词重搜后要显示已入库")
+
+    service.library = []
+    service.sessionScope.mediaCardStatuses.invalidateAll()
+    await model.submitCurrentSearch()
+    try await waitForTitle(false, "删除后重搜要撤下已入库")
+  }
+
+  func testSupersededSearchDoesNotQueryLibraryStatus() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+    await SearchViewModelURLProtocol.stub.reset()
+
+    let (model, service) = makeLibraryRankingModel(
+      query: "地球", media: [Self.movie(1, "流浪地球", popularity: 5)], library: [1])
+    let gate = SearchAsyncGate()
+    service.mediaGate = gate
+    let search = Task { await model.autoSearch() }
+    for _ in 0..<1000 where service.counts.isEmpty { try await Task.sleep(nanoseconds: 1_000_000) }
+    XCTAssertFalse(service.counts.isEmpty)
+    model.query = "月球"
+    await gate.open()
+    await search.value
+    model.pauseAutoSearch()
+    XCTAssertEqual(service.statusBatches, 0, "搜索框已换词，旧一轮不再查入库状态")
+    XCTAssertTrue(model.bestResults.isEmpty)
+  }
+
+  func testSlowLibraryStatusKeepsOriginalOrderAndOldBackendSkipsLookup() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SearchViewModelURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SearchViewModelURLProtocol.self) }
+    await SearchViewModelURLProtocol.stub.reset()
+
+    let media = [Self.movie(1, "我的地球", popularity: 60), Self.movie(2, "流浪地球", popularity: 5)]
+    let (model, service) = makeLibraryRankingModel(query: "地球", media: media, library: [2])
+    let gate = SearchAsyncGate()
+    service.statusGate = gate
+    model.libraryStatusTimeoutNanoseconds = 20_000_000
+    // 相当于屏幕上的卡片也在等。没人等的查询不会发出，不能靠超时和合批的先后来保证。
+    let query = try XCTUnwrap(MediaStatusQuery(media[1]))
+    let card = Task { try await service.mediaCardStatus(for: query) }
+    await model.autoSearch()
+    XCTAssertEqual(Self.mediaTitles(of: model), ["我的地球", "流浪地球"])
+
+    await gate.open()
+    _ = try await card.value
+    XCTAssertNotNil(service.cachedCardHit(for: query), "超时后查询照常完成，卡片可以补上提示")
+    XCTAssertEqual(Self.mediaTitles(of: model), ["我的地球", "流浪地球"], "显示后不再换位置")
+
+    let (oldModel, oldService) = makeLibraryRankingModel(version: "v3.2.0", query: "地球", media: media, library: [2])
+    await oldModel.autoSearch()
+    XCTAssertEqual(Self.mediaTitles(of: oldModel), ["我的地球", "流浪地球"])
+    XCTAssertEqual(oldService.statusBatches, 0)
+  }
+}
+
 // MARK: - F-140 / F-141 搜索提交词的规范化与年份词法
 
 extension SearchViewModelTests {
@@ -5072,7 +5322,9 @@ private final class SearchPagingService: APIService {
     return try JSONDecoder().decode([SubscribeShare].self, from: Data(shareRowsJSON().utf8))
   }
 
-  override func searchMedia(query: String, page: Int, source: MediaSearchSource?) async throws -> [MediaInfo] {
+  override func searchMedia(
+    query: String, page: Int, count: Int?, source: MediaSearchSource?
+  ) async throws -> [MediaInfo] {
     pages.append(page)
     if cancelMedia { throw CancellationError() }
     if failMedia { throw URLError(.timedOut) }
@@ -5096,5 +5348,58 @@ private final class SearchPagingService: APIService {
       return [MediaInfo(tmdb_id: 102, title: "第二页电视剧", type: "电视剧")]
     }
     return []
+  }
+}
+
+/// 和搜索页同样的接法，只留一张卡片，画面里的绿色只可能来自入库提示。
+private struct SearchedLibraryCard: View {
+  @EnvironmentObject private var service: APIService
+  @ObservedObject var model: SearchViewModel
+  let query: MediaStatusQuery
+
+  var body: some View {
+    BestResultCard(
+      title: "流浪地球", libraryQuery: query, knownLibraryHit: service.cachedCardHit(for: query),
+      searchID: model.moviePaginator?.listID) {}
+  }
+}
+
+@MainActor
+private final class LibraryRankingService: APIService {
+  var media: [MediaInfo] = []
+  var library: Set<Int> = []
+  var collections: [MediaInfo] = []
+  var people: [Person] = []
+  var statusGate: SearchAsyncGate?
+  var mediaGate: SearchAsyncGate?
+  private(set) var counts: [Int?] = []
+  private(set) var statusBatches = 0
+
+  override func searchMedia(
+    query: String, page: Int, count: Int?, source: MediaSearchSource?
+  ) async throws -> [MediaInfo] {
+    counts.append(count)
+    await mediaGate?.wait()
+    return page == 1 ? media : []
+  }
+
+  override func searchCollection(query: String, page: Int, source: MediaSearchSource?) async throws -> [MediaInfo] {
+    page == 1 ? collections : []
+  }
+
+  override func searchPerson(query: String, page: Int, source: MediaSearchSource?) async throws -> [Person] {
+    page == 1 ? people : []
+  }
+
+  override func fetchMediaCardStatuses(
+    _ queries: [MediaStatusQuery], timeout: TimeInterval
+  ) async throws -> [MediaCardStatus] {
+    statusBatches += 1
+    await statusGate?.wait()
+    let rows = queries.map { query in
+      library.contains(query.media_id.flatMap(Int.init) ?? 0)
+        ? #"{"item_id":"item","server":"Emby","subscribed":false}"# : #"{"item_id":null,"subscribed":false}"#
+    }
+    return try JSONDecoder().decode([MediaCardStatus].self, from: Data("[\(rows.joined(separator: ","))]".utf8))
   }
 }
