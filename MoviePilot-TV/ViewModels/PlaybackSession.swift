@@ -116,15 +116,16 @@ final class PlaybackSession: Identifiable {
         prepared.workTMDBID = result.workTMDBID
         recordMainPlaybackIfReady()
       }
-      // 继续观看先播原文件，服务器目录读取失败不打断正在播的这一集。
-      guard includingQueue, let self, scope.canContinue, !isStopped, prepared.queueContext == nil,
+      // 续播和优先季都可以先播原文件，目录读取失败不打断当前集。
+      guard includingQueue, let self, scope.canContinue, !isStopped,
+        prepared.queueContext == nil || prepared.libraryEpisode?.directory.partial == true,
         let seriesID = item.seriesID?.nilIfBlank, let destination = prepared.playbackDestination,
         let provider = episodeQueue else { return }
       let server = MediaLibraryServer(name: connection.serverName, destination: destination)
       guard let directory = try? await provider.queueDirectory(.init(server: server, id: seriesID), refresh: false),
         scope.canContinue, !isStopped, (try? connection.validateForReading()) != nil else { return }
       let entry = LibraryQueuedEpisode(directory: directory, id: item.id)
-      if entry.matches(self.item, playingOn: connection) { prepared.queueContext = .library(entry) }
+      if entry.matchesPlaying(self.item, on: connection) { prepared.queueContext = .library(entry) }
     }
   }
 
@@ -568,6 +569,9 @@ final class PlaybackSession: Identifiable {
     loggedEngineMessages = 0
     self.startup = startup
     prepared = next.forPlayback()
+    if case .item = operation, prepared.libraryEpisode?.directory.partial == true {
+      loadEpisodeContext(includingQueue: true, lookupMetadata: false)
+    }
     // 同文件重开时沿用尚未确认的面板选择，已确认的轨道由中断快照恢复。
     if restart?.sameSource != true { requestedTracks = .init() }
     routes = PlaybackRoutes(prepared, history: scope.strmReachability)

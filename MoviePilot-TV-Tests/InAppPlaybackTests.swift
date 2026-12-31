@@ -26242,6 +26242,75 @@ extension PlaybackCoordinatorTests {
     XCTAssertNil(session.episode)
   }
 
+  func testLibraryQueueFinishesPreviewOnOriginalServerDuringPlayback() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let (coordinator, api, streams) = mpPlayback()
+    _ = try await mpConnection(coordinator)
+    let server = try XCTUnwrap(coordinator.favoriteCatalog?.server(named: "mp"))
+    let origin = MediaLibraryServer(name: "mp", destination: server.destination)
+    let card = MediaServerPlayItem(id: "e2", title: "第二季", type: "电视剧", server_type: .jellyfin,
+      item_id: FlexibleString("e2"), item_type: "Episode")
+    let model = LibraryMovieDetailModel(api: api, movie: .init(server: origin, itemID: "e2", card: card, library: nil))
+    let gate = DispatchSemaphore(value: 0)
+    let season = #"{"item_id":"season2","item_type":"Season","title":"第二季","season_number":2,"series_id":"s1"}"#
+    let file = #"{"item_id":"e2","item_type":"Episode","title":"第二季首集","series_id":"s1","season_number":2,"episode_number":1}"#
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|s1"] = #"{"item_id":"s1","item_type":"Series","title":"剧名"}"#
+      $0.browse["mp|detail|e2"] = String(file.dropLast()) + #","media_sources":[{"id":"v2"}]}"#
+      $0.browse["mp|seasons|s1"] = "[\(Self.mpSeason),\(season)]"
+      $0.browse["mp|season-episodes|s1|season1"] = "[\(Self.mpEpisode)]"
+      $0.browse["mp|season-episodes|s1|season2"] = "[\(file)]"
+      $0.browseGates["mp|season-episodes|s1|season1"] = gate
+    }
+    let loading = Task { await model.load() }
+    defer { loading.cancel(); gate.signal(); gate.signal(); coordinator.endCurrentSession() }
+    try await waitUntil { model.directory?.partial == true }
+    await run(coordinator, try XCTUnwrap(model.playbackTarget))
+    let session = try XCTUnwrap(coordinator.session)
+    let (screen, _) = partScreen(coordinator, session)
+    defer { screen.stop() }
+    XCTAssertEqual(session.playback.libraryEpisode?.directory.partial, true)
+    XCTAssertEqual(streams.selected, ["mp|e2|v2"])
+    gate.signal()
+    gate.signal()
+    await loading.value
+    await session.episodeContextLoad?.value
+    XCTAssertEqual(session.playback.libraryEpisode?.directory.partial, false)
+    try await waitUntil { screen.queue?.previousItem?.item.id == "e1" }
+    XCTAssertEqual(session.item.id, "e2")
+    XCTAssertEqual(streams.selected, ["mp|e2|v2"])
+    XCTAssertNil(session.episode)
+  }
+
+  func testLibraryQueueEmbyRefreshAcceptsNewIDAndRejectsSplitCombinedFile() async throws {
+    for combined in [false, true] {
+      configureResumableEpisode(seriesProviderIDs: "{}")
+      let one = Self.embyEpisode("e1", season: 1, episode: 1, tmdb: combined ? 11 : nil)
+      let playing = String(one.dropLast()) + (combined ? #","IndexNumberEnd":2"# : "") + #","SeriesId":"s1"}"#
+      let two = Self.embyEpisode("e2", season: 1, episode: 2, tmdb: 12)
+      PlaybackURLProtocol.stub.configure {
+        $0.items["\(Self.lan)|e1"] = playing
+        $0.episodes["\(Self.lan)|s1"] = Self.embyEpisodes(playing)
+      }
+      let coordinator = makeCoordinator(makeService())
+      defer { coordinator.endCurrentSession() }
+      await run(coordinator, .serverEpisode(serverName: "emby", itemID: "e1"))
+      let session = try XCTUnwrap(coordinator.session)
+      await session.episodeContextLoad?.value
+      XCTAssertNotNil(session.playback.libraryEpisode)
+      PlaybackURLProtocol.stub.configure {
+        $0.episodes["\(Self.lan)|s1"] = Self.embyEpisodes(Self.embyEpisode("e1", season: 1, episode: 1, tmdb: 11), two)
+      }
+      let next = try await UserSession(session: session).adjacentEpisode(.next, itemID: "e1", refresh: true)
+      if combined {
+        guard case .unavailable = next else { return XCTFail("合并集拆开后不能重复播放第二集") }
+      } else {
+        guard case .episode(let item, _) = next else { return XCTFail("新增编号不能阻止接播") }
+        XCTAssertEqual(item.id, "e2")
+      }
+    }
+  }
+
   func testLibraryQueueMPAttachesWhenSeasonMapDiscoversCombinedEpisodeAfterStart() async throws {
     let (coordinator, _, streams) = mpPlayback(admin: false)
     _ = try mpCombined()
@@ -26261,7 +26330,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(entry.file?.episodeNumberEnd, 2)
     var changed = session.item
     changed.setLastEpisode(3)
-    XCTAssertFalse(entry.matches(changed, playingOn: session.connection), "已知的合并范围改变仍应拒绝")
+    XCTAssertFalse(entry.matchesPlaying(changed, on: session.connection), "已知的合并范围改变仍应拒绝")
     let user = UserSession(session: session)
     for refresh in [false, true] {
       guard case .episode(let next, _) = try await user.adjacentEpisode(.next, itemID: "e1", refresh: refresh)
@@ -26337,7 +26406,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(session.startSeconds, 60)
     let moved = LibraryEpisodeDirectory(series: .init(server: series.server, id: "another"),
       read: .init(items: [session.item]))
-    XCTAssertFalse(LibraryQueuedEpisode(directory: moved, id: "e1").matches(session.item))
+    XCTAssertFalse(LibraryQueuedEpisode(directory: moved, id: "e1").matchesPlaying(session.item, on: session.connection))
     XCTAssertFalse(mpReads.contains { mpQuery($0)["itemid"] == "s1" && $0.url.lastPathComponent == "detail" })
   }
 

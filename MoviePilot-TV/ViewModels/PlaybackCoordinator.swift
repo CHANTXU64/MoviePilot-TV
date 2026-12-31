@@ -2588,7 +2588,9 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     phase = .playing(session)
     if prepared.item.kind == .episode {
       let deferred = target.prewarmsItemOnly(on: prepared.connection)
-      if deferred || (target.isServerEpisode && prepared.queueContext == nil) {
+      if prepared.libraryEpisode?.directory.partial == true {
+        session.loadEpisodeContext(includingQueue: true, lookupMetadata: false)
+      } else if deferred || (target.isServerEpisode && prepared.queueContext == nil) {
         session.loadEpisodeContext(includingQueue: target.isServerEpisode, lookupMetadata: deferred)
       }
     }

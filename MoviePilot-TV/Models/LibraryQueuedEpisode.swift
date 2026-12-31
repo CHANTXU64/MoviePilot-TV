@@ -12,20 +12,23 @@ nonisolated struct LibraryQueuedEpisode: Equatable, Sendable {
   var series: LibrarySeries { directory.series }
   var file: ServerMediaItem? { directory.file(id) }
 
-  func matches(_ current: ServerMediaItem, playingOn connection: (any MediaServerConnection)? = nil) -> Bool {
-    guard let listed = file, listed.hasFile, current.hasFile, current.id == id,
-      current.kind == .episode, current.seriesID == nil || current.seriesID == series.id else { return false }
-    // 续播和片尾刷新时，MP 目录比正在播的文件更新。只在核对时忽略新补的范围，找下一集仍用完整目录。
-    if connection is MoviePilotServerConnection {
-      return ServerEpisodeIndex.matchesDirectFile(listed.keepingEpisodes(of: current), current, matchedEpisode: false)
+  /// 播放中补读的目录是新快照。MP 摘要可以缺单集编号，但不能推翻已经确认的范围或编号。
+  @MainActor func matchesPlaying(_ playing: ServerMediaItem, on connection: any MediaServerConnection) -> Bool {
+    guard let listed = file, listed.hasFile, playing.hasFile, playing.id == id,
+      playing.kind == .episode, playing.seriesID == nil || playing.seriesID == series.id else { return false }
+    var fresh = connection.playbackDetail(listed, matching: playing)
+    guard fresh.episodeNumberEnd == playing.episodeNumberEnd else { return false }
+    if fresh.isEpisodeSummary, fresh.tmdbEpisodeID == nil, playing.tmdbEpisodeID != nil {
+      fresh.supplementEpisode(from: playing)
     }
-    return ServerEpisodeIndex.matchesDirectFile(listed, current.keepingEpisodes(of: listed), matchedEpisode: false)
+    return ServerEpisodeIndex.matchesDirectFile(playing, fresh, matchedEpisode: false)
   }
 
   /// 选择时的文件必须仍在当前播放连接上，详情缺字段时只继承本人清单的归属。
   @MainActor func verified(on connection: any MediaServerConnection) async throws -> ServerMediaItem {
     guard connection.serverName == series.server.name, let listed = file, listed.hasFile,
-      let raw = try await connection.item(id: id, timeout: nil), matches(raw) else {
+      let raw = try await connection.item(id: id, timeout: nil),
+      ServerEpisodeIndex.matchesDirectFile(listed, connection.playbackDetail(raw, matching: listed), matchedEpisode: false) else {
       throw PlaybackError.episodeUnavailable("这一集已变化，请刷新后重新选择")
     }
     if let proxy = connection as? MoviePilotServerConnection {

@@ -588,9 +588,13 @@ final class UserSession {
     if let entry = session.playback.libraryEpisode {
       let directory = refresh ? try await queue.queueDirectory(entry.series, refresh: true) : entry.directory
       guard !Task.isCancelled, session.playback.libraryEpisode == entry else { return .none }
-      let updated = LibraryQueuedEpisode(directory: directory, id: itemID)
-      guard updated.matches(session.item, playingOn: session.connection) else {
-        return .unavailable("当前分集已变化，请重新选择")
+      if refresh {
+        var playing = session.item
+        if let listed = entry.file { playing.keepEpisodeIdentity(from: listed) }
+        let updated = LibraryQueuedEpisode(directory: directory, id: itemID)
+        guard updated.matchesPlaying(playing, on: session.connection) else {
+          return .unavailable("当前分集已变化，请重新选择")
+        }
       }
       guard let next = try directory.neighbor(direction, of: itemID) else { return .none }
       return .episode(.library(next.item, in: directory), skippedMissing: next.recheck)

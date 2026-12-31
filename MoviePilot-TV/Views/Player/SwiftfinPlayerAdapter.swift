@@ -341,6 +341,11 @@ final class MediaSession {
     session.onEpisodeContextResolved = { [weak self] in
       guard let self, !isStopped, let playbackItem else { return }
       // 只补资料和选集队列，保留播放器、轨道、偏移和分卷观察。
+      if playbackItem.baseItem.libraryEpisode?.directory.partial == true,
+        self.session.playback.libraryEpisode?.directory.partial == false {
+        queueObservation = nil
+        queue = nil
+      }
       playbackItem.baseItem = currentDescription()
       segments.refreshModes()
       videoScale = session.rememberedVideoScale ?? videoScale
