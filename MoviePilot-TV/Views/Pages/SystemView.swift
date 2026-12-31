@@ -2423,7 +2423,7 @@ struct SystemView: View {
     case .bluRay:
       return "通过 MoviePilot 读取本地媒体库中的蓝光文件夹。"
     case .moviePilotOnly:
-      return "由 MoviePilot 提供播放信息，跳过 Emby 专用连接。视频可能从媒体服务器或 STRM 直链播放，也可能经 MoviePilot 中转。更改后请重启 App。"
+      return "仅用 MoviePilot 提供的播放信息，无法获取媒体库的预告片和花絮。管理员仍可查找 TMDB 预告片。视频可能直连或中转。更改后请重启 App。"
     case .memoryOptimizationMode(.automatic):
       return "能在应用内播放时关闭，其他情况下开启。"
     case .memoryOptimizationMode(.disabled):

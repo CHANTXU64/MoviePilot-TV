@@ -1028,6 +1028,14 @@ final class PlaybackServerPool {
     return target
   }
 
+  /// 普通账号拿到的客户端清单没有密钥。直连补查只使用本次目录内当前账号自己的配置。
+  func trailerAdapter(for client: MoviePilotMediaClient) throws -> ServerTrailerAdapter? {
+    guard !PlaybackPreferences.moviePilotOnly, scope.apiService?.canRequestSuperUserEndpoints == true,
+      let config = try target(for: client.server).configuration.config, config.apiKey != nil,
+      !config.candidateBaseURLs.isEmpty else { return nil }
+    return ServerTrailerAdapter(client: client, config: config, session: mediaServerSession)
+  }
+
   /// 按 MoviePilot 给的条目 ID 在一台服务器上兜底时，找到的条目要不要外部编号对上；nil 表示不在这台上按 ID 找。
   /// 条目 ID 只在所属服务器内有意义，不同服务器的数字 ID 会撞号：
   /// - 知道所属服务器（入库查询给的）：只在它上面按 ID 找，不要求外部编号对上（服务器没刮到编号也能认）；

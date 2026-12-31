@@ -165,6 +165,8 @@ class MediaDetailViewModel: ObservableObject {
   private var cancellables = Set<AnyCancellable>()
   /// 跟随应用内播放开关和后端版本的变化，出栈时停止。
   private var playbackAvailabilityObservation: AnyCancellable?
+  /// 入库核对结束后再查远端预告片，不等待查盘和收藏补查。
+  @Published private(set) var hasCheckedTrailerLibrary = false
   private var mediaServerExistsTask: Task<Void, Never>?
   private var cardInterest: CoalescingCache<MediaStatusQuery, MediaCardStatus>.PendingInterest?
   private var cardMappingObservation: AnyCancellable?
@@ -693,6 +695,7 @@ class MediaDetailViewModel: ObservableObject {
   }
 
   private func startMediaServerExistsCheck(_ lookup: LibraryLookup = .fresh) {
+    hasCheckedTrailerLibrary = false
     movieLibraryRefresh?.cancel()
     mediaServerExistsTask?.cancel()
     // 来源映射补齐后会再查一次。按钮还没停转时继续等，不先写「订阅」再改成「洗版」。
@@ -700,6 +703,7 @@ class MediaDetailViewModel: ObservableObject {
     mediaServerExistsTask = Task { [weak self] in
       await self?.loadMediaServerExists(lookup)
       guard let self, !Task.isCancelled else { return }
+      self.hasCheckedTrailerLibrary = true
       if self.awaitsMovieLibrary { self.setMovieLibraryPresence(false) }
       if self.detail.type == "电影", self.hasAppliedFullDetail {
         self.refreshMovieDiscs()
