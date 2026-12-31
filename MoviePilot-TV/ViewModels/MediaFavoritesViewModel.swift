@@ -264,6 +264,7 @@ extension MediaServerPlayItem {
   init(_ favorite: MediaFavorite) {
     let type: String? = switch favorite.kind {
     case .movie: "电影"
+    case .video: "视频"
     case .series, .season, .episode: "电视剧"
     case .other: favorite.mediaType
     }

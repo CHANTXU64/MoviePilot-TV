@@ -118,7 +118,7 @@ nonisolated struct WatchMarkTarget: Equatable {
         destination: origin) else { return nil }
     var target = Self(item: item, kind: kind, parent: row.browseSeriesID, season: row.browseSeason,
       episode: row.browseEpisode, continuing: continuing, cardTitle: row.title.nilIfBlank, fromCard: true)
-    if kind == .movie || kind == .series { target.cardYear = row.favoriteYear }
+    if kind == .movie || kind == .series || kind == .video { target.cardYear = row.favoriteYear }
     // Plex 最近添加把季集信息拼在剧名后；浏览接口直接给剧名和结构化编号。
     if row.serverType == .plex, !continuing, row.item_id == nil {
       if kind == .series {
@@ -165,7 +165,7 @@ nonisolated struct WatchMarkPreview: Equatable {
       guard target.fromCard else { return true }
       if let expected = target.cardYear, let actual = year?.value.nilIfBlank, expected != actual { return false }
       guard let listed = target.cardTitle, listed != "None", let name = title.nilIfBlank else { return true }
-      if kind == .movie || kind == .series { return name == listed }
+      if kind == .movie || kind == .series || kind == .video { return name == listed }
       // 卡片可能显示剧名或单集名，缺少可比剧名时只核对结构化编号。
       guard let series = series_name?.nilIfBlank else { return true }
       return listed == name || listed == series
@@ -174,6 +174,7 @@ nonisolated struct WatchMarkPreview: Equatable {
     var kind: WatchMarkTarget.Kind? {
       switch item_type.lowercased() {
       case "movie": .movie
+      case "video": .video
       case "series", "show": .series
       case "season": .season
       case "episode": .episode
@@ -327,7 +328,7 @@ final class ManualWatchMarks {
     guard let type = item.serverType, type.playbackItemID(detail.item_id) == itemID,
       detail.server == nil || detail.server == item.server,
       detail.server_type == nil || detail.server_type?.lowercased() == type.rawValue,
-      let kind = detail.kind, kind == target.kind || (target.kind == .unspecifiedTV && kind != .movie),
+      let kind = detail.kind, kind == target.kind || (target.kind == .unspecifiedTV && [.series, .season, .episode].contains(kind)),
       detail.matchesCard(target),
       target.expectedWork.map({ detail.matchesWork($0) }) ?? true,
       target.expectedWork != nil || target.tmdbID == nil || (!target.requiresEpisodeID && detail.tmdb_id?.nilIfBlank == nil)

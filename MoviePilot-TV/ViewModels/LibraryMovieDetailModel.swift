@@ -304,6 +304,7 @@ final class LibraryMovieDetailModel: ObservableObject {
     guard isCurrent, !awaitingDetail,
       let item = FavoriteTarget(server: movie.server.name, itemID: movie.isSeries && standalone == nil ? seriesID : movie.itemID,
       serverType: movie.card.serverType, destination: movie.server.destination) else { return nil }
+    if movie.isVideo { return WatchMarkTarget(item: item, kind: .video) }
     if let standalone { return .libraryEpisode(item, file: standalone) }
     return .detail(item, kind: movie.isSeries ? .series : .movie, media: presentation)
   }

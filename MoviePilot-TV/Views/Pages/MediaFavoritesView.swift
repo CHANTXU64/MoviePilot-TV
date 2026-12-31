@@ -8,6 +8,7 @@ struct MediaFavoritesView: View {
   @EnvironmentObject private var homeViewModel: HomeViewModel
   @EnvironmentObject private var notificationManager: NotificationManager
   @Environment(\.scenePhase) private var scenePhase
+  @ObservedObject private var preferences = LibraryMoviePreferences.shared
   @StateObject private var viewModel: MediaFavoritesViewModel
 
   /// 本页 body 不读这个焦点值，焦点移动时不会让整面墙重新求值。
@@ -78,7 +79,8 @@ struct MediaFavoritesView: View {
 
   @ViewBuilder
   private func card(_ item: MediaFavorite, index: Int, onFocus: @escaping (Bool) -> Void) -> some View {
-    if let server = source(of: item), item.kind == .movie || item.kind == .series {
+    if let server = source(of: item),
+      item.kind == .movie || item.kind == .series || (item.kind == .video && preferences.showsIndependentVideos) {
       MediaLibraryGridCard(
         viewModel: homeViewModel,
         item: MediaServerPlayItem(item),
@@ -100,7 +102,8 @@ struct MediaFavoritesView: View {
             notificationManager.show(message: "媒体服务器「\(item.target.server)」不可用", type: .info)
             return
           }
-          notificationManager.show(message: "暂不支持在电视上打开这类内容", type: .info)
+          let message = item.kind == .video ? "请在设置的媒体库中打开“显示独立视频”" : "暂不支持在电视上打开这类内容"
+          notificationManager.show(message: message, type: .info)
         },
         onRemoveFavorite: { removeFavorite(item) },
         onFocus: onFocus)
@@ -175,7 +178,7 @@ private struct FavoriteItemCard: View {
         title: title,
         posterUrl: apiService.getMediaServerPosterImageURL(
           image: item.image, useCookies: item.useCookies, cardPosterPixelWidth: MediaServerPosterCard.posterPixelWidth),
-        typeText: item.mediaType,
+        typeText: item.kind == .video ? "视频" : item.mediaType,
         bottomLeftText: item.watchText,
         bottomLeftSecondaryText: home.mediaLibraryServers.count > 1 ? item.target.server : nil,
         action: action,

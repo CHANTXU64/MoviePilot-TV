@@ -1084,6 +1084,40 @@ final class MediaFavoritesTests: XCTestCase {
     XCTAssertEqual(backend.requests("/played").first?.body?["item_id"] as? String, "m1")
   }
 
+  func testIndependentVideoUsesOriginalFavoriteAndWatchMarkID() async throws {
+    let api = makeService(playback: false)
+    _ = try await makeModel(api)
+    let coordinator = api.sessionScope.playbackCoordinator
+    let server = try XCTUnwrap(coordinator.favoriteCatalog?.server(named: "家里"))
+    backend.markBindings = #"[{"server":"家里","server_type":"emby","status":"bound","remote_username":"viewer"}]"#
+    backend.listOverride = #"[{"server":"家里","server_type":"emby","item_id":"v1","item_type":"Video","title":"短片","type":"电影"}]"#
+    backend.detailOverride = #"{"item_id":"v1","item_type":"Video","title":"短片","played":false}"#
+    let page = try await api.fetchFavorites(page: 1, count: 48)
+    let card = MediaServerPlayItem(try XCTUnwrap(page.items.first))
+    let focus = LibraryCardFocus(item: card, server: server.name, origin: server.destination)
+    let item = try XCTUnwrap(focus.favoriteTarget(using: api))
+    XCTAssertEqual(card.playbackKind, .video)
+    XCTAssertEqual(item.itemID, "v1")
+    try await api.setFavorite(true, for: item, card: card) {}
+    let body = try XCTUnwrap(backend.requests("/favorite").last?.body)
+    XCTAssertEqual(body["item_type"] as? String, "Video")
+    XCTAssertEqual(body["item_id"] as? String, "v1")
+    XCTAssertNil(body["media_type"])
+
+    let marks = api.sessionScope.watchMarks
+    let target = try XCTUnwrap(WatchMarkTarget.card(focus, continuing: false))
+    let preview = try await marks.read(target)
+    XCTAssertNil(preview.change.tmdbID)
+    try await marks.save(preview, played: true)
+    XCTAssertEqual(backend.requests("/played").last?.body?["item_id"] as? String, "v1")
+    backend.detailOverride = #"{"item_id":"v1","item_type":"Movie","title":"短片","played":false}"#
+    do {
+      try await marks.save(preview, played: true)
+      XCTFail("已变为电影的同号条目不能继续标记")
+    } catch {}
+    XCTAssertEqual(backend.requests("/played").count, 1)
+  }
+
   func testManualMarksUseSingleParentIDAndAcceptUnwatchedReceipt() async throws {
     let api = makeService()
     _ = try await makeModel(api)
@@ -1940,7 +1974,8 @@ final class MediaFavoritesTests: XCTestCase {
       """
     let page = try await service.fetchFavorites(page: 1, count: 48)
     XCTAssertEqual(page.items.map(\.cardTitle), ["S01E02 · 重逢", "S01E02 · 起点", "影片", "分卷"])
-    XCTAssertEqual(page.items.map(\.kind), [.episode, .episode, .movie, .other])
+    XCTAssertEqual(page.items.map(\.kind), [.episode, .episode, .movie, .video])
+    XCTAssertEqual(MediaServerPlayItem(page.items[3]).playbackKind, .video)
     let video = try XCTUnwrap(page.items.first { $0.kind == .movie })
     let card = MediaServerPlayItem(video)
     XCTAssertEqual(card.playbackKind, .movie)

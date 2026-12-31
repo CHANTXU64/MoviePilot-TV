@@ -34873,6 +34873,8 @@ extension PlaybackCoordinatorTests {
     await model.load()
     await model.readProgress()
     XCTAssertEqual(model.detail?.overview, "拍摄记录")
+    XCTAssertEqual(model.watchMarkTarget?.kind, .video)
+    XCTAssertNil(model.watchMarkTarget?.expectedWork)
     XCTAssertNil(model.serverTMDBID)
     XCTAssertNil(model.similarSource)
     XCTAssertTrue(model.progress?.resumes == true)
