@@ -11,8 +11,12 @@ struct LibraryRecognitionInput {
     MediaRecognitionOrigin(identity: nil, title: title, year: year, type: type)
   }
 
-  init(_ item: MediaServerPlayItem, resume: Bool = false) {
-    if resume {
+  init(_ item: MediaServerPlayItem, resume: Bool = false, seriesTitle: String? = nil) {
+    if item.titleIsEpisodeName {
+      title = seriesTitle ?? ""
+      year = nil
+      type = item.type
+    } else if resume {
       // 继续观看剧集的副标题是季集和集名，不是年份。
       let info = ContinueWatchingDisplay.mediaInfo(title: item.title, type: item.type, subtitle: item.subtitle)
       title = info.title ?? item.title

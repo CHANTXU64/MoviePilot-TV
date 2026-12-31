@@ -124,7 +124,7 @@ final class PlaybackSession: Identifiable {
       guard let directory = try? await provider.queueDirectory(.init(server: server, id: seriesID), refresh: false),
         scope.canContinue, !isStopped, (try? connection.validateForReading()) != nil else { return }
       let entry = LibraryQueuedEpisode(directory: directory, id: item.id)
-      if entry.matches(self.item) { prepared.queueContext = .library(entry) }
+      if entry.matches(self.item, playingOn: connection) { prepared.queueContext = .library(entry) }
     }
   }
 

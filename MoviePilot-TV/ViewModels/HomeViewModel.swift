@@ -948,7 +948,7 @@ class HomeViewModel: ObservableObject {
     switch resolved.link {
     case .detail(let tmdbID, let mediaType):
       // 详情页核对出认错时按这里的片名和年份记，要和识别时用的一致。
-      let input = LibraryRecognitionInput(lookup, resume: resume)
+      let input = LibraryRecognitionInput(lookup, resume: resume, seriesTitle: resolved.seriesTitle)
       let typed = resume && resolved.isConfirmedByItem
         ? MediaInfo(tmdb_id: tmdbID, source: "themoviedb", title: item.title, type: mediaType)
         : MediaInfo(title: input.title, type: mediaType, year: input.year)

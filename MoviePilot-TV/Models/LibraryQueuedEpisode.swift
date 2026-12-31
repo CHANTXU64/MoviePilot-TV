@@ -12,9 +12,13 @@ nonisolated struct LibraryQueuedEpisode: Equatable, Sendable {
   var series: LibrarySeries { directory.series }
   var file: ServerMediaItem? { directory.file(id) }
 
-  func matches(_ current: ServerMediaItem) -> Bool {
+  func matches(_ current: ServerMediaItem, playingOn connection: (any MediaServerConnection)? = nil) -> Bool {
     guard let listed = file, listed.hasFile, current.hasFile, current.id == id,
       current.kind == .episode, current.seriesID == nil || current.seriesID == series.id else { return false }
+    // 续播和片尾刷新时，MP 目录比正在播的文件更新。只在核对时忽略新补的范围，找下一集仍用完整目录。
+    if connection is MoviePilotServerConnection {
+      return ServerEpisodeIndex.matchesDirectFile(listed.keepingEpisodes(of: current), current, matchedEpisode: false)
+    }
     return ServerEpisodeIndex.matchesDirectFile(listed, current.keepingEpisodes(of: listed), matchedEpisode: false)
   }
 
@@ -34,7 +38,7 @@ nonisolated struct LibraryQueuedEpisode: Equatable, Sendable {
 
   @MainActor func prepare(
     on connection: any MediaServerConnection, read: PlaybackProgressRead, pick: EpisodeFilePick? = nil,
-    transition: PlaybackTransition = .resume
+    switchPosition: Double? = nil
   ) async throws -> PreparedPlayback {
     let item = try await verified(on: connection)
     let file = ServerFileRef(server: connection.serverName, itemID: id)
@@ -42,6 +46,9 @@ nonisolated struct LibraryQueuedEpisode: Equatable, Sendable {
     var plan = try await PlaybackPreparation.prepare(
       item, on: connection, read: read, preferredSourceID: pick?.versionID(for: file))
     plan.pick = pick
+    let transition = switchPosition.map {
+      PlaybackTransition.switchingItem(to: plan.selection.version, position: $0)
+    } ?? .resume
     var result = try await plan.prepareStream(using: read, for: transition)
     guard result.item.id == id else { throw PlaybackError.notFound }
     result.queueContext = .library(self)

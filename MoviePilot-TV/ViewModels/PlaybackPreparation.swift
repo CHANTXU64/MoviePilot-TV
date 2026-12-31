@@ -505,6 +505,11 @@ struct PlaybackTransition {
     Self(operation: .item, start: .fixed(.carryOver(requested: position)))
   }
 
+  /// 集列表可能没有分段数，切集时以选定的播放版本为准。
+  static func switchingItem(to version: PlaybackVersion, position: Double) -> Self {
+    version.item.hasMultipleParts ? .resume : .item(position)
+  }
+
   static func part(_ origin: PlaybackSwitch.PartStart) -> Self {
     let start: PlaybackStart = switch origin {
     case .manual: .resume(.part)
@@ -738,8 +743,7 @@ enum PlaybackSwitch {
       if let library, sourceID == nil {
         guard library.id == id, original.libraryEpisode?.series == library.series else { throw PlaybackError.notFound }
         try resolver.serverPool.checkDestination(library.series.server.destination)
-        return try await library.prepare(on: connection, read: read,
-          transition: library.file?.hasMultipleParts == true ? .resume : .item(position))
+        return try await library.prepare(on: connection, read: read, switchPosition: position)
       }
       var queued = episode.flatMap { requested in
         original.episode.map {
@@ -778,7 +782,7 @@ enum PlaybackSwitch {
         plan = plan.continuing(original)
         transition = .init(operation: .version, start: origin.manualStart(for: version, requested: position))
       } else {
-        transition = version.item.hasMultipleParts ? .resume : .item(position)
+        transition = .switchingItem(to: version, position: position)
       }
       var next = try await plan.prepareStream(using: read, for: transition)
       if case .version = transition.operation {
