@@ -161,10 +161,13 @@ struct HomeView: View {
       // 停止上报和进度写回发完后才重读「继续观看」：播放器刚关时进度还没写回媒体服务器，
       // 那时读会拿到旧进度，而这一行不跟轮询，旧值会一直留着。焦点恢复仍走 `playbackEndedGeneration`。
       // 从后台回到前台时协调器也发这个信号（期间可能在媒体服务器自己的 App 里看过）。
-      .onReceive(apiService.sessionScope.playbackCoordinator.watchStateUpdates) { _ in
+      .onReceive(apiService.sessionScope.playbackCoordinator.watchStateUpdates) { change in
         guard isSelected else { return }
         libraryRows.setNeedsReload()
-        Task { await viewModel.refreshContinueWatching() }
+        Task {
+          if change.isManualMark { await viewModel.refreshData() }
+          else { await viewModel.refreshContinueWatching() }
+        }
       }
       // 导航目的地
       .navigationDestination(for: ImageNavigationEntry.self) { entry in
@@ -982,7 +985,8 @@ private struct MediaSectionView: View {
     }
     .accessibilityHint(action.accessibilityHint)
     .compositingGroup()
-    .contextMenu {
+    .watchMarkMenu(LibraryCardFocus(item: item, server: server, origin: origin), api: apiService,
+      active: isPageActive && navigationCoordinator.isStackInteractive, continuing: true) {
       MediaFavoriteMenuButton(card: LibraryCardFocus(item: item, server: server, origin: origin), continuing: true)
       // 按下做的那一种不再重复列出。
       if action != .detail && navigationCoordinator.canViewDetails {

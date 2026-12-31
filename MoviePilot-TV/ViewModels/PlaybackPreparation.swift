@@ -319,7 +319,7 @@ enum PlaybackPreparation {
   }
 
   /// 手选和有效版本记忆优先。混合普通文件和蓝光时，只有明确的本机续播入口可以换到蓝光。
-  private static func selectForPlayback(
+  static func selectForPlayback(
     from versions: PlaybackVersions, item: ServerMediaItem, on connection: any MediaServerConnection,
     scope: PlaybackScope, workTMDBID: Int?, preferredSourceID: String? = nil, useMemory: Bool = true,
     localDisc: LocalWatchPositions.Context? = nil

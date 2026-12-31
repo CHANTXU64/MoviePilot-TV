@@ -496,8 +496,11 @@ class MediaDetailViewModel: ObservableObject {
       NotificationCenter.default.publisher(for: PlaybackPreferences.inAppPlaybackDidChangeNotification).map { _ in () },
       apiService.backendVersionChanges
         .prepend(apiService.backendVersion)
-        .map(\.readable)
-        .removeDuplicates()
+        // 同一数字版本从缓存变为已确认后，旧版关闭播放时才需要为手动标记查库。
+        .removeDuplicates { old, new in
+          old.readable == new.readable && old.confirmedSupports(ManualWatchMarks.minimumVersion)
+            == new.confirmedSupports(ManualWatchMarks.minimumVersion)
+        }
         .dropFirst()
         .map { _ in () },
       apiService.localMediaServerAvailabilityChanges.handleEvents(receiveOutput: { [weak self] in
@@ -2511,6 +2514,7 @@ class MediaDetailViewModel: ObservableObject {
     let coordinator = apiService.sessionScope.playbackCoordinator
     let catalog = cardHit?.catalog ?? favoriteCatalog ?? coordinator.favoriteCatalog
     let needsCatalog = catalog == nil && needsFavoriteLookup && itemRef?.server != nil
+      && (apiService.canUseFavorites || offersPlayback)
     // 多服查找完成前，入库记录可能仍指向已删除的副本。卡片本身的归属不跟随播放选源。
     let verifyOwner = offersPlayback && needsFavoriteLookup && routeMedia.libraryCardServer == nil
       && itemRef != nil && (needsCatalog || (catalog?.playable.count ?? 0) > 1)
@@ -3594,16 +3598,21 @@ class MediaDetailViewModel: ObservableObject {
     }
   }
 
+  /// 收藏与标记都只认打开这部作品的原卡片和媒体服务器。
+  private var libraryCardTarget: FavoriteTarget? {
+    guard let card = libraryJumpSnapshot, routeMedia.tmdb_id == detail.tmdb_id, routeMedia.type == detail.type,
+      routeMedia.libraryCardServer == nil || routeMedia.libraryCardServer == card.server else { return nil }
+    let owner = apiService.sessionScope.playbackCoordinator.favoriteCatalog?.server(named: card.server)
+    let type = card.serverType ?? owner.map { MediaServerType(rawValue: $0.type.lowercased()) }
+    return FavoriteTarget(server: card.server, itemID: card.itemID, serverType: type, destination: cardDestination)
+  }
+
   /// 卡片快照优先。由单集打开整剧时不能拿单集编号收藏整剧，也不能跳到另一台服务器的副本。
   var favoriteTarget: FavoriteTarget? {
     guard apiService.canUseFavorites, routeMedia.nameRecognitionCheck?.isContradicted(by: detail) != true else { return nil }
     let candidate: FavoriteTarget?
-    if let card = libraryJumpSnapshot {
-      guard routeMedia.tmdb_id == detail.tmdb_id, routeMedia.type == detail.type else { return nil }
-      let owner = apiService.sessionScope.playbackCoordinator.favoriteCatalog?.server(named: card.server)
-      let type = card.serverType ?? owner.map { MediaServerType(rawValue: $0.type.lowercased()) }
-      candidate = FavoriteTarget(server: card.server, itemID: card.itemID, serverType: type,
-        destination: cardDestination)
+    if libraryJumpSnapshot != nil {
+      candidate = libraryCardTarget
     } else if case .confirmed(let parent) = routeMedia.librarySeriesHint {
       candidate = cardSeriesItem(parent)
     } else {
@@ -3617,6 +3626,10 @@ class MediaDetailViewModel: ObservableObject {
 
   /// 展开页可以接着查尚未返回的入库结果。来源卡片有自己的副本约束，不能改用其他服务器。
   var favoriteSeriesSource: SubscribeSeasonRequest.FavoriteSeries {
+    if !apiService.canUseFavorites {
+      guard let target = watchMarkTarget, target.kind == .series else { return .known(nil) }
+      return .known(apiService.sessionScope.watchMarks.bound(target)?.item)
+    }
     guard case .lookup = libraryFavorite, needsFavoriteLookup, detail.type == "电视剧",
       routeMedia.nameRecognitionCheck?.isContradicted(by: detail) != true else { return .known(favoriteTarget) }
     if let child = favoriteCardChild { return .lookup(child: child) }
@@ -3624,10 +3637,66 @@ class MediaDetailViewModel: ObservableObject {
     return .lookup(sourceSeason: sourceLookupSeason)
   }
 
+  /// 旧版关闭播放后，订阅的入库检查不需要读服务器配置。只有展示标记入口时才补查归属。
+  var watchMarkOwnerRequest: FavoriteTarget? {
+    guard !apiService.canUseFavorites, apiService.canUseWatchMarks, inAppPlaybackTarget == nil,
+      let item = libraryFavorite.target, item.destination == nil else { return nil }
+    return item
+  }
+
+  func prepareWatchMarkOwner() async {
+    guard let request = watchMarkOwnerRequest else { return }
+    let snapshot = apiService.sessionSnapshot()
+    let coordinator = apiService.sessionScope.playbackCoordinator
+    guard let catalog = try? await coordinator.playbackServerCatalog(waitForConnections: false),
+      !Task.isCancelled, !isPopped, apiService.isSessionUnchanged(from: snapshot),
+      watchMarkOwnerRequest?.requestID == request.requestID, let server = catalog.server(named: request.server),
+      let bound = request.bound(to: server) else { return }
+    libraryFavorite = .known(bound)
+  }
+
+  /// 电影按当前实际选中的副本标记；没有选片时，沿用详情来源的条目和服务器约束。
+  var watchMarkTarget: WatchMarkTarget? {
+    guard routeMedia.nameRecognitionCheck?.isContradicted(by: detail) != true,
+      detail.type == "电影" || detail.type == "电视剧" else { return nil }
+    let kind: WatchMarkTarget.Kind = detail.type == "电影" ? .movie : .series
+    func work(_ item: FavoriteTarget) -> WatchMarkTarget {
+      WatchMarkTarget(item: item, kind: kind, tmdbID: MediaIdentifier.validNumericIdentifier(detail.tmdb_id),
+        expectedWork: LibraryItemExpectation(media: detail), followsMoviePlayback: kind == .movie)
+    }
+    if kind == .movie, let movie = moviePlayDecision?.target.movieFile {
+      guard movie.localDisc == nil, let item = FavoriteTarget(server: movie.file.server, itemID: movie.file.itemID,
+        destination: movie.destination) else { return nil }
+      return work(item)
+    }
+    if let item = favoriteTarget { return work(item) }
+    if !apiService.canUseFavorites, apiService.canUseWatchMarks, libraryJumpSnapshot == nil,
+      routeMedia.libraryCardServer == nil, cardDestination == nil, inAppPlaybackTarget == nil,
+      let item = libraryFavorite.target, item.destination != nil {
+      return work(item)
+    }
+    if let card = libraryJumpSnapshot, let item = libraryCardTarget, let destination = item.destination {
+      if card.isConfirmedByNavigation { return work(item) }
+      // 按名称识别的旧版卡片必须和入库查询指向同一个实例、同一条目。
+      if let found = libraryFavorite.target, found.destination == destination,
+        card.matches(MediaServerItemRef(itemID: found.itemID, server: found.server)) { return work(item) }
+      if inAppPlaybackTarget == nil { return nil }
+    }
+    guard case .libraryItem(let id, _, let owner, .server(let destination)) = inAppPlaybackTarget,
+      let item = FavoriteTarget(server: owner, itemID: id, destination: destination),
+      cardDestination == nil || cardDestination == destination,
+      routeMedia.libraryCardServer == nil || routeMedia.libraryCardServer == owner else { return nil }
+    return work(item)
+  }
+
   var showsFavoriteWhileLoading: Bool { libraryJumpSnapshot != nil }
 
   private var needsFavoriteLookup: Bool {
-    apiService.canUseFavorites && libraryJumpSnapshot == nil && (detail.type == "电影" || detail.type == "电视剧")
+    guard detail.type == "电影" || detail.type == "电视剧" else { return false }
+    if let card = libraryJumpSnapshot {
+      return !apiService.canUseFavorites && apiService.canUseWatchMarks && !card.isConfirmedByNavigation
+    }
+    return apiService.canUseFavorites || apiService.canUseWatchMarks
   }
 
   /// 构建订阅请求对象（用于弹出 SubscribeSheet）

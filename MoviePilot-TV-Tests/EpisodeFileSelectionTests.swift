@@ -464,6 +464,39 @@ final class EpisodeFileSelectionTests: XCTestCase {
     XCTAssertEqual(EpisodePanelSelection.panel(for: entry, chosen: nil, current: nil), entry.panel)
   }
 
+  func testSharedVersionUsesPrimaryItemButAmbiguousVersionCannotBeMarked() {
+    let shared = selection([ServerMediaSource(id: "source1"), ServerMediaSource(id: "source2", itemID: "e1")])
+    XCTAssertEqual(shared.watchMarkItemID, "e1")
+    let ambiguous = selection([ServerMediaSource(id: "source1"), ServerMediaSource(id: "source2", itemID: "e2")])
+    XCTAssertNil(ambiguous.watchMarkItemID)
+  }
+
+  func testEpisodeWatchMarkRequiresReadyVersionAndStableFile() async throws {
+    let details = selection([ServerMediaSource(id: "source", itemID: "other")]).details
+    let candidate = EpisodeFileCandidate(id: details.file, destination: .init(), series: 100, episode: 101,
+      item: ServerMediaItem(id: "e1", kind: .episode, seasonNumber: 1, episodeNumber: 1, seriesID: "s1"),
+      coverage: [101], match: nil, remembered: false)
+    let entry = EpisodeEntry(availability: .playable(server: "emby"))
+    func presentation(_ file: EpisodePanelFile?) -> EpisodePanelSelection {
+      EpisodePanelSelection(entry: entry, episode: 101, current: candidate, pin: nil, file: file, pending: .init(),
+        retry: 0, searching: false)
+    }
+    let first = presentation(nil)
+    XCTAssertNotNil(first.choice.file)
+    XCTAssertNil(first.watchMarkTarget(rechecking: false, saving: false))
+    let file = EpisodePanelFile(try XCTUnwrap(first.request))
+    XCTAssertNil(presentation(file).watchMarkTarget(rechecking: false, saving: false))
+    await file.load { _ in details }
+    let ready = presentation(file)
+    XCTAssertEqual(ready.watchMarkTarget(rechecking: false, saving: false)?.item.itemID, "other")
+    XCTAssertNil(ready.watchMarkTarget(rechecking: true, saving: false))
+    XCTAssertNil(ready.watchMarkTarget(rechecking: false, saving: true))
+    let failed = EpisodePanelFile(file.request)
+    await failed.load { _ in nil }
+    XCTAssertNil(presentation(failed).watchMarkTarget(rechecking: false, saving: false))
+    XCTAssertNotNil(presentation(failed).choice.file, "版本读取失败仍可播放")
+  }
+
   func testRecheckingKeepsChosenFileAndItsTracksWhileOnlyOtherServerHasReturned() async throws {
     let details = selection([try remux()]).details
     func file(_ id: ServerFileRef) -> EpisodeFileCandidate {

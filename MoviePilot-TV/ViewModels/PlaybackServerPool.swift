@@ -106,8 +106,10 @@ final class PlaybackScope {
   let localStreams = LocalStreamRequests()
   let strmReachability = STRMReachability()
   let removedDestinations = PassthroughSubject<[MediaLibraryServer], Never>()
+  let catalogChanges = PassthroughSubject<Void, Never>()
   fileprivate(set) var catalog: PlaybackServerCatalog? {
     didSet {
+      if oldValue != catalog { catalogChanges.send() }
       if let catalog { discSearch.updateServers(catalog.servers) }
       let current = Set(catalog?.servers.map(\.destination) ?? [])
       bindings = bindings.filter { current.contains($0.key) }

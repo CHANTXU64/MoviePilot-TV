@@ -1775,7 +1775,7 @@ final class OpenAPIContractCatalogIntegrityTests: XCTestCase {
     let bindings = "GET /mediaserver/account-bindings"
     let clients = "GET /mediaserver/clients"
     let cases: [(String?, [String])] = [
-      (nil, []), ("dev", []), ("v3.2.16", []), ("v3.3.0", [bindings]),
+      (nil, []), ("dev", []), ("v3.2.15", []), ("v3.2.16", [bindings]), ("v3.3.0", [bindings]),
       ("v3.3.1", [bindings]), ("v3.3.2", [bindings, clients]), ("v3.3.7", [bindings, clients]),
     ]
     for (version, expected) in cases {
@@ -1798,12 +1798,49 @@ final class OpenAPIContractCatalogIntegrityTests: XCTestCase {
     }
   }
 
-  func testPlaybackWritesFollowTheTVStreamingVersionGate() throws {
+  func testEpisodeMapContractChecksVersionParametersAndStringValues() throws {
+    let path = "/mediaserver/episodes/{itemid}/{season}"
+    for edition in [MoviePilotEdition.standard, .lite] {
+      for version in ["v3.2.15", "v3.2.16", "v3.3.2", "v3.4.0"] {
+        let matches = TVAPIContractCatalog.operations(backendVersion: version, edition: edition)
+          .filter { $0.operationID == "GET " + path }
+        if version == "v3.2.15" { XCTAssertTrue(matches.isEmpty); continue }
+        XCTAssertEqual(matches.count, 1)
+        let map = try XCTUnwrap(matches.first)
+        XCTAssertEqual(map.parameters, [TVAPIParam.path("itemid"), TVAPIParam.path("season", type: .integer),
+          TVAPIParam.query("server", alwaysSent: true)])
+        XCTAssertEqual(map.dictionaryValueType, .string)
+      }
+    }
+
+    let map = try XCTUnwrap(TVAPIContractCatalog.operations(backendVersion: "v3.2.16").first { $0.pathTemplate == path })
+    func report(_ value: String) throws -> OpenAPIContractReport {
+      let params = map.parameters.map { field in
+        JSONValue.object(["name": .string(field.name), "in": .string(field.location.rawValue),
+          "required": .bool(field.location == .path), "schema": .object(["type": .string(field.jsonType.rawValue)])])
+      }
+      let dictionary = JSONValue.object(["type": .string("object"), "additionalProperties": .object(["type": .string(value)])])
+      let document = try makeDocument(paths: [
+        "/api/v1" + path: .object(["get": .object(["parameters": .array(params),
+          "responses": successResponse(schema: .object(["type": .string("object"), "properties": .object(["data": dictionary])]))])])
+      ])
+      return OpenAPIContractChecker.check(live: document, baseline: nil, catalog: [map])
+    }
+    let valid = try report("string")
+    XCTAssertTrue(valid.failures.isEmpty, valid.formattedDescription)
+    XCTAssertTrue(try report("integer").failures.contains { $0.kind == .responseStructureChanged })
+  }
+
+  func testManualMarksPrecedeStreamingProgressReports() throws {
     let writes = ["POST /mediaserver/progress", "POST /mediaserver/played"]
-    for version in [nil, "dev", "v3.3.1", "v3.3.2", "v3.3.7"] {
+    let reads = ["GET /mediaserver/seasons", "GET /mediaserver/season-episodes", "GET /mediaserver/detail"]
+    let early = TVAPIContractCatalog.operations(backendVersion: "v3.2.16").map(\.operationID)
+    XCTAssertTrue(Set(reads).isSubset(of: early))
+    for version in [nil, "dev", "v3.2.15", "v3.2.16", "v3.3.1", "v3.3.2", "v3.3.7"] {
       let entries = TVAPIContractCatalog.operations(backendVersion: version).filter { writes.contains($0.operationID) }
       guard version == "v3.3.2" || version == "v3.3.7" else {
-        XCTAssertTrue(entries.isEmpty, version ?? "nil")
+        let expected = version == "v3.2.16" || version == "v3.3.1" ? [writes[1]] : []
+        XCTAssertEqual(entries.map(\.operationID), expected, version ?? "nil")
         continue
       }
       XCTAssertEqual(Set(entries.map(\.operationID)), Set(writes))

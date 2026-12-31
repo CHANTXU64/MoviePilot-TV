@@ -12,6 +12,7 @@ nonisolated struct WatchStateChange: Equatable, Sendable {
   let itemIDs: Set<String>
   /// 条目编号只在所属服务器上有效。回到前台时没有确定的服务器。
   let serverName: String?
+  var isManualMark = false
 
   init(tmdbID: Int?, itemIDs: Set<String>, serverName: String? = nil) {
     self.tmdbID = tmdbID
@@ -571,6 +572,9 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   private var watchStateRefreshTask: Task<Void, Never>?
   /// 当前这轮进度写回尚未发完 `watchStateUpdates` 时，供浏览分页等调用方等待。
   private var watchStateSettle: SharedResult<Void>?
+  /// 手动写入可能与播放器退出后的刷新重叠。两个等待条件独立，不能提前放行起播或分页。
+  private var manualWatchMarks: [UUID: WatchStateChange] = [:]
+  private var manualWatchSettle: SharedResult<Void>?
   /// 结束了、还没发出 `watchStateUpdates` 的播放（见 `refreshWatchStateAfterReports`）。
   private var pendingWatchStateChanges: [WatchStateChange] = []
   /// App 进过后台、还没重读观看进度（见 `refreshWatchStateAfterReturningToForeground`）。
@@ -730,6 +734,39 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     }
   }
 
+  /// 刚退出播放器时，迟到的 Stop 和自动完播不能覆盖用户手动选择的状态。
+  func waitForReports(beforeMarking destination: PlaybackServer.Destination) async {
+    if reporter.hasReports(for: destination) { await reporter.waitForQueued() }
+  }
+
+  /// 在发出 POST 的同一轮主线程操作里登记。MP 本地库写入时会清除已有的续播会话。
+  func beginWatchMark(_ original: WatchStateChange, on destination: PlaybackServer.Destination) throws -> UUID {
+    guard case .idle = phase, !reporter.hasReports(for: destination) else {
+      throw APIError.requestRejected("正在播放或保存播放进度，请稍后再操作")
+    }
+    let id = UUID()
+    var change = original
+    change.isManualMark = true
+    manualWatchMarks[id] = change
+    if manualWatchSettle == nil { manualWatchSettle = SharedResult<Void>() }
+    watchStateChanging.send(change)
+    return id
+  }
+
+  func finishWatchMark(_ id: UUID) {
+    guard let change = manualWatchMarks.removeValue(forKey: id) else { return }
+    // 即使回执丢失，服务器也可能已成功。先通知筛选列表核对成员，再放行等待中的请求。
+    invalidateItemDetails()
+    publishWatchStateChanges([change])
+    if manualWatchMarks.isEmpty { finishManualWatchSettle() }
+  }
+
+  private func finishManualWatchSettle() {
+    let settle = manualWatchSettle
+    manualWatchSettle = nil
+    settle?.complete(with: .success(()))
+  }
+
   func invalidateItemDetails() {
     scope.items.invalidateDetails()
   }
@@ -767,9 +804,73 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     scope.items.covering(detail, on: server)
   }
 
+  /// MP 只返回共用的主条目。直连 Emby 可以给版本分配独立编号，沿用播放面板的默认选择和记忆。
+  func movieWatchMarkID(
+    _ id: String, on server: PlaybackServer, expected: LibraryItemExpectation, tmdbID: Int?
+  ) async throws -> String {
+    guard allowsPlayback, server.access == .embyDirect else { return id }
+    return try await withPlaybackAccess {
+      try await serverPool.withNamedConnection(to: server) { connection in
+        guard let emby = connection as? EmbyServerConnection else { throw PlaybackError.notFound }
+        switch try await emby.movieMarkSource(id: id, expected: expected) {
+        case .solePrimary(let sourceID):
+          let file = ServerFileRef(server: server.name, itemID: id)
+          if case .remembered(let preferred) = scope.versionStore.preference(for: file), preferred != sourceID {
+            throw APIError.requestRejected("记忆的电影版本与当前条目不符，请重新选择")
+          }
+          return id
+        case .selectable(let item, let versions):
+          let selection = try await PlaybackPreparation.selectForPlayback(
+            from: versions, item: item, on: connection, scope: scope, workTMDBID: tmdbID)
+          guard let selected = selection.version.source.watchMarkItemID(primary: id, sources: versions.sources) else {
+            throw APIError.requestRejected("无法核对当前电影版本，请重新选择")
+          }
+          return selected
+        }
+      }
+    }
+  }
+
+  func directEpisode(_ id: String, on server: PlaybackServer) async throws -> ServerMediaItem? {
+    guard let items = await libraryCardItems(server: server, itemIDs: [id])
+    else { throw APIError.requestRejected("暂时无法核对文件的集号范围，请稍后重试") }
+    guard let file = items[id], file.kind == .episode, file.hasFile else { return nil }
+    return file
+  }
+
+  /// 只核对本人详情中的条目。MP 的季映射用服务器配置账号读取，不能用它替换选中的文件。
+  func verifySingleEpisode(
+    _ id: String, on server: PlaybackServer, series: String, season: Int, number: Int,
+    allowed: () -> Bool
+  ) async throws {
+    let combined = APIError.requestRejected("该文件包含多集，无法单独标记这一集")
+    let unknown = APIError.requestRejected("暂时无法核实该文件的单集范围，无法单独标记")
+    if allowsPlayback, server.access == .embyDirect {
+      guard let file = try await directEpisode(id, on: server) else {
+        throw APIError.requestRejected("该单集已移除或当前账号不可见，请刷新媒体库")
+      }
+      guard file.seriesID == series, file.seasonNumber == season, file.episodeNumber == number else {
+        throw APIError.requestRejected("媒体库中的剧集或季集编号已变化，请重新选择")
+      }
+      if let end = file.episodeNumberEnd, end != number { throw end > number ? combined : unknown }
+      return
+    }
+    guard let api = scope.apiService else { throw CancellationError() }
+    if scope.items.isCombined(id, first: number, on: server) { throw combined }
+    let map = try await api.libraryEpisodeMap(series: series, season: season, on: server,
+      timeout: MediaServerHTTP.quickTimeout) {
+        guard allowed() else { throw CancellationError() }
+      }
+    if scope.items.isCombined(id, first: number, on: server) { throw combined }
+    guard let numbers = map.numbersByItem[id], numbers.contains(number) else { throw unknown }
+    guard numbers.count == 1 else { throw combined }
+  }
+
   var favoriteServers: [MediaLibraryServer] {
     scope.catalog?.browsableServers ?? []
   }
+
+  var libraryCatalogChanges: AnyPublisher<Void, Never> { scope.catalogChanges.eraseToAnyPublisher() }
 
   var libraryDestinationsRemoved: AnyPublisher<[MediaLibraryServer], Never> {
     scope.removedDestinations.eraseToAnyPublisher()
@@ -857,9 +958,16 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       return
     }
     // 等待媒体服务器时，同账号换票仍能沿用准备结果。换账号或权限变化后作用域失效，旧结果不能接管播放器。
+    let pendingMark = manualWatchSettle
     let task = Task { [weak self] in
       let decided: Result<PlaybackTarget?, Error>
-      do { decided = .success(try await decide()) } catch { decided = .failure(error) }
+      do {
+        if let pendingMark {
+          _ = try await pendingMark.wait()
+          guard self?.scope.canContinue == true else { throw CancellationError() }
+        }
+        decided = .success(try await decide())
+      } catch { decided = .failure(error) }
       guard case .success(let target?) = decided else {
         guard let self, !Task.isCancelled else { return }
         if case .failure(let error) = decided, !(error is CancellationError), self.scope.isActive {
@@ -873,7 +981,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       do {
         guard let self else { return }
         outcome = .success(try await self.withPlaybackAccess {
-          let request = prewarmRequest ?? self.prewarm.request(for: target, requested: requested, enabled: false)
+          let request = (pendingMark == nil ? prewarmRequest : nil)
+            ?? self.prewarm.request(for: target, requested: requested, enabled: false)
           return try await self.prepare(target, media: media, prewarm: request, discRequest: discRequest, localDisc: localDisc)
         })
       } catch {
@@ -985,8 +1094,9 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   /// 等当前正在排队的进度写回发出 `watchStateUpdates`；调用方被取消时立刻返回，不影响写回任务本身。
   func waitForPendingWatchState() async {
-    guard let settle = watchStateSettle, !Task.isCancelled else { return }
-    _ = try? await settle.wait()
+    while let settle = manualWatchSettle ?? watchStateSettle, !Task.isCancelled {
+      _ = try? await settle.wait()
+    }
   }
 
   private func finishWatchStateSettle(_ settle: SharedResult<Void>) {
@@ -1099,6 +1209,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     watchStateRefreshTask?.cancel()
     watchStateRefreshTask = nil
     if let settle = watchStateSettle { finishWatchStateSettle(settle) }
+    manualWatchMarks.removeAll()
+    finishManualWatchSettle()
     pendingWatchStateChanges = []
     switch phase {
     case .resolving(let task), .resolvingFailureLink(_, let task): task.cancel()

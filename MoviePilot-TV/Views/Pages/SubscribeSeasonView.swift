@@ -254,7 +254,7 @@ struct SubscribeSeasonContentView: View {
       let favorites = apiService.sessionScope.favorites
       SeasonDetailSheet(
         season: season, mediaInfo: viewModel.mediaInfo, panel: seasonPanel(for: season),
-        favorites: favorites, favoriteChild: card.favoriteChild(series: favoriteSeries, viewModel: viewModel)
+        favorites: favorites, watchMarks: apiService.sessionScope.watchMarks, favoriteChild: card.favoriteChild(series: favoriteSeries, viewModel: viewModel)
       ) { action in
         performPanelAction(action, on: season)
       }
@@ -268,13 +268,8 @@ struct SubscribeSeasonContentView: View {
     let group: String
 
     func favoriteChild(series: FavoriteTarget?, viewModel: SubscribeSeasonViewModel) -> FavoriteChild? {
-      guard let series, let number = season.subscriptionSeason, group == viewModel.selectedGroupId else { return nil }
-      guard !group.isEmpty else { return FavoriteChild(series: series, season: number) }
-      let ref = MediaServerItemRef(itemID: series.itemID, server: series.server,
-        origin: series.destination.map(LibraryItemOrigin.server) ?? .current)
-      guard let context = EpisodePlaybackContext(media: viewModel.mediaInfo, episodeGroup: group,
-        seasons: viewModel.seasonInfos.compactMap(\.subscriptionSeason), libraryItem: ref) else { return nil }
-      return FavoriteChild(series: series, season: number, groupSeason: .init(context: context, count: season.episode_count))
+      guard group == viewModel.selectedGroupId else { return nil }
+      return .season(season, series: series, media: viewModel.mediaInfo, group: group, seasons: viewModel.seasonInfos)
     }
 
     init(_ season: TmdbSeason, group: String, index: Int) {
@@ -611,6 +606,7 @@ struct SeasonDetailSheet: View {
   let mediaInfo: MediaInfo
   var panel = Panel()
   var favorites: MediaFavorites?
+  var watchMarks: ManualWatchMarks?
   /// 这一季在对应媒体库里的条目，nil 时没有收藏按钮。
   var favoriteChild: FavoriteChild?
   var onAction: (Action) -> Void = { _ in }
@@ -647,7 +643,7 @@ struct SeasonDetailSheet: View {
           actionButton(action)
         }
         if let favorites, let favoriteChild {
-          ChildFavoriteButton(favorites: favorites, child: favoriteChild)
+          ChildFavoriteButton(favorites: favorites, child: favoriteChild, watchMarks: watchMarks)
         }
       }
     }

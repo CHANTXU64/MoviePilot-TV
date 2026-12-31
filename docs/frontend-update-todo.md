@@ -24,7 +24,7 @@
 
 - MoviePilot `v3.4.0`（后端 `5c492a3`、`6136ccc`、`e6aecc7`、`81cd712`、`9ed2dc8`，Web `4c8fd04e`、`e768c1c3`、`21f4a254`）新增成员授权的本地分库。TV 从 `/mediaserver/clients` 取得该库，沿用分库浏览和原画播放，管理员的服务器目录也从这里补入。以下扩展只在 `>= v3.4.0` 且当前成员可见时评估。
 - TV 已区分首次建库和目录离线。不能把这条虚拟记录写回服务器配置。搜索和详情保留合并作品的具体分库、版本与分集编号，识别重复片源时仍按当前成员的可见范围选片。
-- TV 已支持本地库按成员保存进度，退出后刷新继续观看。外部服务器的 `userdata` 仍不写回。整季或整剧标记已看需另行评估，并确认影响的可见集数。
+- TV 已支持本地库按成员保存进度，退出后刷新继续观看。外部服务器的 `userdata` 仍不写回。
 - 可在拖动时使用 `preview_only` 采样图。原画无法直放时再评估 `compatible_source_id`、SMB 转码和烧录字幕，需先解决受保护 HLS 分段鉴权。不得把凭据传给外站。
 - 成员壁纸可从 `/mediaserver/wallpapers` 读取，适合已登录的媒体库背景。响应要求 `private, no-store`，不能在登录页或其他账号下复用。
 - 本地音乐可单独评估专辑、曲目和迷你播放器。用 `artist`、`album`、`disc_number` 和 `track_number` 排列曲目，歌词带所选片源，不能把音频混进影视播放队列。
@@ -108,20 +108,10 @@
   - 弹幕渲染要评估 AetherEngine/AVPlayer 叠加层、字幕遮挡、暂停/拖动、大量弹幕性能和遥控器关闭入口。
   - `/danmaku/config` 管理端、手动绑定纠偏和缓存清理属于 Web/后台配置，不搬进 TV。
 
-### 媒体服务器条目的已播放状态
-
-- 来源：MoviePilot Backend `v3.2.16` 新增 `POST /mediaserver/played`（body 为 `server`/`item_id`/`played`，`extra="forbid"`，`item_id` 只接受字母、数字、下划线和连字符，需要当前用户已绑定有效的媒体服务器账号）；同一版本起 `/mediaserver/latest` 带 `played`、`unplayed_count`、`item_type`（`percent` 字段更早就有，但此前 `latest` 不返回）。v3.3.0 只是让端点内部按绑定账号的 `remote_user_id` 传参，请求字段仍是 `server`/`item_id`/`played`。
-- 当前判断：TV 已有部分绑定账号播放结束后的自动已看上报，尚无手动切换已看状态的入口。外部服务器的个人绑定与 `v3.4.0` 本地库成员记录分开处理。
-- 可评估方向：
-  - 只有绑定账号可用时才有意义：未绑定会返回 403，不能把 403 当成「已播放」，也不能因为一次失败就把入口置灰；绑定失效时的提示要与 Web 绑定弹窗口径一致。
-  - 入口放在媒体详情页或播放器退出的操作行，用遥控器长按/菜单触发，不做列表级批量操作，避免误触把整季标记已看。
-  - 按 `>= v3.2.16` 门禁：低于该版本、版本读不出或无法解析时不显示入口，沿用现有播放进度上报。
-  - `played=false` 是合法回执（取消已播放），成功判定看响应 `data` 而不是只看 HTTP 2xx。
-
 ### 最近入库与继续观看的未看集数
 
 - 来源：MoviePilot Backend `v3.2.16` 的 `MediaServerPlayItem` 新增 `unplayed_count`、`item_type`、`played`（`04fb6ebc4`）；同一区间的 `fb938711a` 补的是媒体库浏览侧的真实未看集数，不是这个卡片模型，`/mediaserver/latest` 的查询从该版本起附带 `USER_STATE`，因此 `latest` 条目会开始返回播放状态和此前已存在但未下发的 `percent`。
-- 当前判断：不属于兼容必修。TV 的 `MediaServerPlayItem` 未声明这些字段；「最近入库」用 `MediaCard` 渲染，「继续观看」才用 `ContinueWatchingCard` 并显示 `percent`，现有卡片不受影响。
+- 当前判断：不属于兼容必修。TV 已读取观看状态和条目类型，尚未在最近入库卡片上显示未看集数；「最近入库」用 `MediaCard` 渲染，「继续观看」才用 `ContinueWatchingCard` 并显示 `percent`，现有卡片不受影响。
 - 可评估方向：
   - 在「最近入库」卡片角标上显示未看集数（剧集/季），`None` 或缺失都不显示，不能当成 0 集。
   - `unplayed_count` 是「已有且未看」的计数，不等于缺集；不要用它推算总集数或订阅缺口，也不要写回订阅。
