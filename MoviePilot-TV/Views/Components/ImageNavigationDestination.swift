@@ -93,6 +93,11 @@ struct ImageNavigationDestination: View {
       case .mediaEpisodes(let request):
         MediaEpisodeGridView(request: request, imageLifecycle: lifecycle, allowsRequests: allowsRequests)
 
+      case .libraryMovie(let movie):
+        LibraryMovieDetailView(
+          api: apiService, movie: movie, routeID: entry.id, imageLifecycle: lifecycle, allowsRequests: allowsRequests)
+          .onAppear(perform: onInitialContentReady)
+
       case .mediaLibrary(let request):
         if request.library.isFavorites {
           MediaFavoritesView(apiService: apiService, imageLifecycle: lifecycle)

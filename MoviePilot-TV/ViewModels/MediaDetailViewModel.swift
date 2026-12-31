@@ -399,29 +399,7 @@ class MediaDetailViewModel: ObservableObject {
     )
 
     // --- Paginator for Similar Media ---
-    var similarSeenKeys = Set<String>()
-    self.similarPaginator = Paginator<MediaInfo>(
-      apiService: apiService,
-      threshold: 10,
-      fetcher: { @MainActor [apiService, box] page in
-        try await apiService.fetchMediaSimilar(detail: box.value, page: page)
-      },
-      processor: { @MainActor items, newItems in
-        let unique = MediaInfo.deduplicate(newItems, existingKeys: &similarSeenKeys)
-        if !unique.isEmpty {
-          items.append(contentsOf: unique)
-          return true
-        }
-        return false
-      },
-      imageWarmURLsProvider: { @MainActor [apiService] item in
-        [item.imageURLs(using: apiService).poster].compactMap { $0 }
-      },
-      onReset: { @MainActor in
-        similarSeenKeys.removeAll()
-      },
-      onPageLoaded: apiService.accountData.relatedMediaCollector()
-    )
+    self.similarPaginator = .mediaSimilar(apiService: apiService) { box.value }
 
     // --- Paginator for Actors ---
     self.actorsPaginator = Paginator<Person>(
@@ -3390,7 +3368,7 @@ class MediaDetailViewModel: ObservableObject {
     if case .localDisc(let requested, _) = target {
       guard case .localDisc(let current, _)? = displayedPlaybackTarget, current.work == requested.work,
         Set(current.entries.map(\.root)) == Set(requested.entries.map(\.root)), let refreshed = current.target() else {
-        coordinator.inform("原盘已变化，请重新选择")
+        coordinator.inform("蓝光原盘有变化，请重新选择")
         return
       }
       if let movieDiscSearchTarget {
@@ -3643,8 +3621,7 @@ class MediaDetailViewModel: ObservableObject {
       detail.type == "电影" || detail.type == "电视剧" else { return nil }
     let kind: WatchMarkTarget.Kind = detail.type == "电影" ? .movie : .series
     func work(_ item: FavoriteTarget) -> WatchMarkTarget {
-      WatchMarkTarget(item: item, kind: kind, tmdbID: MediaIdentifier.validNumericIdentifier(detail.tmdb_id),
-        expectedWork: LibraryItemExpectation(media: detail), followsMoviePlayback: kind == .movie)
+      .detail(item, kind: kind, media: detail)
     }
     if kind == .movie, let movie = moviePlayDecision?.target.movieFile {
       guard movie.localDisc == nil, let item = FavoriteTarget(server: movie.file.server, itemID: movie.file.itemID,
@@ -3950,4 +3927,33 @@ private final class SeasonListReads {
 struct EpisodePanelRequest: Equatable {
   let id = UUID()
   let hint: EpisodeRowHint
+}
+
+extension Paginator where ItemType == MediaInfo {
+  static func mediaSimilar(apiService: APIService, detail: @escaping @MainActor () -> MediaInfo?) -> Paginator<MediaInfo> {
+    var similarSeenKeys = Set<String>()
+    return Paginator<MediaInfo>(
+      apiService: apiService,
+      threshold: 10,
+      fetcher: { @MainActor [apiService] page in
+        guard let media = detail() else { return [] }
+        return try await apiService.fetchMediaSimilar(detail: media, page: page)
+      },
+      processor: { @MainActor items, newItems in
+        let unique = MediaInfo.deduplicate(newItems, existingKeys: &similarSeenKeys)
+        if !unique.isEmpty {
+          items.append(contentsOf: unique)
+          return true
+        }
+        return false
+      },
+      imageWarmURLsProvider: { @MainActor [apiService] item in
+        [item.imageURLs(using: apiService).poster].compactMap { $0 }
+      },
+      onReset: { @MainActor in
+        similarSeenKeys.removeAll()
+      },
+      onPageLoaded: apiService.accountData.relatedMediaCollector()
+    )
+  }
 }

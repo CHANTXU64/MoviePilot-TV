@@ -72,7 +72,7 @@ final class PlaybackTuningTests: XCTestCase {
         upscaleSupported: upscale)
     }
 
-    for item: SystemSettingsFocus in [.anime4K, .preferAtmos, .fastStart] {
+    for item: SystemSettingsFocus in [.anime4K, .preferAtmos, .fastStart, .discSearchButton] {
       XCTAssertTrue(marked(item), "\(item) 的变更会影响所有账号")
       XCTAssertFalse(marked(item, accounts: 1))
     }

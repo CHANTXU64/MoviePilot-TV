@@ -48,9 +48,13 @@ final class EpisodePanelFile {
   private var draft: EpisodeFileSelection?
 
   /// 刷新同一文件时，保留人工改过的选择直到版本和轨道核对完毕。
+  func restoringSelection(for next: Request?) -> EpisodeFileSelection? {
+    guard let next, request.hasSameFile(as: next) else { return nil }
+    return draft ?? (request != next ? selection : nil)
+  }
+
   func isRestoringPick(for next: Request?) -> Bool {
-    guard let next, request.hasSameFile(as: next) else { return false }
-    return draft?.pick != nil || (request != next && selection?.pick != nil)
+    restoringSelection(for: next)?.pick != nil
   }
 
   init(_ request: Request) { self.request = request }
@@ -192,7 +196,10 @@ struct EpisodeActionSheet: View {
   let candidates: [EpisodeFileCandidate]
   var episodeNumbers: [Int: Int] = [:]
   var onSelectFile: () -> Void = {}
+  var canReadDiscTitles = false
+  /// 这一集的蓝光原盘；nil 时不提供查找，也没有已知的盘。
   var discSearch: ((EpisodePlaybackChoice) -> DiscSearch?)? = nil
+  var onPlayDisc: (DiscPlayback) -> Void = { _ in }
   let loadFile: (EpisodeFileCandidate?) async -> EpisodeFileDetails?
   let onRemember: (EpisodeFileCandidate) async throws -> Void
   let onAction: (EpisodeEntry.PanelButton, EpisodePlaybackChoice) -> Void
@@ -201,7 +208,8 @@ struct EpisodeActionSheet: View {
   /// 这一集在对应媒体库里的条目，nil 时没有收藏按钮。
   var favoriteChild: FavoriteChild?
 
-  @FocusState private var focusedButton: Int?
+  private enum FocusButton: Hashable { case action(Int), search }
+  @FocusState private var focusedButton: FocusButton?
   @State private var file: EpisodePanelFile?
   /// 只延续本面板按下重读后、清单已返回但对应轨道仍未就绪的加载状态。
   @State private var pendingTrackRetry: Int?
@@ -211,6 +219,7 @@ struct EpisodeActionSheet: View {
   @State private var saving: EpisodeFileCandidate?
   @State private var awaitingUpdate: EpisodeFileCandidate?
   @State private var problem: String?
+  @State private var discs = DiscPanelSelection()
   /// 按下用不了的「试看」的次数，每按一次高亮一次原因。
   @State private var reasonHighlights = 0
 
@@ -255,21 +264,53 @@ struct EpisodeActionSheet: View {
     return .retained(current)
   }
 
-  private var selectedPanel: EpisodeEntry.Panel { presentation.panel }
+  private var searchDisc: DiscSearch? {
+    let choice = presentation.choice
+    return discSearch?(.init(file: choice.file, isFileChosen: choice.file != nil,
+      pick: choice.pick ?? file?.restoringSelection(for: fileRequest)?.pick))
+  }
+
+  private var titlePick: EpisodeFilePick? {
+    guard canReadDiscTitles, entry.canLocateDisc, presentation.choice.file?.isManualOnly != true else { return nil }
+    return activeFile?.discTitlePick
+  }
+
+  /// 进入面板时已有文件或还在核对媒体库，先保留媒体库的播放入口。
+  private var hasFile: Bool { presentation.offersPlayback || isSearching || entry.isCheckingAvailability }
+
+  /// nil 表示选的是媒体库里的文件。
+  private var selectedDisc: DiscPanelSelection.Current? { discs.current(in: searchDisc, hasFile: hasFile) }
+
+  private var selectedPanel: EpisodeEntry.Panel {
+    selectedDisc.map { Self.panel(for: $0, replacing: presentation.panel) } ?? presentation.panel
+  }
+
+  /// 选了蓝光原盘时，结论和「播放」都按盘写，试看等其他操作照旧。
+  static func panel(for disc: DiscPanelSelection.Current, replacing panel: EpisodeEntry.Panel) -> EpisodeEntry.Panel {
+    let buttons = [EpisodeEntry.PanelButton.play] + panel.buttons.filter { $0 != .play }
+    // 不能试看的原因原来可能写在结论里，换掉结论后要写到按钮下面。
+    let note = panel.trialNote ?? (buttons.allSatisfy(\.isEnabled) ? nil : panel.detail)
+    return switch disc {
+    case .disc: .init(.ready, "可以播放", "蓝光原盘", buttons: buttons, trialNote: note)
+    case .undecided:
+      .init(.caution, "找到蓝光原盘", "按“播放”确认原盘，或在“文件”里选择。", buttons: buttons, trialNote: note)
+    }
+  }
 
   var body: some View {
     let panel = selectedPanel
-    let searchDisc = discSearch?(presentation.choice)
+    let searchDisc = searchDisc
+    let focus: FocusButton? = panel.defaultButtonIndex.map(FocusButton.action) ?? (searchDisc?.canSearch == true ? .search : nil)
     ReadingSheet(
       title: episode.cardTitle, blocks: Self.blocks(for: episode),
       // 能播时一打开就用大一号的，文件信息读到后面板不再变大。
-      focusesBodyByDefault: panel.defaultButtonIndex == nil, size: presentation.offersPlayback || searchDisc != nil ? .expanded : .compact,
+      focusesBodyByDefault: focus == nil, size: presentation.offersPlayback || searchDisc != nil ? .expanded : .compact,
       minimumReadingHeight: presentation.offersPlayback || searchDisc != nil ? 160 : nil
     ) {
       sidebar(panel)
     } footer: {
-      if presentation.offersPlayback || searchDisc != nil {
-        fileControls(searchDisc)
+      if presentation.offersPlayback || discs.discs(searchDisc) != nil {
+        fileControls
       } else if entry.isCheckingAvailability || isSearching {
         PlaybackFileLoading(message: "正在查找播放文件")
       }
@@ -320,8 +361,14 @@ struct EpisodeActionSheet: View {
     }
     .onChange(of: awaitingUpdate) { _, _ in reconcileSelection() }
     .onChange(of: candidates) { _, _ in reconcileSelection() }
+    .onChange(of: searchDisc?.episodeFile) { old, _ in
+      if old != nil { discs.changeEpisodeFile() }
+    }
+    .onChange(of: (activeFile ?? file?.restoringSelection(for: fileRequest))?.sourceID) { old, new in
+      if old != nil && new != nil && selectedDisc == nil { discs.manualTitle = false }
+    }
     // 挂在整个面板上：只挂在左栏时，打开面板的默认焦点仍会落到右上的正文。
-    .defaultFocus($focusedButton, panel.defaultButtonIndex)
+    .defaultFocus($focusedButton, focus)
   }
 
   private func reconcileSelection() {
@@ -334,41 +381,50 @@ struct EpisodeActionSheet: View {
     }
   }
 
-  private func fileControls(_ searchDisc: DiscSearch?) -> some View {
-    VStack(alignment: .leading, spacing: 16) {
-      if let searchDisc {
-        DiscSearchButton(search: searchDisc)
-          .applySheetStyles()
-          .disabled(isRechecking || saving != nil)
-      }
+  private var fileControls: some View {
+    let usesDisc = selectedDisc != nil
+    let manualTitle = titlePick != nil && discs.manualTitle
+    let titlePicker = DiscTitlePicker(manual: $discs.manualTitle, isDisabled: saving != nil || isRechecking)
+    return VStack(alignment: .leading, spacing: 16) {
       if isSearching { PlaybackFileLoading(message: "正在查找其他文件") }
       if !isSearching && !isRechecking && !incompleteServers.isEmpty {
         Text("未能读取\(incompleteServers.map { "“\($0)”" }.joined(separator: "、"))上的全部文件")
           .font(.caption).foregroundStyle(.secondary)
       }
-      if !candidates.isEmpty { fileMenu }
-      if let problem = fileProblem {
-        Text(problem).font(.caption).foregroundStyle(.secondary)
-      }
-      if let file, let visible = activeFile {
+      if !candidates.isEmpty || discs.discs(searchDisc) != nil { fileMenu }
+      if usesDisc {
+        titlePicker.applySheetStyles()
+      } else if let file, let visible = activeFile {
         EpisodeFileSection(selection: Binding { file.selection ?? visible } set: { value in
           guard file.request == fileRequest else { return }
           pin = file.update(value, pin: pin)
-        })
+        }, discTitle: titlePick == nil ? nil : titlePicker)
           .transition(.opacity)
       } else if fileRequest != nil, fileProblem == nil, !isRechecking {
         PlaybackFileLoading(message: "正在读取版本和轨道")
       }
+      if usesDisc || manualTitle {
+        Text("音轨和字幕在播放时选择。").font(.caption).foregroundStyle(.secondary)
+      } else if let problem = fileProblem {
+        Text(problem).font(.caption).foregroundStyle(.secondary)
+      }
     }
-    .animation(.default, value: activeFile != nil)
+    .animation(.default, value: activeFile != nil && !usesDisc)
     .padding(.top, 24)
   }
 
   private var fileMenu: some View {
-    let canChoose = candidates.count > 1 || chosen != nil && current == nil
+    let disc = selectedDisc
+    let discOptions = discs.discs(searchDisc)?.options ?? []
+    let canChoose = candidates.count + discOptions.count > 1 || disc == .undecided
+      || (disc == nil && current == nil && (chosen != nil || !discOptions.isEmpty))
     return HStack(spacing: 20) {
-      if canChoose { filePicker }
-      if let candidate = presentation.choice.file,
+      if canChoose {
+        filePicker(disc, discOptions: discOptions)
+      } else if disc != nil, let option = discOptions.first {
+        EpisodeFileRow(title: "文件", value: option.title, detail: option.detail, options: [], selection: .constant(option.value))
+      }
+      if disc == nil, let candidate = presentation.choice.file,
         candidate.remembered || activeFile?.details.supportsFileMemory == true
           && candidate.canRemember && (candidates.count > 1 || candidate.match != nil) {
         if !canChoose {
@@ -383,35 +439,48 @@ struct EpisodeActionSheet: View {
     .applySheetStyles()
   }
 
-  private var filePicker: some View {
+  private func filePicker(
+    _ disc: DiscPanelSelection.Current?, discOptions: [PickerOption<PlaybackPanelItem>]
+  ) -> some View {
     let options = candidates.enumerated().map { offset, item in
-      PickerOption(
-        title: "文件 \(offset + 1) · \(item.sourceLabel)", value: item.id,
+      let title = discOptions.isEmpty ? "文件 \(offset + 1)" : "媒体库文件 \(offset + 1)"
+      return PickerOption(
+        title: "\(title) · \(item.sourceLabel)", value: PlaybackPanelItem.file(item.id),
         detail: panelCandidate(item).menuDetail(episodeNumbers: episodeNumbers))
-    }
-    return Menu {
-      ForEach(options) { option in
-        Button {
-          guard let next = candidates.first(where: { $0.id == option.value }), next.id != current?.id else { return }
-          pendingTrackRetry = nil
-          file = nil
-          problem = nil
-          awaitingUpdate = nil
-          onSelectFile()
-          pin = .menu(panelCandidate(next))
-        } label: { option.menuLabel(truncatesTitle: false) }
-      }
-    } label: {
-      if let current, let index = candidates.firstIndex(where: { $0.id == current.id }) {
-        EpisodeFileRowLabel(
-          title: "文件", value: current.id.server,
-          detail: current.fileDetail(position: index + 1, count: candidates.count), isMenu: true)
-          .accessibilityLabel("文件 \(index + 1)，共 \(candidates.count) 份，\(current.label)")
+    } + discOptions
+    let count = !candidates.isEmpty && !discOptions.isEmpty
+      ? "媒体库 \(candidates.count) 项 · 原盘目录 \(discOptions.count) 项"
+      : PlaybackPanelItem.countText(files: candidates.count, discs: discOptions.count)
+    return Group {
+      if let disc {
+        let option = discOptions.first { $0.value == disc.item }
+        PlaybackFileMenu(options: options, current: disc.item, value: option?.title ?? "选择蓝光原盘",
+          detail: [option?.detail, count].compactMap { $0 }.joined(separator: " · "), choose: choose)
+      } else if let current, let index = candidates.firstIndex(where: { $0.id == current.id }) {
+        PlaybackFileMenu(options: options, current: .file(current.id), value: current.id.server,
+          detail: count.map { [current.durationLabel, $0].compactMap { $0 }.joined(separator: " · ") }
+            ?? current.fileDetail(position: index + 1, count: candidates.count), choose: choose)
+          .accessibilityLabel("文件 \(index + 1)，\(count ?? "共 \(candidates.count) 份")，\(current.label)")
       } else {
-        EpisodeFileRowLabel(title: "文件", value: "重新选择", detail: nil, isMenu: true)
+        PlaybackFileMenu(options: options, current: nil, value: chosen == nil ? "选择文件" : "重新选择",
+          detail: count, choose: choose)
       }
     }
-    .menuStyle(.button)
+  }
+
+  private func choose(_ item: PlaybackPanelItem) {
+    switch item {
+    case .disc(let root): discs.choose(root)
+    case .file(let id):
+      discs.chooseFile(stopSearch: true)
+      guard let next = candidates.first(where: { $0.id == id }), next.id != current?.id else { return }
+      pendingTrackRetry = nil
+      file = nil
+      problem = nil
+      awaitingUpdate = nil
+      onSelectFile()
+      pin = .menu(panelCandidate(next))
+    }
   }
 
   static func blocks(for episode: MoviePilotEpisode) -> [ReadingBlock] {
@@ -443,15 +512,19 @@ struct EpisodeActionSheet: View {
         // 按位置标识按钮：状态变化时（试看 → 取消试看）第一个按钮还是同一个位置，焦点不跳走。
         let needsCheck = readingRetry || !incompleteServers.isEmpty || (presentation.offersPlayback && (panel.proceedsDespiteWarning || fileProblem != nil))
         let buttons = needsCheck && !panel.buttons.contains(.recheck) ? panel.buttons + [.recheck] : panel.buttons
-        ForEach(Array(buttons.enumerated()), id: \.offset) { index, button in
-          actionButton(button, index: index)
-          if case .trialUnavailable = button, let note = panel.trialNote {
-            Text(note)
-              .font(.caption)
-              .modifier(HighlightedReason(trigger: reasonHighlights))
-              .frame(maxWidth: .infinity, alignment: .leading)
-              .fixedSize(horizontal: false, vertical: true)
+        if searchDisc?.canSearch == true { DiscSearchNotice(selection: discs) }
+        if let first = buttons.first { panelButton(first, index: 0, note: panel.trialNote) }
+        // 始终在第一个按钮下面，和电影的播放选项一样。
+        if let searchDisc, searchDisc.canSearch {
+          DiscSearchButton(
+            search: searchDisc, selection: $discs, hasFile: { hasFile }, isDisabled: isRechecking || saving != nil
+          ) {
+            if focusedButton == .search { focusedButton = .action(0) }
           }
+          .focused($focusedButton, equals: .search)
+        }
+        ForEach(Array(buttons.enumerated().dropFirst()), id: \.offset) { index, button in
+          panelButton(button, index: index, note: panel.trialNote)
         }
         if !pendingFiles.catalogUnavailable {
           let selected = presentation.choice.file
@@ -459,11 +532,23 @@ struct EpisodeActionSheet: View {
             ChildFavoriteButton(favorites: favorites, child: favoriteChild.selecting(selected),
               watchMarks: selected == nil && chosen == nil && !isRechecking && saving == nil ? watchMarks : nil)
           }
-          if let watchMarks, let target = presentation.watchMarkTarget(rechecking: isRechecking, saving: saving != nil) {
+          if let watchMarks, selectedDisc == nil, let target = presentation.watchMarkTarget(rechecking: isRechecking, saving: saving != nil) {
             WatchMarkButton(marks: watchMarks, target: target)
           }
         }
       }
+    }
+  }
+
+  @ViewBuilder
+  private func panelButton(_ button: EpisodeEntry.PanelButton, index: Int, note: String?) -> some View {
+    actionButton(button, index: index)
+    if case .trialUnavailable = button, let note {
+      Text(note)
+        .font(.caption)
+        .modifier(HighlightedReason(trigger: reasonHighlights))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
     }
   }
 
@@ -484,7 +569,7 @@ struct EpisodeActionSheet: View {
           .modifier(HighlightedReason(trigger: panel.trialNote == nil ? reasonHighlights : 0))
           .fixedSize(horizontal: false, vertical: true)
       }
-      if presentation.choice.file?.isManualOnly == true {
+      if selectedDisc == nil, presentation.choice.file?.isManualOnly == true {
         Text("按所选文件的观看记录播放，不自动连播。")
           .font(.caption)
           .fixedSize(horizontal: false, vertical: true)
@@ -518,7 +603,9 @@ struct EpisodeActionSheet: View {
   }
 
   private var canPlay: Bool {
-    selectedPanel.buttons.contains(.play) && !isRechecking && saving == nil && Self.canStartPlayback(
+    guard selectedPanel.buttons.contains(.play), !isRechecking, saving == nil else { return false }
+    if selectedDisc == nil, discs.manualTitle, file?.restoringSelection(for: fileRequest)?.discTitlePick != nil { return false }
+    return selectedDisc != nil || Self.canStartPlayback(
       chosen: chosen, current: current, needsConfirmation: entry.uncertainMatch?.match.requiresManualConfirmation == true,
       file: file, request: fileRequest)
   }
@@ -540,7 +627,7 @@ struct EpisodeActionSheet: View {
     let cautious = selectedPanel.proceedsDespiteWarning
     switch button {
     case .play:
-      title = presentation.playTitle
+      title = selectedDisc == nil ? presentation.playTitle : "播放"
       systemImage = AppSymbol.play
     case .startTrial(let isRetry):
       title = cautious ? "仍要试看" : isRetry ? "重新试看" : "试看"
@@ -572,12 +659,16 @@ struct EpisodeActionSheet: View {
         return
       }
       guard button != .play || canPlay else { return }
+      if button == .play, let disc = discs.playback(in: searchDisc, hasFile: hasFile) { return onPlayDisc(disc) }
+      if button == .play, discs.manualTitle, let pick = titlePick {
+        return onAction(button, .init(file: presentation.choice.file ?? pick.candidate, isFileChosen: true, pick: pick))
+      }
       if button == .recheck { pendingTrackRetry = retry + 1 }
       onAction(button, presentation.choice)
     }
     // 用不了的按钮仍能聚焦，没聚焦时调暗。
-    .opacity(button.isEnabled || focusedButton == index ? 1 : 0.5)
-    .focused($focusedButton, equals: index)
+    .opacity(button.isEnabled || focusedButton == .action(index) ? 1 : 0.5)
+    .focused($focusedButton, equals: .action(index))
   }
 }
 

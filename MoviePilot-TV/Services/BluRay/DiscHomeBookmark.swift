@@ -107,13 +107,15 @@ nonisolated struct DiscHomeBookmark: Codable, Sendable {
     return record
   }
 
+  var movieRoot: DiscPath? { work.season == nil && episodeID == nil ? entry.root : nil }
+
   @MainActor static func movie(for context: LocalWatchPositions.Context, in store: LocalWatchPositions,
     positions: [String: LocalWatchPositions.Position]) -> (inventory: DiscInventory, position: LocalWatchPositions.Position)? {
     guard let bookmark = context.discBookmark, context.partition == store.server else { return nil }
     for (key, position) in positions {
       guard let saved = position.context, saved.itemID == context.itemID, saved.identity == context.identity,
         let data = saved.discBookmark, let record = current(bookmark, key: key, position: position, in: store),
-        record.work.season == nil, record.episodeID == nil else { continue }
+        record.movieRoot != nil else { continue }
       return (record.inventory(partition: store.server, key: key, data: data), position)
     }
     return nil
@@ -145,7 +147,7 @@ nonisolated struct DiscHomeBookmark: Codable, Sendable {
       guard let context = position.context, context.partition == store.server, context.independent == true,
         let fraction = position.fraction, let data = context.discBookmark,
         let record = try? decode(data, secret: secret, partition: store.server, key: key),
-        let card = record.card(context: context, key: key, data: data), !newestOnly || seen.insert(card.id).inserted else { continue }
+        let card = record.card(context: context, key: key, data: data, watchedAt: position.updatedAt), !newestOnly || seen.insert(card.id).inserted else { continue }
       items.append(MediaServerPlayItem(disc: card, percent: fraction * 100))
     }
     return items
@@ -157,7 +159,7 @@ nonisolated struct DiscHomeBookmark: Codable, Sendable {
     return inventory
   }
 
-  @MainActor private func card(context: LocalWatchPositions.Context, key: String, data: Data) -> DiscHomeCard? {
+  @MainActor private func card(context: LocalWatchPositions.Context, key: String, data: Data, watchedAt: Date?) -> DiscHomeCard? {
     guard let partition = context.partition, let title = work.titles.first, !playlist.isEmpty,
       LibraryRecognitionHistory.digest([context.identity, "playlist", timeline]) == key else { return nil }
     let media = MediaInfo(tmdb_id: work.ids["tmdb"].flatMap(Int.init), douban_id: work.ids["douban"],
@@ -184,9 +186,10 @@ nonisolated struct DiscHomeBookmark: Codable, Sendable {
     guard inventory.target(queued) != nil else { return nil }
     // 每部剧显示最近未看完的一集。不同电影盘、不同正片保留各自的位置。
     let id = "local-bdmv-" + LibraryRecognitionHistory.digest([partition, queued == nil ? key : work.identity])
-    let label = queued?.episode.episodeNumber.map { "第 \(work.season ?? 0) 季第 \($0) 集" } ?? context.label
-    return DiscHomeCard(id: id, title: title, label: label.map { "本地原盘 · " + $0 } ?? "本地原盘",
-      media: media, inventory: inventory, episode: queued)
+    let label = queued?.episode.episodeNumber.map { "蓝光原盘 · 第 \(work.season ?? 0) 季第 \($0) 集" }
+      ?? DiscEdition.title(forSaved: context.label)
+    return DiscHomeCard(id: id, title: title, label: label, media: media, inventory: inventory, episode: queued,
+      watchedAt: watchedAt)
   }
 }
 
@@ -196,14 +199,17 @@ nonisolated final class DiscHomeCard: Equatable, Sendable {
   let media: MediaInfo
   let inventory: DiscInventory
   let episode: QueuedEpisode?
+  let watchedAt: Date?
 
-  init(id: String, title: String, label: String, media: MediaInfo, inventory: DiscInventory, episode: QueuedEpisode?) {
+  init(id: String, title: String, label: String, media: MediaInfo, inventory: DiscInventory, episode: QueuedEpisode?,
+    watchedAt: Date?) {
     self.id = id
     self.title = title
     self.label = label
     self.media = media
     self.inventory = inventory
     self.episode = episode
+    self.watchedAt = watchedAt
   }
 
   static func == (lhs: DiscHomeCard, rhs: DiscHomeCard) -> Bool {

@@ -31,9 +31,11 @@ struct PlaybackInterruptionView: View {
   }
 
   /// 与播放设置里的版本菜单同一个名字（短版本带片长）。
-  private var versionTitle: String {
-    let source = session.interruptedPlayback.versionSource
-    return MediaSession.versions(of: session.interruptedPlayback.version).first { $0.id == source.id }?.displayTitle
+  var versionTitle: String {
+    let playback = session.interruptedPlayback
+    if playback.displayedVersionID == nil { return playback.displayedVersionName ?? "蓝光原盘" }
+    let source = playback.versionSource
+    return MediaSession.versions(of: playback.version).first { $0.id == source.id }?.displayTitle
       ?? PlaybackMediaSourceInfo(source: source).displayTitle
   }
 

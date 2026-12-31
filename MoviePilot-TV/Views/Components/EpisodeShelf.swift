@@ -55,6 +55,9 @@ enum EpisodeShelfHeader {
 struct EpisodeSeasonOption: Identifiable {
   let id: Int
   let title: String
+  /// 展示和分组用服务器季号。选择用 id，以便区分同号的季。
+  let number: Int?
+  var choice: PickerOption<Int> { PickerOption(title: title, value: id) }
 }
 
 /// 剧集行的内容：当前页的单集，或加载中、失败、为空的状态。
@@ -223,14 +226,14 @@ struct EpisodeSeasonPicker: View {
   }
 
   private var menu: some View {
-    let choices = options.map { PickerOption(title: $0.title, value: $0.id) }
+    let choices = options.map(\.choice)
     return HStack(spacing: 20) {
       if showsMenuTitle { EpisodeShelfTitle(text: "剧集") }
       ShelfMenuPicker(
         title: "季",
         selection: Binding(get: { selection }, set: onSelect),
         options: choices,
-        groups: MediaDetailEpisodeSeasons.menuGroups(choices)
+        groups: MediaDetailEpisodeSeasons.menuGroups(options)
       )
     }
   }

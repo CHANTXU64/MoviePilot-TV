@@ -530,6 +530,7 @@ class APIService: ObservableObject {
       supportsLocalMediaServer = supportsLocal
       // 同号发行版互换不会产生版本通知。先让旧目录和目标失效，再让已打开的页面重读。
       mediaServerConfigCache.invalidateAll()
+      activeSessionScope?.playbackServerReads.invalidateAll()
       activeSessionScope?.invalidateCardStatuses()
       if !supportsLocalMediaServer { activeSessionScope?.retireLocalMediaServer() }
       else { activeSessionScope?.favorites.availabilityChanged() }
@@ -1565,14 +1566,16 @@ class APIService: ObservableObject {
   /// 搜索通用媒体信息
   /// - 对应前端: MoviePilot-Frontend/src/components/dialog/SearchBarDialog.vue (path: '/browse/media/search')
   /// - 应用场景: 聚合搜索页面的“电影”和“电视剧”分类结果展示。前端路由 /browse/ 后接的部分即为 API 路径。
+  /// - `count` 不传时用后端默认的每页 8 条。同一次搜索翻页要一直传同一个值。
   func searchMedia(
     query: String,
     page: Int = 1,
+    count: Int? = nil,
     source: MediaSearchSource? = nil
   ) async throws -> [MediaInfo] {
     let data = try await bearerRequest {
       try buildEndpoint(path: "/media/search", params: [
-        "type": "media", "title": query, "page": String(page),
+        "type": "media", "title": query, "page": String(page), "count": count.map(String.init),
         backendEndpoints.mediaSourceQueryKey: source?.rawValue,
       ])
     }

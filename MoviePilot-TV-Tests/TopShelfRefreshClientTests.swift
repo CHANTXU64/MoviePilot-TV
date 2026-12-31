@@ -787,20 +787,17 @@ final class TopShelfRefreshClientTests: XCTestCase {
       SubscribeShare.self, from: Data(#"{"id":88,"share_title":"复用订阅回归"}"#.utf8))
     let previousHandler = owner.handler
     previousHandler.forkSheetRequest = share
-    try await Task.sleep(for: .milliseconds(500))
-    XCTAssertNotNil(host.presentedViewController, "handler 的变化必须驱动正式 Fork Sheet 呈现")
+    _ = try await waitForPresentedController(on: host)
     owner.handler = SubscriptionHandler(apiService: APIService.isolatedTestingInstance())
-    try await Task.sleep(for: .milliseconds(700))
-    XCTAssertNil(host.presentedViewController, "外部打开更换呈现 owner 后旧 Sheet 应关闭")
+    try await waitForDismissal(on: host)
     previousHandler.forkSheetRequest = nil
     previousHandler.forkSheetRequest = share
     try await Task.sleep(for: .milliseconds(250))
     XCTAssertNil(host.presentedViewController, "旧异步回调只写旧 owner，不能覆盖新详情")
     owner.handler.forkSheetRequest = share
-    try await Task.sleep(for: .milliseconds(500))
-    XCTAssertNotNil(host.presentedViewController, "更换 owner 后正常复用订阅入口仍可用")
+    _ = try await waitForPresentedController(on: host)
     owner.handler.forkSheetRequest = nil
-    try await Task.sleep(for: .milliseconds(700))
+    try await waitForDismissal(on: host)
   }
 
   func testRetainedSeasonDetailDismissesItsSubscriptionSheetOnExternalOpen() async throws {
@@ -835,13 +832,9 @@ final class TopShelfRefreshClientTests: XCTestCase {
     _ = try await waitForPresentedController(on: host)
     NotificationCenter.default.post(
       name: .imageNavigationPresentationWillReset, object: service)
-    for _ in 0..<60 {
-      if host.presentedViewController == nil { break }
-      try await Task.sleep(for: .milliseconds(50))
-    }
+    try await waitForDismissal(on: host)
     XCTAssertNil(model.sheetSubscribe)
     XCTAssertNil(model.showUnsubscribeConfirm)
-    XCTAssertNil(host.presentedViewController)
     XCTAssertEqual(model.mediaInfo.title, "保留的分季页")
   }
 
@@ -870,13 +863,17 @@ final class TopShelfRefreshClientTests: XCTestCase {
     XCTAssertNotNil(host.presentedViewController?.presentedViewController)
     NotificationCenter.default.post(
       name: .imageNavigationPresentationWillReset, object: fixtureClient)
-    for _ in 0..<60 {
-      if host.presentedViewController == nil { break }
-      try await Task.sleep(for: .milliseconds(25))
-    }
-    XCTAssertNil(host.presentedViewController)
+    try await waitForDismissal(on: host)
     XCTAssertFalse(owner.outer)
     XCTAssertFalse(owner.inner)
+  }
+
+  private func waitForDismissal(on presenter: UIViewController, file: StaticString = #filePath, line: UInt = #line) async throws {
+    for _ in 0..<60 {
+      if presenter.presentedViewController == nil { return }
+      try await Task.sleep(for: .milliseconds(50))
+    }
+    XCTAssertNil(presenter.presentedViewController, "弹窗应已关闭", file: file, line: line)
   }
 
   private func waitForPresentedController(on presenter: UIViewController) async throws

@@ -109,7 +109,7 @@ final class MediaSegmentObserver {
     guard let screen, let account = screen.session.scope.apiService?.accountData,
       target == seriesMenuTarget, let series = screen.session.skipSeries, series.key == target else { return }
     if !SeriesSkipStore(accountData: account).setMode(mode, for: series) {
-      controls?.toastProxy.present("未能保存本剧片头片尾设置", systemName: AppSymbol.playbackError)
+      controls?.notices.present("未能保存本剧片头片尾设置", type: .error)
     } else if seriesMode != mode {
       // 缓存在菜单打开后被回收时，恢复预设没有写盘通知。
       refreshModes()

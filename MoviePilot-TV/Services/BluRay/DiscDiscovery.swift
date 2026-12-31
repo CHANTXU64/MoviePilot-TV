@@ -74,6 +74,17 @@ nonisolated struct DiscEpisodeRange: Codable, Hashable, Sendable {
     self.numbers = numbers
   }
 
+  /// 「第 1–12 集」。中间缺集时分段写，不让人以为都有。
+  var text: String {
+    var parts = [ClosedRange<Int>]()
+    for number in numbers {
+      if let last = parts.last, last.upperBound + 1 == number { parts[parts.count - 1] = last.lowerBound...number }
+      else { parts.append(number...number) }
+    }
+    let list = parts.map { $0.count == 1 ? "\($0.lowerBound)" : "\($0.lowerBound)–\($0.upperBound)" }
+    return "第 \(list.joined(separator: "、")) 集"
+  }
+
   static func parse(_ raw: String, season: Int) -> Self? {
     let markers = raw.uppercased().matches(of: /(?:^|[^A-Z0-9])S([0-9]{1,3})[ ._-]*E([0-9]{1,4})(?:[ ]*-[ ]*E?([0-9]{1,4}))?(?![A-Z0-9])/)
     guard markers.count == 1, let marker = markers.first, Int(marker.1) == season,
@@ -113,6 +124,12 @@ nonisolated struct DiscInventory: Codable, Equatable, Sendable {
   let partial: Bool
   /// 按本片或本集筛选后仅剩一个候选时可免选。不能代替读盘核验或开放连播。
   var singleCandidate = false
+  /// 部分查找沿用的目录，只作提示。重新读盘时仍按当前文件核对。
+  var uncheckedRoots: Set<DiscPath>?
+  /// 用户在播放面板里点选了这张盘，打开时不再问，也不沿用上次的选择。
+  private(set) var isChosen = false
+  /// 仅本次起播手动选择本集标题。
+  var asksAgain = false
   /// 只用于从本机继续观看卡打开该盘，不写入搜索缓存，也不传给下一集。
   var resume: DiscHomeBookmark.Selection?
   // 只来自本会话已经开过且节目范围明确的盘，不能从整理记录、持久化查找结果恢复。
@@ -131,13 +148,42 @@ nonisolated struct DiscInventory: Codable, Equatable, Sendable {
     return options.count == 1 && options[0].verified && options[0].range != nil && confirmedDiscs[options[0].root] != nil
   }
 
-  private enum CodingKeys: String, CodingKey { case work, entries, partial, singleCandidate }
+  private enum CodingKeys: String, CodingKey { case work, entries, partial, singleCandidate, uncheckedRoots }
+
+  func uncheckedEntries(from previous: [Entry]) -> [Entry] {
+    guard partial else { return [] }
+    let checked = Set(entries.map(\.root))
+    return previous.filter { !checked.contains($0.root) }.map { Entry(root: $0.root, range: $0.range, verified: false) }
+  }
+
+  /// 手动补查只更新输入的目录，其他目录沿用本轮查找的核实状态。
+  func addingMovieFolder(to previous: Self?) -> Self {
+    guard work.season == nil, let previous, previous.work == work, let entry = entries.first else { return self }
+    var unchecked = previous.uncheckedRoots ?? []
+    unchecked.remove(entry.root)
+    return Self(work: work, entries: [entry] + previous.entries.filter { $0.root != entry.root },
+      partial: true, uncheckedRoots: unchecked)
+  }
 
   func candidates(for episode: MoviePilotEpisode?) -> [Entry] {
     guard let episode else { return work.season == nil ? entries : [] }
     guard episode.seasonNumber == work.season, let number = episode.episodeNumber,
       episode.tmdbEpisodeID != nil else { return [] }
     return candidates(number: number)
+  }
+
+  /// 只有一张，又已核对是同一部作品时，不用再请用户选。
+  func soleCandidate(in entries: [Entry]) -> Entry? {
+    guard entries.count == 1, let entry = entries.first, entry.verified || singleCandidate else { return nil }
+    return entry
+  }
+
+  /// 只打开面板显示的那张。自动沿用时仍须核对上次播放的盘指纹。
+  func selecting(_ entry: Entry, explicitly: Bool) -> DiscInventory {
+    var inventory = DiscInventory(work: work, entries: [entry], partial: partial, singleCandidate: singleCandidate)
+    inventory.isChosen = explicitly
+    if !explicitly { inventory.confirmedDiscs[entry.root] = confirmedDiscs[entry.root] }
+    return inventory
   }
 
   func candidates(number: Int) -> [Entry] {
@@ -160,7 +206,7 @@ nonisolated struct DiscInventory: Codable, Equatable, Sendable {
       let number = episode.episodeNumber, number > 0, !entries.isEmpty,
       entries.allSatisfy({ $0.verified && $0.range?.season == work.season }) { return .absent }
     guard !partial, candidates.count == 1, let disc = candidates.first, disc.verified, disc.range != nil else {
-      return .unknown("无法确定下一集的蓝光节目，请在详情页选集")
+      return .unknown("没能确认下一集在盘里的位置，请在详情页选集")
     }
     return .playable(work.item(for: episode))
   }
@@ -177,7 +223,7 @@ final class DiscLibraryConnection: MediaServerConnection {
   nonisolated deinit {}
   let cacheIdentity = UUID()
   let reportingIdentity: PlaybackReportingIdentity
-  let serverName = "MoviePilot 本地原盘"
+  let serverName = "MoviePilot 蓝光原盘"
   let capabilities: ConnectionCapabilities = []
   let additionalPartsCache: AdditionalPartsCachePolicy = .independent
   let filePreparation: PlaybackFilePreparation = .itemOnly

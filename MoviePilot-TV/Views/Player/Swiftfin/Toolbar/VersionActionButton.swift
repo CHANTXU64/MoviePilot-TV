@@ -21,10 +21,10 @@ extension VideoPlayer.PlaybackControls.Toolbar.ActionButtons {
         @Environment(MediaSession.self)
         private var mediaSession
 
-        /// 播放关联原盘时，单个普通版本也要能切回。
+        /// 播放关联原盘时，单个普通版本也要能切回。切走以后原盘也留在菜单里。
         static func isAvailable(for item: MediaPlayerItem?) -> Bool {
             guard let item, let sources = item.baseItem.mediaSources else { return false }
-            return sources.count > 1 || (!sources.isEmpty && item.versionID == nil)
+            return sources.count > 1 || (!sources.isEmpty && (item.versionID == nil || item.offersDisc))
         }
 
         var body: some View {
@@ -38,8 +38,11 @@ extension VideoPlayer.PlaybackControls.Toolbar.ActionButtons {
                             selection: Binding(
                                 get: { playbackItem.versionID },
                                 set: { newID in
-                                    guard let newID,
-                                          newID != playbackItem.versionID,
+                                    guard let newID else {
+                                        if playbackItem.versionID != nil { mediaSession.returnToDisc() }
+                                        return
+                                    }
+                                    guard newID != playbackItem.versionID,
                                           let newSource = versions.first(where: { $0.id == newID })
                                     else { return }
 
@@ -49,7 +52,7 @@ extension VideoPlayer.PlaybackControls.Toolbar.ActionButtons {
                                 }
                             )
                         ) {
-                            if playbackItem.versionID == nil {
+                            if playbackItem.versionID == nil || playbackItem.offersDisc {
                                 Text("蓝光原盘").tag(nil as String?)
                             }
                             ForEach(versions) { version in

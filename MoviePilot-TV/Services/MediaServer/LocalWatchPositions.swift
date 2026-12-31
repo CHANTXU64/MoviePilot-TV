@@ -66,9 +66,8 @@ struct LocalWatchPositions {
   }
   var all: [String: Position] { saved[server] ?? [:] }
 
-  func latest(for itemID: String, identity: String) -> Position? {
-    all.values.filter { $0.context?.itemID == itemID && $0.context?.identity == identity }
-      .max { ($0.updatedAt ?? .distantPast) < ($1.updatedAt ?? .distantPast) }
+  func matching(_ itemID: String, identity: String) -> [String: Position] {
+    all.filter { $0.value.context?.itemID == itemID && $0.value.context?.identity == identity }
   }
 
   @discardableResult
@@ -103,6 +102,14 @@ struct LocalWatchPositions {
       positions[key]?.context?.discBookmark = nil
     }
     library[server] = positions
+    return account.save(library, for: storage)
+  }
+
+  /// 换盘后不再把旧位置列为这部电影的续播入口。原盘放回时仍可按原时间轴取回进度。
+  func detachBookmark(_ key: String, matching position: Position) -> Bool {
+    var library = saved
+    guard position.context?.discBookmark != nil, library[server]?[key] == position else { return false }
+    library[server]?[key]?.context = nil
     return account.save(library, for: storage)
   }
 

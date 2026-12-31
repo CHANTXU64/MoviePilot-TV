@@ -395,7 +395,7 @@ extension VideoPlayer {
             }
         }
 
-        let toastProxy: ToastProxy = .init()
+        let notices = NoticeStack()
 
         @ObservationIgnored
         weak var containerView: VideoPlayer.UIContainerViewController?

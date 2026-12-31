@@ -5,7 +5,10 @@ import Foundation
 @MainActor
 struct PlaybackMemoryFiles {
   private static let legacyKinds: [AccountPreferenceID] = [.trackMemory, .playbackVersionMemory]
-  static let kinds = legacyKinds + [.seriesSkipMemory]
+  /// 用户逐集、逐部电影手动设定的首选文件。
+  private static let preferredFileKinds: [AccountPreferenceID] = [.episodeFileMemory, .movieFileMemory]
+  /// 被系统清理后无法自动补回的手动选择，在播放设置显示丢失日期。
+  static let kinds = legacyKinds + [.seriesSkipMemory] + preferredFileKinds
   /// 自动积累的历史也按账号存文件、随账号清理，不在播放设置显示丢失日期。
   private static let discKinds: [AccountPreferenceID] = [.localWatchPositions, .bluRayMemory, .bluRayPlaylists]
   static let fileKinds = kinds + discKinds + [.libraryRecognitionHistory, .lastPlayedMovieFiles, .lastPlayedSeriesServers, .discSearchResults]
@@ -128,23 +131,27 @@ struct PlaybackMemoryFiles {
   /// 旧版可能留有不再登录的账号。只搬运字节，不合并作品或改变淘汰顺序。
   func migrateLegacy() {
     let keys = defaults.dictionaryRepresentation().keys
-    for kind in Self.legacyKinds + Self.discKinds {
+    for kind in Self.legacyKinds + Self.discKinds + Self.preferredFileKinds {
       let prefix = kind.storageKey(profileKey: "")
       for key in keys where key.hasPrefix(prefix) && key != prefix {
         guard let legacy = defaults.data(forKey: key) else { continue }
         let profile = String(key.dropFirst(prefix.count))
         do {
+          let url = file(kind, profile: profile)
           if Self.discKinds.contains(kind) {
-            // 续播位置和选盘一直使用未压缩的 JSON，保留原编码及账号分区。
-            try write(legacy, to: file(kind, profile: profile), legacyKey: key, trackLoss: false)
+            try write(legacy, to: url, legacyKey: key, trackLoss: false)
             continue
           }
-          let packed = legacy.starts(with: PlaybackMemoryCodec.header)
-          let url = file(kind, profile: profile)
           if let json = PlaybackMemoryCodec.json(from: legacy), isEmptyLegacyMemory(json) {
             try clearFile(url, key: key, clearHistory: false)
             continue
           }
+          // 首选文件和上面的续播位置、选盘一直使用未压缩的 JSON，保留原编码及账号分区。
+          if Self.preferredFileKinds.contains(kind) {
+            try write(legacy, to: url, legacyKey: key, trackLoss: true)
+            continue
+          }
+          let packed = legacy.starts(with: PlaybackMemoryCodec.header)
           let data = packed ? legacy : try PlaybackMemoryCodec.packed(legacy)
           guard packed || PlaybackMemoryCodec.json(from: data) == legacy else { throw CocoaError(.fileReadCorruptFile) }
           try write(data, to: url, legacyKey: key, trackLoss: true)

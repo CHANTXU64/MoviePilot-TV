@@ -39,7 +39,7 @@ nonisolated final class BluRayDisc: Sendable, Equatable {
   @MainActor private(set) var selectionNotice: String?
 
   @MainActor func selectionNotSaved() {
-    selectionNotice = "未能记住这次蓝光选择，仅本次播放有效"
+    selectionNotice = "没能记住这次的选择，下次播放要重新选"
     Logger.warning("[Playback] 未能保存蓝光选择")
   }
   #if TESTING
@@ -63,12 +63,13 @@ nonisolated final class BluRayDisc: Sendable, Equatable {
 
   func makeReader() -> MoviePilotDiscDirectoryReader { MoviePilotDiscDirectoryReader(snapshot) }
   @MainActor var selectedMovie: (DiscWork, DiscInventory.Entry)? {
-    guard let inventory = access.target.movieInventory, let root = snapshot.discRoot,
+    guard access.target.item.kind == .movie, let inventory = access.target.inventory, let root = snapshot.discRoot,
       let entry = inventory.entries.first(where: { $0.root == root }) else { return nil }
     return (inventory.work, entry)
   }
   var durationSeconds: Double { main.durationSeconds }
   var revoked: Bool { !snapshot.lifetime.valid }
+  var canReturn: Bool { snapshot.lifetime.canReturn }
   func closeReaders() { snapshot.lifetime.closeReaders() }
   func revoke() { snapshot.lifetime.revoke() }
   deinit { revoke() }
@@ -113,26 +114,30 @@ nonisolated final class BluRayDisc: Sendable, Equatable {
       let main: TitleInfo
       var episodeRange: DiscEpisodeRange?
       var choice: DiscEpisodeSelector.Choice?
-      let automatic = selector?.automatic(probe.discTitles,
-        complete: !snapshot.incompletePlaylists && probe.discPlaylistInventory?.isComplete == true)
-      if let resume {
+      let complete = !snapshot.incompletePlaylists && probe.discPlaylistInventory?.isComplete == true
+      let automatic = selector?.automatic(probe.discTitles, complete: complete)
+      // 关联电影的目录可以换盘。先用旧播放列表名比较指纹，避免把标题缺失或重名当成换盘。
+      let replacement: DiscHomeBookmark.Selection?
+      if let resume, selector == nil, complete,
+        snapshot.timeline(fingerprint: fingerprint, playlist: resume.playlist) != resume.timeline,
+        await access.target.inventory?.resume == resume {
+        replacement = resume
+      } else { replacement = nil }
+      if let resume, replacement == nil {
         main = try snapshot.resumedTitle(resume, in: probe.discTitles, fingerprint: fingerprint)
         if automatic?.id == main.id { episodeRange = selector?.queueRange }
       } else if snapshot.incompletePlaylists {
         guard selector?.fromQueue != true else { throw DiscError.interrupted }
         let titles = probe.discTitles.filter { $0.durationSeconds.isFinite && $0.durationSeconds > 0 && $0.playlist != nil }
         let selected = try await DiscEpisodeSelector.prompt(selector?.ranked(titles) ?? titles, for: selector?.displayNumber ?? selector?.number,
-          access: access, incomplete: true)
+          closest: selector?.closest(in: titles), access: access, incomplete: true)
         main = selected.title
       } else if let selector {
-        if let title = automatic {
-          main = title
-          episodeRange = selector.queueRange
-        } else {
-          let selected = try await selector.choose(probe.discTitles, access: access, fingerprint: fingerprint, root: snapshot.discRoot)
-          choice = selected
-          main = selected.title
-        }
+        let selected = try await selector.choose(probe.discTitles, access: access, fingerprint: fingerprint,
+          root: snapshot.discRoot, automatic: automatic)
+        choice = selected
+        main = selected.title
+        if automatic?.id == main.id { episodeRange = selector.queueRange }
       } else {
         guard let id = probe.selectedDiscTitleID, let title = probe.discTitles.first(where: { $0.id == id }),
           title.durationSeconds.isFinite, title.durationSeconds > 0 else { throw DiscError.invalidTitle }
@@ -144,6 +149,7 @@ nonisolated final class BluRayDisc: Sendable, Equatable {
       let disc = BluRayDisc(snapshot: snapshot, titles: probe.discTitles, main: main,
         fingerprint: fingerprint, episodeRange: episodeRange, independent: independent || snapshot.incompletePlaylists,
         access: access, recheck: recheck)
+      if let replacement { try await access.confirmMovieReplacement(of: replacement, with: disc) }
       do { try await choice?.save(using: access) }
       catch DiscError.memory { await disc.selectionNotSaved() }
       return disc

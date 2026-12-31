@@ -11,7 +11,7 @@ nonisolated struct FileMemoryOwner: Codable, Equatable, Sendable {
   }
 }
 
-/// 存在当前 MP 账号的偏好分区。只保留复核所需的标识和特征摘要。
+/// 按当前 MP 账号存成文件。只保留复核所需的标识和特征摘要。
 @MainActor
 struct EpisodeFileMemory {
   struct Record: Codable, Equatable {
@@ -89,8 +89,15 @@ struct EpisodeFileMemory {
 
   private func read() throws -> [Record] {
     guard let saved = try data.readData(for: .episodeFileMemory) else { return [] }
-    // 读取失败仍抛出，不能覆盖读不到的偏好。损坏的内容只在用户再次保存时被替换。
+    // 读取失败仍抛出，不能覆盖读不到的文件。损坏的内容只在用户再次保存时被替换。
     return (try? JSONDecoder().decode([Record].self, from: saved)) ?? []
+  }
+
+  /// 没有记录时不留空文件，否则它被系统清理后会误报记忆丢失。
+  @discardableResult
+  private func write(_ records: [Record], policy: AccountPreferenceWritePolicy) -> Bool {
+    guard !records.isEmpty else { return data.setData(nil, for: .episodeFileMemory, policy: policy) }
+    return data.save(records, for: .episodeFileMemory, policy: policy)
   }
 
   func records(for series: Int) -> [Record] {
@@ -102,7 +109,8 @@ struct EpisodeFileMemory {
     let saved = (try? read()) ?? []
     let history = (try? serverHistory()) ?? []
     let clearedHistory = data.setData(nil, for: .lastPlayedSeriesServers) && data.data(for: .lastPlayedSeriesServers) == nil
-    let clearedFiles = data.setData(nil, for: .episodeFileMemory) && data.data(for: .episodeFileMemory) == nil
+    let clearedFiles = data.setData(nil, for: .episodeFileMemory, clearLossHistory: true)
+      && data.data(for: .episodeFileMemory) == nil
     var series = Set<Int>()
     if clearedHistory { series.formUnion(history.map(\.series)) }
     if clearedFiles { series.formUnion(saved.map(\.series)) }
@@ -116,7 +124,7 @@ struct EpisodeFileMemory {
       $0.series == record.series && $0.episode == record.episode && $0.owner == record.owner && $0.copy == record.copy
     }
     saved.append(record)
-    return data.save(Array(saved.suffix(PlaybackMemoryCodec.entryLimit)), for: .episodeFileMemory, policy: .userIntent)
+    return write(Array(saved.suffix(PlaybackMemoryCodec.entryLimit)), policy: .userIntent)
   }
 
   /// 首次核实到服务器 ID 后原位补充，不能改变同集不同副本的优先级。
@@ -124,13 +132,13 @@ struct EpisodeFileMemory {
     guard record.instance == nil, current.instance != nil,
       var saved = try? read(), let index = saved.firstIndex(of: record) else { return }
     saved[index] = current
-    data.save(saved, for: .episodeFileMemory, policy: .maintenance)
+    write(saved, policy: .maintenance)
   }
 
   @discardableResult
   func remove(_ record: Record, policy: AccountPreferenceWritePolicy) -> Bool {
     guard var saved = try? read(), let index = saved.firstIndex(of: record) else { return false }
     saved.remove(at: index)
-    return data.save(saved, for: .episodeFileMemory, policy: policy)
+    return write(saved, policy: policy)
   }
 }

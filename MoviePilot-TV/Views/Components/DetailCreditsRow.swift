@@ -62,6 +62,7 @@ struct DetailCreditsRow: View {
   let loadMoreCast: (Person.ID) async -> Void
   let onRetryCast: () -> Void
   let onOpen: (Person) -> Void
+  var serverPortrait: ((Person) -> URL?)? = nil
 
   private var memoryOptimization = MemoryOptimizationSettings()
   @State private var crewAnchorID: Person.ID?
@@ -206,7 +207,7 @@ struct DetailCreditsRow: View {
   }
 
   private func card(_ person: Person, staffImageURL: URL? = nil, loadsImage: Bool) -> some View {
-    PersonCard(person: person, staffImageUrl: staffImageURL, loadsImage: loadsImage) {
+    PersonCard(person: person, staffImageUrl: serverPortrait?(person) ?? staffImageURL, loadsImage: loadsImage) {
       onOpen(person)
     }
   }

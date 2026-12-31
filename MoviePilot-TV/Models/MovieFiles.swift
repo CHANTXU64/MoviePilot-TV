@@ -120,6 +120,23 @@ nonisolated struct MovieFileOption: Equatable, Sendable, Identifiable {
   var file: MovieFile
   var details: EpisodeFileDetails?
   var isReadingDetails = false
+  struct Bookmark: Equatable, Sendable {
+    let root: DiscPath
+    let key: String
+    let state: PlaybackWatchState
+  }
+  /// 同一条目的普通版更新后，已核实的原盘仍可从菜单选择。
+  var bookmarks: [Bookmark] = []
+  var resumeRoot: DiscPath? {
+    guard let data = file.localWatchState?.localDisc?.discBookmark else { return nil }
+    return bookmarks.first { $0.state.localDisc?.discBookmark == data }?.root
+  }
+  var serverOption: Self {
+    var selected = self
+    selected.file.localWatchState = nil
+    return selected
+  }
+
   var id: ServerFileRef { file.id }
   var canChangePreference: Bool {
     file.memoryOwner != nil && (file.isPreferred || !isReadingDetails)
@@ -313,12 +330,15 @@ struct MovieFileMemory {
         file: file.file, owner: owner, primarySource: previous?.primarySource ?? movie.primarySource,
         works: Set(ids.map { "\($0.key)=\($0.value)" })))
     }
+    // 没有记录时不留空文件，否则它被系统清理后会误报记忆丢失。
+    guard !saved.isEmpty else { return data.setData(nil, for: key, policy: policy) }
     return data.save(Array(saved.suffix(PlaybackMemoryCodec.entryLimit)), for: key, policy: policy)
   }
 
-  /// 显式清除也能删除损坏的偏好。
+  /// 显式清除也能删除损坏的记录。
   func clear() -> Bool {
     let history = data.setData(nil, for: .lastPlayedMovieFiles) && data.data(for: .lastPlayedMovieFiles) == nil
-    return data.setData(nil, for: .movieFileMemory) && data.data(for: .movieFileMemory) == nil && history
+    return data.setData(nil, for: .movieFileMemory, clearLossHistory: true)
+      && data.data(for: .movieFileMemory) == nil && history
   }
 }

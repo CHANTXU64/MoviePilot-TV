@@ -4436,6 +4436,28 @@ extension SessionAccountOwnershipTests {
     XCTAssertNil(model.mutationRetryMessage)
   }
 
+  func testBatchDeleteKeepsRetryHintAfterEarlierFailure() async throws {
+    let manager = try await login()
+    await expireBearer()
+    let path = "/history/transfer"
+    let rows = #"[{"id":10,"type":"电影","title":"A","status":true},{"id":11,"type":"电影","title":"B","status":true}]"#
+    let model = TransferHistoryViewModel(apiService: manager.current)
+    model.items = try JSONDecoder().decode([TransferHistory].self, from: Data(rows.utf8))
+    await stub.respond(path, json: #"{"list":\#(rows),"total":2}"#)
+    await stub.holdNext(path, method: "GET")
+    model.deleteSelected(items: model.items, deleteSource: true, deleteDest: true,
+      sourceSession: model.captureMutationSession())
+    await stub.waitForRequest(path: "/api/v1" + path)
+    await stub.respond(path, json: #"{"success":false,"message":"/media/a.mkv 删除失败"}"#)
+    await stub.resumeHeld(holdingNext: path)
+    await stub.waitForRequest(path: "/api/v1" + path, count: 2)
+    await stub.respond(path, status: 401)
+    await stub.resumeHeld()
+    try await waitForState { !model.isDeleting }
+    XCTAssertEqual(
+      model.errorMessage, "1 条记录删除失败：/media/a.mkv 删除失败。登录已自动恢复，id: 11 及剩余记录没有删除，请再操作一次")
+  }
+
   func testLateChallengeDuringLoginBackoffReturnsFailureWithoutNewAttempt() async throws {
     for streaming in [false, true] {
       let manager = try await login()
@@ -4556,6 +4578,10 @@ extension SessionAccountOwnershipTests {
     await stub.waitForRequest(path: "/api/v1/system/global", count: 2)
     let concurrent = Task { try await api.fetchSearchableSites() }
     XCTAssertEqual(api.token, "viewer")
+    // 凭据被拒时站点来源已变，两次读取各自等换票。让新列表等到两者都加入，才能确定只读一次。
+    await stub.resumeHeld(holdingNext: "/site")
+    await stub.waitForRequest(path: "/api/v1/site")
+    try await waitForState { api.sessionScope.searchableSites.waitingCallers(for: "search") == 2 }
     await stub.resumeHeld()
     for load in [search, concurrent] {
       let scope = try await load.value

@@ -172,13 +172,14 @@ struct PlaybackProgressRead {
   /// 仅在判断观看记录时补齐分段。建索引、播放中查上下集不应触发整季的额外请求。
   func includingParts(
     _ items: [ServerMediaItem], on connection: any MediaServerConnection, workTMDBID: Int? = nil, forceRefresh: Bool = false,
-    checkingContinuation: Bool = false, budget: Duration = .seconds(MediaServerHTTP.quickTimeout)
+    checkingContinuation: Bool = false, budget: Duration = .seconds(MediaServerHTTP.quickTimeout),
+    lastWatchedCopies: ([ServerMediaItem]) -> [Int] = PlaybackEpisodeProgress.lastWatchedCopies(in:)
   ) async throws -> [ServerMediaItem] {
     let deadline = ContinuousClock.now.advanced(by: budget)
     var files = primary.isEmpty ? items : items.map { applying(to: $0, on: connection) }
     // 缺少分段数的集摘要不能证明整集完成，排队超时的副本也不能促使跳集。
-    if checkingContinuation {
-      for i in PlaybackEpisodeProgress.lastWatchedCopies(in: files) where files[i].isEpisodeSummary && files[i].partCount == nil {
+    if checkingContinuation, files.contains(where: { $0.isEpisodeSummary && $0.partCount == nil && $0.watchState.completed }) {
+      for i in lastWatchedCopies(files) where files[i].isEpisodeSummary && files[i].partCount == nil {
         files[i].partList = .unverified
       }
     }

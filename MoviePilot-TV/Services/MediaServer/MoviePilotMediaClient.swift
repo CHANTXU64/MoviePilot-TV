@@ -9,6 +9,7 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
   let server: String?
   private(set) var server_type: String?
   let item_type, title: String
+  private let isExtra: Bool
   let series_name, overview, premiere_date, official_rating: String?
   let season_number, episode_number, part_count, child_count: Int?
   let rating, duration_ms, resume_position_ms: Double?
@@ -16,15 +17,24 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
   let discMetadata: BluRayMetadata
   let tmdb_id, tvdb_id, imdb_id, douban_id: String?
   let media_sources: [Source]?
+  let poster, backdrop, thumb: String?
+  let useCookies: Bool?
+  let genres: [String]
+  let people: [Credit]
+
+  struct Credit: Decodable, Sendable {
+    let name: String
+    let type, role, image: String?
+  }
   let chapters: [Chapter]?
   private(set) var parts: [Part]?
 
   private enum CodingKeys: String, CodingKey {
     case item_id, series_id, season_id, server, server_type, item_type, title, series_name, overview
-    case original_title, year, media_source, media_id
+    case original_title, year, media_source, media_id, extra_type, ExtraType
     case premiere_date, official_rating, season_number, episode_number, part_count, child_count, rating
     case duration_ms, resume_position_ms, played, can_play, tmdb_id, tvdb_id, imdb_id, douban_id
-    case media_sources, chapters, parts
+    case media_sources, chapters, parts, poster, backdrop, thumb, use_cookies, genres, people
   }
 
   init(from decoder: Decoder) throws {
@@ -35,10 +45,19 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
     season_id = try fields.decodeIfPresent(String.self, forKey: .season_id)
     server = try fields.decodeIfPresent(String.self, forKey: .server)
     server_type = try fields.decodeIfPresent(String.self, forKey: .server_type)
+    isExtra = [CodingKeys.extra_type, .ExtraType].contains {
+      (try? fields.decode(String.self, forKey: $0))?.nilIfBlank != nil
+    }
     item_type = fields.contains(.item_type) ? try fields.decode(String.self, forKey: .item_type) : "Movie"
     title = try fields.decode(String.self, forKey: .title)
     series_name = try? fields.decode(String.self, forKey: .series_name)
     overview = try? fields.decode(String.self, forKey: .overview)
+    poster = try? fields.decode(String.self, forKey: .poster)
+    backdrop = try? fields.decode(String.self, forKey: .backdrop)
+    thumb = try? fields.decode(String.self, forKey: .thumb)
+    useCookies = try? fields.decode(Bool.self, forKey: .use_cookies)
+    genres = (try? fields.decode([LossyDecodable<String>].self, forKey: .genres))?.compactMap { $0.value?.nilIfBlank } ?? []
+    people = (try? fields.decode([LossyDecodable<Credit>].self, forKey: .people))?.compactMap { $0.value } ?? []
     official_rating = try? fields.decode(String.self, forKey: .official_rating)
     rating = try? fields.decode(Double.self, forKey: .rating)
     premiere_date = try fields.decodeIfPresent(String.self, forKey: .premiere_date)
@@ -178,7 +197,7 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
   ) -> ServerMediaItem? {
     guard let id = item_id?.nilIfBlank else { return nil }
     // 飞牛未归类的单个视频在详情接口返回 Video 且允许直接播放；
-    // Emby 的后续分卷段也可能是 Video，不能作为独立正片，只能由分卷列表点名（partSourceID != nil）。
+    // 分卷点名的 Video 保留原有的分段身份。独立视频只能从明确的媒体库入口播放。
     let isStandaloneTrimemediaVideo =
       partSourceID == nil && item_type.lowercased() == "video"
       && server_type?.lowercased() == MediaServerType.trimemedia.rawValue
@@ -187,6 +206,7 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
     case "series": .series
     case "episode": .episode
     case "video" where isStandaloneTrimemediaVideo: .movie
+    case "video" where partSourceID == nil && !isExtra && ["emby", "jellyfin"].contains(server_type?.lowercased() ?? ""): .video
     default: .other
     }
     // 预览、取流和原位重试都要核对同一片源，避免按另一剪辑的片长判断这段已完成。
@@ -211,7 +231,7 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
       id: id, kind: kind, name: title, seriesName: series_name, seasonNumber: season_number ?? season,
       episodeNumber: episode_number, episodeNumberEnd: lastEpisode, runtimeSeconds: seconds,
       resumePositionSeconds: max(0, resume_position_ms ?? 0) / 1000, played: played == true,
-      hasFile: (kind == .movie || kind == .episode || partVideo) && can_play != false,
+      hasFile: (kind == .movie || kind == .episode || kind == .video || partVideo) && can_play != false,
       externalIDs: workIDs ?? normalizedIDs,
       premiereDate: premiere_date, seriesID: series_id ?? seriesID, overview: overview,
       communityRating: rating, officialRating: official_rating)
@@ -460,8 +480,35 @@ struct MoviePilotMediaClient: Sendable {
     return result
   }
 
+  /// 未开启应用内播放时只使用媒体库浏览权限。旧版 MP 不提供播放连接。
+  private func checkListing(_ browseOnly: Bool) throws {
+    if !browseOnly { return try check() }
+    try scope.check()
+    try validate()
+    guard scope.apiService?.canBrowseLibrary(on: .init(name: server.name, destination: server.destination)) == true
+    else { throw CancellationError() }
+  }
+
+  private func listing(
+    _ path: String, seriesID: String, params: [String: String?] = [:],
+    semantics: RequestSemantics, browseOnly: Bool
+  ) async throws -> [MoviePilotMediaItem] {
+    if browseOnly {
+      try checkListing(true)
+      return try await scope.withAPI { api in
+        var query = params
+        query["server"] = server.name
+        query["itemid"] = seriesID
+        let data = try await api.libraryData(on: .init(name: server.name, destination: server.destination),
+          path: path, params: query, forceRefresh: true)
+        return try await api.decodeOrUnwrap([MoviePilotMediaItem].self, from: data)
+      }
+    }
+    return try await browse { try await read(path, itemID: seriesID, params: params, semantics: semantics) }
+  }
+
   private func episodes(
-    _ season: MoviePilotMediaItem, seriesID: String, semantics: RequestSemantics = .read
+    _ season: MoviePilotMediaItem, seriesID: String, semantics: RequestSemantics = .read, browseOnly: Bool = false
   ) async throws -> [ServerMediaItem] {
     let id = season.seasonItemID
     let number = season.season_number
@@ -469,9 +516,8 @@ struct MoviePilotMediaClient: Sendable {
       season.series_id == nil || season.series_id == seriesID,
       id != nil || (number ?? -1) >= 0 else { throw invalidEpisodes }
     let params = id.map { ["season_id": $0] } ?? ["season": number.map(String.init)]
-    let list: [MoviePilotMediaItem] = try await browse {
-      try await read("/mediaserver/season-episodes", itemID: seriesID, params: params, semantics: semantics)
-    }
+    let list = try await listing("/mediaserver/season-episodes", seriesID: seriesID, params: params,
+      semantics: semantics, browseOnly: browseOnly)
     let readAt = scope.now()
     return try list.map { response in
       let entry = scope.items.covering(response.normalized(for: server), on: server)
@@ -481,6 +527,9 @@ struct MoviePilotMediaClient: Sendable {
       else { throw invalidEpisodes }
       file.episodeSeasonID = entry.season_id ?? id
       file.episodeListingReadAt = readAt
+      if let image = entry.thumb?.nilIfBlank ?? entry.poster?.nilIfBlank {
+        file.thumbnailURL = scope.apiService?.getMediaServerPosterImageURL(image: image, useCookies: entry.useCookies)
+      }
       return file
     }
   }
@@ -490,10 +539,12 @@ struct MoviePilotMediaClient: Sendable {
     return .init(season: season, reason: "“\(server.name)”的\(region)未读全，\(reason)。请重新核对或手动选集", kind: kind)
   }
 
-  private func readSeason(_ season: MoviePilotMediaItem, seriesID: String, hasOtherSeasons: Bool) async throws -> ServerEpisodeRead {
+  private func readSeason(
+    _ season: MoviePilotMediaItem, seriesID: String, hasOtherSeasons: Bool, refresh: Bool, browseOnly: Bool
+  ) async throws -> ServerEpisodeRead {
     let unread = ServerEpisodeRead.UnreadSeason(id: season.seasonItemID, number: season.season_number)
     do {
-      let files = try await episodes(season, seriesID: seriesID)
+      let files = try await episodes(season, seriesID: seriesID, semantics: refresh ? .freshRead : .read, browseOnly: browseOnly)
       var result = ServerEpisodeRead(items: files)
       // 季统计可能包含缺失集、合并集或特别篇，不能和返回条目数作等值比较。
       if files.isEmpty, let count = season.child_count, count > 0 {
@@ -506,7 +557,7 @@ struct MoviePilotMediaClient: Sendable {
     } catch {
       try PlaybackServerPool.rethrowIfInterrupted(error)
       try Task.checkCancellation()
-      try check()
+      try checkListing(browseOnly)
       // 账号和权限错误中止整轮。单季数据异常时也保留其他季，唯一一季无法读取则保留原错误。
       guard hasOtherSeasons, Self.isUnreadListing(error) else { throw error }
       let failure = gap(season.season_number, PlaybackError.message(for: error))
@@ -760,30 +811,72 @@ struct MoviePilotMediaClient: Sendable {
     MediaServerType(rawValue: server.type.lowercased()) == .vyo && count >= 100
   }
 
-  func episodes(seriesID: String) async throws -> ServerEpisodeRead {
-    let seriesID = server.playbackItemID(seriesID)
-    let seasons: [MoviePilotMediaItem] = try await browse {
-      try await read("/mediaserver/seasons", itemID: seriesID)
+  /// 季列表和分集列表可能只在一边返回季编号或季号。只用本次按季查询的结果补齐分组。
+  private func recordSeason(_ season: MoviePilotMediaItem, files: [ServerMediaItem], in read: inout ServerEpisodeRead) {
+    typealias Season = LibraryEpisodeDirectory.Season
+    func record(_ key: Season) {
+      read.seasonOrder.append(key)
+      if season.belongs(to: server) { read.seasonTitles[key] = season.title.nilIfBlank }
     }
+    let id = season.seasonItemID
+    let number = season.season_number
+    guard !files.isEmpty, id == nil || number == nil else {
+      record(Season(id: id, number: number))
+      return
+    }
+    // 只有本批分集一致时才能用其中一集补全另一集。不同原生编号的同号季仍然分开。
+    let ids = Set(files.compactMap(\.episodeSeasonID))
+    let numbers = Set(files.compactMap(\.seasonNumber))
+    var seen = Set<Season>()
+    for file in files {
+      let key = Season(id: file.episodeSeasonID ?? (ids.count == 1 ? ids.first : nil),
+        number: file.seasonNumber ?? (numbers.count == 1 ? numbers.first : nil))
+      if seen.insert(key).inserted { record(key) }
+      if file.episodeSeasonID != key.id || file.seasonNumber != key.number { read.seasonOverrides[file.id] = key }
+    }
+  }
+
+  func episodes(
+    seriesID: String, refresh: Bool = false, browseOnly: Bool = false,
+    preferredSeason: Int? = nil, preview: (@MainActor (ServerEpisodeRead) -> Void)? = nil
+  ) async throws -> ServerEpisodeRead {
+    let seriesID = server.playbackItemID(seriesID)
+    let seasons = try await listing("/mediaserver/seasons", seriesID: seriesID,
+      semantics: refresh ? .freshRead : .read, browseOnly: browseOnly)
+    let normalizedSeasons = seasons.map { $0.normalized(for: server) }
     let hasOtherSeasons = seasons.count > 1
     var lists = Array(repeating: ServerEpisodeRead(items: []), count: seasons.count)
     try await withThrowingTaskGroup(of: (Int, ServerEpisodeRead).self) { group in
-      for (index, season) in seasons.enumerated() {
-        if index >= Self.seasonConcurrency, let (offset, read) = try await group.next() { lists[offset] = read }
-        try check()
-        let normalized = season.normalized(for: server)
-        group.addTask { (index, try await readSeason(normalized, seriesID: seriesID, hasOtherSeasons: hasOtherSeasons)) }
+      var order = Array(seasons.indices)
+      let first = preferredSeason.flatMap { number in seasons.firstIndex { $0.season_number == number } }
+        ?? seasons.firstIndex { $0.season_number != 0 } ?? order.first
+      if preview != nil, let first { order.remove(at: first); order.insert(first, at: 0) }
+      @MainActor func accept(_ index: Int, _ read: ServerEpisodeRead) throws {
+        try checkListing(browseOnly)
+        lists[index] = read
+        if index == first, hasOtherSeasons, let preview, !read.items.isEmpty {
+          var early = read
+          recordSeason(normalizedSeasons[index], files: read.items, in: &early)
+          preview(early)
+        }
       }
-      for try await (index, read) in group { lists[index] = read }
+      for (offset, index) in order.enumerated() {
+        if offset >= Self.seasonConcurrency, let (index, read) = try await group.next() { try accept(index, read) }
+        try checkListing(browseOnly)
+        let normalized = normalizedSeasons[index]
+        group.addTask { (index, try await readSeason(normalized, seriesID: seriesID, hasOtherSeasons: hasOtherSeasons,
+          refresh: refresh, browseOnly: browseOnly)) }
+      }
+      for try await (index, read) in group { try accept(index, read) }
     }
     try Task.checkCancellation()
-    try check()
+    try checkListing(browseOnly)
     let files = lists.flatMap(\.items)
     var gaps = lists.flatMap(\.gaps)
     if capped(seasons.count) { gaps.append(gap(nil, "季列表可能还有下一页", kind: .possibleNextPage)) }
     var seen = Set<String>()
     let duplicates = Set(files.compactMap { seen.insert($0.id).inserted ? nil : $0.id })
-    if !duplicates.isEmpty { gaps.append(gap(nil, "单集编号重复")) }
+    if !duplicates.isEmpty { gaps.append(gap(nil, "单集编号重复", kind: .conflictingIDs)) }
     var unique = files.filter { !duplicates.contains($0.id) }
     for index in unique.indices {
       let key = PlaybackItemCache.Key(server: server, itemID: unique[index].id)
@@ -792,9 +885,11 @@ struct MoviePilotMediaClient: Sendable {
       }
     }
     var result = ServerEpisodeRead(items: unique, unreadSeasons: Set(lists.flatMap(\.unreadSeasons)), gaps: gaps)
+    for (season, list) in zip(normalizedSeasons, lists) {
+      recordSeason(season, files: list.items, in: &result)
+    }
     if MediaServerType(rawValue: server.type.lowercased()) == .vyo, duplicates.isEmpty {
-      result.supplementalSeasons = zip(seasons, lists).compactMap { raw, read in
-        let season = raw.normalized(for: server)
+      result.supplementalSeasons = zip(normalizedSeasons, lists).compactMap { season, read in
         guard season.belongs(to: server), season.item_type.lowercased() == "season",
           season.series_id == nil || season.series_id == seriesID,
           !read.items.isEmpty || read.gaps.isEmpty else { return nil }

@@ -74,7 +74,7 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
       },
       onReset: { @MainActor in reader.restart() },
       onPageLoaded: { @MainActor items in
-        apiService.accountData.collectSearchNames(items.map(\.title), tier: .discovery)
+        apiService.accountData.collectSearchNames(items.filter { $0.playbackKind != .video }.map(\.title), tier: .discovery)
       }
     )
     // 网格在错误终态后由分页器按冷却补一次恢复检查。
@@ -229,7 +229,7 @@ final class MediaLibraryBrowseViewModel: ObservableObject {
     while !unread.isEmpty {
       let page = Array(unread.suffix(Self.pageSize))
       unread.removeLast(page.count)
-      guard await home.loadLibraryLinks(for: page, on: server),
+      guard await home.loadLibraryLinks(for: page, on: server, library: request.library),
         !Task.isCancelled, !paginator.isRetired, linkedCards?.server == server else { return }
       linkedCards?.ids.formUnion(page.map(\.id))
     }

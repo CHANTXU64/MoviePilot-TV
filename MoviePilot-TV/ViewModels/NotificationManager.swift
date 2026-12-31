@@ -27,7 +27,7 @@ enum NotificationType {
   var tintColor: Color {
     switch self {
     case .info:
-      return .blue
+      return .primary
     case .success:
       return .green
     case .warning:
@@ -40,13 +40,13 @@ enum NotificationType {
   var icon: String {
     switch self {
     case .info:
-      AppSymbol.info
+      AppSymbol.noticeInfo
     case .success:
-      AppSymbol.success
+      AppSymbol.noticeSuccess
     case .warning:
-      AppSymbol.warning
+      AppSymbol.noticeWarning
     case .error:
-      AppSymbol.failure
+      AppSymbol.noticeFailure
     }
   }
 }
@@ -56,11 +56,11 @@ class NotificationManager: ObservableObject {
   // 显式非隔离析构，避开 tvOS 18 的隔离析构回部署崩溃。
   nonisolated deinit {}
 
-  @Published private(set) var isShowing: Bool = false
-  @Published private(set) var message: String = ""
-  @Published private(set) var type: NotificationType = .info
+  let stack = NoticeStack()
+  var isShowing: Bool { !stack.notices.isEmpty }
+  /// 最新一条的文字。
+  var message: String { stack.notices.first?.message ?? "" }
 
-  private var task: Task<Void, Never>?
   private var cancellables = Set<AnyCancellable>()
 
   func showDetailAccessDenied() {
@@ -71,8 +71,7 @@ class NotificationManager: ObservableObject {
     manager.sessions.map(\.instanceID).removeDuplicates().dropFirst()
       .sink { [weak self] _ in
         guard let self else { return }
-        self.task?.cancel()
-        self.isShowing = false
+        self.stack.clear()
         self.pageSender = nil
       }
       .store(in: &cancellables)
@@ -97,7 +96,7 @@ class NotificationManager: ObservableObject {
 
     manager.notifications(.searchSitesLoading)
       .sink { [weak self] _ in
-        self?.show(message: "正在加载站点，请稍后再按一次搜索。", type: .info, duration: 2)
+        self?.show(message: "正在加载站点，请稍后再按一次搜索。", type: .info, duration: 3)
       }
       .store(in: &cancellables)
 
@@ -138,7 +137,7 @@ class NotificationManager: ObservableObject {
       .sink { [weak self] _ in
         self?.show(
           message: "登录状态多次验证失败，下次操作时会自动重试。若仍失败，请检查服务器连接或退出后重新登录。",
-          type: .warning, duration: 8
+          type: .warning
         )
       }
       .store(in: &cancellables)
@@ -147,7 +146,7 @@ class NotificationManager: ObservableObject {
       .sink { [weak self] _ in
         self?.show(
           message: "服务器要求跳转，登录验证已暂停。请在设置中核对服务器地址。如需修改地址，请添加账号。修好后下次操作时会自动重试。",
-          type: .warning, duration: 10
+          type: .warning
         )
       }
       .store(in: &cancellables)
@@ -156,9 +155,9 @@ class NotificationManager: ObservableObject {
   /// 根节点负责显示，实例内的页面只拿到绑定本实例的发送端。
   /// 换票沿用同一发送端；页面任务晚于实例结束时，连根节点的计时器也不能碰。
   private var pageSender: (source: APIServiceSessionSnapshot, sender: NotificationManager)?
-  private var forward: ((String, NotificationType, TimeInterval) -> Void)?
+  private var forward: ((String, NotificationType, TimeInterval?) -> Void)?
 
-  private init(forward: @escaping (String, NotificationType, TimeInterval) -> Void) {
+  private init(forward: @escaping (String, NotificationType, TimeInterval?) -> Void) {
     self.forward = forward
   }
 
@@ -173,22 +172,8 @@ class NotificationManager: ObservableObject {
     return sender
   }
 
-  func show(message: String, type: NotificationType = .info, duration: TimeInterval = 5) {
+  func show(message: String, type: NotificationType = .info, duration: TimeInterval? = nil) {
     if let forward { return forward(message, type, duration) }
-    task?.cancel()
-    self.message = message
-    self.type = type
-    withAnimation(.spring()) {
-      self.isShowing = true
-    }
-
-    task = Task { [weak self] in
-      let nanoseconds = UInt64(max(0, duration) * 1_000_000_000)
-      try? await Task.sleep(nanoseconds: nanoseconds)
-      guard !Task.isCancelled, let self else { return }
-      withAnimation(.spring()) {
-        self.isShowing = false
-      }
-    }
+    stack.present(message, type: type, duration: duration)
   }
 }

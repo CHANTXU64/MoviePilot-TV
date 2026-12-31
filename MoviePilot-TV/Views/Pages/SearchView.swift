@@ -134,7 +134,6 @@ struct SearchView: View {
     }
     .environment(\.pageImageLifecycle, navigationCoordinator.rootLifecycle)
     .environmentObject(navigationCoordinator)
-    .environmentObject(subscriptionHandler)
     .onAppear { updateStackForeground() }
     .onChange(of: isSelected) { _, _ in updateStackForeground() }
     .onChange(of: scenePhase) { _, _ in updateStackForeground() }
@@ -257,6 +256,7 @@ struct SearchView: View {
       UnifiedSearchResult(
         viewModel: viewModel,
         imageLifecycle: navigationCoordinator.rootLifecycle,
+        subscriptionHandler: subscriptionHandler,
         onShareTapped: { share in
           guard apiService.accessPolicy.canViewShares else { return }
           subscriptionHandler.forkSheetRequest = share
@@ -351,6 +351,7 @@ struct SearchView: View {
       title: nil,
       rowId: "trending",
       items: trending.items,
+      subscriptionHandler: subscriptionHandler,
       // 热门行只取第一页，没有加载更多，也就不会出现行尾的加载或重试。
       tail: .none,
       loadsPageImages: true,
@@ -496,17 +497,8 @@ struct SearchView: View {
 struct UnifiedSearchResult: View {
   @ObservedObject var viewModel: SearchViewModel
   @ObservedObject var imageLifecycle: PageImageLifecycle
+  let subscriptionHandler: SubscriptionHandler
   let onShareTapped: (SubscribeShare) -> Void
-
-  init(
-    viewModel: SearchViewModel,
-    imageLifecycle: PageImageLifecycle,
-    onShareTapped: @escaping (SubscribeShare) -> Void
-  ) {
-    self.viewModel = viewModel
-    self.imageLifecycle = imageLifecycle
-    self.onShareTapped = onShareTapped
-  }
 
   /// 结果行行尾状态：直接读分页器的实时值，搜索页没有出栈转场，不需要冻结。
   private static func rowTail<Item: Identifiable>(for paginator: Paginator<Item>?) -> DetailShelfTail {
@@ -530,6 +522,7 @@ struct UnifiedSearchResult: View {
         title: title,
         rowId: rowId,
         items: items,
+        subscriptionHandler: subscriptionHandler,
         tail: Self.rowTail(for: paginator),
         loadsPageImages: true,
         isUpdating: isUpdating,
@@ -602,6 +595,8 @@ struct UnifiedSearchResult: View {
         BestResultRow(
           title: "最佳结果",
           items: bestResults,
+          subscriptionHandler: subscriptionHandler,
+          searchID: viewModel.moviePaginator?.listID,
           loadsPageImages: true,
           isUpdating: isUpdating,
           onShareTapped: onShareTapped,
@@ -727,25 +722,28 @@ struct SearchResultScroll<Content: View>: View {
   /// 焦点换到某一行时把整行滚到屏幕正中，和详情页一致。
   ///
   /// 系统只滚到刚好露出焦点，焦点行贴在屏幕底部、下一行完全看不见，再往下按会猛跳一大段。
-  /// 第一行交给系统：键盘收起后系统不让内容顶部高过收起的搜索栏，第一行居中会先上去再被系统拉回来。
+  /// 第一行不居中：键盘收起后系统不让内容顶部高过收起的搜索栏，居中会先上去再被系统拉回来。
+  /// 从下面回到第一行时滚回页顶，让键盘重新展开；键盘收着时上方只有居中的范围栏，靠边的卡片按上到不了。
+  /// 从搜索框或范围栏下来时本来就在页顶，交给系统。
   /// 和详情页一样不在末尾留空白，靠后的行居中时由滚动区停在末尾。
-  private func scrollToFocusedRow(_ row: String, proxy: ScrollViewProxy) {
-    guard row != firstRow else { return rowScroll.cancel() }
-    rowScroll.move(proxy, to: row, anchor: .bottom, reduceMotion: reduceMotion)
+  private func scrollToFocusedRow(_ row: String, from previous: String?, proxy: ScrollViewProxy) {
+    let isFirst = row == firstRow
+    if isFirst, previous == nil { return rowScroll.cancel() }
+    rowScroll.move(proxy, to: row, anchor: isFirst ? .top : .bottom, reduceMotion: reduceMotion)
   }
 
   var body: some View {
     ScrollViewReader { proxy in
       resultsScrollView
         // 焦点回到搜索框或范围栏时为 nil，再下来也算换行。
-        .onChange(of: focusedRow) { _, row in
+        .onChange(of: focusedRow) { previous, row in
           guard let row else {
             rowScroll.cancel()
             return
           }
           rowScroll.schedule {
             guard focusedRow == row else { return }
-            scrollToFocusedRow(row, proxy: proxy)
+            scrollToFocusedRow(row, from: previous, proxy: proxy)
           }
         }
         .onDisappear { rowScroll.reset() }
@@ -780,8 +778,12 @@ extension View {
   func scrollRow(_ row: String, layout: SearchRowLayout) -> some View {
     focused(layout.focusedRow, equals: row)
       .background {
-        layout.scroll.bottomAlignedRowMarker(
-          row, centered: row != layout.firstRow && layout.markerHeight > 0, height: layout.markerHeight)
+        if row == layout.firstRow {
+          layout.scroll.pageMarker(row)
+        } else {
+          layout.scroll.bottomAlignedRowMarker(
+            row, centered: layout.markerHeight > 0, height: layout.markerHeight)
+        }
       }
   }
 }
@@ -794,6 +796,7 @@ struct ResultRow: View {
   let title: String?
   let rowId: String
   let items: [MediaInfo]
+  let subscriptionHandler: SubscriptionHandler
   let tail: DetailShelfTail
   let loadsPageImages: Bool
   /// 新一轮检索还在跑、这一行显示的仍是上一轮的卡片：标题上给一个加载指示。
@@ -801,7 +804,6 @@ struct ResultRow: View {
   let onLoadMore: (MediaInfo.ID?) -> Void
   let onRetry: () -> Void
   let onShareTapped: (SubscribeShare) -> Void
-  @EnvironmentObject var subscriptionHandler: SubscriptionHandler
   @EnvironmentObject private var navigationCoordinator: ImageNavigationCoordinator
   @EnvironmentObject private var mediaActionHandler: MediaActionHandler
 
@@ -869,9 +871,7 @@ struct ResultRow: View {
               }
             )
             .focused($focusedItemId, equals: item.id)
-            .mediaContextMenu(
-              item: item
-            )
+            .mediaContextMenu(item: item, subscriptionHandler: subscriptionHandler)
           }
 
           switch tail {
@@ -1048,12 +1048,13 @@ private struct BestResultRow: View {
   private var memoryOptimization = MemoryOptimizationSettings()
   let title: String
   let items: [BestResultItem]
+  let subscriptionHandler: SubscriptionHandler
+  let searchID: UUID?
   let loadsPageImages: Bool
   /// 新一轮检索还在跑、这一行显示的仍是上一轮的卡片：标题上给一个加载指示。
   let isUpdating: Bool
   let onShareTapped: (SubscribeShare) -> Void
   let onItemFocused: () -> Void
-  @EnvironmentObject var subscriptionHandler: SubscriptionHandler
   @EnvironmentObject private var navigationCoordinator: ImageNavigationCoordinator
   @EnvironmentObject private var mediaActionHandler: MediaActionHandler
   @FocusState private var focusedItemId: String?
@@ -1090,6 +1091,7 @@ private struct BestResultRow: View {
           switch item {
           case .media(let media):
             let subtitle = BestResultCard.mediaSubtitle(for: media)
+            let libraryQuery = MediaStatusQuery(media)
 
             BestResultCard(
               title: media.cleanedTitle ?? "",
@@ -1097,7 +1099,9 @@ private struct BestResultRow: View {
               posterUrl: media.imageURLs(using: apiService).poster,
               posterFallbackUrl: media.imageURLs(using: apiService).posterFallback,
               subtitle: subtitle,
-              libraryQuery: MediaStatusQuery(media),
+              libraryQuery: libraryQuery,
+              knownLibraryHit: libraryQuery.flatMap(apiService.cachedCardHit),
+              searchID: searchID,
               loadsImage: loadsImage,
               action: {
                 if let share = media.subscribeShare {
@@ -1117,9 +1121,7 @@ private struct BestResultRow: View {
               }
             )
             .focused($focusedItemId, equals: item.id)
-            .mediaContextMenu(
-              item: media
-            )
+            .mediaContextMenu(item: media, subscriptionHandler: subscriptionHandler)
           case .person(let person):
             let sourceStr = MediaMetadataText.sourceTitle(for: person.source)
             let jobOrChar =

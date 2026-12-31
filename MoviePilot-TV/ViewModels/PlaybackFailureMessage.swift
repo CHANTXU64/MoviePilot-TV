@@ -12,6 +12,9 @@ nonisolated enum PlaybackFailureMessage {
   static let playbackStartTimeoutKind = "playerPlaybackStartTimeout"
   static let versionMismatchKind = "proxyVersionMismatch"
 
+  /// 只在没法通过 MoviePilot 读盘时用。读过盘的失败要写读盘的原因。
+  static let unsupportedDiscFolder = "暂不支持这种蓝光文件夹，请转成 ISO"
+
   /// 引擎的每个已知类别都对应一句话；`default` 只接引擎下一个版本新加的类别。
   static func message(
     for failure: PlaybackFailure, source: ServerMediaSource? = nil, beforeFirstFrame: Bool = true
@@ -26,7 +29,7 @@ nonisolated enum PlaybackFailureMessage {
       kind == .sourceRefused || kind == .sourceOpenFailed || kind == .noPlayableTrackWithinBudget,
       !isNetworkFailure(failure), failure.underlyingCode != 401, failure.underlyingCode != 403
     {
-      return "暂不支持这种蓝光文件夹，请转成 ISO"
+      return unsupportedDiscFolder
     }
     if kind == .sourceRefused && failure.underlyingCode == 501 { return "本次媒体流不可用" }
     switch kind {

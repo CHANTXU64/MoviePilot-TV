@@ -11,6 +11,7 @@ struct DetailMediaShelf: View {
   let title: String
   /// 行数据。
   @ObservedObject var paginator: Paginator<MediaInfo>
+  let subscriptionHandler: SubscriptionHandler
   /// 行尾状态由详情页统一给出：离场后是冻结值，不跟着取消分页闪掉。
   let tail: DetailShelfTail
   let onRetry: () -> Void
@@ -62,7 +63,7 @@ struct DetailMediaShelf: View {
               )
               .equatable()
               .focused($focusedId, equals: media.id)
-              .mediaContextMenu(item: media)
+              .mediaContextMenu(item: media, subscriptionHandler: subscriptionHandler)
             }
             switch tail {
             case .loading:

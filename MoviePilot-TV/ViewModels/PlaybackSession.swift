@@ -98,7 +98,7 @@ final class PlaybackSession: Identifiable {
   var onEpisodeContextResolved: (() -> Void)?
 
   /// 已知文件可直接起播。队列和展示信息只交给发起查询的这一集。
-  func loadEpisodeContext(includingQueue: Bool) {
+  func loadEpisodeContext(includingQueue: Bool, lookupMetadata: Bool = true) {
     episodeContextLoad = Task { [weak self, item, connection, scope] in
       defer {
         if !Task.isCancelled, let self {
@@ -107,15 +107,25 @@ final class PlaybackSession: Identifiable {
           if scope.isActive, !isStopped { onEpisodeContextResolved?() }
         }
       }
-      guard scope.canContinue, (try? connection.validateForReading()) != nil,
-        let result = await PlaybackMetadataLookup.metadata(
-          for: item, media: nil, on: connection, scope: scope, includingQueue: includingQueue),
-        let self, scope.canContinue, !isStopped, (try? connection.validateForReading()) != nil
-      else { return }
-      prepared.setEpisodeContext(result.episode)
-      prepared.moviePilot = result.metadata
-      prepared.workTMDBID = result.workTMDBID
-      recordMainPlaybackIfReady()
+      guard scope.canContinue, (try? connection.validateForReading()) != nil else { return }
+      if lookupMetadata, let result = await PlaybackMetadataLookup.metadata(
+        for: item, media: nil, on: connection, scope: scope, includingQueue: includingQueue) {
+        guard let self, scope.canContinue, !isStopped, (try? connection.validateForReading()) != nil else { return }
+        prepared.setEpisodeContext(result.episode)
+        prepared.moviePilot = result.metadata
+        prepared.workTMDBID = result.workTMDBID
+        recordMainPlaybackIfReady()
+      }
+      // 续播和优先季都可以先播原文件，目录读取失败不打断当前集。
+      guard includingQueue, let self, scope.canContinue, !isStopped,
+        prepared.queueContext == nil || prepared.libraryEpisode?.directory.partial == true,
+        let seriesID = item.seriesID?.nilIfBlank, let destination = prepared.playbackDestination,
+        let provider = episodeQueue else { return }
+      let server = MediaLibraryServer(name: connection.serverName, destination: destination)
+      guard let directory = try? await provider.queueDirectory(.init(server: server, id: seriesID), refresh: false),
+        scope.canContinue, !isStopped, (try? connection.validateForReading()) != nil else { return }
+      let entry = LibraryQueuedEpisode(directory: directory, id: item.id)
+      if entry.matchesPlaying(self.item, on: connection) { prepared.queueContext = .library(entry) }
     }
   }
 
@@ -139,8 +149,12 @@ final class PlaybackSession: Identifiable {
       cancelEpisodeContextLoad()
       return
     }
-    if next.episode == nil { next.setEpisodeContext(prepared.episode) }
+    if let entry = prepared.libraryEpisode {
+      next.queueContext = .library(entry)
+      next.playbackDestination = prepared.playbackDestination
+    } else if next.episode == nil { next.setEpisodeContext(prepared.episode) }
     next.discExpectation = prepared.discExpectation
+    if next.linkedDisc == nil { next.linkedDisc = prepared.discForReturn }
     if next.moviePilot == nil {
       next.moviePilot = prepared.moviePilot
       next.workTMDBID = episode?.context.tmdbID ?? prepared.workTMDBID
@@ -556,6 +570,9 @@ final class PlaybackSession: Identifiable {
     loggedEngineMessages = 0
     self.startup = startup
     prepared = next.forPlayback()
+    if case .item = operation, prepared.libraryEpisode?.directory.partial == true {
+      loadEpisodeContext(includingQueue: true, lookupMetadata: false)
+    }
     // 同文件重开时沿用尚未确认的面板选择，已确认的轨道由中断快照恢复。
     if restart?.sameSource != true { requestedTracks = .init() }
     routes = PlaybackRoutes(prepared, history: scope.strmReachability)
@@ -619,6 +636,7 @@ final class PlaybackSession: Identifiable {
     progressTask = nil
     player?.stop()
     prepared.stream.primary.payload.disc?.revoke()
+    prepared.linkedDisc?.disc.revoke()
     restart?.original.stream.primary.payload.disc?.revoke()
     PlaybackEngineLog.detach(self)
     PlaybackEngineLog.unregister(registeredLogSecrets)
@@ -901,7 +919,10 @@ final class PlaybackSession: Identifiable {
       var message = resolved.kind == "bdmv" ? resolved.message : PlaybackFailureMessage.message(
         for: resolved, source: mediaSource, beforeFirstFrame: beforeFirstFrame)
       if beforeFirstFrame, let reason = prepared.stream.discAttempt?.fallbackReason {
-        message = reason.localizedDescription + "。原版本播放失败，" + message
+        // 盘没读成，服务器也播不了这个文件夹时，只说读盘的原因。
+        let discMessage = scope.failureMessage(for: reason)
+        message = message == PlaybackFailureMessage.unsupportedDiscFolder
+          ? discMessage : discMessage + "。原版本播放失败，" + message
       }
       // 首帧前恢复失败只更新面板原因。后续段的文件名和时钟都可能与所选版本不同。
       if restart != nil {
@@ -1191,7 +1212,7 @@ extension PlaybackSession {
           && (source.id != next.versionSource.id || next.stream.primary.payload.disc != nil)) else { return .stop }
         return .previous(.init(
           item: playback.item, identity: playback.version.identity, partIndex: playback.partIndex,
-          file: playback.stream.version.identity, name: source.name, position: position,
+          file: playback.stream.version.identity, name: playback.displayedVersionName, position: position,
           mainPosition: retainedMainPosition ?? position, measurement: playback.measurement(playerSeconds: measured),
           disc: disc, discAttempt: playback.stream.discAttempt))
       case .starting(let policy), .failedBeforeFrame(let policy):

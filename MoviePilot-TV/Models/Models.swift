@@ -639,6 +639,7 @@ nonisolated struct MediaInfo: Codable, Identifiable, Hashable {
     case child(String)
   }
   var librarySeriesHint: LibrarySeriesHint? = nil
+  var libraryMovie: LibraryMovie? = nil
   var libraryCardServer: String? = nil
   var libraryCardDestination: PlaybackServer.Destination? = nil
   /// 共享映射指定的 TMDB 季号，交给目标详情的剧集行选季。只在本机导航时携带。
@@ -1710,11 +1711,15 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
     return snapshot
   }
 
-  nonisolated enum PlaybackKind: Equatable, Sendable { case movie, series, season, episode, unspecifiedTV }
+  nonisolated enum PlaybackKind: Equatable, Sendable { case movie, video, series, season, episode, unspecifiedTV }
+
+  /// 这两类条目的编号直接指向作品，关闭应用内播放后仍可按编号读取刮削结果。
+  var isMovieOrSeries: Bool { playbackKind == .movie || playbackKind == .series }
 
   var playbackKind: PlaybackKind? {
     switch (type, item_type?.nilIfBlank?.lowercased()) {
     case ("电影", nil), ("电影", "movie"): .movie
+    case ("视频", "video"): .video
     case ("电视剧", "series"), ("电视剧", "show"): .series
     case ("电视剧", "season"): .season
     case ("电视剧", "episode"): .episode
@@ -1732,6 +1737,8 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
     switch serverType {
     case .plex: return MediaServerType.plexRatingKey(explicit) ?? MediaServerType.plexRatingKey(raw_id?.value)
     case .jellyfin, .zspace: return explicit ?? raw_id?.value.nilIfBlank
+    // 飞牛的最近添加和继续观看只在 id 里返回条目 GUID。
+    case .trimemedia: return explicit ?? raw_id?.value.nilIfBlank
     default: return explicit
     }
   }
@@ -1769,10 +1776,12 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
   var browseSeriesID: String?
   var browseSeason: Int?
   var browseEpisode: Int?
+  /// 只有季名或集名时，识别和搜索需先取得所属剧名。
+  var needsSeriesTitle = false
   /// 本地投影只存在于继续观看行，不进入媒体服务器协议。
   var localDisc: LocalWatchPositions.Context?
   var discHomeCard: DiscHomeCard?
-  var localDiscLabel: String? { localDisc.map { $0.label ?? "蓝光原盘" } }
+  var localDiscLabel: String? { localDisc.map { DiscEdition.title(forSaved: $0.label) } }
 
   /// 图片 URL 在主线程按当前图片设置计算，避免后台 JSON 解码访问主线程 APIService。
   /// `cardPosterPixelWidth` 只给卡片用；详情入口拿同一个 URL 当全屏背景兜底，不传，保持原图。

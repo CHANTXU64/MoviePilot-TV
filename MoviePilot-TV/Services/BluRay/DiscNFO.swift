@@ -336,7 +336,8 @@ final class DiscNFOFinder {
 
   /// 已经定位到作品的目录才检查结构。目录编号和 NFO 都是可选身份线索。
   func inventory(work: DiscWork, libraries: [DiscPath], history: [DiscInventory.Entry],
-    hints: [DiscPath], search allowsSearch: Bool = true, serverNumbered: Bool = false) async throws -> DiscInventory {
+    hints: [DiscPath], search allowsSearch: Bool = true, serverNumbered: Bool = false,
+    mapped: [DiscPath] = []) async throws -> DiscInventory {
     var results = [DiscInventory.Entry]()
     var seen = Set<DiscPath>()
     let groups = Dictionary(grouping: history, by: \.root)
@@ -362,6 +363,17 @@ final class DiscNFOFinder {
       }
       seen.insert(root)
       results.append(.init(root: root, range: range, verified: confirmed))
+    }
+    // 只采纳媒体库内、目录完整且没有作品冲突的映射。单个挂载离线不影响其他来源。
+    for root in mapped {
+      do { try await inspectDisc(root, range: nil, verified: true) }
+      catch {
+        try Task.checkCancellation()
+        switch DiscError.sanitized(error) {
+        case .http(500...599), .interrupted: partial = true
+        default: throw error
+        }
+      }
     }
     for entry in history {
       let ranges = Set(groups[entry.root]?.compactMap(\.range) ?? [])

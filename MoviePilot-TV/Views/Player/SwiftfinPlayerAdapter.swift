@@ -33,7 +33,9 @@ struct InAppPlaybackScreen: View {
           .focusable()
           .focusEffectDisabled()
           .focused($isLoadingFocused)
-          .onAppear { isLoadingFocused = true }
+          .onChange(of: coordinator.failure == nil, initial: true) { _, active in
+            isLoadingFocused = active
+          }
           .onExitCommand {
             guard coordinator.discPicker.request == nil, coordinator.failure == nil else { return }
             if let mediaSession, coordinator.session === mediaSession.session {
@@ -341,6 +343,11 @@ final class MediaSession {
     session.onEpisodeContextResolved = { [weak self] in
       guard let self, !isStopped, let playbackItem else { return }
       // 只补资料和选集队列，保留播放器、轨道、偏移和分卷观察。
+      if playbackItem.baseItem.libraryEpisode?.directory.partial == true,
+        self.session.playback.libraryEpisode?.directory.partial == false {
+        queueObservation = nil
+        queue = nil
+      }
       playbackItem.baseItem = currentDescription()
       segments.refreshModes()
       videoScale = session.rememberedVideoScale ?? videoScale
@@ -616,6 +623,7 @@ final class MediaSession {
       player: enginePlayer,
       startSeconds: session.startSeconds, previous: previous)
     item.versionID = session.playback.displayedVersionID
+    item.returnDisc = session.playback.discForReturn?.disc
     item.activePartIndex = session.playback.partIndex
     playbackItem = item
     // 同一文件原位重试时不动，没写进记忆的选择（花絮、光盘副标题）也保留。
@@ -627,7 +635,7 @@ final class MediaSession {
   }
 
   private func updateQueue() {
-    if playbackItem?.baseItem.type == .episode, session.episode != nil {
+    if playbackItem?.baseItem.type == .episode, session.playback.queueContext != nil {
       if queue == nil {
         let queue = MoviePilotEpisodeQueue()
         self.queue = queue
@@ -1063,7 +1071,16 @@ final class MediaSession {
     switchPlayback(.item(
       itemID, sourceID: intent.configuration.mediaSourceID,
       position: intent.configuration.startSeconds?.seconds ?? 0, episode: intent.item.queuedEpisode,
-      skippingCredits: skippingCredits))
+      skippingCredits: skippingCredits, libraryEpisode: intent.item.libraryEpisode))
+  }
+
+  func returnToDisc() {
+    guard !isStopped, interruptionMessage == nil else { return }
+    guard let disc = session.playback.discForReturn else {
+      postNotice("蓝光原盘已不可用，请从详情页重新打开")
+      return
+    }
+    switchPlayback(.disc(disc))
   }
 
   private func switchPlayback(_ request: PlaybackSwitch) {
@@ -1071,7 +1088,11 @@ final class MediaSession {
     nextLookupTask = nil
     // 换集、换版取代旧跳转。尚未交给引擎的播放请求一起撤销，准备失败时原文件仍暂停。
     // 跨段跳转本身则需保留目标和播放意图，直到交接完成。
-    if case .item = request {
+    let replacesItem = switch request {
+    case .item, .disc: true
+    default: false
+    }
+    if replacesItem {
       if playsAfterSeek {
         playbackRequestStatus = .paused
         pendingPlaybackStatus = nil
@@ -1332,6 +1353,9 @@ final class MediaPlayerItem {
     didSet { chapterCache = nil }
   }
   fileprivate(set) var versionID: String?
+  /// 这次播放里播过关联的蓝光原盘，换到普通版本后还能切回。
+  fileprivate weak var returnDisc: BluRayDisc?
+  var offersDisc: Bool { returnDisc?.canReturn == true }
   fileprivate var activePartIndex = 0
   var selectedPartID: String? {
     guard parts.count > 1, parts.indices.contains(activePartIndex) else { return nil }
