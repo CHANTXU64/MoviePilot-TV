@@ -663,6 +663,7 @@ final class EpisodeResolver {
         return try await self.serverPool.withConnection(to: server, panel: panel) { connection in
           var details = try await PlaybackPreparation.fileDetails(
             of: item, on: connection, scope: self.scope, workTMDBID: context.tmdbID,
+            originalLanguage: context.originalLanguage(for: preview),
             useMemory: candidate?.isManualOnly != true, candidate: preview)
           details.supportsFileMemory = self.serverPool.memoryUser(on: connection) != nil
           return details

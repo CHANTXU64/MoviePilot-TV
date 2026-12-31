@@ -2962,7 +2962,7 @@ class MediaDetailViewModel: ObservableObject {
     }
     let result = await apiService.sessionScope.playbackCoordinator.movieFileOptions(
       for: inAppPlaybackTarget, workTMDBID: MediaIdentifier.validNumericIdentifier(detail.tmdb_id),
-      header: moviePlayDecision?.target.movieFile
+      originalLanguage: detail.original_language, header: moviePlayDecision?.target.movieFile
     ) { list in
       if isCurrent() { onUpdate?(list) }
     }

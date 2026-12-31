@@ -208,6 +208,11 @@ nonisolated struct EpisodePlaybackContext: Equatable, Sendable {
   /// MoviePilot 详情里剧的原始语言，见 `PlaybackMetadata.originalLanguage`。
   let originalLanguage: String?
 
+  /// 用户可以单独播放编号指向其他剧的文件，这时本剧的语言不能用来选轨。
+  func originalLanguage(for candidate: EpisodeFileCandidate?) -> String? {
+    candidate?.match?.identityConflict == true ? nil : originalLanguage
+  }
+
   /// 没有有效 TMDB 编号或不是电视剧时为 nil：集列表接口只认 TMDB。
   init?(media: MediaInfo, episodeGroup: String?, seasons: [Int], libraryItem: MediaServerItemRef?) {
     guard media.type == "电视剧", let tmdbID = MediaIdentifier.validNumericIdentifier(media.tmdb_id) else {

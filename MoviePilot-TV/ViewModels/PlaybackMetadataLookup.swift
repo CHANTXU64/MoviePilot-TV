@@ -12,7 +12,7 @@ enum PlaybackMetadataLookup {
   static func metadata(for queued: QueuedEpisode, api: APIService) -> PlaybackMetadata {
     metadata(
       for: queued.episode, seriesName: queued.context.seriesName, poster: queued.context.seriesPosterPath,
-      originalLanguage: queued.context.originalLanguage, api: api)
+      originalLanguage: queued.context.originalLanguage(for: queued.intent.candidate), api: api)
   }
 
   static func metadata(

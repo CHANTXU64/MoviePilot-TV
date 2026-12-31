@@ -1078,8 +1078,7 @@ final class AetherPlayer {
             if !url.isFileURL, payload.checksSTRMRedirects || self?.routeCredentials != nil
               || !options.httpHeaders.isEmpty || !payload.otherVersionSizes.isEmpty {
               // 切到副标题会移除正片的选轨来源，盘内重开仍须识别无后缀镜像。
-              let probeDisc = payload.discTitle != nil || ServerMediaSource.discImageFormat(selection.source?.container) != nil
-                || ServerMediaSource.discImageFormat(url.pathExtension) != nil
+              let probeDisc = payload.discTitle != nil || selection.probesDiscImage
               self?.active.videoReader = ProtectedVideoReader(
                 url: url, headers: options.httpHeaders, cookieVault: self?.routeCredentials?.requestCookieVault,
                 probeDisc: probeDisc, otherVersionSizes: payload.otherVersionSizes,
@@ -2188,7 +2187,8 @@ final class AetherPlayer {
   /// 引擎在原位置重建（换音轨、调音频延迟、回前台）时会先把时钟清零，新条目出画面后才恢复，这段时间进度条停在原处。
   func clockDidChange(_ time: Double, status: Status, hasFirstFrame: Bool, isSeeking: Bool, isBuffering: Bool) {
     guard !active.validatingDisc else { return }
-    let isRebuilding = active.isReturned && !hasFirstFrame && !isSeeking && seekWaiter == nil
+    let restoringPosition = active.reloadState != nil && (active.startTime ?? 0) > 0
+    let isRebuilding = (active.isReturned || restoringPosition) && !hasFirstFrame && !isSeeking && seekWaiter == nil
     if !isRebuilding { positions.send(time) }
     guard time.isFinite, hasFirstFrame, !isSeeking, seekWaiter == nil else { return }
     // 切标题重载返回前拦截旧标题残留的时钟采样；返回后以引擎实际选中的标题为准，避免引擎夹取标题编号时永久阻塞进度确认。

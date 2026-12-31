@@ -4178,6 +4178,35 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertNil(coordinator.failure)
   }
 
+  func testSTRMDiscUsesOriginalAudioOnBothRoutes() async throws {
+    for (suffix, expected) in [("movie.ISO?x=1", ["zh", "yue"]), ("movie.mkv?name=fake.iso", [])] {
+      configurePrewarmMovie()
+      PlaybackURLProtocol.stub.configure {
+        $0.playbackInfo = #"""
+          {"PlaySessionId":"ps","MediaSources":[{"Id":"src1","Container":"strm","Protocol":"Http",
+            "Path":"https://media.example.com/\#(suffix)","SupportsDirectPlay":true}]}
+          """#
+      }
+      let coordinator = makeCoordinator(makeService(userID: nil))
+      defer { coordinator.endCurrentSession() }
+      let detail = MediaInfo(tmdb_id: 777, source: "themoviedb", title: "电影", type: "电影", original_language: "zh")
+      coordinator.play(.serverItem(serverName: "emby", itemID: "e1"), media: detail)
+      await coordinator.resolveTaskForTesting?.value
+      let session = try XCTUnwrap(coordinator.session)
+      let signals = EngineSignalsStandIn()
+      let player = AetherPlayer(signalsForTesting: signals.signals, openStream: signals.openStream)
+      session.usePlayerForTesting(player)
+      session.start()
+      try await signals.waitUntilEngineTakesOver(player)
+      XCTAssertEqual(session.sourceDescription, "STRM 直链")
+      XCTAssertEqual(player.loadedPreferences?.audioLanguages, expected)
+      session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: 500, message: "")))
+      try await signals.waitUntilEngineTakesOver(player)
+      XCTAssertEqual(session.sourceDescription, "直连 Emby")
+      XCTAssertEqual(player.loadedPreferences?.audioLanguages, expected)
+    }
+  }
+
   func testEmbySTRMExhaustsBothRoutesOnceBeforeFailure() async throws {
     let coordinator = makeCoordinator(makeService())
     defer { coordinator.endCurrentSession() }
@@ -6232,7 +6261,9 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(coordinator.session?.item.id, "b1", "按钮上是乙的进度，甲恢复后也播乙的这一份")
   }
 
-  private func makeMovieDetailViewModel(_ service: APIService, a1: Int64 = 0, b1: Int64 = 1800) -> MediaDetailViewModel {
+  private func makeMovieDetailViewModel(
+    _ service: APIService, a1: Int64 = 0, b1: Int64 = 1800, originalLanguage: String? = nil
+  ) -> MediaDetailViewModel {
     enableInAppPlaybackPreferenceForTest()
     configureMovieCopies(a1: a1, b1: b1)
     PlaybackURLProtocol.stub.configure {
@@ -6244,10 +6275,41 @@ final class PlaybackCoordinatorTests: XCTestCase {
         apiService: $0, mediaServerSession: PlaybackURLProtocol.session, isEnabledInSettings: { true },
         tmdbDirectory: OfflineTmdbDirectory())
     }
-    let detail = MediaInfo(tmdb_id: 222, source: "themoviedb", media_id: "222", title: "测试电影", type: "电影")
+    let detail = MediaInfo(
+      tmdb_id: 222, source: "themoviedb", media_id: "222", title: "测试电影", type: "电影",
+      original_language: originalLanguage)
     let model = MediaDetailViewModel(detail: detail, apiService: service)
     model.applyFullDetail(detail)
     return model
+  }
+
+  private static let bilingualDisc = #"""
+    {"PlaySessionId":"ps","MediaSources":[{"Id":"disc","Protocol":"File","Container":"iso","MediaStreams":[
+      {"Type":"Video","Index":0,"Codec":"hevc"},
+      {"Type":"Audio","Index":1,"Codec":"ac3","Language":"ger"},
+      {"Type":"Audio","Index":2,"Codec":"ac3","Language":"chi"}]}]}
+    """#
+
+  func testMoviePanelPredictsDiscAudioWithoutMakingAManualPick() async throws {
+    let service = makeService(userID: nil)
+    let model = makeMovieDetailViewModel(service, originalLanguage: "cn")
+    let coordinator = service.sessionScope.playbackCoordinator
+    defer { model.cancelForPop(); coordinator.endCurrentSession() }
+    PlaybackURLProtocol.stub.configure { $0.playbackInfoByItem["\(Self.lan)|a2"] = Self.bilingualDisc }
+    try await waitUntil { model.moviePlayDecision != nil }
+    var panel = MoviePlaybackPanel()
+    let list = await model.movieFileOptions()
+    panel.load(try XCTUnwrap(list))
+    panel.choose(try XCTUnwrap(panel.options.first { $0.id.itemID == "a2" }).file)
+    XCTAssertEqual(panel.selection?.audio?.serverStreamIndex, 2)
+    XCTAssertNil(panel.selection?.pick)
+    model.playMovie(try XCTUnwrap(panel.choice))
+    await coordinator.resolveTaskForTesting?.value
+    let session = try XCTUnwrap(coordinator.session)
+    let (screen, _) = try await startScreenWithEngineStandIn(session)
+    defer { screen.stop() }
+    XCTAssertEqual(screen.enginePlayer.loadedPreferences?.audioLanguages, ["yue", "zh"])
+    XCTAssertNil(screen.enginePlayer.loadedPreferences?.audioSourceStreamIndex)
   }
 
   func testMovieFavoriteChangesOnlyWhenTheLookupDisprovesTheOriginalCopy() async throws {
@@ -8216,7 +8278,8 @@ final class PlaybackCoordinatorTests: XCTestCase {
       primary: PlaybackRoute(payload: PlaybackPayload(media: .url(url), headers: ["Cookie": "fixture"])), fallbacks: [], capabilities: .all)
     let reporter = PlaybackReporter(scope: makePlaybackScope())
     let session = PlaybackSession(
-      prepared: PreparedPlayback(connection: stubEmbyConnection, stream: stream), startPosition: 0,
+      prepared: PreparedPlayback(
+        connection: stubEmbyConnection, stream: stream, moviePilot: .init(originalLanguage: "ja")), startPosition: 0,
       reporter: reporter, trackStore: TrackMemoryStore(profile: nil), startup: .init(requested: .now))
     let screen = MediaSession(
       session: session, onExit: { _ in session.stop() }, onSwitchItem: { _, completion in completion(.discarded) })
@@ -8240,6 +8303,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     screen.start()
     try await waitForDisc { decisions == [0] && screen.canSeek && player.firstFrameAt != nil }
     guard failure == nil else { return }
+    XCTAssertEqual(player.loadedPreferences?.audioLanguages, ["ja"])
     XCTAssertGreaterThan(try XCTUnwrap(session.watchProgress(at: 12).durationSeconds), 20)
     XCTAssertFalse(session.watchProgress(at: 12).completed)
     XCTAssertTrue(session.watchProgress(at: 23).completed, "服务器没有片长时，按播放器给的正片时长判断")
@@ -11220,10 +11284,15 @@ final class PlaybackCoordinatorTests: XCTestCase {
     if let nextTick {
       player.clockDidChange(nextTick, status: .paused, hasFirstFrame: true, isSeeking: false, isBuffering: false)
     }
+    let before = screen.seconds
     session.handleCurrent(.failed(.init(kind: "audioBridgeProducedNoOutput", message: "")))
     try await engine.waitUntilEngineTakesOver(player)
     XCTAssertEqual(player.loadedStartTime, nextTick ?? 2400)
     XCTAssertEqual(engine.requestedAutoplay, false)
+    player.clockDidChange(0, status: .loading, hasFirstFrame: false, isSeeking: false, isBuffering: false)
+    XCTAssertEqual(screen.seconds, before, "自动换轨载入尚未返回时，保留重建前的位置")
+    player.clockDidChange(2403, status: .paused, hasFirstFrame: true, isSeeking: false, isBuffering: false)
+    XCTAssertEqual(screen.seconds, .seconds(2403))
     screen.stop()
     await coordinator.reporterForTesting.waitForQueued()
     let saved = try lastPlaybackRequestBody(path: "/Users/u-admin/Items/e1/UserData")
@@ -14281,10 +14350,12 @@ extension PlaybackCoordinatorTests {
   private static let groupSeason2 = #"[{"id":601,"season_number":3,"episode_number":1,"name":"新篇"}]"#
 
   private func context(
-    group: String? = "g1", libraryServer: String? = nil, libraryItemID: String = "s1"
+    group: String? = "g1", libraryServer: String? = nil, libraryItemID: String = "s1", originalLanguage: String? = nil
   ) -> EpisodePlaybackContext {
     EpisodePlaybackContext(
-      media: MediaInfo(tmdb_id: 100, source: "themoviedb", media_id: "100", title: "长风渡", type: "电视剧"),
+      media: MediaInfo(
+        tmdb_id: 100, source: "themoviedb", media_id: "100", title: "长风渡", type: "电视剧",
+        original_language: originalLanguage),
       episodeGroup: group, seasons: [1, 2],
       libraryItem: libraryServer.map { MediaServerItemRef(itemID: libraryItemID, server: $0) })!
   }
@@ -17883,7 +17954,8 @@ extension PlaybackCoordinatorTests {
       subscription.cancel()
       coordinator.endCurrentSession()
     }
-    var target = try queued(0)
+    PlaybackURLProtocol.stub.configure { $0.playbackInfoByItem["\(Self.lan)|c1"] = Self.bilingualDisc }
+    var target = try queued(0, context(originalLanguage: "zh"))
     _ = await coordinator.episodeAvailability(for: [target.episode], context: target.context)
     await fulfillment(of: [ended], timeout: 10)
     let result = await coordinator.episodePlaybackLookup(for: target.seasonEpisodes, context: target.context)
@@ -17893,6 +17965,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertTrue(choice.isManualOnly)
     let details = await coordinator.episodeFileDetails(for: target.episode, context: target.context, candidate: choice)
     XCTAssertEqual(details?.file, choice.id)
+    XCTAssertEqual(EpisodeFileSelection(try XCTUnwrap(details)).audio?.serverStreamIndex, 1)
     let keys: [AccountPreferenceID] = [.episodeFileMemory, .playbackVersionMemory, .trackMemory]
     let before = keys.map { api.accountData.data(for: $0) }
     target.intent = .file(choice)
@@ -17903,7 +17976,9 @@ extension PlaybackCoordinatorTests {
     XCTAssertTrue(session.playback.stream.capabilities.contains(.writesProgress))
     XCTAssertNil(session.episodeQueue)
     XCTAssertNil(session.trackKey)
-    session.itemDidLoadForTesting()
+    let (screen, _) = try await startScreenWithEngineStandIn(session)
+    XCTAssertEqual(screen.enginePlayer.loadedPreferences?.audioLanguages, [], "不能用另一个剧的原始语言选轨")
+    screen.stop()
     session.handleCurrent(.positionConfirmed(725, isPlaying: true))
     session.reportPeriodicProgress()
     coordinator.saveProgressForBackground()
@@ -19195,6 +19270,27 @@ extension PlaybackCoordinatorTests {
     let visible = try XCTUnwrap(details)
     XCTAssertFalse(visible.supportsFileMemory)
     XCTAssertFalse(visible.sources.isEmpty)
+  }
+
+  func testEpisodePanelPredictsDiscAudioAndRespectsExplicitPick() async throws {
+    configureDefaultOrderLibrary()
+    PlaybackURLProtocol.stub.configure { $0.playbackInfoByItem["\(Self.lan)|e-s2e3"] = Self.bilingualDisc }
+    let coordinator = makeCoordinator(makeService(userID: nil))
+    defer { coordinator.endCurrentSession() }
+    var target = try queued(0, context(originalLanguage: "zh"))
+    let details = await coordinator.episodeFileDetails(for: target.episode, context: target.context)
+    var panel = EpisodeFileSelection(try XCTUnwrap(details))
+    XCTAssertEqual(panel.audio?.serverStreamIndex, 2)
+    XCTAssertNil(panel.pick)
+    panel.selectAudio("audio:1")
+    XCTAssertEqual(panel.audio?.serverStreamIndex, 1)
+    target.intent = .options(try XCTUnwrap(panel.pick))
+    await run(coordinator, .episode(target, accepting: .confirmedOnly))
+    let session = try XCTUnwrap(coordinator.session)
+    let (screen, _) = try await startScreenWithEngineStandIn(session)
+    defer { screen.stop() }
+    XCTAssertEqual(screen.enginePlayer.loadedPreferences?.audioSourceStreamIndex, 1)
+    XCTAssertEqual(screen.enginePlayer.loadedPreferences?.audioLanguages, ["de", "zh", "yue"])
   }
 
   func testEpisodePanelReadsTheFileAndStartsTheChosenVersion() async throws {
@@ -44269,6 +44365,25 @@ extension PlaybackCoordinatorTests {
       XCTAssertNil(part.runtimeSeconds)
       XCTAssertEqual(detail.item(partSourceID: "disc", partSeconds: 600)?.runtimeSeconds, 600)
     }
+  }
+
+  func testMPDiscHintOnlyAppliesToTheSelectedSTRMVersion() async throws {
+    let (coordinator, _, _) = mpPlayback()
+    let connection = try await mpConnection(coordinator)
+    let versions = try await mpVersions("""
+      {"id":"disc","container":"strm","direct_url":"https://example.org/movie.udf?token=fake",
+       "streams":[{"type":"audio","index":1,"language":"ger"},{"type":"audio","index":2,"language":"jpn"}]},
+      {"id":"file","container":"strm","direct_url":"https://example.org/movie.mkv?file=x.iso",
+       "streams":[{"type":"audio","index":1,"language":"ger"},{"type":"audio","index":2,"language":"jpn"}]}
+      """, on: connection)
+    let version = try versions.select(.manual("disc")).version
+    var panel = EpisodeFileSelection(EpisodeFileDetails(
+      file: .init(server: "mp", itemID: "42"), sources: versions.sources, defaultChoice: version.choice,
+      settings: .init(), memory: .init(), originalLanguage: "ja"))
+    XCTAssertEqual(panel.audio?.serverStreamIndex, 2)
+    panel.selectVersion("file")
+    XCTAssertEqual(panel.sourceID, "file")
+    XCTAssertEqual(panel.audio?.serverStreamIndex, 1)
   }
 
   func testMPRemoteSTRMWithDirectURLDoesNotDisplaceResolvedVersion() async throws {

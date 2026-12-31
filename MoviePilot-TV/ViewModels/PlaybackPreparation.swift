@@ -366,6 +366,7 @@ enum PlaybackPreparation {
   /// 面板里一份文件的各个版本、不改选时会播的那个，以及选轨用的设置和记忆，与起播时同一套规则。
   static func fileDetails(
     of item: ServerMediaItem, on connection: any MediaServerConnection, scope: PlaybackScope, workTMDBID: Int?,
+    originalLanguage: String?,
     useMemory: Bool = true, candidate: EpisodeFileCandidate? = nil, localDisc: LocalWatchPositions.Context? = nil
   ) async throws -> EpisodeFileDetails {
     let server = connection.serverName
@@ -388,7 +389,7 @@ enum PlaybackPreparation {
       file: ServerFileRef(server: server, itemID: item.id), sources: versions.sources,
       defaultChoice: selection.version.choice, settings: store.settings,
       memory: allowsMemory ? store.memory(for: identity?.key, serverKey: identity?.serverKey) : TrackMemory(),
-      candidate: reviewed)
+      originalLanguage: trimmedNonEmpty([originalLanguage]), candidate: reviewed)
   }
 
   /// 电影、单集直接播；整部剧接着看到的那一集播（不带集列表上下文，没有上一集、下一集）。

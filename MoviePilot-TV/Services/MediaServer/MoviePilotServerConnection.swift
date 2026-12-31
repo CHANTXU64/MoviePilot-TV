@@ -289,6 +289,7 @@ nonisolated extension MoviePilotMediaItem {
           .init(codec: $0.codec, width: $0.width, height: $0.height, bitrate: hasBitrate ? $0.bitrate : nil)
         })
       result.discHint.rawName = source.name
+      result.discHint.image = ServerMediaSource.discImageFormat(inPath: source.direct_url) != nil
       return result
     }
   }

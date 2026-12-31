@@ -31,12 +31,19 @@ nonisolated struct TrackSelectionPolicy: Sendable {
   var memory = TrackMemory()
   /// 影片的原始语言，沿用 TMDB 的写法。只在光盘没有默认音轨时用，见 `originalAudioLanguages`。
   var originalLanguage: String?
+  /// 同一文件的直链可能带镜像后缀，服务器备用地址只写 stream。
+  var hasDiscImageRoute = false
+
   /// 本次载入强制使用的音轨：文件里的流编号，和引擎给播放器的轨道编号是同一个数
   /// （`PlaybackTrackIndexMap.candidate` 换算出的就是它）。音频桥没有输出时引擎在出错状态下拒绝换轨，
   /// 只能整条重载并在载入时指定音轨。只对这一次载入有效，不是用户的选择，不写选轨记忆。
   var forcedAudioStreamIndex: Int32?
   /// 排在记忆和设置前面。轨道表里找不到指定的那条时照常往下选。
   var requested = RequestedTracks()
+
+  var probesDiscImage: Bool {
+    hasDiscImageRoute || source?.discHint.image == true || ServerMediaSource.discImageFormat(source?.container) != nil
+  }
 
   struct SubtitleDecision: Equatable {
     let id: Int?
@@ -84,14 +91,17 @@ nonisolated struct TrackSelectionPolicy: Sendable {
   /// 光盘里没有默认音轨标记，服务器也没给时，引擎不看语言，常选中码率更高的配音。
   /// 记忆和首选语言都没命中时改按原始语言选。其他片源的文件可能自带默认标记，不参与，免得载入后又换回默认轨。
   private var originalAudioLanguages: [String] {
+    guard let originalLanguage else { return [] }
     // 光盘副标题没有片源轨道表（`source` 为空），同样没有默认音轨。
-    if let source, !source.isOpticalDisc || source.defaultAudioStreamIndex != nil { return [] }
+    if let source {
+      guard source.defaultAudioStreamIndex == nil, probesDiscImage || source.isOpticalDisc || source.isBluRayFolder
+      else { return [] }
+    }
     // TMDB 用 cn 表示粤语、zh 表示国语。蓝光常把两种都只标成中文，也可能只有其中一种，所以互相兜底。
-    return switch originalLanguage?.lowercased() {
-    case nil: []
+    return switch originalLanguage.lowercased() {
     case "cn": ["yue", "zh"]
     case "zh": ["zh", "yue"]
-    case let code?: [code]
+    case let code: [code]
     }
   }
 
@@ -105,6 +115,15 @@ nonisolated struct TrackSelectionPolicy: Sendable {
     if let id = map.playerID(source?.defaultAudioStreamIndex, kind: .audio) { return id }
     if let id = acceptedServerDefaultAudio(in: choices, selected: selected) { return id }
     if let track = tracks.first(where: \.isDefault) { return track.id }
+    // 面板尚无引擎选中的轨道，按起播语言顺序预估。载入后保留引擎在同语言内选定的音轨。
+    if selected == nil {
+      for language in originalAudioLanguages {
+        if let id = Self.preferred(language, in: choices) { return id }
+        // TMDB 常给两位语言码，盘内常用三位码。只补面板匹配，不改变选轨记忆里的语言值。
+        if language.count == 2, let code = Locale.Language(identifier: language).languageCode?.identifier(.alpha3),
+          let id = Self.preferred(code, in: choices) { return id }
+      }
+    }
     // 错误的显式编号也可能指向有效音轨。未能核实时不能把该候选当成引擎的自主选择。
     if loadPreferences().audioSourceStreamIndex != nil { return tracks.first?.id }
     return selected ?? tracks.first?.id

@@ -178,7 +178,32 @@ final class PlaybackTrackSelectionTests: XCTestCase {
       PlayerTrack(id: 1, language: "deu", codec: "eac3"), PlayerTrack(id: 2, language: "zho", codec: "truehd"),
     ]
     let policy = TrackSelectionPolicy(source: iso, originalLanguage: "zh")
+    XCTAssertEqual(policy.audioDecision(tracks: tracks, map: .init(), selected: nil), 2)
     XCTAssertEqual(policy.audioDecision(tracks: tracks, map: .init(), selected: 2), 2)
+    let cantonese = tracks + [PlayerTrack(id: 3, language: "yue", codec: "ac3")]
+    var preview = TrackSelectionPolicy(source: iso, originalLanguage: "cn")
+    XCTAssertEqual(preview.audioDecision(tracks: cantonese, map: .init(), selected: nil), 3)
+    preview.settings.audio = .mandarin
+    XCTAssertEqual(preview.audioDecision(tracks: cantonese, map: .init(), selected: nil), 2)
+    preview.memory.audio = TrackFeatures(tracks[0])
+    XCTAssertEqual(preview.audioDecision(tracks: cantonese, map: .init(), selected: nil), 1)
+    let server = TrackSelectionPolicy(source: analyzed, originalLanguage: "zh", hasDiscImageRoute: true)
+    XCTAssertEqual(server.loadPreferences().audioLanguages, [])
+    XCTAssertEqual(server.loadPreferences().audioSourceStreamIndex, 1)
+  }
+
+  func testDiscPreviewMatchesTwoLetterOriginalToThreeLetterTrack() {
+    let source = ServerMediaSource(id: "v", container: "iso")
+    let tracks = [
+      PlayerTrack(id: 1, language: "ger", codec: "ac3"),
+      PlayerTrack(id: 2, language: "por", codec: "ac3"),
+      PlayerTrack(id: 3, language: "hin", codec: "ac3"),
+    ]
+    for (language, expected) in [("pt", 2), ("hi", 3)] {
+      let policy = TrackSelectionPolicy(source: source, originalLanguage: language)
+      XCTAssertEqual(policy.audioDecision(tracks: tracks, map: .init(), selected: nil), expected)
+      XCTAssertEqual(policy.loadPreferences().audioLanguages, [language])
+    }
   }
 
   func testAudioMemoryUsesCurrentFileIndexAndPrefersMainTrack() {

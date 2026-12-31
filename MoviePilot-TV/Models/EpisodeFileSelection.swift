@@ -188,6 +188,7 @@ nonisolated struct EpisodeFileDetails: Equatable, Sendable {
   var defaultSourceID: String { sources[defaultChoice.index].id }
   let settings: TrackSettings
   let memory: TrackMemory
+  var originalLanguage: String?
   var supportsFileMemory = true
   var candidate: EpisodeFileCandidate? = nil
 }
@@ -303,7 +304,8 @@ nonisolated struct EpisodeFileSelection: Equatable, Sendable {
   private var automaticPolicy: TrackSelectionPolicy {
     let isExtra = choice.role == .extra
     return TrackSelectionPolicy(
-      source: source, settings: details.settings, memory: isExtra ? TrackMemory() : details.memory)
+      source: source, settings: details.settings, memory: isExtra ? TrackMemory() : details.memory,
+      originalLanguage: details.originalLanguage)
   }
 
   private static func playerTracks(_ tracks: [ServerTrack]) -> [PlayerTrack] {

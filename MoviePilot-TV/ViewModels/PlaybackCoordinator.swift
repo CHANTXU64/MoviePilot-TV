@@ -1536,17 +1536,18 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   }
 
   func movieFileOptions(
-    for target: PlaybackTarget, workTMDBID: Int?, header: MovieFileTarget? = nil,
+    for target: PlaybackTarget, workTMDBID: Int?, originalLanguage: String? = nil, header: MovieFileTarget? = nil,
     onUpdate: (@MainActor (MovieFileList) -> Void)? = nil
   ) async -> MovieFileList? {
     let panel = MoviePanelRead(
-      read: beginPanelRead(), workTMDBID: workTMDBID, header: header, onUpdate: onUpdate)
+      read: beginPanelRead(), workTMDBID: workTMDBID, originalLanguage: originalLanguage, header: header, onUpdate: onUpdate)
     return await readMovieFiles(target, panel: panel)?.list
   }
 
   private struct MoviePanelRead {
     let read: PlaybackPanelRead
     let workTMDBID: Int?
+    let originalLanguage: String?
     let header: MovieFileTarget?
     let onUpdate: (@MainActor (MovieFileList) -> Void)?
   }
@@ -1693,7 +1694,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
                 do {
                   return .details(file.id.itemID, try await PlaybackPreparation.fileDetails(
                     of: file.item, on: connection, scope: scope, workTMDBID: panel.workTMDBID,
-                    localDisc: file.watchState.localDisc))
+                    originalLanguage: panel.originalLanguage, localDisc: file.watchState.localDisc))
                 } catch {
                   try await PlaybackServerPool.rethrowIfInterrupted(error)
                   Logger.warning("[Playback] 播放选项没能读取文件信息（\(server.name)）：\(PlaybackError.message(for: error))")
