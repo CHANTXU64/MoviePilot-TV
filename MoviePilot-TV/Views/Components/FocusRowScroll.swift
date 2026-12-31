@@ -205,7 +205,7 @@ final class FocusRowScroll {
     let target = AnyHashable(id)
     let planned = alignment == .planned(target)
     alignment = reduceMotion ? nil : .moving(target)
-    if let consumed = behavior.finish(), planned {
+    if let consumed = behavior.finish(keepingPage: planned && isScrolling && !reduceMotion), planned {
       // 直接从 Hero 落到非首行时，标题和留白可能在系统选好终点后才出现。
       guard case .center(let y) = consumed, let center = pageRowCenters[target],
         abs(center - y) > 1 else { return }
@@ -239,7 +239,7 @@ extension UIView {
   }
 }
 
-/// tvOS 先公布焦点，再为这次移动计算滚动终点。每次请求只修改一次系统滚动。
+/// tvOS 先公布焦点，再为这次移动计算滚动终点。翻页中插入片名和行头时，系统会重新计算终点。
 nonisolated struct FocusRowTarget: ScrollTargetBehavior {
   enum Position {
     case top(CGFloat)
@@ -270,10 +270,12 @@ nonisolated struct FocusRowTarget: ScrollTargetBehavior {
   var wasConsumed: Bool { state.withLock { $0.consumed != nil } }
 
   @discardableResult
-  func finish() -> Position? {
+  func finish(keepingPage: Bool = false) -> Position? {
     state.withLock { state in
-      defer { state = State() }
-      return state.consumed
+      let consumed = state.consumed
+      if keepingPage, case .top = consumed { return consumed }
+      state = State()
+      return consumed
     }
   }
 
@@ -287,7 +289,8 @@ nonisolated struct FocusRowTarget: ScrollTargetBehavior {
   func takeOffset(viewportHeight: CGFloat, contentHeight: CGFloat) -> CGFloat? {
     state.withLock { state in
       guard let position = state.next else { return nil }
-      state.next = nil
+      // 页顶不随行头展开而移动，沿用到这次滚动结束或焦点换行。行对齐仍只消费一次。
+      state.next = if case .top = position { position } else { nil }
       state.consumed = position
       let offset: CGFloat = switch position {
       case .top(let y): y
