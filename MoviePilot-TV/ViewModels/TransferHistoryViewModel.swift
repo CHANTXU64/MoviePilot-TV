@@ -398,6 +398,7 @@ class TransferHistoryViewModel: ObservableObject {
     await withValidatedTargets(itemsToDelete, from: sourceSession) {
       var deletedCount = 0
       var failures: [String] = []
+      var stopReason: String?
       for item in itemsToDelete {
         let id = item.id
         do {
@@ -418,23 +419,21 @@ class TransferHistoryViewModel: ObservableObject {
           break
         } catch let error as OwnershipUnconfirmed {
           switch error {
-          case .pending: failures.append("账号归属待核对，已停止删除剩余记录")
-          case .credentialChanged: failures.append("登录凭据已刷新，已停止删除剩余记录")
-          case .firstVerified: failures.append("账号已核实，已停止删除剩余记录，请重新操作")
+          case .pending: stopReason = "账号归属待核对，已停止删除剩余记录"
+          case .credentialChanged: stopReason = "登录凭据已刷新，已停止删除剩余记录"
+          case .firstVerified: stopReason = "账号已核实，已停止删除剩余记录，请重新操作"
           }
           break
         } catch APIError.writeNotSent {
           // 这一条没有执行。凭据已换，剩余记录按原核对结果继续删会越过新凭据的核对。
-          failures.append("登录已自动恢复，id: \(id) 及剩余记录没有删除，请再操作一次")
+          stopReason = "登录已自动恢复，id: \(id) 及剩余记录没有删除，请再操作一次"
           break
         } catch {
           failures.append("id: \(id)，" + APIError.failureText(error, fallback: error.localizedDescription))
         }
       }
 
-      if !failures.isEmpty {
-        errorMessage = "部分记录删除失败：\(failures.joined(separator: "；"))"
-      }
+      if let message = Self.batchDeleteFailureMessage(failures, stopReason: stopReason) { errorMessage = message }
 
       pendingDeletionShiftCount += deletedCount
 
@@ -442,6 +441,13 @@ class TransferHistoryViewModel: ObservableObject {
         isSelectionMode = false
       }
     }
+  }
+
+  /// 只带第一条的原因：原因里常有完整路径，全部列出会超出屏幕。没删掉的记录仍在列表里选中。
+  private static func batchDeleteFailureMessage(_ failures: [String], stopReason: String?) -> String? {
+    guard let first = failures.first else { return stopReason.map { "部分记录删除失败：" + $0 } }
+    let summary = "\(failures.count) 条记录删除失败" + (failures.count > 1 ? "，第一条：" : "：") + first
+    return [summary, stopReason].compactMap(\.self).joined(separator: "。")
   }
 
   /// 手动/批量整理在真正提交前复用同一校验；失败提示由当前 Sheet 呈现。

@@ -26,7 +26,7 @@ extension VideoPlayer {
 
   /// 仅显示快捷键，不参与播放器焦点和字幕布局。
   struct SegmentHint: View {
-    @ObservedObject var toast: ToastProxy
+    @ObservedObject var stack: NoticeStack
     @Environment(ViewState.self) private var viewState
     @Environment(MediaSession.self) private var mediaSession
     @EnvironmentObject private var focus: FocusCoordinator
@@ -36,7 +36,7 @@ extension VideoPlayer {
     @State private var visible: MediaSegmentObserver.Action?
 
     private var action: MediaSegmentObserver.Action? {
-      guard scenePhase == .active, !toast.isPresenting, viewState.allowsSkipShortcut,
+      guard scenePhase == .active, stack.notices.isEmpty, viewState.allowsSkipShortcut,
         mediaSession.trialReminder.visibleOffer == nil else { return nil }
       return mediaSession.segments.action
     }
@@ -46,18 +46,16 @@ extension VideoPlayer {
       let pending = history.hasShown ? nil : action
       ZStack {
         if let action, visible == action {
-          PlayPauseDoublePressHint(text: action.segment.kind.actionTitle)
-            .font(.subheadline.bold())
-            .foregroundStyle(.primary)
-            .padding(.vertical, 16)
-            .padding(.horizontal, 24)
-            .playerGlass(in: Capsule())
-            .transition(reduceMotion ? .identity : .opacity)
+          NoticeBanner {
+          } label: {
+            PlayPauseDoublePressHint(text: action.segment.kind.actionTitle)
+          }
+          .transition(NoticeStyle.transition(reduceMotion: reduceMotion))
         }
       }
-      .allowsHitTesting(false)
       .accessibilityHidden(true)
-      .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: visible)
+      // 被消息顶掉或片段结束时 `action` 先变，跟着实际显示的内容才有淡出。
+      .animation(NoticeStyle.animation, value: visible == action ? visible : nil)
       .onChange(of: mediaSession.segments.current) { history.enterSegment() }
       .onChange(of: viewState.presentation) { old, new in
         history.changePresentation(from: old, to: new)

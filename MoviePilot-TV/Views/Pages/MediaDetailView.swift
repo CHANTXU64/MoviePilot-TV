@@ -1299,7 +1299,7 @@ struct MediaDetailView: View {
       if play {
         guard !settlingHeroButtons else { return }
         guard allowsRequests, !isEntryLoading, let playbackTarget else {
-          notificationManager.show(message: "正在准备播放，请稍候", duration: 1.5)
+          notificationManager.show(message: "正在准备播放，请稍候")
           return
         }
         playbackFocusHandoff.play(
@@ -1342,7 +1342,7 @@ struct MediaDetailView: View {
       focusedDiscussionId = DetailContentLayout.entryID(in: entries, anchor: discussionAnchorId)
         ?? Self.doubanStatusFocusID
     case "":
-      notificationManager.show(message: "暂无其他信息", duration: 1.5)
+      notificationManager.show(message: "暂无其他信息")
     default:
       contentFocusRequest = DetailRowEntry(row: row)
     }

@@ -1276,6 +1276,41 @@ final class TransferHistoryViewModelTests: XCTestCase {
     XCTAssertTrue(paths.isEmpty)
   }
 
+  func testBatchDeleteReportsCountAndFirstReasonAndKeepsFailedSelection() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(TransferHistoryURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(TransferHistoryURLProtocol.self) }
+
+    let service = APIService.testingInstance()
+    let serviceSnapshot = TransferHistoryServiceSnapshot.capture(service: service)
+    defer { serviceSnapshot.restore(to: service) }
+
+    await TransferHistoryURLProtocol.stub.reset()
+    await TransferHistoryURLProtocol.stub.setDeleteResponse(
+      Data(#"{"success":false,"message":"/media/a.mkv 删除失败"}"#.utf8), gate: nil)
+    service.baseURLForTesting = "http://transfer-history-tests.local"
+    configureManageUser(service)
+
+    let rows = (10...21).map { #"{"id":\#($0),"title":"第 \#($0) 集","type":"电视剧","status":true}"# }
+      .joined(separator: ",")
+    await TransferHistoryURLProtocol.stub.setHistoryResponseData(Data(#"{"list":[\#(rows)],"total":12}"#.utf8))
+    let viewModel = TransferHistoryViewModel(apiService: service)
+    viewModel.items = try JSONDecoder().decode([TransferHistory].self, from: Data("[\(rows)]".utf8))
+    viewModel.selectedIds = Set(10...21)
+
+    viewModel.deleteSelected(
+      items: viewModel.selectedItemsSnapshot(), deleteSource: true, deleteDest: true,
+      sourceSession: viewModel.captureMutationSession())
+    try await withTransferHistoryTimeout("batch delete to finish") {
+      while await MainActor.run(body: { viewModel.isDeleting }) {
+        if Task.isCancelled { return }
+        try? await Task.sleep(nanoseconds: 1_000_000)
+      }
+    }
+
+    XCTAssertEqual(viewModel.errorMessage, "12 条记录删除失败，第一条：/media/a.mkv 删除失败")
+    XCTAssertEqual(viewModel.selectedIds, Set(10...21))
+  }
+
   func testBatchDeleteKeepsConfirmedItemsAfterViewModelOwnerIsReleased() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(TransferHistoryURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(TransferHistoryURLProtocol.self) }

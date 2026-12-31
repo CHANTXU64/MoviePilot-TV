@@ -344,8 +344,9 @@ final class TMDBJumpAlertPolicyTests: XCTestCase {
     let service = makeGatedService()
     let handler = MediaActionHandler(apiService: service)
     let feedback = NotificationManager(manager: service.fixtureManager)
-    var messages = [String]()
-    let observer = feedback.$message.dropFirst().sink { messages.append($0) }
+    // 正在显示的同一句话会合并，次数要数发出的通知。
+    var sent = 0
+    let observer = service.fixtureManager.notifications(.searchTargetUnavailable).sink { _ in sent += 1 }
     defer { observer.cancel() }
     for leave in [false, true] {
       for subtitle in [false, true] {
@@ -358,7 +359,8 @@ final class TMDBJumpAlertPolicyTests: XCTestCase {
           if leave { coordinator.setStackPresentation(isSelected: false, scenePhase: .active) }
           return nil
         }
-        let before = messages.count
+        feedback.stack.clear()
+        let before = sent
         if subtitle {
           let request = await handler.subtitleSearchRequestUsingDefaultSites(
             for: item, recognizeIfNeeded: true, resolveIdentity: resolve, source: source)
@@ -368,8 +370,8 @@ final class TMDBJumpAlertPolicyTests: XCTestCase {
             for: item, recognizeIfNeeded: true, resolveIdentity: resolve, source: source)
           XCTAssertNil(request)
         }
-        XCTAssertEqual(messages.count - before, leave ? 0 : 1)
-        if !leave { XCTAssertTrue(messages.last?.contains("没有可用于搜索的片名") == true) }
+        XCTAssertEqual(sent - before, leave ? 0 : 1)
+        XCTAssertEqual(feedback.message.contains("没有可用于搜索的片名"), !leave)
         XCTAssertFalse(handler.isRecognizingTmdb)
         XCTAssertFalse(handler.showTMDBNotFoundAlert)
       }
