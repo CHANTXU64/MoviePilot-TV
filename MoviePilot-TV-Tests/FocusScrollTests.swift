@@ -1248,6 +1248,48 @@ final class FocusScrollTests: XCTestCase {
     }
   }
 
+  /// 续播在第四季第 17 集，横排到达末端时，首屏下移落在左侧的第 16 集。
+  func testDetailShellPagesToMultiSeasonEpisodesNearResumePosition() async throws {
+    try await withDetailShell(
+      rows: ["episodes", "credits", "files", "similar"], push: true, makeWindow: { CardFocusWindow(windowScene: $0) }
+    ) { _, row, header in
+      if row == "episodes" {
+        FirstEpisodeShelf(showsHeader: header)
+      } else {
+        DetailShellRow(name: row)
+      }
+    } run: { model, window in
+      let host = try XCTUnwrap(window as? CardFocusWindow)
+      let system = try XCTUnwrap(UIFocusSystem.focusSystem(for: host))
+      try await wait { model.button == .play && self.horizontalScroll(in: host) != nil }
+      let scroll = try XCTUnwrap(pageScroll(in: host))
+      let shelf = try XCTUnwrap(horizontalScroll(in: host))
+      let stride = EpisodeCardLayout.stillSize.width + EpisodeCardLayout.spacing
+      try await wait { shelf.contentOffset.x > 14 * stride && !shelf.isScrollAnimating }
+      let episode = try XCTUnwrap(cardsInScroll(shelf).first {
+        guard let frame = HorizontalFocusVisibility.frame(of: $0, in: shelf) else { return false }
+        return abs(frame.minX - (81 + 15 * stride)) < 1
+      })
+      host.target = episode
+      system.requestFocusUpdate(to: host)
+      system.updateFocusIfNeeded()
+      host.target = nil
+      try await wait { model.row == "episodes" && model.showsContentPage && system.focusedItem === episode }
+      @MainActor func y() -> CGFloat { scroll.contentOffset.y + scroll.adjustedContentInset.top }
+      try await wait { y() > 1 && !scroll.isDecelerating && !scroll.isScrollAnimating }
+      XCTAssertEqual(y(), UIScreen.main.bounds.height * 0.94, accuracy: 1)
+      XCTAssertTrue(system.focusedItem === episode)
+
+      model.entry = DetailRowEntry(row: "credits")
+      try await wait("换行后应改为居中，实际 \(model.rowCenters)") {
+        guard model.row == "credits", let center = model.rowCenters["credits"] else { return false }
+        return abs(center - window.bounds.midY) <= 1
+      }
+      model.request = .play
+      try await wait { model.button == .play && !model.showsContentPage && abs(y()) <= 1 }
+    }
+  }
+
   func testDetailShellFocusesThePreferredButtonThenPagesToEachRowAndBack() async throws {
     try await withDetailShell { model, window in
       let scroll = try XCTUnwrap(pageScroll(in: window))
@@ -1400,7 +1442,8 @@ final class FocusScrollTests: XCTestCase {
   }
 
   private func withDetailShell<Row: View>(
-    rows: [String], makeWindow: (UIWindowScene) -> UIWindow = { UIWindow(windowScene: $0) },
+    rows: [String], push: Bool = false,
+    makeWindow: (UIWindowScene) -> UIWindow = { UIWindow(windowScene: $0) },
     @ViewBuilder row: @escaping (DetailShellFixture, String, Bool) -> Row,
     run: (DetailShellFixture, UIWindow) async throws -> Void
   ) async throws {
@@ -1412,7 +1455,11 @@ final class FocusScrollTests: XCTestCase {
     let content = DetailShellHost(model: model, imageLifecycle: navigation.rootLifecycle, rowNames: rows, rowContent: row)
       .environmentObject(navigation)
       .environmentObject(api)
-    try await withWindow(content, makeWindow: makeWindow) { try await run(model, $0) }
+    if push {
+      try await withWindow(PushTestDetail(page: content), makeWindow: makeWindow) { try await run(model, $0) }
+    } else {
+      try await withWindow(content, makeWindow: makeWindow) { try await run(model, $0) }
+    }
   }
 
   private func pageScroll(in view: UIView) -> UIScrollView? {
@@ -2492,6 +2539,42 @@ private struct EpisodeBrowseHost: View {
     .ignoresSafeArea(.container, edges: .horizontal)
     .defaultFocus($outside, true)
     .onChange(of: outside, initial: true) { _, value in model.outside = value }
+  }
+}
+
+private struct PushTestDetail<Page: View>: View {
+  let page: Page
+  @State private var pushed = false
+  var body: some View {
+    Button("媒体库详情") { pushed = true }
+      .navigationDestination(isPresented: $pushed) { page }
+      .onAppear { pushed = true }
+  }
+}
+
+private struct FirstEpisodeShelf: View {
+  let showsHeader: Bool
+  @FocusState private var focus: EpisodeRowFocus?
+  @FocusState private var season: Int?
+  private let episodes = (0..<19).map {
+    MoviePilotEpisode(TmdbEpisode(id: $0, episodeNumber: $0 + 1), season: 4, index: $0)
+  }
+
+  var body: some View {
+    EpisodeShelf(
+      seasons: [1, 4].map { EpisodeSeasonOption(id: $0, title: "第 \($0) 季", number: $0) },
+      season: 4, content: .episodes(episodes[...]), groupID: "4", hintedEpisodeID: episodes[16].id,
+      showsHeader: showsHeader, hasControls: false, focus: $focus, focusedSeason: $season,
+      onSelectSeason: { _ in }, onBrowse: { _ in }
+    ) {
+      EmptyView()
+    } card: { episode, _ in
+      EpisodeCard(
+        episode: episode, stillURL: nil, stillSize: EpisodeCardLayout.stillSize, loadsImage: false,
+        status: .playable, watchProgress: nil, accessibilityStatus: nil, menuActions: [.details],
+        onSelect: {}, onPlayPause: {}, onMenuAction: { _ in }, onFocus: nil)
+        .focused($focus, equals: .episode(episode.id))
+    }
   }
 }
 
