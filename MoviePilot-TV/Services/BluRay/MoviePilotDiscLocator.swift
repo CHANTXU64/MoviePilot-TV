@@ -538,6 +538,24 @@ extension DiscAccess {
     try await checkAuthorization()
     try await target.revalidate(checkingMovieRoots: checkingMovieRoots)
   }
+
+  func confirmMovieReplacement(of resume: DiscHomeBookmark.Selection, with disc: BluRayDisc) async throws {
+    try await checkAuthorization()
+    guard let (work, _) = disc.selectedMovie,
+      let store = DiscWatchProgress.positions(on: target.connection, scope: target.scope),
+      store.server == resume.partition, let saved = store.all[resume.key],
+      saved.context?.discBookmark == resume.bookmark else { throw DiscError.changed }
+    let length = Duration.seconds(disc.durationSeconds).formatted(.runtime)
+    let option = DiscPicker.Option(title: "播放当前原盘 · \(length)", detail: "原盘有变化，无法沿用上次的播放位置。")
+    let decision = try await target.scope.discPicker.choose([option], work: work.titles.first, partial: false,
+      host: target.pickerHost)
+    guard decision.id == option.id else { throw CancellationError() }
+    try await disc.recheck()
+    try await checkAuthorization()
+    guard DiscWatchProgress.positions(on: target.connection, scope: target.scope)?.server == store.server
+    else { throw DiscError.changed }
+    if !store.detachBookmark(resume.key, matching: saved) { disc.selectionNotSaved() }
+  }
 }
 
 extension DiscError {
@@ -777,6 +795,7 @@ struct MoviePilotDiscLocator {
       guard try await DiscMemory.fingerprint(reload()) == DiscMemory.fingerprint(snapshot) else { throw DiscError.changed }
     }
     try await access.checkAuthorization()
+    if let resume = inventory.resume, disc.timeline != resume.timeline { picked = true }
     try scope.discSearch.settle(disc, in: inventory, episode: episode?.episode, entry: chosen,
       expected: saved?.discID, picked: picked, api: api) {
       try connection?.confirm(chosen, discID: disc.discID, range: disc.episodeRange, fromQueue: fromQueue)

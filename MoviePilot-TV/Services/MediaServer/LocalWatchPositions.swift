@@ -105,6 +105,14 @@ struct LocalWatchPositions {
     return account.save(library, for: storage)
   }
 
+  /// 换盘后不再把旧位置列为这部电影的续播入口。原盘放回时仍可按原时间轴取回进度。
+  func detachBookmark(_ key: String, matching position: Position) -> Bool {
+    var library = saved
+    guard position.context?.discBookmark != nil, library[server]?[key] == position else { return false }
+    library[server]?[key]?.context = nil
+    return account.save(library, for: storage)
+  }
+
   /// 只在来源给出完整清单时调用。缺页或查询失败不能作为删除依据。
   func removeAll(except ids: Set<String>) {
     var library = saved

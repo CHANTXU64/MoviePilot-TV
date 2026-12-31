@@ -114,9 +114,16 @@ nonisolated final class BluRayDisc: Sendable, Equatable {
       let main: TitleInfo
       var episodeRange: DiscEpisodeRange?
       var choice: DiscEpisodeSelector.Choice?
-      let automatic = selector?.automatic(probe.discTitles,
-        complete: !snapshot.incompletePlaylists && probe.discPlaylistInventory?.isComplete == true)
-      if let resume {
+      let complete = !snapshot.incompletePlaylists && probe.discPlaylistInventory?.isComplete == true
+      let automatic = selector?.automatic(probe.discTitles, complete: complete)
+      // 关联电影的目录可以换盘。先用旧播放列表名比较指纹，避免把标题缺失或重名当成换盘。
+      let replacement: DiscHomeBookmark.Selection?
+      if let resume, selector == nil, complete,
+        snapshot.timeline(fingerprint: fingerprint, playlist: resume.playlist) != resume.timeline,
+        await access.target.inventory?.resume == resume {
+        replacement = resume
+      } else { replacement = nil }
+      if let resume, replacement == nil {
         main = try snapshot.resumedTitle(resume, in: probe.discTitles, fingerprint: fingerprint)
         if automatic?.id == main.id { episodeRange = selector?.queueRange }
       } else if snapshot.incompletePlaylists {
@@ -142,6 +149,7 @@ nonisolated final class BluRayDisc: Sendable, Equatable {
       let disc = BluRayDisc(snapshot: snapshot, titles: probe.discTitles, main: main,
         fingerprint: fingerprint, episodeRange: episodeRange, independent: independent || snapshot.incompletePlaylists,
         access: access, recheck: recheck)
+      if let replacement { try await access.confirmMovieReplacement(of: replacement, with: disc) }
       do { try await choice?.save(using: access) }
       catch DiscError.memory { await disc.selectionNotSaved() }
       return disc
