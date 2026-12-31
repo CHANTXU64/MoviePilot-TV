@@ -146,7 +146,7 @@ class NotificationManager: ObservableObject {
       .sink { [weak self] _ in
         self?.show(
           message: "服务器要求跳转，登录验证已暂停。请在设置中核对服务器地址。如需修改地址，请添加账号。修好后下次操作时会自动重试。",
-          type: .warning, duration: 10
+          type: .warning
         )
       }
       .store(in: &cancellables)

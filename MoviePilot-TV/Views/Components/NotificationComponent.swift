@@ -18,7 +18,8 @@ enum NoticeStyle {
     switch message.count {
     case ...12: type == .warning || type == .error ? 5 : 3
     case ...30: 5
-    default: 8
+    case ...50: 8
+    default: 12
     }
   }
 

@@ -10,6 +10,7 @@ final class NoticeBannerTests: XCTestCase {
     XCTAssertEqual(NoticeStyle.duration(for: "未能切换账号，请重试。", type: .error), 5, "短的失败提示不能一闪而过")
     XCTAssertEqual(NoticeStyle.duration(for: L10n.subtitleLoadFailed, type: .warning), 5)
     XCTAssertEqual(NoticeStyle.duration(for: String(repeating: "字", count: 31), type: .info), 8)
+    XCTAssertEqual(NoticeStyle.duration(for: String(repeating: "字", count: 51), type: .info), 12)
   }
 
   func testStackKeepsTwoNewestAndEachExpiresOnItsOwn() async throws {
@@ -35,6 +36,26 @@ final class NoticeBannerTests: XCTestCase {
     XCTAssertEqual(stack.notices.count, 1)
     try await Task.sleep(for: .milliseconds(300))
     XCTAssertEqual(stack.notices.count, 1, "旧计时不能收走重新计时的提示")
+  }
+
+  /// 旧计时已经走完、只等主线程空出来时，同一句话又来了一次。
+  func testRepeatAtExpiryKeepsTheNotice() async throws {
+    let stack = NoticeStack()
+    stack.present("加载失败", type: .error, duration: 0.05)
+    try await Task.sleep(for: .milliseconds(10))
+    usleep(150_000)
+    stack.present("加载失败", type: .error, duration: 60)
+    try await Task.sleep(for: .milliseconds(200))
+    XCTAssertEqual(stack.notices.count, 1)
+  }
+
+  func testRepeatedMessageMovesToTopAndIsNotEvictedNext() {
+    let stack = NoticeStack()
+    for message in ["甲", "乙", "甲"] { stack.present(message, type: .info, duration: 60) }
+    XCTAssertEqual(stack.notices.map(\.message), ["甲", "乙"])
+    stack.present("丙", type: .info, duration: 60)
+    XCTAssertEqual(stack.notices.map(\.message), ["丙", "甲"])
+    stack.clear()
   }
 
   /// 最长的几条提示以前横贯屏幕，盖住标签栏。
