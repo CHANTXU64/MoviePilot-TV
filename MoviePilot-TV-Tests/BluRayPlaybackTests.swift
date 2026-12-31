@@ -261,12 +261,10 @@ extension BluRayPlaybackTests {
     }
   }
 
-  func testDiscSearchSettingExplainsSharingOnlyForMultipleAccounts() {
-    let single = BluRaySettingsView.searchDescription(shared: false)
-    XCTAssertTrue(single.contains("经 MoviePilot 播放"))
-    XCTAssertTrue(single.contains("隐藏"))
-    XCTAssertFalse(single.contains("账号共用"))
-    XCTAssertEqual(BluRaySettingsView.searchDescription(shared: true), single + "所有账号共用这项设置。")
+  func testDiscSearchAutomaticModeShowsCurrentResult() {
+    let modes = PlaybackPreferences.DiscSearchMode.allCases
+    XCTAssertEqual(modes.map { $0.title(automaticIsOn: true) }, ["开", "关", "自动（开）"])
+    XCTAssertEqual(modes.map { $0.title(automaticIsOn: false) }, ["开", "关", "自动（关）"])
   }
 
   func testDiscQueueRequiresVerifiedEpisodeRange() throws {

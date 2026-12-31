@@ -312,6 +312,10 @@ class SystemViewModel: ObservableObject {
     /// 后端版本不够：说明版本要求，按下重新读取后端版本（升级后不用重启 App）。
     case versionRequirement
     case inAppPlayback
+    /// 播放选项里要不要显示「查找蓝光原盘」。和目录映射一样，当前账号能用蓝光查找时才列出。
+    case discSearchButton
+    /// 媒体服务器和 MoviePilot 的目录对应关系。普通用户也列出，写明要管理员修改。
+    case discMappings
     /// 1080p 上采样到显示尺寸。只在应用内播放可用时才列出：它只作用于应用内播放器。
     case upscalesFullHDVideo
     case anime4K, preferAtmos, fastStart
@@ -332,14 +336,16 @@ class SystemViewModel: ObservableObject {
 
   /// 「播放」设置页的分组。
   struct PlaybackSettingSection: Equatable, Identifiable {
-    let title: String
+    let title: String?
     let rows: [PlaybackSettingRow]
-    var id: String { title }
+    /// 打开应用内播放时第一组会多出一行，分组不能跟着换，不然焦点会从开关上掉下来。
+    var id: PlaybackSettingRow? { rows.first }
   }
 
   var playbackSettingSections: [PlaybackSettingSection] {
     Self.playbackSettingSections(
-      availability: apiService.playbackAvailability, inAppPlaybackEnabled: inAppPlaybackEnabled)
+      availability: apiService.playbackAvailability, inAppPlaybackEnabled: inAppPlaybackEnabled,
+      offersDiscSearch: apiService.canOfferDiscSearch)
   }
 
   var playbackSettingRows: [PlaybackSettingRow] {
@@ -349,16 +355,16 @@ class SystemViewModel: ObservableObject {
   /// 当前账号的后端版本不满足要求时只有版本说明，开关打不开；开关关着时，「1080p 上采样」「无损环绕声」都不显示
   /// ——它们都只作用于应用内播放器，功能没启用时摆出来没有意义。
   static func playbackSettingSections(
-    availability: InAppPlaybackAvailability, inAppPlaybackEnabled: Bool
+    availability: InAppPlaybackAvailability, inAppPlaybackEnabled: Bool, offersDiscSearch: Bool
   ) -> [PlaybackSettingSection] {
-    guard availability.isSupported else { return [.init(title: "播放", rows: [.versionRequirement])] }
-    guard inAppPlaybackEnabled else { return [.init(title: "播放", rows: [.inAppPlayback])] }
+    guard availability.isSupported else { return [.init(title: nil, rows: [.versionRequirement])] }
+    guard inAppPlaybackEnabled else { return [.init(title: nil, rows: [.inAppPlayback])] }
     return [
-      .init(title: "播放", rows: [.inAppPlayback]),
+      .init(title: nil, rows: offersDiscSearch ? [.inAppPlayback, .discSearchButton] : [.inAppPlayback]),
       .init(title: "画面", rows: [.upscalesFullHDVideo, .anime4K, .preferAtmos]),
       .init(title: "声音", rows: [.losslessSurroundAudio]),
       .init(title: "播放记忆", rows: [.clearMemory]),
-    ]
+    ] + (offersDiscSearch ? [.init(title: nil, rows: [.discMappings])] : [])
   }
 
   var playbackPreferenceSections: [PlaybackSettingSection] {
@@ -401,10 +407,10 @@ class SystemViewModel: ObservableObject {
   }
 
   static func playbackSettingRows(
-    availability: InAppPlaybackAvailability, inAppPlaybackEnabled: Bool
+    availability: InAppPlaybackAvailability, inAppPlaybackEnabled: Bool, offersDiscSearch: Bool
   ) -> [PlaybackSettingRow] {
     playbackSettingSections(
-      availability: availability, inAppPlaybackEnabled: inAppPlaybackEnabled
+      availability: availability, inAppPlaybackEnabled: inAppPlaybackEnabled, offersDiscSearch: offersDiscSearch
     ).flatMap(\.rows)
   }
 

@@ -281,13 +281,13 @@ nonisolated enum PlaybackPreferences {
   }
 
   enum DiscSearchMode: String, CaseIterable {
-    case automatic, show, hide
+    case show, hide, automatic
 
-    var title: String {
+    func title(automaticIsOn: Bool) -> String {
       switch self {
-      case .automatic: "自动"
-      case .show: "始终显示"
-      case .hide: "隐藏"
+      case .show: "开"
+      case .hide: "关"
+      case .automatic: "自动（\(automaticIsOn ? "开" : "关")）"
       }
     }
   }

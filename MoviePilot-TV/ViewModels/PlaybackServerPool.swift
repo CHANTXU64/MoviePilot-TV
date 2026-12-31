@@ -20,7 +20,7 @@ final class PlaybackScope {
     guard let api = apiService, api.canOfferDiscSearch, !discSearch.offersSearch(api) else {
       return PlaybackError.message(for: error)
     }
-    return reason + "。要手动查找，请到“设置 → 播放 → 蓝光原盘”，把“查找蓝光原盘”改成“始终显示”"
+    return reason + "。要手动查找，请到“设置 → 播放”，把“蓝光原盘查找按钮”改成“开”"
   }
 
   func rememberDiscRecovery(_ version: PlaybackVersion, on connection: any MediaServerConnection) {

@@ -359,7 +359,7 @@ nonisolated enum DiscError: LocalizedError, Equatable, Sendable {
     case .incompleteSearch: "有些目录没读到，暂时没有找到蓝光原盘，请稍后重试"
     case .missing: "没有找到对应的蓝光原盘，请确认文件还在 NAS 上，再重新查找"
     case .scope: "读取权限已失效，请重新打开详情页"
-    case .mapping: "蓝光原盘的目录映射不正确，请到“设置 → 播放 → 蓝光原盘”检查"
+    case .mapping: "蓝光原盘的目录映射不正确，请到“设置 → 播放 → 蓝光目录映射”检查"
     case .memory: "没能记住这次选的蓝光原盘"
     case .changed: "蓝光原盘有变化，请重新查找"
     case .seriesUnavailable: "暂时读不到媒体库里的剧集信息，请重试"

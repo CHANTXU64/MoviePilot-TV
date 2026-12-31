@@ -36349,7 +36349,7 @@ extension PlaybackCoordinatorTests {
         let message = try XCTUnwrap(app.failure?.message)
         XCTAssertTrue(message.contains("没有找到对应的蓝光原盘"), message)
         XCTAssertFalse(message.contains("ISO"), message)
-        XCTAssertEqual(message.contains("改成“始终显示”"), mode == "hide", message)
+        XCTAssertEqual(message.contains("“蓝光原盘查找按钮”改成“开”"), mode == "hide", message)
       }
     }
   }

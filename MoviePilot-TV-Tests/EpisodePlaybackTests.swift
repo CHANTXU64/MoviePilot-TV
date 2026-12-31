@@ -354,13 +354,14 @@ final class EpisodePlaybackModelTests: XCTestCase {
   @MainActor
   func testPlaybackSettingRowsFollowBackendVersionAndToggle() {
     let old = playback(BackendVersion("v3.3.1"), admin: false)
-    XCTAssertEqual(SystemViewModel.playbackSettingRows(availability: old, inAppPlaybackEnabled: true), [.versionRequirement])
+    XCTAssertEqual(SystemViewModel.playbackSettingRows(availability: old, inAppPlaybackEnabled: true, offersDiscSearch: true), [.versionRequirement])
     XCTAssertEqual(old.versionRequirementText(rawVersion: nil).summary, "需要 v3.3.2")
     let sections: [SystemViewModel.PlaybackSettingSection] = [
-      .init(title: "播放", rows: [.inAppPlayback]),
+      .init(title: nil, rows: [.inAppPlayback, .discSearchButton]),
       .init(title: "画面", rows: [.upscalesFullHDVideo, .anime4K, .preferAtmos]),
       .init(title: "声音", rows: [.losslessSurroundAudio]),
       .init(title: "播放记忆", rows: [.clearMemory]),
+      .init(title: nil, rows: [.discMappings]),
     ]
     let preferences: [SystemViewModel.PlaybackSettingSection] = [
       .init(title: "语言与字幕", rows: [.audioLanguage, .subtitleLanguage, .subtitleMode, .defaultTextStyle]),
@@ -376,7 +377,7 @@ final class EpisodePlaybackModelTests: XCTestCase {
     for admin in [true, false] {
       let account = playback(BackendVersion("v3.3.2").pending, admin: admin)
       XCTAssertEqual(
-        SystemViewModel.playbackSettingSections(availability: account, inAppPlaybackEnabled: true), sections)
+        SystemViewModel.playbackSettingSections(availability: account, inAppPlaybackEnabled: true, offersDiscSearch: true), sections)
       XCTAssertEqual(
         SystemViewModel.playbackPreferenceSections(availability: account, inAppPlaybackEnabled: true), preferences)
       XCTAssertEqual(
@@ -387,7 +388,7 @@ final class EpisodePlaybackModelTests: XCTestCase {
         [.fastStart, .moviePilotOnly] + diagnostics,
         "支持经 MoviePilot 播放时所有账号都能看到「只使用 MoviePilot 播放」")
       XCTAssertEqual(
-        SystemViewModel.playbackSettingRows(availability: account, inAppPlaybackEnabled: false), [.inAppPlayback])
+        SystemViewModel.playbackSettingRows(availability: account, inAppPlaybackEnabled: false, offersDiscSearch: true), [.inAppPlayback])
       XCTAssertEqual(
         SystemViewModel.advancedSettingRows(availability: account, inAppPlaybackEnabled: false), [],
         "关掉应用内播放后，高级里和播放有关的选项都不起作用")
@@ -396,15 +397,20 @@ final class EpisodePlaybackModelTests: XCTestCase {
       SystemViewModel.advancedSettingRows(availability: playback(BackendVersion("v3.3.1")), inAppPlaybackEnabled: true),
       [.fastStart] + diagnostics, "管理员直连可用但后端不支持经 MoviePilot 播放时不显示「只使用 MoviePilot 播放」")
     XCTAssertEqual(
-      SystemViewModel.playbackSettingRows(availability: playback(BackendVersion("v3.2.5")), inAppPlaybackEnabled: true), [.versionRequirement],
+      SystemViewModel.playbackSettingRows(availability: playback(BackendVersion("v3.2.5")), inAppPlaybackEnabled: true, offersDiscSearch: true), [.versionRequirement],
       "旧后端只有版本说明，开关打不开")
     XCTAssertEqual(
-      SystemViewModel.playbackSettingRows(availability: playback(BackendVersion(nil)), inAppPlaybackEnabled: true), [.versionRequirement])
+      SystemViewModel.playbackSettingRows(availability: playback(BackendVersion(nil)), inAppPlaybackEnabled: true, offersDiscSearch: true), [.versionRequirement])
     XCTAssertEqual(
-      SystemViewModel.playbackSettingSections(availability: playback(BackendVersion("v3.2.6")), inAppPlaybackEnabled: true),
+      SystemViewModel.playbackSettingSections(availability: playback(BackendVersion("v3.2.6")), inAppPlaybackEnabled: true, offersDiscSearch: true),
       sections)
     XCTAssertEqual(
-      SystemViewModel.playbackSettingRows(availability: playback(BackendVersion("v3.2.6")), inAppPlaybackEnabled: false),
+      SystemViewModel.playbackSettingRows(
+        availability: playback(BackendVersion("v3.2.6")), inAppPlaybackEnabled: true, offersDiscSearch: false),
+      [.inAppPlayback, .upscalesFullHDVideo, .anime4K, .preferAtmos, .losslessSurroundAudio, .clearMemory],
+      "用不了蓝光查找时，查找按钮和目录映射都不列出")
+    XCTAssertEqual(
+      SystemViewModel.playbackSettingRows(availability: playback(BackendVersion("v3.2.6")), inAppPlaybackEnabled: false, offersDiscSearch: true),
       [.inAppPlayback],
       "关掉应用内播放后只留应用内播放开关：1080p 上采样和无损环绕声都只作用于应用内播放器")
   }
