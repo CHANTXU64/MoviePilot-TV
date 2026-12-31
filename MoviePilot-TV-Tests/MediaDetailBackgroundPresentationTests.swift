@@ -87,7 +87,7 @@ final class MediaDetailBackgroundPresentationTests: XCTestCase {
   }
 
   func testRestoringBackdropInstallsImmediatelyWithoutInnerFade() {
-    let defaultDuration = MediaDetailView.heroBackdropFadeDuration
+    let defaultDuration = DetailPageBackground.heroBackdropFadeDuration
     XCTAssertEqual(
       MediaDetailBackgroundPresentation.backdropInstallFadeDuration(
         defaultFadeDuration: defaultDuration, presentation: .initial),

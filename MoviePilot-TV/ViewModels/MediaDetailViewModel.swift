@@ -2271,7 +2271,7 @@ class MediaDetailViewModel: ObservableObject {
     // 在 Hero 行里本就渲染不出任何内容。
     //
     // F-056（G07 第三裁并入本项）：**空名一并剔掉**，无名氏不能白占名额。
-    // 视图侧 `MediaDetailView.swift:1037` 是 `compactMap { $0.name }.joined(...)`，
+    // 视图侧 `MediaDetailView.heroCredits` 是 `compactMap(\.name).joined(...)`，
     // name 为 nil 或去空白后为空的人渲染出来只是一个空档，却照样消耗四个名额之一，
     // 后面明明还有别的演员可以顶上 —— 与上面重复项挤人同属「取样顺序」这一个根因，
     // 故两条一起在这里收口，顺序是 G07 第三裁给的 `processActors` → 过滤 → `prefix(4)`。

@@ -1215,6 +1215,109 @@ final class FocusScrollTests: XCTestCase {
     }
   }
 
+  func testDetailShellFocusesThePreferredButtonThenPagesToEachRowAndBack() async throws {
+    try await withDetailShell { model, window in
+      let scroll = try XCTUnwrap(pageScroll(in: window))
+      @MainActor func y() -> CGFloat { scroll.contentOffset.y + scroll.adjustedContentInset.top }
+      let contentTop = UIScreen.main.bounds.height * 0.94
+      try await wait("首焦点应落在页面指定的按钮，实际 \(String(describing: model.button))") { model.button == .play }
+      XCTAssertEqual(y(), 0, accuracy: 1)
+
+      model.entry = DetailRowEntry(row: "first")
+      try await wait("首行应连标题一起置顶，焦点 \(model.row ?? "-") y=\(y())") {
+        model.row == "first" && model.showsContentPage && abs(y() - contentTop) <= 1
+      }
+      XCTAssertEqual(model.heroFocusCount, 1)
+
+      model.entry = DetailRowEntry(row: "second")
+      // 页内标题和留白的动画独立于滚动，不能在两段动画中途取样。
+      try await Task.sleep(for: .milliseconds(550))
+      try await wait("其余行应连标题一起居中，焦点 \(model.row ?? "-") \(model.rowCenters)") {
+        guard model.row == "second", let center = model.rowCenters["second"] else { return false }
+        return abs(center - window.bounds.midY) <= 1
+      }
+
+      model.request = .play
+      try await wait("回到头部应翻回首屏并置顶，焦点 \(String(describing: model.button)) y=\(y())") {
+        model.button == .play && !model.showsContentPage && abs(y()) <= 1
+      }
+      XCTAssertEqual(model.heroFocusCount, 2)
+    }
+  }
+
+  /// 焦点停在顶部 Tab 栏时，第二页不能接焦点；停在任何一个头部按钮上都可以。
+  func testDetailShellOnlyOpensRowsWhileTheHeaderHasFocus() async throws {
+    try await withDetailShell { model, _ in
+      try await wait { model.button == .play }
+      model.focusesTab = true
+      try await wait { model.button == nil && model.isTabFocused }
+      model.entry = DetailRowEntry(row: "first")
+      try await Task.sleep(for: .milliseconds(400))
+      XCTAssertNil(model.row)
+      XCTAssertFalse(model.showsContentPage)
+      XCTAssertTrue(model.isTabFocused)
+
+      model.focusesTab = false
+      model.focusesAccessory = true
+      try await wait { model.accessory == .favorite }
+      model.entry = DetailRowEntry(row: "first")
+      try await wait("焦点在辅助按钮上时应能进第二页") { model.row == "first" && model.showsContentPage }
+    }
+  }
+
+  func testDetailShellReturnsToPlayOnlyForItsOwnPlayback() async throws {
+    try await withDetailShell { model, _ in
+      try await wait { model.button == .play }
+      @MainActor func moveToSearch() async throws {
+        model.request = nil
+        await nextMainTurn()
+        model.request = .search
+        try await wait { model.button == .search }
+      }
+
+      try await moveToSearch()
+      let other = PlaybackFocusTarget.detailHeader(routeID: UUID())
+      model.handoff.target = other
+      model.ended += 1
+      try await Task.sleep(for: .milliseconds(300))
+      XCTAssertEqual(model.handoff.target, other, "别的详情页起播，不由本页处理")
+      XCTAssertEqual(model.button, .search)
+
+      model.handoff.target = .detailHeader(routeID: model.routeID)
+      model.ended += 1
+      try await wait("播放结束应回到「播放」") { model.handoff.target == nil && model.button == .play }
+
+      // 焦点到位后补写要再过一帧才撤掉，等它撤掉再移走。
+      try await Task.sleep(for: .milliseconds(300))
+      try await moveToSearch()
+      model.canReturnToPlay = false
+      model.handoff.target = .detailHeader(routeID: model.routeID)
+      model.ended += 1
+      try await wait { model.handoff.target == nil }
+      try await Task.sleep(for: .milliseconds(300))
+      XCTAssertEqual(model.button, .search, "「播放」已不在时焦点留在原处")
+    }
+  }
+
+  private func withDetailShell(
+    _ run: (DetailShellFixture, UIWindow) async throws -> Void
+  ) async throws {
+    let api = APIService.isolatedTestingInstance()
+    let navigation = ImageNavigationCoordinator(apiService: api)
+    // 外壳只给栈顶的页面写焦点。
+    let entry = try navigation.push(JSONDecoder().decode(Person.self, from: Data(#"{"id":"1"}"#.utf8)))
+    let model = DetailShellFixture(routeID: entry.id)
+    let content = DetailShellHost(model: model, imageLifecycle: navigation.rootLifecycle)
+      .environmentObject(navigation)
+      .environmentObject(api)
+    try await withWindow(content) { try await run(model, $0) }
+  }
+
+  private func pageScroll(in view: UIView) -> UIScrollView? {
+    if let scroll = view as? UIScrollView, scroll.contentSize.height > UIScreen.main.bounds.height { return scroll }
+    return view.subviews.lazy.compactMap { self.pageScroll(in: $0) }.first
+  }
+
   func testOnlyChangesAboveTheCurrentRowNeedRealignment() {
     let before = DetailContentLayout(rows: ["doubanDiscussion", "recommendations"])
     let after = DetailContentLayout(rows: ["credits"] + before.rows)
@@ -2560,6 +2663,93 @@ private struct SeasonEntryHost: View {
     }
     .frame(width: 1500, height: 840)
     .sheet(isPresented: $model.sheet) { Button("订阅") {} }
+  }
+}
+
+@MainActor
+private final class DetailShellFixture: ObservableObject {
+  nonisolated deinit {}
+  let routeID: UUID
+  let handoff = PlaybackFocusHandoff()
+  @Published var request: DetailHeaderButton?
+  @Published var entry: DetailRowEntry?
+  @Published var focusesTab = false
+  @Published var focusesAccessory = false
+  @Published var ended = 0
+  var canReturnToPlay = true
+  var button: DetailHeaderButton?
+  var accessory: DetailHeaderAccessory?
+  var row: String?
+  var isTabFocused = false
+  var showsContentPage = false
+  var heroFocusCount = 0
+  var rowCenters: [String: CGFloat] = [:]
+
+  init(routeID: UUID) { self.routeID = routeID }
+}
+
+/// 真实外壳加最少的内容：三个头部按钮、三行按钮，和一个代替顶部 Tab 栏的按钮。
+private struct DetailShellHost: View {
+  @ObservedObject var model: DetailShellFixture
+  let imageLifecycle: PageImageLifecycle
+  @State private var showsContentPage = false
+  @FocusState private var button: DetailHeaderButton?
+  @FocusState private var accessory: DetailHeaderAccessory?
+  @FocusState private var row: String?
+  @FocusState private var tab: Bool
+
+  var body: some View {
+    DetailPageShell(
+      routeID: model.routeID, imageLifecycle: imageLifecycle,
+      background: MediaDetailBackgroundRequest(
+        configuration: "", backdropURL: nil, posterURLs: [], allowsRequests: true, hasResolvedDetail: true,
+        detailFailed: false),
+      allowsRequests: true, isHeaderLoading: false, isContentLoading: false, title: "测试影片",
+      showsContentPage: $showsContentPage, focusedButton: $button, focusedAccessory: $accessory, focusedRow: $row,
+      rowEntry: model.entry, preferredButton: { .play }, canReturnToPlay: { model.canReturnToPlay },
+      contentLayout: { DetailContentLayout(rows: ["first", "second", "third"]) },
+      onHeroFocus: { model.heroFocusCount += 1 }
+    ) {
+      HStack {
+        Button("搜索") {}.focused($button, equals: .search)
+        Button("播放") {}.focused($button, equals: .play)
+        Button("收藏") {}.focused($accessory, equals: .favorite)
+      }
+    } rows: { page in
+      ForEach(["first", "second", "third"], id: \.self) { name in
+        page.row(name) {
+          VStack(alignment: .leading) {
+            if page.showsHeader(name) { Text(name) }
+            DetailShellRow(name: name)
+          }
+        }
+        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).midY } action: { model.rowCenters[name] = $0 }
+      }
+    }
+    .overlay(alignment: .top) { Button("顶部") {}.focused($tab) }
+    .environment(\.playbackEndedGeneration, model.ended)
+    .environment(\.playbackFocusHandoff, model.handoff)
+    .onChange(of: model.request) { _, value in if let value { button = value } }
+    .onChange(of: model.focusesTab) { _, value in tab = value }
+    .onChange(of: model.focusesAccessory) { _, value in if value { accessory = .favorite } }
+    .onChange(of: button, initial: true) { _, value in model.button = value }
+    .onChange(of: accessory) { _, value in model.accessory = value }
+    .onChange(of: row) { _, value in model.row = value }
+    .onChange(of: tab) { _, value in model.isTabFocused = value }
+    .onChange(of: showsContentPage) { _, value in model.showsContentPage = value }
+  }
+}
+
+private struct DetailShellRow: View {
+  let name: String
+  @Environment(\.detailRowEntryID) private var entryID
+  @FocusState private var isFocused: Bool
+
+  var body: some View {
+    Button(name) {}
+      .frame(height: 320)
+      .focused($isFocused)
+      .onChange(of: entryID) { _, id in if id != nil { isFocused = true } }
   }
 }
 

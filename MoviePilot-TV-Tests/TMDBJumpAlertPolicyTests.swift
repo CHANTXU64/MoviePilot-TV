@@ -576,7 +576,7 @@ final class TMDBJumpAlertCallSiteTests: XCTestCase {
       "长按菜单在复用预载目标或已知 TMDB 编号前不应提前开启识别进度"
     )
     XCTAssertTrue(
-      detailView.contains("let attempt = waitsForIdentification\n                  ? mediaActionHandler.beginRecognition(source: actionSource)"),
+      detailView.contains("let attempt = waitsForIdentification\n            ? mediaActionHandler.beginRecognition(source: actionSource)"),
       "详情页 TMDB 按钮只在等待预载识别时提前开启识别进度"
     )
   }
