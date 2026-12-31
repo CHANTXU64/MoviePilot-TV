@@ -263,7 +263,7 @@ extension BluRayPlaybackTests {
 
   func testDiscSearchSettingExplainsSharingOnlyForMultipleAccounts() {
     let single = BluRaySettingsView.searchDescription(shared: false)
-    XCTAssertTrue(single.contains("MoviePilot 中转"))
+    XCTAssertTrue(single.contains("经 MoviePilot 播放"))
     XCTAssertTrue(single.contains("隐藏"))
     XCTAssertFalse(single.contains("账号共用"))
     XCTAssertEqual(BluRaySettingsView.searchDescription(shared: true), single + "所有账号共用这项设置。")
@@ -309,8 +309,24 @@ extension BluRayPlaybackTests {
     XCTAssertTrue(DiscEdition("DISC 02 / Bluray").conflicts(with: DiscEdition("movie.DISC1")))
     XCTAssertTrue(DiscEdition("DISC 02").identifies(DiscEdition("movie DISC2 BD50")))
     XCTAssertFalse(DiscEdition("电影").identifies(DiscEdition("电影")))
-    XCTAssertEqual(DiscEdition("DISC2").displayLabel(for: "隐私名称.SECRET.DISC2.UHD.HDR10.BD66"),
-      "DISC 2 · 4K · HDR10 · BD66")
+  }
+
+  func testDiscLabelsShowKnownWordsAndOnlyAddFoldersWhenNeeded() throws {
+    func entry(_ path: String, _ numbers: [Int]? = nil) throws -> DiscInventory.Entry {
+      .init(root: try XCTUnwrap(DiscPath(path)), range: numbers.flatMap { DiscEpisodeRange(season: 1, numbers: $0) }, verified: true)
+    }
+    let named = DiscLabel.list([try entry("/library/Film/隐私名称.SECRET.DISC2.UHD.HDR10.BD66", [1, 2, 3, 5])])
+    XCTAssertEqual(named.first?.title, "DISC 2")
+    XCTAssertEqual(named.first?.fileTitle, "蓝光原盘 · DISC 2")
+    XCTAssertEqual(named.first?.detail, "4K · HDR10 · 第 1–3、5 集", "不写路径和发布组")
+    let plain = DiscLabel.list([try entry("/library/Film")])
+    XCTAssertEqual(plain.first?.title, "蓝光原盘")
+    XCTAssertEqual(plain.first?.fileTitle, "蓝光原盘")
+    XCTAssertNil(plain.first?.detail)
+    let same = DiscLabel.list([try entry("/a/Film/BD"), try entry("/b/Film/BD"), try entry("/b/Film/DISC1")])
+    XCTAssertEqual(same.map(\.detail), ["a/Film/BD", "b/Film/BD", nil], "写出来一样时才补目录名")
+    XCTAssertEqual(DiscEdition.title(forSaved: "DISC 2 · director"), "蓝光原盘 · DISC 2 · 导演剪辑版")
+    XCTAssertEqual(DiscEdition.title(forSaved: nil), "蓝光原盘")
   }
 
   func testAutomaticMountMatchRequiresFullComponentAndMovieDirectory() throws {
@@ -634,19 +650,19 @@ extension BluRayPlaybackTests {
 
   func testDiscChooserReusesInterruptionSheetAndKeepsDecisionsSeparate() async throws {
     let picker = DiscPicker()
-    let option = DiscPicker.Option(id: UUID(), label: "DISC 1", canRemember: false)
-    let lookup = Task { try await picker.choose([option], partial: false, host: .interruption) }
+    let option = DiscPicker.Option(title: "DISC 1")
+    let lookup = Task { try await picker.choose([option], work: "电影", partial: false, host: .interruption) }
     defer { lookup.cancel() }
     for _ in 0..<100 where picker.request == nil { await Task.yield() }
     let pending = try XCTUnwrap(picker.request)
     XCTAssertEqual(pending.host, .interruption)
     picker.finish(UUID(), cancelled: true)
     XCTAssertEqual(picker.request?.id, pending.id)
-    picker.pick(option, remember: true, for: pending.id)
+    picker.pick(DiscPicker.Option(title: "别的盘"), for: pending.id)
+    picker.pick(option, for: pending.id)
     picker.finish(pending.id)
     let decision = try await lookup.value
     XCTAssertEqual(decision.id, option.id)
-    XCTAssertFalse(decision.remember)
     XCTAssertNil(picker.request)
   }
 

@@ -12,7 +12,22 @@ nonisolated struct DiscAttempt: Sendable {
   var readsDirectory: Bool { triedDirectory && fallbackReason == nil }
 }
 
+/// 这次播放里关联过的原盘。换到普通版本后留着，「版本」菜单还能切回来。
+struct LinkedDisc: Sendable {
+  let disc: BluRayDisc
+  /// 打开原盘时所在的普通版本，切回时照旧关联它。
+  let version: PlaybackVersion
+}
+
 extension PreparedPlayback {
+  /// 正在播的原盘优先，其次是换版前播过的。盘已释放就不能再切回。
+  var discForReturn: LinkedDisc? {
+    let current = displayedVersionID == nil ? stream.primary.payload.disc.map { LinkedDisc(disc: $0, version: version) } : nil
+    return (current ?? linkedDisc).flatMap { $0.disc.revoked ? nil : $0 }
+  }
+
+  var displayedVersionName: String? { displayedVersionID == nil ? displayedSource.name : versionSource.name }
+
   /// 普通文件可以关联一张原盘。原文件的编号仍用于复核和回切，不能在菜单里勾选它。
   var displayedVersionID: String? {
     if stream.discAttempt?.readsDirectory == true, !versionSource.isBluRayFolder { return nil }
@@ -71,7 +86,7 @@ extension DiscError {
   nonisolated static func allowsServerFallback(_ error: Error) -> Bool {
     if let reason = error as? DiscError {
       switch reason {
-      case .scope, .changed, .playbackDenied, .fileMismatch, .http(401): return false
+      case .scope, .changed, .seriesUnavailable, .playbackDenied, .fileMismatch, .http(401): return false
       default: return true
       }
     }
@@ -147,6 +162,18 @@ extension PlaybackPlan {
     let version = PlaybackVersion(discOnly: item)
     let selection = PlaybackSelection(version: version) { throw DiscError.missing }
     return Self(connection: connection, selection: selection, findDisc: true)
+  }
+
+  /// 切回这次播放里播过的原盘，从它自己的进度继续。
+  static func returning(to link: LinkedDisc, from original: PreparedPlayback, using read: PlaybackProgressRead) async throws -> PreparedPlayback {
+    try await link.disc.recheck()
+    let plan = Self(connection: original.connection, selection: PlaybackSelection(version: link.version) { throw DiscError.missing },
+      discExpectation: original.discExpectation, episode: original.episode, moviePilot: original.moviePilot,
+      workTMDBID: original.workTMDBID)
+    var next = try await plan.open(link.disc, read: read, transition: .init(operation: .version, start: .resume(.item)),
+      forceIndependent: true)
+    next.item.keepEpisodeIdentity(from: original.item)
+    return next
   }
 
   private func reports(for disc: BluRayDisc, version: PlaybackVersion) async throws -> PlaybackReporting? {
@@ -264,7 +291,7 @@ extension PlaybackPlan {
       let selected: BluRayDisc?
       do {
         selected = try await VerifiedPlaybackTarget.episodeDisc(version, connection: connection, scope: read.scope,
-          queued: episode, host: host, fromQueue: fromDiscQueue, searchLibrary: searchLibrary)
+          queued: episode, host: host, fromQueue: fromDiscQueue, searchLibrary: searchLibrary, inventory: discInventory)
       } catch is CancellationError { throw CancellationError() }
       catch let miss as DiscLookupMiss {
         if findDisc { throw miss.reason }
@@ -273,7 +300,7 @@ extension PlaybackPlan {
       catch {
         try read.scope.check()
         try connection.validateForReading()
-        if recovering || program != nil || findDisc || (error as? DiscError).map({ [.scope, .changed, .playbackDenied].contains($0) }) == true { throw error }
+        if recovering || program != nil || findDisc || (error as? DiscError).map({ [.scope, .changed, .seriesUnavailable, .playbackDenied].contains($0) }) == true { throw error }
         if case .episodeUnavailable? = error as? PlaybackError { throw error }
         if case .manual = version.preference { throw DiscError.sanitized(error) }
         return nil
@@ -297,7 +324,7 @@ extension PlaybackPlan {
         resumeDiscWithOriginal ? PlaybackVersion(discOnly: version.item) : version,
         connection: connection, scope: read.scope, explicit: findDisc || resumeDiscWithOriginal,
         pickerHost: host, expected: discExpectation, offersOriginal: resumeDiscWithOriginal, searchLibrary: searchLibrary,
-        inventory: movieInventory)
+        inventory: discInventory)
       else {
         if findDisc { throw DiscError.unavailable }
         if resumeDiscWithOriginal, version.source.isBluRayFolder { throw DiscLookupMiss(reason: .missing) }

@@ -221,21 +221,61 @@ nonisolated struct DiscEdition: Equatable, Sendable {
       && (resolution == nil || resolution == other.resolution)
   }
 
+  /// 随进度保存并用来核对版本，不能改写。界面上用 `name`。
   var label: String? {
     let parts = [number.map { "DISC \($0)" }, cut].compactMap { $0 }
     return parts.isEmpty ? nil : parts.joined(separator: " · ")
   }
 
-  /// 仅把已识别的格式词带到选盘面板，不把路径、发布组或原始文件名交给界面。
-  func displayLabel(for name: String) -> String {
+  /// 界面上的盘名，盘号和剪辑版本都没标时为 nil。
+  var name: String? {
+    let cuts = ["director": "导演剪辑版", "theatrical": "剧场版", "extended": "加长版", "unrated": "未分级版"]
+    return [number.map { "DISC \($0)" }, cut.flatMap { cuts[$0] }].compactMap { $0 }.joined(separator: " · ").nilIfBlank
+  }
+
+  /// 已保存的 `label` 换成界面上的写法。
+  static func title(forSaved label: String?) -> String {
+    ["蓝光原盘", label.map { DiscEdition($0).name ?? $0 }].compactMap { $0 }.joined(separator: " · ")
+  }
+}
+
+/// 一张盘在「文件」列表和选盘面板里的写法。
+nonisolated struct DiscLabel: Equatable, Sendable {
+  /// 盘号和剪辑版本，没标时为 nil。
+  let name: String?
+  let detail: String?
+
+  /// 选盘面板的标题已经写明是蓝光原盘，不用每行重复。
+  var title: String { name ?? "蓝光原盘" }
+  var fileTitle: String { ["蓝光原盘", name].compactMap { $0 }.joined(separator: " · ") }
+
+  /// 只写认得出的画质。几张盘写出来一样时才补上目录名，够区分就行，不显示完整路径。
+  static func list(_ entries: [DiscInventory.Entry], library: (DiscPath) -> String? = { _ in nil },
+    note: (DiscPath) -> String? = { _ in nil }) -> [DiscLabel] {
+    let labels = entries.map { entry in
+      let parts = [note(entry.root), formats(in: entry.root.editionLabel), entry.range?.text, library(entry.root)]
+      return DiscLabel(name: DiscEdition(entry.root.editionLabel).name,
+        detail: parts.compactMap { $0 }.joined(separator: " · ").nilIfBlank)
+    }
+    return labels.indices.map { index in
+      let same = labels.indices.filter { labels[$0] == labels[index] }
+      guard same.count > 1 else { return labels[index] }
+      let folders = same.map { entries[$0].root.value.split(separator: "/") }
+      let depth = (1...(folders.map(\.count).max() ?? 1)).first { depth in
+        Set(folders.map { $0.suffix(depth).joined(separator: "/") }).count == same.count
+      } ?? 1
+      let folder = entries[index].root.value.split(separator: "/").suffix(depth).joined(separator: "/")
+      return DiscLabel(name: labels[index].name, detail: [labels[index].detail, folder].compactMap { $0 }.joined(separator: " · "))
+    }
+  }
+
+  static func formats(in name: String) -> String? {
     let tokens = Set(name.uppercased().split(whereSeparator: { !$0.isASCII || !$0.isLetter && !$0.isNumber }).map(String.init))
-    var parts = [label ?? "蓝光原盘"]
+    var parts = [String]()
     if !tokens.isDisjoint(with: ["2160P", "4K", "UHD"]) { parts.append("4K") }
     else if tokens.contains("1080P") { parts.append("1080p") }
-    for format in ["HDR", "HDR10", "DV", "3D", "BD25", "BD50", "BD66", "BD100"] where tokens.contains(format) {
-      parts.append(format)
-    }
-    return parts.joined(separator: " · ")
+    for format in ["HDR", "HDR10", "DV", "3D"] where tokens.contains(format) { parts.append(format) }
+    return parts.joined(separator: " · ").nilIfBlank
   }
 }
 
@@ -304,32 +344,35 @@ nonisolated enum DiscError: LocalizedError, Equatable, Sendable {
   case unavailable, missing, incompleteSearch, scope, mapping, memory, changed, malformed, budget, invalidTitle, cuts
   case range, downloadRejected, interrupted, http(Int), fileMismatch(Int)
   case probeLimit, probeTimeout, playbackDenied
+  /// 没读到媒体库里的整剧条目，不能说明盘有变化。
+  case seriesUnavailable
   /// 本机管理员登录暂时不能用，附上原因和办法。
   case adminLogin(String)
+  /// 只写原因和下一步，具体错误写在日志里。
   var errorDescription: String? {
     switch self {
     case .playbackDenied: "媒体服务器拒绝播放，请检查当前用户的播放权限"
-    case .probeLimit: "蓝光标题探测超出读取上限"
-    case .probeTimeout: "蓝光标题探测超时，请检查连接后重试"
+    case .probeLimit: "这张蓝光原盘内容太多，没能识别完，请换一个文件播放"
+    case .probeTimeout: "读取蓝光原盘超时，请检查网络后重试"
     case .adminLogin(let reason): reason
-    case .unavailable: "当前账号没有可用的 MoviePilot 本地读盘权限"
-    case .incompleteSearch: "只完成了部分查找，未找到可核实的原盘，请检查媒体库目录和整理记录"
-    case .missing: "未找到对应的完整蓝光原盘，请检查本地媒体库挂载和整理记录"
-    case .scope: "蓝光播放授权已失效，请重新进入详情页"
-    case .mapping: "蓝光目录或路径映射无效"
-    case .memory: "无法记住原盘，请重新选择仅本次播放"
-    case .changed: "原盘文件已变化，请重新查找"
-    case .malformed: "蓝光目录不完整或元数据无效"
-    case .budget: "蓝光播放列表或元数据超出读取上限"
-    case .invalidTitle: "所选蓝光标题缺少视频片段或无法读取"
-    case .cuts: "无法确认这个蓝光标题的片段裁剪和定位信息"
-    case .range: "MoviePilot 未正确返回视频分段，请检查反向代理的 Range 支持"
-    case .downloadRejected: "MoviePilot 未返回文件内容，请检查文件状态和存储访问权限"
-    case .interrupted: "蓝光读取中断，请重试"
-    case .fileMismatch(let code): "原盘文件已变化或无法核实，请重新查找（HTTP \(code)）"
-    case .http(416): "视频范围请求被拒绝，请检查反向代理和文件长度（416）"
-    case .http(403): "无法核实蓝光目录或没有读取权限（403）"
-    case .http(let code): "MoviePilot 读盘失败（HTTP \(code)）"
+    case .unavailable: "当前账号没有权限读取蓝光原盘"
+    case .incompleteSearch: "有些目录没读到，暂时没有找到蓝光原盘，请稍后重试"
+    case .missing: "没有找到对应的蓝光原盘，请确认文件还在 NAS 上，再重新查找"
+    case .scope: "读取权限已失效，请重新打开详情页"
+    case .mapping: "蓝光原盘的目录映射不正确，请到“设置 → 播放 → 蓝光原盘”检查"
+    case .memory: "没能记住这次选的蓝光原盘"
+    case .changed: "蓝光原盘有变化，请重新查找"
+    case .seriesUnavailable: "暂时读不到媒体库里的剧集信息，请重试"
+    case .malformed: "这张蓝光原盘不完整，请检查文件夹里的文件"
+    case .budget: "这张蓝光原盘的标题太多，暂时不能播放"
+    case .invalidTitle: "这个标题播放不了，请换一个标题"
+    case .cuts: "这个标题的片段信息不完整，请换一个标题"
+    case .range, .http(416): "没能分段读取视频，请检查反向代理是否支持 Range 请求"
+    case .downloadRejected: "MoviePilot 没有返回文件内容，请检查文件和存储权限"
+    case .interrupted: "读取蓝光原盘时中断，请重试"
+    case .fileMismatch: "蓝光原盘有变化，请重新查找"
+    case .http(403): "没有权限读取这张蓝光原盘"
+    case .http: "没能读取蓝光原盘，请稍后重试"
     }
   }
 }

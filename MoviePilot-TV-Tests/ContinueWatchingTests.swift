@@ -187,6 +187,25 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     XCTAssertEqual(model.selectedContinueWatchingServer, "jellyfin")
   }
 
+  func testOnlyDiscsWatchedWithinAWeekLeadContinueWatching() throws {
+    let now = Date()
+    func disc(_ id: String, daysAgo: Double?) throws -> MediaServerPlayItem {
+      let media = MediaInfo(tmdb_id: 42, title: "电影", type: "电影")
+      let inventory = DiscInventory(work: try XCTUnwrap(DiscWork(media)), entries: [], partial: false)
+      return MediaServerPlayItem(disc: DiscHomeCard(id: id, title: "电影", label: "蓝光原盘", media: media,
+        inventory: inventory, episode: nil, watchedAt: daysAgo.map { now.addingTimeInterval(-$0 * 24 * 3600) }), percent: 10)
+    }
+    let remote = try [disc("remote1", daysAgo: nil), disc("remote2", daysAgo: nil)]
+    func order(_ discs: [MediaServerPlayItem]) -> [String] {
+      HomeViewModel.merging(discs, into: remote, now: now).map(\.id)
+    }
+    XCTAssertEqual(order(try [disc("a", daysAgo: 1), disc("b", daysAgo: 2)]), ["a", "remote1", "remote2", "b"])
+    XCTAssertEqual(order(try [disc("a", daysAgo: 8), disc("b", daysAgo: 9)]), ["remote1", "remote2", "a", "b"],
+      "很久没看的盘不占第一个位置")
+    XCTAssertEqual(order(try [disc("a", daysAgo: nil)]), ["remote1", "remote2", "a"])
+    XCTAssertEqual(order([]), ["remote1", "remote2"])
+  }
+
   func testRowReadsPlayingEndpointPerServerAndSwitchesSelection() async throws {
     let service = makeService()
     let viewModel = HomeViewModel(apiService: service)

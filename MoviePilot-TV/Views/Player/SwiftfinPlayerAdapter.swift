@@ -616,6 +616,7 @@ final class MediaSession {
       player: enginePlayer,
       startSeconds: session.startSeconds, previous: previous)
     item.versionID = session.playback.displayedVersionID
+    item.offersDisc = session.playback.discForReturn != nil
     item.activePartIndex = session.playback.partIndex
     playbackItem = item
     // 同一文件原位重试时不动，没写进记忆的选择（花絮、光盘副标题）也保留。
@@ -1066,12 +1067,21 @@ final class MediaSession {
       skippingCredits: skippingCredits))
   }
 
+  func returnToDisc() {
+    guard !isStopped, interruptionMessage == nil, let disc = session.playback.discForReturn else { return }
+    switchPlayback(.disc(disc))
+  }
+
   private func switchPlayback(_ request: PlaybackSwitch) {
     nextLookupTask?.cancel()
     nextLookupTask = nil
     // 换集、换版取代旧跳转。尚未交给引擎的播放请求一起撤销，准备失败时原文件仍暂停。
     // 跨段跳转本身则需保留目标和播放意图，直到交接完成。
-    if case .item = request {
+    let replacesItem = switch request {
+    case .item, .disc: true
+    default: false
+    }
+    if replacesItem {
       if playsAfterSeek {
         playbackRequestStatus = .paused
         pendingPlaybackStatus = nil
@@ -1332,6 +1342,8 @@ final class MediaPlayerItem {
     didSet { chapterCache = nil }
   }
   fileprivate(set) var versionID: String?
+  /// 这次播放里播过关联的蓝光原盘，换到普通版本后还能切回。
+  fileprivate(set) var offersDisc = false
   fileprivate var activePartIndex = 0
   var selectedPartID: String? {
     guard parts.count > 1, parts.indices.contains(activePartIndex) else { return nil }

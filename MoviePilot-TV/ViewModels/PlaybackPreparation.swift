@@ -13,7 +13,8 @@ struct PlaybackPlan: Sendable {
   var resumeDiscWithOriginal = false
   var resumeDirectory = false
   var discExpectation: LibraryItemExpectation?
-  var movieInventory: DiscInventory?
+  /// 已经查到的盘。有它就只在这批盘里打开，不重新扫库。
+  var discInventory: DiscInventory?
   var episode: QueuedEpisode?
   var moviePilot: PlaybackMetadata?
   var workTMDBID: Int?
@@ -140,7 +141,7 @@ enum PlaybackPreparation {
         let details = await lookup
         try scope.check()
         var plan = PlaybackPlan.discOnly(item, on: connection)
-        plan.movieInventory = savedInventory
+        plan.discInventory = savedInventory
         plan.discExpectation = target.discExpectation(media: media)
         plan.moviePilot = details.resolution?.metadata
         plan.workTMDBID = knownWork ?? details.resolution?.workTMDBID
@@ -259,7 +260,9 @@ enum PlaybackPreparation {
           return try await prepare(origin, recovering: fallback, reason: reason, read: read)
         }
         if error is CancellationError || error is PlaybackSwitch.Exhausted { throw error }
-        throw PlaybackError.server(reason + "。蓝光原盘读取失败，" + PlaybackError.message(for: error))
+        // 读盘的错误自己写明了原因，网络等其他错误要补一句是在读蓝光原盘时发生的。
+        throw PlaybackError.server(
+          reason + (error is DiscError ? "。" : "。蓝光原盘读取失败，") + PlaybackError.message(for: error))
       }
     case .next(var tried):
       // 同一轮恢复中，即便已经切到普通文件，也不能再改播下一张碟。
@@ -538,6 +541,8 @@ struct PlaybackTransition {
 enum PlaybackSwitch {
   case item(String, sourceID: String?, position: Double, episode: QueuedEpisode?, skippingCredits: Bool = false)
   case part(String, PartStart)
+  /// 从普通版本切回这次播放里播过的蓝光原盘。
+  case disc(LinkedDisc)
   case recovery(Recovery, reason: String)
   /// 中断后由用户发起。nil 重取当前文件，指定版本时按手动选版处理。
   case restart(versionID: String?)
@@ -656,7 +661,7 @@ enum PlaybackSwitch {
     switch self {
     case .item(let id, let sourceID, _, _, _): sourceID != nil && id == original.item.id
     case .recovery(.previous(let target), _): target.item.id == original.item.id
-    case .part, .restart, .recovery: true
+    case .part, .disc, .restart, .recovery: true
     }
   }
 
@@ -731,6 +736,8 @@ enum PlaybackSwitch {
         continuing: original, mainVersion: version, partIndex: original.partIndex, transition: transition, read: read)
     case .recovery(let action, let reason):
       return try await PlaybackPreparation.prepare(origin, recovering: action, reason: reason, read: read)
+    case .disc(let link):
+      return try await PlaybackPlan.returning(to: link, from: original, using: read)
     case .part(let id, let start):
       return try await original.switchingPart(to: id, start: start, using: read)
     case .item(let id, let sourceID, let position, let episode, _):

@@ -657,10 +657,18 @@ class HomeViewModel: ObservableObject {
     return saved
   }
 
+  /// 服务器只给顺序，不提供时间。一周内看过的最近一张蓝光原盘放在最前，其余接在服务器的条目后面。
+  nonisolated static func merging(
+    _ discs: [MediaServerPlayItem], into remote: [MediaServerPlayItem], now: Date = .now
+  ) -> [MediaServerPlayItem] {
+    let isRecent = discs.first?.discHomeCard?.watchedAt.map { now.timeIntervalSince($0) < 7 * 24 * 3600 } == true
+    let leading = isRecent ? 1 : 0
+    return discs.prefix(leading) + remote + discs.dropFirst(leading)
+  }
+
   private func applyContinueWatchingSelection(keepingOrder: Bool = false) {
     let remote = Self.selectedItems(selectedContinueWatchingServer, byServer: continueWatchingByServer)
-    // 服务器只给顺序，不提供时间。首次进入时将最近一张本地盘放到前面，保留服务器内部顺序。
-    let merged = Array(localDiscCards.prefix(1)) + remote + Array(localDiscCards.dropFirst())
+    let merged = Self.merging(localDiscCards, into: remote)
     let newItems = keepingOrder && !localDiscCards.isEmpty
       ? Self.keepingShownOrder(merged, shown: continueWatching) : merged
     if continueWatching != newItems { continueWatching = newItems }

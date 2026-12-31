@@ -39,7 +39,7 @@ nonisolated final class BluRayDisc: Sendable, Equatable {
   @MainActor private(set) var selectionNotice: String?
 
   @MainActor func selectionNotSaved() {
-    selectionNotice = "未能记住这次蓝光选择，仅本次播放有效"
+    selectionNotice = "没能记住这次的选择，下次播放要重新选"
     Logger.warning("[Playback] 未能保存蓝光选择")
   }
   #if TESTING
@@ -63,7 +63,7 @@ nonisolated final class BluRayDisc: Sendable, Equatable {
 
   func makeReader() -> MoviePilotDiscDirectoryReader { MoviePilotDiscDirectoryReader(snapshot) }
   @MainActor var selectedMovie: (DiscWork, DiscInventory.Entry)? {
-    guard let inventory = access.target.movieInventory, let root = snapshot.discRoot,
+    guard access.target.item.kind == .movie, let inventory = access.target.inventory, let root = snapshot.discRoot,
       let entry = inventory.entries.first(where: { $0.root == root }) else { return nil }
     return (inventory.work, entry)
   }
@@ -122,7 +122,7 @@ nonisolated final class BluRayDisc: Sendable, Equatable {
         guard selector?.fromQueue != true else { throw DiscError.interrupted }
         let titles = probe.discTitles.filter { $0.durationSeconds.isFinite && $0.durationSeconds > 0 && $0.playlist != nil }
         let selected = try await DiscEpisodeSelector.prompt(selector?.ranked(titles) ?? titles, for: selector?.displayNumber ?? selector?.number,
-          access: access, incomplete: true)
+          closest: selector?.closest(in: titles), access: access, incomplete: true)
         main = selected.title
       } else if let selector {
         if let title = automatic {

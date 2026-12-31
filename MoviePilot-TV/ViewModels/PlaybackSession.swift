@@ -141,6 +141,7 @@ final class PlaybackSession: Identifiable {
     }
     if next.episode == nil { next.setEpisodeContext(prepared.episode) }
     next.discExpectation = prepared.discExpectation
+    if next.linkedDisc == nil { next.linkedDisc = prepared.discForReturn }
     if next.moviePilot == nil {
       next.moviePilot = prepared.moviePilot
       next.workTMDBID = episode?.context.tmdbID ?? prepared.workTMDBID
@@ -619,6 +620,7 @@ final class PlaybackSession: Identifiable {
     progressTask = nil
     player?.stop()
     prepared.stream.primary.payload.disc?.revoke()
+    prepared.linkedDisc?.disc.revoke()
     restart?.original.stream.primary.payload.disc?.revoke()
     PlaybackEngineLog.detach(self)
     PlaybackEngineLog.unregister(registeredLogSecrets)
@@ -1191,7 +1193,7 @@ extension PlaybackSession {
           && (source.id != next.versionSource.id || next.stream.primary.payload.disc != nil)) else { return .stop }
         return .previous(.init(
           item: playback.item, identity: playback.version.identity, partIndex: playback.partIndex,
-          file: playback.stream.version.identity, name: source.name, position: position,
+          file: playback.stream.version.identity, name: playback.displayedVersionName, position: position,
           mainPosition: retainedMainPosition ?? position, measurement: playback.measurement(playerSeconds: measured),
           disc: disc, discAttempt: playback.stream.discAttempt))
       case .starting(let policy), .failedBeforeFrame(let policy):

@@ -142,6 +142,21 @@ final class DiscSearchStore {
     return (entry, choice.discID)
   }
 
+  /// 盘打开后收尾：沿用的选择要还是原来那张盘，用户新选的记下来。
+  func settle(_ disc: BluRayDisc, in inventory: DiscInventory, episode: MoviePilotEpisode?, entry: DiscInventory.Entry,
+    expected: String?, picked: Bool, api: APIService, confirm: () throws -> Void = {}) throws {
+    if let expected, expected != disc.discID {
+      discard(expected, root: entry.root, work: inventory.work, api: api)
+      throw DiscError.changed
+    }
+    try confirm()
+    // 按别的编排编号的集不进这一季的记忆，不算保存失败。
+    if picked, !inventory.work.ids.isEmpty, inventory.candidates(for: episode).contains(entry),
+      !saveChoice(in: inventory, episode: episode, entry: entry, discID: disc.discID, api: api) {
+      disc.selectionNotSaved()
+    }
+  }
+
   @discardableResult
   func saveChoice(in inventory: DiscInventory, episode: MoviePilotEpisode?, entry: DiscInventory.Entry,
     discID: String?, api: APIService) -> Bool {
@@ -173,9 +188,9 @@ final class DiscSearchStore {
       }
     }
     guard !entries.isEmpty else { return nil }
-    // 不完整的整理记录不能证明唯一。完整手查过同一批目录时仍沿用手查结果。
+    // 不完整的整理记录不能证明唯一。手查核对过同一批目录时仍沿用手查结果。
     let confirmed = manual.map { saved in
-      !saved.partial && !work.ids.isEmpty && saved.entries.count == entries.count &&
+      !work.ids.isEmpty && saved.entries.count == entries.count &&
         zip(saved.entries, entries).allSatisfy { $0.verified && $0.root == $1.root && $0.range == $1.range }
     } ?? false
     let partial = manual?.partial == true || (!confirmed && !hints.isEmpty && incomplete)

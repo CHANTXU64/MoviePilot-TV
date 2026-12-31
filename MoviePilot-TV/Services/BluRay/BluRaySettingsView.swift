@@ -10,8 +10,10 @@ struct BluRaySettingsView: View {
   @State private var server = ""
   @State private var from = ""
   @State private var to = ""
-  @State private var message: String?
-  @State private var loaded = false
+  /// 保存或读取失败的原因，写在映射的操作旁边。成功时列表已经变了，不另外提示。
+  @State private var problem: String?
+  @State private var loadFailed = false
+  @State private var deleting: DiscMapping?
   @State private var retry = 0
   private struct LoadKey: Equatable {
     let account: String?
@@ -29,7 +31,7 @@ struct BluRaySettingsView: View {
   private var sharesSettings: Bool { (accountBook?.accounts.count ?? 0) > 1 }
 
   static func searchDescription(shared: Bool) -> String {
-    let text = "选择“自动”后，只要有媒体库通过 MoviePilot 中转，就会显示查找按钮。选择“隐藏”后，只显示媒体服务器已收录的原盘。"
+    let text = "查找 NAS 上的蓝光文件夹，入口在电影和单集的播放选项里。选“自动”时，有媒体库经 MoviePilot 播放才显示。选“隐藏”后，只显示媒体服务器已收录的原盘。"
     return shared ? text + "所有账号共用这项设置。" : text
   }
 
@@ -53,14 +55,9 @@ struct BluRaySettingsView: View {
               .fixedSize(horizontal: false, vertical: true)
           }
         }
-        if admin {
+        // 映射只用于 Emby 和 Jellyfin。都没有时不显示，留着以前添加的可以删除。
+        if admin, !servers.isEmpty || !settings.mappings.isEmpty || loadFailed {
           mappings
-        }
-        if let message {
-          Section {
-            Text(message)
-            if admin && !loaded { Button("重试") { retry += 1 } }
-          }
         }
         SheetActionButton(title: "完成", loadingTitle: "完成", isLoading: false) { dismiss() }
       }
@@ -73,18 +70,25 @@ struct BluRaySettingsView: View {
       .task(id: loadedKey ?? loadKey) { await load() }
       .onChange(of: loadKey) { _, key in loadedKey = key }
     }
+    .alert("删除这条目录映射？", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }),
+      presenting: deleting) { rule in
+      Button("删除", role: .destructive) { update { $0.mappings.removeAll { $0 == rule } } }
+      Button("取消", role: .cancel) {}
+    } message: { rule in
+      Text("\(rule.server)\n\(rule.source) → \(rule.destination)")
+    }
   }
 
   private var mappings: some View {
     VStack(alignment: .leading, spacing: 24) {
-      Text("蓝光路径前缀映射").font(.headline)
-      Text("播放时自动匹配挂载目录。仅在自动匹配有误时添加映射，优先使用最长的匹配路径。")
+      Text("目录映射").font(.headline)
+      Text("媒体服务器和 MoviePilot 的目录会自动对应。对应错了才需要添加映射，有几条符合时用路径最长的那条。")
         .fixedSize(horizontal: false, vertical: true)
       ForEach(settings.mappings, id: \.self) { rule in
         Button(role: .destructive) {
-          update { $0.mappings.removeAll { $0 == rule } }
+          deleting = rule
         } label: {
-          Label("移除 \(rule.server)  \(rule.source) → \(rule.destination)", systemImage: AppSymbol.removeDiscMapping)
+          Label("删除 \(rule.server)  \(rule.source) → \(rule.destination)", systemImage: AppSymbol.removeDiscMapping)
             .lineLimit(nil)
         }
       }
@@ -99,13 +103,15 @@ struct BluRaySettingsView: View {
         Button("添加映射") {
           guard let source = DiscPath(from), let target = DiscPath(to), servers.contains(server),
             !settings.mappings.contains(where: { $0.server == server && $0.source == source.value })
-          else { message = "请检查绝对目录及重复的源目录"; return }
+          else { problem = "请填写以 / 开头的完整目录，同一个目录不能重复添加"; return }
           if update({ $0.mappings.append(.init(server: server, source: source.value, destination: target.value)) }) {
             from = ""
             to = ""
           }
         }
       }
+      if let problem { Text(problem).fixedSize(horizontal: false, vertical: true) }
+      if loadFailed { Button("重试") { retry += 1 } }
     }
   }
 
@@ -115,19 +121,19 @@ struct BluRaySettingsView: View {
     apply(&next)
     guard admin, api.isValid, let identity = api.discAccount, next.account == identity,
       api.accountData.save(next, for: .bluRaySettings) else {
-      message = "设置保存失败，请核实当前账号"
+      problem = "没能保存，请确认当前账号仍在登录状态后重试"
       return false
     }
     settings = next
-    message = "设置已保存"
+    problem = nil
     return true
   }
 
   private func load() async {
-    loaded = false
+    loadFailed = false
     servers = []
     server = ""
-    message = nil
+    problem = nil
     settings = api.verifiedDiscSettings
     guard admin else { return }
     let snapshot = api.sessionSnapshot()
@@ -137,106 +143,10 @@ struct BluRaySettingsView: View {
       let names = clients.filter { ["emby", "jellyfin"].contains($0.type.lowercased()) }.map(\.name)
       servers = names.filter { name in clients.filter { $0.name == name }.count == 1 }.sorted()
       server = servers.first ?? ""
-      loaded = true
     } catch {
       guard api.isSessionUnchanged(from: snapshot), !Task.isCancelled else { return }
-      message = "无法读取 MoviePilot 的服务器配置"
+      problem = "没能读取媒体服务器列表"
+      loadFailed = true
     }
   }
-}
-
-/// 详情页只把盘作为另一种播放选择，不替换媒体服务器的默认文件。
-struct DiscSearch {
-  let coordinator: PlaybackCoordinator
-  let media: MediaInfo
-  let episode: MoviePilotEpisode?
-  let group: String?
-  let available: DiscInventory?
-  let viaServer: Bool
-  /// 电影可以直接使用查找结果。单集只在本人能读盘时直接播放找到的盘，其他情况提交当前服务器条目去查找。
-  let play: (DiscInventory?) -> Void
-
-  init?(_ api: APIService, media: MediaInfo, episode: MoviePilotEpisode? = nil, group: String? = nil,
-    available: DiscInventory?, hasServerItem: Bool = false, play: @escaping (DiscInventory?) -> Void) {
-    coordinator = api.sessionScope.playbackCoordinator
-    let local = api.canReadLocalDisc
-    viaServer = episode != nil && hasServerItem
-    // 借用管理员登录时，只查找本人媒体库里看得到的条目。
-    guard local || hasServerItem, available != nil || coordinator.offersDiscSearch,
-      viaServer || DiscWork(media, season: episode?.seasonNumber, group: group) != nil else { return nil }
-    self.media = media
-    self.episode = episode
-    self.group = group
-    self.available = local || episode == nil ? available : nil
-    self.play = play
-  }
-
-  /// 首次查找和重新查找都沿用单集面板选中的服务器文件与编号。
-  func startSearch() -> Bool {
-    if viaServer { play(nil) }
-    return !viaServer
-  }
-}
-
-struct DiscSearchButton: View {
-  let search: DiscSearch
-  var compact = false
-  @State private var running = false
-  @State private var result: String?
-
-  var body: some View {
-    let available = compact ? nil : search.available
-    Button {
-      if running { running = false }
-      else if let available { search.play(available) }
-      else { running = search.startSearch() }
-    } label: {
-      Label {
-        Text(running ? "取消查找" : available == nil ? searchTitle : "播放蓝光原盘")
-      } icon: {
-        if running { ProgressView().controlSize(.small) } else { Image(systemName: AppSymbol.bluRayDisc) }
-      }
-    }
-    .task(id: running) {
-      guard running else { return }
-      defer { if !Task.isCancelled { running = false } }
-      await find()
-    }
-    .alert(result ?? "", isPresented: Binding(get: { result != nil }, set: { if !$0 { result = nil } })) {
-      Button("好") { result = nil }
-    }
-    if available != nil, search.coordinator.offersDiscSearch {
-      Button(searchTitle, systemImage: AppSymbol.retry) {
-        running = search.startSearch()
-      }
-        .disabled(running)
-    }
-  }
-
-  private var searchTitle: String { search.available == nil ? "查找蓝光原盘" : "重新查找蓝光原盘" }
-
-  private func find() async {
-    do {
-      let coordinator = search.coordinator
-      let found = try await coordinator.searchDiscs(for: search.media,
-        season: search.episode?.seasonNumber, group: search.group)
-      try Task.checkCancellation()
-      let count = found.candidates(for: search.episode).count
-      if count == 0 {
-        result = found.partial ? "部分目录无法核实，暂未找到可用原盘" : missing
-      } else if count == 1 {
-        if !compact { result = "已找到这部作品的原盘，选择“播放蓝光原盘”即可播放" }
-        else if search.available != nil { result = "已更新原盘，选择“播放”即可播放" }
-      } else if let current = coordinator.cachedDiscs(for: search.media,
-        season: search.episode?.seasonNumber, group: search.group), current.candidates(for: search.episode).count > 1 {
-        search.play(current)
-      }
-    } catch {
-      guard !Task.isCancelled else { return }
-      let error = error as? DiscError
-      result = error == .missing ? missing : error?.errorDescription ?? "查找失败，请检查媒体库权限和网络"
-    }
-  }
-
-  private var missing: String { search.episode == nil ? "没有找到这部片的蓝光原盘" : "没有找到这一集的蓝光原盘" }
 }

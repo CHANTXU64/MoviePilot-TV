@@ -917,14 +917,14 @@ private struct MediaSectionView: View {
     ) {
       let coordinator = apiService.sessionScope.playbackCoordinator
       guard case .play(let target) = viewModel.continueWatchingAction(for: item, server: selectedServer) else {
-        coordinator.inform("原盘记录已变化，请重新打开详情页")
+        coordinator.inform("观看记录有变化，请到详情页播放")
         return
       }
       playbackFocusHandoff.play(returningTo: .homeMedia(ownerID: focusOwnerID, itemID: item.id), on: coordinator) {
         coordinator.play(target, media: card.media)
       }
     }
-    .accessibilityHint("接着播放本地原盘")
+    .accessibilityHint("接着播放蓝光原盘")
     .compositingGroup()
     .contextMenu {
       if navigationCoordinator.canViewDetails, card.media.identity != nil {
@@ -937,7 +937,7 @@ private struct MediaSectionView: View {
       }
       Button {
         if !viewModel.hideLocalDiscCard(card) {
-          notificationManager.show(message: "原盘记录已变化或无法保存，请刷新后重试", type: .error)
+          notificationManager.show(message: "没能移除，请刷新首页后重试", type: .error)
         }
       } label: {
         Label("从继续观看移除", systemImage: AppSymbol.removeFromContinueWatching)

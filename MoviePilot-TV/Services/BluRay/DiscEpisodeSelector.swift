@@ -24,6 +24,8 @@ nonisolated struct DiscEpisodeSelector: Sendable {
   var range: DiscEpisodeRange?
   let runtime: Double?
   var fromQueue = false
+  /// 用户刚重新查找过，标题也重新选，不沿用上次记住的。
+  var asksAgain = false
   var displayNumber: Int?
   var sameOrder = true
   var unresolvedOrder = false
@@ -174,7 +176,7 @@ nonisolated struct DiscEpisodeSelector: Sendable {
     root: DiscPath?) async throws -> Choice {
     let target = access.target
     try target.scope.check()
-    guard !fromQueue else { throw PlaybackError.episodeUnavailable("无法确认蓝光分集，请在详情页选择节目") }
+    guard !fromQueue else { throw PlaybackError.episodeUnavailable("没能确认下一集在盘里的位置，请在详情页选集") }
     let choices = ranked(titles)
     guard !choices.isEmpty else { throw DiscError.invalidTitle }
     var key: String?
@@ -184,30 +186,41 @@ nonisolated struct DiscEpisodeSelector: Sendable {
         String(target.work?.season ?? target.item.seasonNumber ?? -1), String(number), root.value, fingerprint.base64EncodedString()]
       let candidate = LibraryRecognitionHistory.digest(fields)
       key = candidate
-      if let saved = store.account.decoded([String: String].self, for: .bluRayPlaylists)?[candidate] {
+      if !asksAgain, let saved = store.account.decoded([String: String].self, for: .bluRayPlaylists)?[candidate] {
         let matches = choices.filter { $0.playlist == saved }
         if matches.count == 1, let title = matches.first { return Choice(title: title) }
       }
     }
-    return try await Self.prompt(choices, for: displayNumber ?? number, access: access, key: key)
+    return try await Self.prompt(choices, for: displayNumber ?? number, closest: closest(in: choices), access: access, key: key)
   }
 
-  @MainActor static func prompt(_ choices: [TitleInfo], for number: Int?, access: DiscAccess,
+  /// 片长明显最接近本集的标题。还有别的标题片长也对得上时不标，免得误导。
+  func closest(in choices: [TitleInfo]) -> TitleInfo? {
+    guard let runtime, runtime > 0 else { return nil }
+    let matches = choices.filter { fits($0, runtime: runtime) }
+    return matches.count == 1 ? matches.first : nil
+  }
+
+  @MainActor static func prompt(_ choices: [TitleInfo], for number: Int?, closest: TitleInfo? = nil, access: DiscAccess,
     key: String? = nil, incomplete: Bool = false) async throws -> Choice {
     let target = access.target
     guard !choices.isEmpty else { throw DiscError.invalidTitle }
     let counts = Dictionary(grouping: choices, by: \.playlist).mapValues(\.count)
     let options = choices.map { entry in
       let seconds = Int(min(999999, entry.durationSeconds))
-      return DiscPicker.Option(id: UUID(), label: "\(entry.playlist ?? entry.name) · \(seconds / 60) 分 \(seconds % 60) 秒",
-        canRemember: key != nil && counts[entry.playlist] == 1)
+      let length = seconds < 60 ? "\(seconds) 秒" : "\(seconds / 60) 分钟"
+      return DiscPicker.Option(title: "标题 \(entry.id + 1) · \(length)",
+        detail: [entry.id == closest?.id ? "片长最接近" : nil, entry.playlist ?? entry.name]
+          .compactMap { $0 }.joined(separator: " · "),
+        remembers: key != nil && counts[entry.playlist] == 1)
     }
-    let decision = try await target.scope.discPicker.choose(options, partial: false, host: target.pickerHost,
-      canUseOriginal: target.offersOriginal, feedback: incomplete ? "部分播放列表读取失败，请选择可用节目或返回重试" : nil,
+    let decision = try await target.scope.discPicker.choose(options, work: target.item.seriesName ?? target.item.name,
+      partial: false, host: target.pickerHost, canUseOriginal: target.offersOriginal,
+      feedback: incomplete ? "有些标题没读出来。可以先选上面的，或退出后重试。" : nil,
       episodeNumber: number, playlist: true)
     if decision.original { throw DiscLookupMiss(reason: .missing) }
     guard let index = options.firstIndex(where: { $0.id == decision.id }) else { throw CancellationError() }
     try await access.revalidate()
-    return Choice(title: choices[index], remember: decision.remember ? key : nil)
+    return Choice(title: choices[index], remember: options[index].remembers ? key : nil)
   }
 }

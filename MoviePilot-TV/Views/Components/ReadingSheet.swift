@@ -287,7 +287,7 @@ nonisolated struct ReadingSheetSize: Equatable, Sendable {
   static let standard = ReadingSheetSize(width: ReadingSheetLayout.sheetWidth, height: ReadingSheetLayout.sheetHeight)
   /// 内容少的两栏面板（单集面板：简介通常就几行），小一号，不在屏幕中间留一大片空。
   static let compact = ReadingSheetSize(width: 1200, height: 720)
-  /// 右栏底部还有文件和选轨的单集面板，大一号：音频和字幕并排时各占半行，窄了放不下格式和码率。
+  /// 右栏底部还有文件、版本和选轨的播放面板，大一号：每项各占一行，矮了简介就没有地方。
   static let expanded = ReadingSheetSize(width: 1680, height: 960)
 }
 

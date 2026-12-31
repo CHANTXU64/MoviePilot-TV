@@ -230,6 +230,8 @@ struct PreparedPlayback {
   }
   let stream: PreparedStream
   let transition: PlaybackTransition
+  /// 换到普通版本前播的原盘，由会话在换版时带过来。
+  var linkedDisc: LinkedDisc?
   /// 在所选版本中的段序号，从 0 开始。单文件、尚未加载列表和按独立条目取流的首段均为 0。
   let partIndex: Int
   /// 原电影或集始终负责队列、记忆和版本菜单。stream 只代表正在播放的文件。
@@ -519,9 +521,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   }
 
   /// 浏览时只查询本片的整理记录。整剧各季复用同一批记录，目录访问留到用户查找或播放时。
-  /// 分集的盘只在本人能读盘时直接播放，借用管理员登录时从服务器条目查找，不需要提前读记录。
   func loadDiscHints(for media: MediaInfo, season: Int? = nil, group: String? = nil) async {
-    guard offersDiscSearch, discSearch.hasMoviePilotLibrary, let api = scope.apiService, season == nil || api.canReadLocalDisc,
+    guard offersDiscSearch, discSearch.hasMoviePilotLibrary, let api = scope.apiService,
       let work = DiscWork(media, season: season, group: group), !work.ids.isEmpty else { return }
     for title in work.titles.prefix(2) {
       guard !Task.isCancelled, offersDiscSearch, discSearch.hasMoviePilotLibrary else { return }
@@ -703,6 +704,44 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     scope.discSearch.remember(result, api: api)
     guard !result.entries.isEmpty else { throw result.partial ? DiscError.incompleteSearch : DiscError.missing }
     return result
+  }
+
+  /// 单集面板里从本人媒体库的这一集查找。只列出找到的盘，不起播。集号和详情页一致时按这一季记住，下次打开面板直接列出。
+  func searchDiscs(from target: PlaybackTarget, media: MediaInfo) async throws -> PanelDiscs {
+    guard let api = scope.apiService, api.canOfferDiscSearch, case .episode(let queued, let acceptance) = target
+    else { throw DiscError.unavailable }
+    let found = try await withPlaybackAccess {
+      var failures: [String: MediaServerError] = [:]
+      let plan = try await self.serverPool.withCatalog(policy: .preparation) { catalog in
+        try await self.episodeResolver.prepareEpisode(
+          queued, accepting: acceptance, catalog: catalog, findDisc: true, certificateFailures: &failures)
+      }
+      return try await VerifiedPlaybackTarget.searchEpisode(
+        plan.selection.version, connection: plan.connection, scope: self.scope, queued: plan.episode ?? queued)
+    }
+    guard let work = DiscWork(media, season: queued.episode.seasonNumber, group: queued.context.episodeGroup) ?? found.work
+    else { throw DiscError.unavailable }
+    var result = PanelDiscs(
+      inventory: DiscInventory(work: found.work ?? work, entries: found.entries, partial: found.partial),
+      entries: found.entries, needsServerItem: true)
+    if let season = found.season {
+      // 和按详情页查找的结果一起记，之前读到的整理记录不能再补回这次已排除的盘。
+      let inventory = DiscInventory(work: work, entries: season.entries, partial: season.partial)
+      _ = try await scope.discInventories.value(for: work, forceRefresh: true, validate: { try self.scope.check() }) {
+        (self.scope.now(), inventory)
+      }
+      discSearch.remember(inventory, api: api)
+      result = PanelDiscs(inventory: inventory, entries: found.entries)
+    }
+    guard !found.entries.isEmpty else { throw found.partial ? DiscError.incompleteSearch : DiscError.missing }
+    return result
+  }
+
+  /// 面板打开时默认选中的盘：上次选的，或唯一一张已核对是同一部的。
+  func defaultDisc(in discs: PanelDiscs, episode: MoviePilotEpisode?) -> DiscInventory.Entry? {
+    if let api = scope.apiService, let saved = discSearch.preferred(in: discs.inventory, episode: episode, api: api)?.entry,
+      discs.entries.contains(saved) { return saved }
+    return discs.inventory.soleCandidate(in: discs.entries)
   }
 
   private func prepareLocal(_ inventory: DiscInventory, episode: QueuedEpisode?, media: MediaInfo?,
@@ -916,7 +955,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   }
 
   private struct DiscRequest {
-    /// 已经选中详情页的本机候选时，只在这批盘中选择，不重新扫库。
+    /// 播放面板或详情页已经查到的盘，只在这批里打开，不重新扫库。
     let inventory: DiscInventory?
   }
 
@@ -2160,7 +2199,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       }
     } catch {
       // 已有本人可读的 MP 候选时，服务器没有对应条目仍可按原入口独立播放。借用管理员登录时只播本人看得到的条目。
-      guard let inventory = discRequest?.inventory, scope.apiService?.canReadLocalDisc == true,
+      guard let inventory = discRequest?.inventory, inventory.work.season == nil, scope.apiService?.canReadLocalDisc == true,
         (error as? PlaybackError) == .notFound || (error as? PlaybackError) == .noPlayableServer
           || MoviePilotDiscLocator.temporaryCheckFailure(error) else { throw error }
       try scope.check()
@@ -2226,8 +2265,9 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     case .localDisc(let inventory, let episode):
       return (try await prepareLocal(inventory, episode: episode, media: media, read: read), nil)
     case .episode(let queued, let acceptance):
-      let plan = try await episodeResolver.prepareEpisode(
+      var plan = try await episodeResolver.prepareEpisode(
         queued, accepting: acceptance, catalog: catalog, findDisc: findDisc, certificateFailures: &certificateFailures)
+      plan.discInventory = discRequest?.inventory
       var playback = try await plan.prepareStream(using: read)
       playback.playbackDestination = catalog.playableServer(named: playback.connection.serverName)?.destination
       return (playback, nil)
@@ -2289,8 +2329,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
               else { throw PlaybackError.notFound }
             }
             var plan = PlaybackPlan.discOnly(item, on: connection)
-            plan.movieInventory = discRequest?.inventory
-            plan.searchLibrary = plan.movieInventory == nil
+            plan.discInventory = discRequest?.inventory
+            plan.searchLibrary = plan.discInventory == nil
             plan.discExpectation = target.discExpectation(media: media)
             if let media, media.type == "电影" {
               let details = await PlaybackMetadataLookup.metadata(for: item, media: media, on: connection, scope: self.scope)
@@ -2443,6 +2483,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         return
       }
       let previous = session.playback.version
+      let previousName = session.playback.displayedVersionName
       self.switchItem(.recovery(action, reason: failure.message), in: session) { [weak session] result in
         guard case .switched = result, let session else { return }
         session.onAutomaticItemReplaced?()
@@ -2451,7 +2492,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         case .retry where actual.version.identity != previous.identity:
           session.onNotice?(PlaybackFailureMessage.versionSwitched(to: actual.versionSource.name))
         case .restore(let target):
-          session.onNotice?(PlaybackFailureMessage.versionSwitchedBack(from: previous.source.name, to: target.name))
+          session.onNotice?(PlaybackFailureMessage.versionSwitchedBack(from: previousName, to: target.name))
         default: break
         }
       }

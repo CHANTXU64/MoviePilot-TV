@@ -74,6 +74,17 @@ nonisolated struct DiscEpisodeRange: Codable, Hashable, Sendable {
     self.numbers = numbers
   }
 
+  /// 「第 1–12 集」。中间缺集时分段写，不让人以为都有。
+  var text: String {
+    var parts = [ClosedRange<Int>]()
+    for number in numbers {
+      if let last = parts.last, last.upperBound + 1 == number { parts[parts.count - 1] = last.lowerBound...number }
+      else { parts.append(number...number) }
+    }
+    let list = parts.map { $0.count == 1 ? "\($0.lowerBound)" : "\($0.lowerBound)–\($0.upperBound)" }
+    return "第 \(list.joined(separator: "、")) 集"
+  }
+
   static func parse(_ raw: String, season: Int) -> Self? {
     let markers = raw.uppercased().matches(of: /(?:^|[^A-Z0-9])S([0-9]{1,3})[ ._-]*E([0-9]{1,4})(?:[ ]*-[ ]*E?([0-9]{1,4}))?(?![A-Z0-9])/)
     guard markers.count == 1, let marker = markers.first, Int(marker.1) == season,
@@ -113,6 +124,10 @@ nonisolated struct DiscInventory: Codable, Equatable, Sendable {
   let partial: Bool
   /// 按本片或本集筛选后仅剩一个候选时可免选。不能代替读盘核验或开放连播。
   var singleCandidate = false
+  /// 用户在播放面板里点选了这张盘，打开时不再问，也不沿用上次的选择。
+  private(set) var isChosen = false
+  /// 刚重新查找过。盘里的标题也重新选，不沿用上次记住的。
+  var asksAgain = false
   /// 只用于从本机继续观看卡打开该盘，不写入搜索缓存，也不传给下一集。
   var resume: DiscHomeBookmark.Selection?
   // 只来自本会话已经开过且节目范围明确的盘，不能从整理记录、持久化查找结果恢复。
@@ -140,6 +155,18 @@ nonisolated struct DiscInventory: Codable, Equatable, Sendable {
     return candidates(number: number)
   }
 
+  /// 只有一张，又已核对是同一部作品时，不用再请用户选。
+  func soleCandidate(in entries: [Entry]) -> Entry? {
+    guard entries.count == 1, let entry = entries.first, entry.verified || singleCandidate else { return nil }
+    return entry
+  }
+
+  func choosing(_ entry: Entry) -> DiscInventory {
+    var inventory = DiscInventory(work: work, entries: [entry], partial: partial)
+    inventory.isChosen = true
+    return inventory
+  }
+
   func candidates(number: Int) -> [Entry] {
     let known = entries.filter { $0.range?.numbers.contains(number) == true }
     return known.isEmpty ? entries.filter { $0.range == nil } : known
@@ -160,7 +187,7 @@ nonisolated struct DiscInventory: Codable, Equatable, Sendable {
       let number = episode.episodeNumber, number > 0, !entries.isEmpty,
       entries.allSatisfy({ $0.verified && $0.range?.season == work.season }) { return .absent }
     guard !partial, candidates.count == 1, let disc = candidates.first, disc.verified, disc.range != nil else {
-      return .unknown("无法确定下一集的蓝光节目，请在详情页选集")
+      return .unknown("没能确认下一集在盘里的位置，请在详情页选集")
     }
     return .playable(work.item(for: episode))
   }
@@ -177,7 +204,7 @@ final class DiscLibraryConnection: MediaServerConnection {
   nonisolated deinit {}
   let cacheIdentity = UUID()
   let reportingIdentity: PlaybackReportingIdentity
-  let serverName = "MoviePilot 本地原盘"
+  let serverName = "MoviePilot 蓝光原盘"
   let capabilities: ConnectionCapabilities = []
   let additionalPartsCache: AdditionalPartsCachePolicy = .independent
   let filePreparation: PlaybackFilePreparation = .itemOnly

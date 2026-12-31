@@ -49,6 +49,7 @@ struct SystemView: View {
   @State private var clearingMemory: APIServiceSessionSnapshot?
   @State private var showsEpisodeTrialRule = false
   @State private var showsDiscSettings = false
+  @AppStorage(PlaybackPreferences.discSearchModeKey) private var discSearchMode = PlaybackPreferences.DiscSearchMode.automatic
   /// 等待确认的退出登录或移除账号。
   @State private var accountConfirmation: AccountConfirmation?
   /// 添加账号、重新登录表单，由根视图呈现。
@@ -401,7 +402,7 @@ struct SystemView: View {
       Button("清除", role: .destructive) { viewModel.clearPlaybackMemory(for: snapshot) }
       Button("取消", role: .cancel) {}
     } message: { _ in
-      Text("将清除当前账号在这台 Apple TV 上记住的音轨、字幕、文本样式、播放版本、蓝光选盘和盘内播放列表选择、首选文件、上次播放的电影文件和剧集服务器、画面比例和各部剧的片头片尾设置。播放进度和各项预设会保留。")
+      Text("将清除当前账号在这台 Apple TV 上记住的音轨、字幕、文本样式、播放版本、蓝光原盘和标题的选择、首选文件、上次播放的电影文件和剧集服务器、画面比例和各部剧的片头片尾设置。播放进度和各项预设会保留。")
     }
   }
 
@@ -1843,7 +1844,7 @@ struct SystemView: View {
       playbackSections(viewModel.playbackSettingSections)
       if viewModel.backendSupportsInAppPlayback, viewModel.inAppPlaybackEnabled, apiService.canOfferDiscSearch {
         section(nil) {
-          Button { showsDiscSettings = true } label: { row("蓝光原盘", showsDisclosure: true) }
+          Button { showsDiscSettings = true } label: { row("蓝光原盘", value: discSearchMode.title, showsDisclosure: true) }
             .focused($focusedItem, equals: .bluRay)
         }
       }
@@ -2426,9 +2427,9 @@ struct SystemView: View {
         : "默认手动，进入片尾时连按两下播放键播放下一集。自动切集可能错过彩蛋。关闭后仍可在播完时连播。播放器「…」里的「本剧片头片尾」会同时覆盖两项预设，所有季共用。"
     case .clearMemory:
       guard apiService.accountData.hasPreferenceAccount else { return "账号信息恢复后才能清除。" }
-      return "清除选轨、选版、蓝光选盘、盘内播放列表选择、首选文件、上次播放的电影文件和剧集服务器、画面比例和各部剧的片头片尾记忆。播放进度和各项预设会保留。播放记忆仅保存在本机，存储空间不足时可能被系统清理。"
+      return "清除选轨、选版、蓝光原盘和标题的选择、首选文件、上次播放的电影文件和剧集服务器、画面比例和各部剧的片头片尾记忆。播放进度和各项预设会保留。播放记忆仅保存在本机，存储空间不足时可能被系统清理。"
     case .bluRay:
-      return "通过 MoviePilot 读取本地媒体库中的蓝光文件夹。"
+      return "查找和播放 NAS 上的蓝光文件夹。"
     case .moviePilotOnly:
       return "仅用 MoviePilot 提供的播放信息，无法获取媒体库的预告片和花絮。管理员仍可查找 TMDB 预告片。视频可能直连或中转。更改后请重启 App。"
     #if MPTV_YOUTUBE_IN_APP
