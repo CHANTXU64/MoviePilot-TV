@@ -644,6 +644,7 @@ final class AetherPlayer {
     var isUpscaleDisabled = false
     /// 同片重试只带用户选过的参数。引擎实际运行的档位随新画面重新确认。
     var lineArtOverride: LineArtSettings?
+    var deliveredLineArt: LineArtSettings?
     var pendingLineArt: Set<LineArtSettings> = []
     var fileChapters: [ServerChapter] = []
     var discChapters: [ServerChapter] = []
@@ -664,7 +665,7 @@ final class AetherPlayer {
     /// 同片重载延续最近的播放意图，载入中、跳转和出错都不改变它。
     var wantsPlayback = true
     var startupStage: StartupStage?
-    var lineArt: LineArtSettings?
+    var selectedLineArt: LineArtSettings?
     var subtitleMode: TrackSettings.Mode = .off
     var selectedSubtitleTrackID: Int?
     var disabledSubtitleTrackID: Int?
@@ -780,7 +781,8 @@ final class AetherPlayer {
   /// 换集时沿用用户选择。实际速度和可选范围由引擎发布，暂停不重置。
   private(set) var requestedRate: Double = 1
   private(set) var playbackRate: Double = 1
-  private(set) var supportedRates: ClosedRange<Double> = 0.5...2
+  private static let defaultRates: ClosedRange<Double> = 0.5...2
+  private(set) var supportedRates = AetherPlayer.defaultRates
   private struct SeekWaiter {
     let continuation: CheckedContinuation<Bool, Never>
     let timeout: Task<Void, Never>
@@ -1324,9 +1326,9 @@ final class AetherPlayer {
     let size: PlaybackTuning.ModelSize
   }
 
-  /// 第一帧实际放大后才有菜单。模型过载降档时，勾选项也跟随真实画面。
+  /// 首次放大后才显示菜单。勾选立即跟随已受理的选择，确认降档后跟随实际画面。
   var anime4K: Anime4K? {
-    guard let settings = presentation.lineArt,
+    guard let settings = presentation.selectedLineArt,
       let mode = PlaybackTuning.Animation.allCases.first(where: { $0.lineArtMode == settings.mode }),
       let size = PlaybackTuning.ModelSize.allCases.first(where: { $0.lineArtSize == settings.size })
     else { return nil }
@@ -1344,8 +1346,7 @@ final class AetherPlayer {
 
   /// 暂停或模型还在编译时，连续调模式和大小要合并到上一次已受理的请求上。
   func changeAnime4K(_ change: Anime4KChange) -> Bool {
-    guard let current = presentation.lineArt, isPlaybackReady else { return false }
-    var next = active.pendingLineArt.isEmpty ? current : active.lineArtOverride ?? current
+    guard var next = presentation.selectedLineArt, isPlaybackReady else { return false }
     switch change {
     case .mode(let mode):
       guard let value = mode.lineArtMode else { return false }
@@ -1356,6 +1357,7 @@ final class AetherPlayer {
     guard setLineArt(next) else { return false }
     active.lineArtOverride = next
     active.pendingLineArt.insert(next)
+    presentation.selectedLineArt = next
     return true
   }
 
@@ -1367,16 +1369,17 @@ final class AetherPlayer {
   }
 
   private func upscaleDidChange(_ status: Upscale) {
-    let previous = presentation.lineArt
+    let previous = active.deliveredLineArt
     if status.disabled { active.isUpscaleDisabled = true }
-    presentation.lineArt = active.isUpscaleDisabled ? nil : status.lineArt
-    guard let delivered = presentation.lineArt, let latest = active.lineArtOverride,
+    active.deliveredLineArt = active.isUpscaleDisabled ? nil : status.lineArt
+    guard let delivered = active.deliveredLineArt, let latest = active.lineArtOverride,
       !active.pendingLineArt.isEmpty, delivered != latest
     else {
       active.pendingLineArt.removeAll()
+      presentation.selectedLineArt = active.deliveredLineArt
       return
     }
-    // 编译中的旧模型仍能先出画。菜单跟着实际帧变，下一次调整仍要合并到最新选择。
+    // 即使用户改回当前档位，编译中的其他模型也可能先出画，不能让它覆盖刚才的选择。
     guard status.degraded else {
       active.pendingLineArt.remove(delivered)
       return
@@ -1389,10 +1392,16 @@ final class AetherPlayer {
     }
     guard canDegradeToDelivered(latest) else { return }
     // 新模型编译时旧模型仍可自行降档。回报没有请求编号，来源不明时只再确认一次最新选择。
-    let ambiguous = previous.map(canDegradeToDelivered) == true
-      || active.pendingLineArt.contains { $0 != latest && canDegradeToDelivered($0) }
+    func isOlderCandidate(_ request: LineArtSettings) -> Bool {
+      request != latest && canDegradeToDelivered(request)
+    }
+    let ambiguous = previous.map(isOlderCandidate) == true || active.pendingLineArt.contains(where: isOlderCandidate)
     active.pendingLineArt.removeAll()
-    if ambiguous, setLineArt(latest) { active.pendingLineArt.insert(latest) }
+    if ambiguous, setLineArt(latest) {
+      active.pendingLineArt.insert(latest)
+    } else {
+      presentation.selectedLineArt = delivered
+    }
   }
 
   func setRate(_ rate: Double) {
@@ -2096,7 +2105,10 @@ final class AetherPlayer {
     }
     // `@Published` 在赋值前发出新值：这里只用传进来的值，或合并到下一轮主线程再读引擎。
     receive(signals.state) { $0.engineStateWillChange(to: $1) }
-    receive(signals.maxSupportedRate) { $0.supportedRates = 0.5...Double($1) }
+    receive(signals.maxSupportedRate) { player, limit in
+      let minimum = Self.defaultRates.lowerBound
+      player.supportedRates = limit.isFinite ? minimum...max(minimum, Double(limit)) : Self.defaultRates
+    }
     receive(signals.playbackRate) { $0.playbackRate = Double($1) }
     receive(signals.startupProgress) { player, progress in
       player.presentation.startupStage = progress?.stage

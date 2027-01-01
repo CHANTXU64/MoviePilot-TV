@@ -8,7 +8,6 @@ import os
 from pathlib import Path
 import platform
 import plistlib
-import re
 import shutil
 import subprocess
 import tempfile
@@ -69,20 +68,38 @@ let package = Package(
 """
 
 
+def engine_traits(pbx):
+    # Xcode can reorder the keys of a package reference when saving a project.
+    try:
+        objects = json.loads(read_tool("/usr/bin/plutil", "-extract", "objects", "json", "-o", "-", str(pbx)))
+    except (subprocess.CalledProcessError, ValueError):
+        return None
+    if not isinstance(objects, dict):
+        return None
+    matches = [obj for obj in objects.values() if isinstance(obj, dict)
+               and obj.get("repositoryURL") == "https://github.com/superuser404notfound/AetherEngine"]
+    if len(matches) != 1:
+        return None
+    spec = matches[0]
+    if (spec.get("isa") != "XCRemoteSwiftPackageReference"
+            or spec.get("requirement") != {"kind": "exactVersion", "version": "8.0.0"}
+            or spec.keys() - {"isa", "repositoryURL", "requirement", "traits"}):
+        return None
+    traits = spec.get("traits", [])
+    if not isinstance(traits, list) or not all(isinstance(name, str) for name in traits):
+        return None
+    supported = {"DolbyVisionStillReshaping", "DolbyVisionFelCurves", "BitstreamMediaClock"}
+    return set(traits) if supported.issuperset(traits) else None
+
+
 def prepare(repo, cache, configuration, swift_flags=()):
     if configuration not in ("Debug", "Testing") or platform.machine() != "arm64" or any(os.environ.get(k) for k in (
         "CI", "XCODE_XCCONFIG_FILE", "TOOLCHAINS", "SWIFT_EXEC", "SDKROOT",
     )):
         return None
     project = repo / PROJECT
-    project_text = (project / "project.pbxproj").read_text()
-    spec = re.search(r'repositoryURL = "https://github.com/superuser404notfound/AetherEngine";'
-                     r'\s*(?:traits\s*=\s*\(([^)]*)\);)?\s*'
-                     r'requirement = \{\s*kind = exactVersion;\s*version = 8\.0\.0;', project_text)
-    if not spec:
-        return None
-    traits = {name.strip() for name in (spec[1] or "").split(",") if name.strip()}
-    if not traits <= {"DolbyVisionStillReshaping", "DolbyVisionFelCurves", "BitstreamMediaClock"}:
+    traits = engine_traits(project / "project.pbxproj")
+    if traits is None:
         return None
     lock = project / "project.xcworkspace" / LOCKFILE
     mirror = lock.parent / "configuration/mirrors.json"
@@ -95,7 +112,7 @@ def prepare(repo, cache, configuration, swift_flags=()):
     inputs = [read_tool("git", "-C", str(repo), "rev-parse", "--path-format=absolute", "--git-common-dir"),
               read_tool("xcodebuild", "-version"), read_tool("xcrun", "--sdk", "appletvsimulator",
                                                            "--show-sdk-build-version"),
-              configuration, package, "v1", *swift_flags]
+              configuration, package, "v2", *swift_flags]
     key = hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
     return EngineCache(cache / key / ENGINE, package, resolved, mirror.read_bytes() if mirror.is_file() else None,
                        configuration)

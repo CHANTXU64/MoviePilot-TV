@@ -4635,7 +4635,32 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(screen.effectiveRate, 2.5)
   }
 
-  func testAnime4KMenuFollowsDeliveredFramesAndCombinesPendingChoices() async throws {
+  func testPlaybackRateMenuHandlesInvalidEngineLimitsAndRecovers() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSessionWithUserData(coordinator)
+    let (screen, engine) = partScreen(coordinator, session)
+    defer { screen.stop() }
+    try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
+    engine.becomeReadyPaused()
+    try await waitUntil { screen.enginePlayer.loadReturnedAt != nil }
+    engine.playbackRate = 1.5
+
+    for limit in [Float.nan, .infinity, -.infinity, -1, 0, 0.25, 0.5] {
+      engine.maxSupportedRate = 3
+      XCTAssertEqual(screen.availableRates.suffix(2), [2.5, 3])
+      engine.maxSupportedRate = limit
+      let expected: [Double] = limit.isFinite ? [0.5] : [0.5, 0.75, 1, 1.25, 1.5, 2]
+      XCTAssertEqual(screen.availableRates, expected, "引擎上限 \(limit)")
+      screen.rate = 3
+      XCTAssertEqual(screen.rate, expected.last, "请求倍速应受菜单上限约束")
+      XCTAssertEqual(screen.effectiveRate, 1.5, "实际倍速只跟随引擎的播放回报")
+    }
+    engine.maxSupportedRate = 3
+    screen.rate = 3
+    XCTAssertEqual(screen.rate, 3)
+  }
+
+  func testAnime4KMenuShowsAcceptedChoicesUntilConfirmedDowngrade() async throws {
     let coordinator = makeCoordinator(makeService())
     let session = try await startEpisodeSessionWithUserData(coordinator)
     let (screen, engine) = partScreen(coordinator, session)
@@ -4652,10 +4677,19 @@ final class PlaybackCoordinatorTests: XCTestCase {
     let menu = try XCTUnwrap(screen.anime4K)
     XCTAssertEqual(menu.mode, .soft)
     XCTAssertEqual(menu.size, .small)
+    let changed = expectation(description: "暂停时选择新模式会刷新菜单")
+    withObservationTracking {
+      _ = screen.anime4K?.mode
+    } onChange: {
+      changed.fulfill()
+    }
     screen.changeAnime4K(.mode(.denoise), for: menu)
+    XCTAssertEqual(screen.anime4K?.mode, .denoise)
+    await fulfillment(of: [changed], timeout: 1)
     screen.changeAnime4K(.size(.large), for: menu)
     XCTAssertEqual(requests, [.init(mode: .denoise, size: .small), .init(mode: .denoise, size: .large)])
-    XCTAssertEqual(screen.anime4K, menu, "引擎接受请求时还没有呈现新画面")
+    XCTAssertEqual(screen.anime4K?.mode, .denoise)
+    XCTAssertEqual(screen.anime4K?.size, .large)
     XCTAssertEqual(player.generation, menu.generation)
     XCTAssertEqual(player.status, .paused)
     engine.upscale = .init(lineArt: .init(mode: .denoise, size: .medium), disabled: false, degraded: true)
@@ -4667,6 +4701,64 @@ final class PlaybackCoordinatorTests: XCTestCase {
     screen.changeAnime4K(.size(.small), for: menu)
     XCTAssertEqual(requests.count, 3)
     XCTAssertEqual(PlaybackTuning.read(), saved)
+  }
+
+  func testAnime4KPausedMenuCanUndoBothChoicesBeforeAnotherFrame() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSessionWithUserData(coordinator)
+    let (screen, engine) = partScreen(coordinator, session)
+    defer { screen.stop() }
+    let player = screen.enginePlayer
+    try await engine.waitUntilEngineTakesOver(player)
+    engine.becomeReadyPaused()
+    try await waitUntil { screen.canControlPlayback && player.loadReturnedAt != nil }
+    var requests: [LineArtSettings] = []
+    player.setLineArtForTesting = { requests.append($0); return true }
+    let initial = LineArtSettings(mode: .restoreSoft, size: .small)
+    engine.upscale = .init(lineArt: initial, disabled: false)
+    let original = try XCTUnwrap(screen.anime4K)
+    screen.changeAnime4K(.mode(.denoise), for: original)
+    screen.changeAnime4K(.size(.large), for: original)
+    let edited = try XCTUnwrap(screen.anime4K)
+    XCTAssertEqual(edited.mode, .denoise)
+    XCTAssertEqual(edited.size, .large)
+    screen.changeAnime4K(.mode(original.mode), for: edited)
+    let partial = try XCTUnwrap(screen.anime4K)
+    XCTAssertEqual(partial.mode, .soft)
+    XCTAssertEqual(partial.size, .large)
+    screen.changeAnime4K(.size(original.size), for: partial)
+    XCTAssertEqual(screen.anime4K, original)
+    XCTAssertEqual(requests.suffix(2), [.init(mode: .restoreSoft, size: .large), initial])
+    XCTAssertEqual(player.status, .paused)
+    engine.publishTransport(.playing)
+    engine.upscale = .init(lineArt: .init(mode: .denoise, size: .large), disabled: false)
+    XCTAssertEqual(screen.anime4K, original, "已撤销的模型先出画不能改回菜单选择")
+    engine.upscale = .init(lineArt: initial, disabled: false)
+    XCTAssertEqual(screen.anime4K, original)
+    XCTAssertEqual(requests.count, 4)
+  }
+
+  func testAnime4KUndoDoesNotReapplyAnOverloadedRunningModel() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSessionWithUserData(coordinator)
+    let (screen, engine) = partScreen(coordinator, session)
+    defer { screen.stop() }
+    let player = screen.enginePlayer
+    try await engine.waitUntilEngineTakesOver(player)
+    engine.finishReading(chapters: [], route: .software)
+    try await waitUntil { screen.canControlPlayback && player.loadReturnedAt != nil }
+    var requests: [LineArtSettings] = []
+    player.setLineArtForTesting = { requests.append($0); return true }
+    let initial = LineArtSettings(mode: .restoreSoft, size: .large)
+    engine.upscale = .init(lineArt: initial, disabled: false)
+    let menu = try XCTUnwrap(screen.anime4K)
+    screen.changeAnime4K(.mode(.denoise), for: menu)
+    screen.changeAnime4K(.mode(.soft), for: menu)
+    engine.upscale = .init(lineArt: .init(mode: .restoreSoft, size: .medium), disabled: false, degraded: true)
+    XCTAssertEqual(requests, [.init(mode: .denoise, size: .large), initial])
+    XCTAssertEqual(screen.anime4K?.size, .medium)
+    screen.changeAnime4K(.mode(.restore), for: menu)
+    XCTAssertEqual(requests.last, .init(mode: .restore, size: .medium))
   }
 
   func testAnime4KOlderFrameDoesNotUndoNewerSizeWhenChangingMode() async throws {
@@ -4687,7 +4779,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     engine.upscale = .init(lineArt: .init(mode: .denoise, size: .small), disabled: false)
     let intermediate = try XCTUnwrap(screen.anime4K)
     XCTAssertEqual(intermediate.mode, .denoise)
-    XCTAssertEqual(intermediate.size, .small)
+    XCTAssertEqual(intermediate.size, .large)
     screen.changeAnime4K(.mode(.upscaleOnly), for: intermediate)
     XCTAssertEqual(requests.last, .init(mode: .upscaleOnly, size: .large))
     engine.upscale = .init(lineArt: .init(mode: .denoise, size: .medium), disabled: false, degraded: true)
@@ -4695,9 +4787,10 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(requests.last, .init(mode: .upscaleOnly, size: .medium))
     let smaller = LineArtSettings(mode: .upscaleOnly, size: .small)
     engine.upscale = .init(lineArt: smaller, disabled: false, degraded: true)
-    XCTAssertEqual(screen.anime4K?.size, .small)
+    XCTAssertEqual(screen.anime4K?.size, .medium, "待确认的降档不能覆盖最新选择")
     XCTAssertEqual(requests.count, 5, "中、大两档都可能降到小，需确认最新选择")
     engine.upscale = .init(lineArt: smaller, disabled: false, degraded: true)
+    XCTAssertEqual(screen.anime4K?.size, .small)
     XCTAssertEqual(requests.count, 5, "实际降档后不应反复请求")
     screen.changeAnime4K(.mode(.restore), for: intermediate)
     XCTAssertEqual(requests.last, .init(mode: .restore, size: .small))
@@ -4718,7 +4811,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     let menu = try XCTUnwrap(screen.anime4K)
     screen.changeAnime4K(.size(.large), for: menu)
     engine.upscale = .init(lineArt: .init(mode: .restoreSoft, size: .small), disabled: false, degraded: true)
-    XCTAssertEqual(screen.anime4K?.size, .small)
+    XCTAssertEqual(screen.anime4K?.size, .large)
     screen.changeAnime4K(.mode(.denoise), for: menu)
     XCTAssertEqual(requests.last, .init(mode: .denoise, size: .large))
   }

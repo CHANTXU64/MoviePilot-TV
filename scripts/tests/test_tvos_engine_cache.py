@@ -33,13 +33,24 @@ class EngineCacheTests(unittest.TestCase):
             {"identity": name, "state": {"revision": revision}} for name, revision in engine.REVISIONS.items()
         ]}))
         self.pbx = self.project / "project.pbxproj"
-        self.pbx.write_text('repositoryURL = "https://github.com/superuser404notfound/AetherEngine";\n'
-                            'traits = (DolbyVisionFelCurves, DolbyVisionStillReshaping,);\n'
-                            'requirement = {kind = exactVersion; version = 8.0.0;};')
+        self.traits = "traits = (DolbyVisionFelCurves, DolbyVisionStillReshaping,);"
+        self.requirement = "requirement = {kind = exactVersion; version = 8.0.0;};"
+        self.pbx.write_text(f"""// !$*UTF8*$!
+        {{ objects = {{
+            A /* XCRemoteSwiftPackageReference "AetherEngine" */ = {{
+                isa = XCRemoteSwiftPackageReference;
+                repositoryURL = "https://github.com/superuser404notfound/AetherEngine";
+                {self.traits}
+                {self.requirement}
+            }};
+            B = {{ isa = XCRemoteSwiftPackageReference; repositoryURL = "https://example.org/Other";
+                   traits = (OtherTrait,); }};
+        }}; }}""")
         self.output = self.repo / "test build"
         self.products = self.output / "Build/Products/Testing-appletvsimulator"
         self.packages = self.output / "SourcePackages"
         self.binary_packages = self.output / "BinaryPackages"
+        self.read_tool = engine.read_tool
         for mock in (patch.dict(os.environ, {}, clear=True), patch.object(engine.platform, "machine", return_value="arm64"),
                      patch.object(engine, "read_tool", side_effect=self.tool)):
             mock.start()
@@ -50,6 +61,8 @@ class EngineCacheTests(unittest.TestCase):
         self.fail_link = False
 
     def tool(self, *cmd):
+        if Path(cmd[0]).name == "plutil":
+            return self.read_tool(*cmd)
         if cmd[0] == "git" and cmd[-1] == "HEAD":
             if self.wrong_revision:
                 return "different-revision"
@@ -186,10 +199,39 @@ class EngineCacheTests(unittest.TestCase):
         self.assertNotEqual(engine.prepare(self.repo, self.cache, "Testing").root, original.root)
         self.pbx.write_text(spec.replace("DolbyVisionStillReshaping", "UnknownTrait"))
         self.assertIsNone(engine.prepare(self.repo, self.cache, "Testing"))
-        self.pbx.write_text(spec.replace("traits = (DolbyVisionFelCurves, DolbyVisionStillReshaping,);", ""))
+        self.pbx.write_text(spec.replace(self.traits, ""))
         self.assertNotEqual(engine.prepare(self.repo, self.cache, "Testing").root, original.root)
         self.pins.write_text(self.pins.read_text().replace(engine.REVISIONS["libdovi"], "changed"))
         self.assertIsNone(engine.prepare(self.repo, self.cache, "Testing"))
+
+    def test_package_key_order_does_not_change_traits_or_cache_identity(self):
+        original = engine.prepare(self.repo, self.cache, "Testing")
+        spec = self.pbx.read_text().replace(self.traits, "")
+        self.pbx.write_text(spec)
+        empty = engine.prepare(self.repo, self.cache, "Testing")
+        self.pbx.write_text(spec.replace(self.requirement, self.requirement + "\n" + self.traits))
+        reordered = engine.prepare(self.repo, self.cache, "Testing")
+        self.assertEqual(reordered.package, original.package)
+        self.assertEqual(reordered.root, original.root)
+        self.assertNotEqual(reordered.root, empty.root)
+
+    def test_unrecognized_package_fields_after_requirement_cannot_reuse_binary(self):
+        spec = self.pbx.read_text().replace(self.traits, "")
+        for field in ("traits = (DualLayerDolbyVision,);", "traits = DolbyVisionFelCurves;",
+                      "traits = ((DolbyVisionFelCurves,),);", "otherSetting = YES;"):
+            with self.subTest(field=field):
+                self.pbx.write_text(spec.replace(self.requirement, self.requirement + "\n" + field))
+                self.assertIsNone(engine.prepare(self.repo, self.cache, "Testing"))
+
+    def test_ambiguous_or_invalid_package_reference_disables_cache(self):
+        spec = self.pbx.read_text()
+        for invalid in (spec.replace("8.0.0", "8.0.1"), spec.replace("exactVersion", "branch"),
+                        spec.replace("https://example.org/Other", "https://github.com/superuser404notfound/AetherEngine"),
+                        spec.replace("XCRemoteSwiftPackageReference", "XCLocalSwiftPackageReference"),
+                        spec + " invalid"):
+            with self.subTest(project=invalid):
+                self.pbx.write_text(invalid)
+                self.assertIsNone(engine.prepare(self.repo, self.cache, "Testing"))
 
     def test_dirty_checkout_and_failed_link_do_not_publish_partial_package(self):
         cache = engine.prepare(self.repo, self.cache, "Testing")
