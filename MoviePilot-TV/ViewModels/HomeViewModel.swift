@@ -488,7 +488,7 @@ class HomeViewModel: ObservableObject {
     _ read: ServerItemsRead, catalog: PlaybackServerCatalog, session: APIServiceSessionSnapshot
   ) {
     let merged = Self.mergedRow(
-      read, enabledServers: catalog.readableServerNames, previous: latestMediaByServer,
+      read, catalog: catalog, previous: latestMediaByServer,
       previousFailures: latestFailures,
       selected: apiService.accountData.string(for: .homeLatestMediaServer) ?? selectedLatestMediaServer)
     latestMediaByServer = merged.byServer
@@ -510,7 +510,7 @@ class HomeViewModel: ObservableObject {
       }
     }
     let merged = Self.mergedRow(
-      items, enabledServers: catalog.readableServerNames, previous: continueWatchingByServer,
+      items, catalog: catalog, previous: continueWatchingByServer,
       previousFailures: continueWatchingFailures,
       selected: apiService.accountData.string(for: .homeContinueWatchingServer) ?? selectedContinueWatchingServer)
     continueWatchingByServer = merged.byServer
@@ -545,15 +545,18 @@ class HomeViewModel: ObservableObject {
   /// 没有可选服务器时选择清空（这一行随之为空），否则保留仍有效的旧选择，无效时选第一个。
   /// 失败原因同理：读成功的去掉，失败的换成这次的原因，取消的保留上一轮，停用的移除。
   private static func mergedRow(
-    _ read: ServerItemsRead, enabledServers: [String],
+    _ read: ServerItemsRead, catalog: PlaybackServerCatalog,
     previous: [String: [MediaServerPlayItem]], previousFailures: [String: RowFailure], selected: String
   ) -> (
     byServer: [String: [MediaServerPlayItem]], failures: [String: RowFailure], servers: [String], selected: String
   ) {
+    let enabledServers = catalog.readableServerNames
     let enabledServerNames = Set(enabledServers)
     var byServer = previous.filter { enabledServerNames.contains($0.key) }
     var failures = previousFailures.filter { enabledServerNames.contains($0.key) }
-    for (serverName, items) in read.byServer {
+    for (serverName, var items) in read.byServer {
+      guard let destination = catalog.server(named: serverName)?.destination else { continue }
+      for index in items.indices { items[index].homeDestination = destination }
       byServer[serverName] = items
       failures[serverName] = nil
     }
@@ -832,7 +835,7 @@ class HomeViewModel: ObservableObject {
     library: MediaLibrary? = nil
   ) async {
     guard !item.isCollection, item.playbackKind != .video, !Task.isCancelled, apiService.isValid,
-      let destination = mediaServerDestination(named: server), origin == nil || origin == destination else { return }
+      let destination = cardServer(for: item, named: server, origin: origin)?.destination else { return }
     let coordinator = apiService.sessionScope.playbackCoordinator
     guard coordinator.isCurrentDestination(destination) else { return }
     var target: PlaybackTarget?
@@ -865,7 +868,7 @@ class HomeViewModel: ObservableObject {
     _ item: MediaServerPlayItem, server name: String, origin: PlaybackServer.Destination?,
     resume: Bool = false, library: MediaLibrary? = nil, trigger: LibraryCardResolver.Trigger
   ) async throws -> LibraryCardResolver.Result {
-    guard item.playbackKind != .video, let server = mediaCatalog?.server(named: name), origin == nil || server.destination == origin
+    guard item.playbackKind != .video, let server = cardServer(for: item, named: name, origin: origin)
     else { throw CancellationError() }
     let usesServerIdentity = resume || item.isMovieOrSeries || item.needsSeriesTitle
       || (item.playbackKind == .episode && trigger.isExplicit)
@@ -918,9 +921,19 @@ class HomeViewModel: ObservableObject {
     }
   }
 
-  /// 首页行发布时的目标。连接池可能已因其他操作换过目录，旧卡不能根据服务器名重新绑定。
+  /// 当前目录中的目标。首页行可能还没读到这个目录的条目。
   func mediaServerDestination(named server: String) -> PlaybackServer.Destination? {
     mediaCatalog?.server(named: server)?.destination
+  }
+
+  /// 首页卡片和菜单各自持有的来源都必须与当前目录一致。仅轮换密钥不改变条目归属。
+  private func cardServer(
+    for item: MediaServerPlayItem, named name: String, origin: PlaybackServer.Destination? = nil
+  ) -> PlaybackServer? {
+    guard let server = mediaCatalog?.server(named: name),
+      item.homeDestination == nil || item.homeDestination == server.destination,
+      origin == nil || origin == server.destination else { return nil }
+    return server
   }
 
   /// 能在应用内播放就直接续播。不能续播时，点按和长按的「详情」走同一入口。
@@ -933,7 +946,7 @@ class HomeViewModel: ObservableObject {
     }
     if needsDetailFallback(item, server: server) { return .detail }
     if let itemID = inAppPlaybackItemID(item, server: server),
-      let destination = mediaServerDestination(named: server)
+      let destination = cardServer(for: item, named: server)?.destination
     {
       // 电视剧的续播条目是单集：走带剧集上下文的那条，起播前认出这一集就有选集和连播。
       return .play(
@@ -952,7 +965,7 @@ class HomeViewModel: ObservableObject {
     let byTitle = MediaInfo(title: input.title, type: input.type, year: input.year)
     let fallback = byTitle.hasResourceSearchTarget ? byTitle : nil
     guard let itemID = serverItemID(item, server: server),
-      let destination = origin ?? mediaServerDestination(named: server)
+      let destination = cardServer(for: item, named: server, origin: origin)?.destination
     else { return fallback }
     let snapshot = apiService.sessionSnapshot()
     let work = await apiService.sessionScope.playbackCoordinator.lookupServerWork(
@@ -974,13 +987,11 @@ class HomeViewModel: ObservableObject {
     for item: MediaServerPlayItem, server: String, origin: PlaybackServer.Destination? = nil, using handler: MediaActionHandler,
     source: MediaActionSource?, library: MediaLibrary? = nil, resume: Bool = false
   ) async -> CardDestination? {
-    guard source?.isCurrent ?? true, !Task.isCancelled else { return nil }
-    let destination = origin ?? mediaServerDestination(named: server)
-    if item.playbackKind == .video && destination == nil { return nil }
+    guard source?.isCurrent ?? true, !Task.isCancelled,
+      let destination = cardServer(for: item, named: server, origin: origin)?.destination else { return nil }
     var movie: LibraryMovie?
-    if item.playbackKind != nil, let destination {
-      guard canReadMediaRows, mediaServerDestination(named: server) == destination,
-        apiService.sessionScope.playbackCoordinator.isCurrentDestination(destination) else { return nil }
+    if item.playbackKind != nil {
+      guard canReadMediaRows, apiService.sessionScope.playbackCoordinator.isCurrentDestination(destination) else { return nil }
       let entry = LibraryMovie(
         server: MediaLibraryServer(name: server, destination: destination),
         itemID: serverItemID(item, server: server), card: item.favoriteSnapshot(continuing: resume), library: library)
@@ -1043,7 +1054,7 @@ class HomeViewModel: ObservableObject {
       } else if (resume && item.playbackKind != .movie) || item.playbackKind == .episode {
         target.librarySeriesHint = seriesHint(item, server: server, result: resolved)
       } else {
-        if let file = playback?.serverFile, let destination {
+        if let file = playback?.serverFile {
           target.libraryItemHint = MediaServerItemRef(itemID: file.itemID, server: file.server, origin: .server(destination))
         }
         target.libraryJumpSnapshot = libraryJumpSnapshot(
@@ -1160,7 +1171,7 @@ class HomeViewModel: ObservableObject {
 
   private func artworkLink(for request: PosterRequestIdentity, resume: Bool) async -> LibraryItemLink? {
     if let link = request.link { return link }
-    guard let server = mediaCatalog?.server(named: request.server) else { return nil }
+    guard let server = cardServer(for: request.item, named: request.server) else { return nil }
     return await cardResolver.savedArtworkLink(for: request.item, on: server, resume: resume)
   }
 

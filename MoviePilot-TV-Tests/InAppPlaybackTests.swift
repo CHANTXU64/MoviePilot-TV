@@ -22796,8 +22796,17 @@ extension PlaybackCoordinatorTests {
         #"[{"id":"card","item_id":"e1","title":"别名","type":"电视剧","server_type":"emby","image":"https://images.example/still.jpg"}]"#
     }
     await home.refreshContinueWatching()
+    let previous = api.accountData.string(for: .homeContinueWatchingServer)
+    defer { api.accountData.setString(previous, for: .homeContinueWatchingServer) }
+    home.selectedContinueWatchingServer = "first"
+    let other = try XCTUnwrap(home.continueWatching.first)
+    home.selectedContinueWatchingServer = "emby"
     let card = try XCTUnwrap(home.continueWatching.first)
     let owner = try await api.sessionScope.playbackCoordinator.playbackServerCatalog().serverForDirectItem(named: "emby")
+    XCTAssertEqual(other.id, card.id)
+    let wrongServer = await home.cardDestination(
+      for: other, server: "emby", origin: owner.destination, using: MediaActionHandler(apiService: api), source: nil, resume: true)
+    XCTAssertNil(wrongServer, "切换服务器后，另一台的同号卡不能打开当前服务器的详情")
     let target = try detailTarget(await home.cardDestination(
       for: card, server: "emby", origin: owner.destination, using: MediaActionHandler(apiService: api), source: nil, resume: true))
     let route = target
@@ -28725,6 +28734,13 @@ extension PlaybackCoordinatorTests {
         await home.refreshContinueWatching()
         let stale = await home.mediaServerSearchInfo(for: card, server: "emby", origin: origin)
         XCTAssertEqual(stale?.title, "原剧", "刷新后旧菜单仍然属于旧卡")
+        let oldCard = await home.mediaServerSearchInfo(for: card, server: "emby")
+        XCTAssertEqual(oldCard?.title, "原剧", "未传菜单来源时，条目也不能转交给同名新服")
+        XCTAssertNil(oldCard?.tmdb_id)
+        let detail = await home.cardDestination(
+          for: card, server: "emby", origin: home.mediaServerDestination(named: "emby"),
+          using: MediaActionHandler(apiService: service), source: nil, resume: true)
+        XCTAssertNil(detail, "用新目录重建菜单也不能把旧卡当成新服条目")
         XCTAssertEqual(playbackTokens("/Items/e1"), ["emby-key"])
         let fresh = try XCTUnwrap(home.continueWatching.first)
         let info = await home.mediaServerSearchInfo(for: fresh, server: "emby")
@@ -40795,9 +40811,14 @@ extension PlaybackCoordinatorTests {
     let scope = app.serverPoolForTesting.scope
     let local = try DiscLibraryConnection(scope: scope)
     let store = try XCTUnwrap(DiscWatchProgress.positions(on: local, scope: scope))
-    let previous = store.account.data(for: .localWatchPositions)
-    store.account.setData(nil, for: .localWatchPositions)
-    addTeardownBlock { @MainActor in store.account.setData(previous, for: .localWatchPositions) }
+    // 用例可能主动使会话失效，清理时仍需恢复原测试账号的播放记录。
+    let profile = try XCTUnwrap(store.account.preferencePartitionID)
+    let files = store.account.store.playbackMemory
+    let previous = try store.account.readData(for: .localWatchPositions)
+    XCTAssertTrue(store.account.setData(nil, for: .localWatchPositions))
+    addTeardownBlock { @MainActor in
+      XCTAssertTrue(files.save(previous, for: .localWatchPositions, profile: profile))
+    }
     return store
   }
 
