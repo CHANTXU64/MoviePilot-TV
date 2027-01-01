@@ -5,7 +5,7 @@
 //
 // 修改（CHANTXU64，2026-12）：
 // - 时间尺不参与焦点，去掉相关处理；加上分类列；去掉诊断日志。
-// - 频道长按改为系统菜单。
+// - 节目和频道长按改为系统菜单。
 
 import UIKit
 
@@ -74,7 +74,7 @@ extension LiveGuideViewController {
 
   func indexPathForPreferredFocusedView(in collectionView: UICollectionView) -> IndexPath? {
     if collectionView === categoryView {
-      return sideItems.firstIndex(of: .category(model.category)).map { IndexPath(item: $0, section: 0) }
+      return categories.firstIndex(of: model.category).map { IndexPath(item: $0, section: 0) }
     }
     if collectionView === gridView, let pendingFocusRedirect { return pendingFocusRedirect }
     guard let row = anchorRow else { return nil }
@@ -106,9 +106,7 @@ extension LiveGuideViewController {
     }
     if collectionView === categoryView {
       restoreDeadline = nil
-      if indexPath.item < sideItems.count, case .category(let category) = sideItems[indexPath.item] {
-        select(category: category, afterHover: true)
-      }
+      if indexPath.item < categories.count { select(category: categories[indexPath.item], afterHover: true) }
       return
     }
     let isFirstEntry = !model.hasEnteredGuide
@@ -229,12 +227,7 @@ extension LiveGuideViewController {
   func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
     guard runsClock else { return }
     if collectionView === categoryView {
-      guard indexPath.item < sideItems.count else { return }
-      switch sideItems[indexPath.item] {
-      case .search: actions.showSearch()
-      case .recordings: actions.showRecordings()
-      case .category(let category): select(category: category)
-      }
+      if indexPath.item < categories.count { select(category: categories[indexPath.item]) }
     } else if collectionView === channelView {
       if indexPath.item < rows.count { actions.play(rows[indexPath.item].channel) }
     } else if collectionView === gridView, indexPath.section < rows.count {
@@ -252,25 +245,44 @@ extension LiveGuideViewController {
   func collectionView(
     _ collectionView: UICollectionView, contextMenuConfigurationForItemsAt indexPaths: [IndexPath], point: CGPoint
   ) -> UIContextMenuConfiguration? {
-    guard runsClock else { return nil }
-    // 正在播的节目点一下就播了，想看简介和录制只能长按。自己加长按手势会被系统的菜单手势抢走，所以借用这个回调。
-    if collectionView === gridView, let indexPath = indexPaths.first, indexPath.section < rows.count {
+    guard runsClock, let indexPath = indexPaths.first else { return nil }
+    let channel: LiveTVChannel
+    let program: LiveTVProgram?
+    if collectionView === gridView, indexPath.section < rows.count {
       let row = rows[indexPath.section]
-      actions.showDetails(row.channel, indexPath.item < row.cells.count ? row.cells[indexPath.item].program : nil)
+      channel = row.channel
+      program = indexPath.item < row.cells.count ? row.cells[indexPath.item].program : nil
+    } else if collectionView === channelView, indexPath.item < rows.count {
+      channel = rows[indexPath.item].channel
+      program = model.store.program(on: channel.id)
+    } else {
       return nil
     }
-    guard collectionView === channelView, let row = indexPaths.first?.item, row < rows.count else { return nil }
-    let channel = rows[row].channel
-    let favorites = model.favorites
-    let isFavorite = favorites.contains(channel)
-    let showReplay = actions.showReplay
-    return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
-      let favorite = UIAction(
-        title: isFavorite ? "取消收藏" : "收藏",
-        image: UIImage(systemName: isFavorite ? AppSymbol.unfavorite : AppSymbol.favorite)
-      ) { _ in favorites.toggle(channel) }
-      let replay = UIAction(title: "回看", image: UIImage(systemName: AppSymbol.replay)) { _ in showReplay(channel) }
-      return UIMenu(children: channel.replay == nil ? [favorite] : [replay, favorite])
+    return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
+      self.map { UIMenu(children: $0.menuActions(channel: channel, program: program)) }
     }
+  }
+
+  private func menuActions(channel: LiveTVChannel, program: LiveTVProgram?) -> [UIAction] {
+    let actions = actions, favorites = model.favorites
+    let isFavorite = favorites.contains(channel)
+    func item(_ title: String, _ symbol: String, _ handler: @escaping () -> Void) -> UIAction {
+      UIAction(title: title, image: UIImage(systemName: symbol)) { _ in handler() }
+    }
+    var items = [item("观看此频道", AppSymbol.play) { actions.play(channel) }]
+    if channel.replay != nil { items.append(item("回看", AppSymbol.replay) { actions.showReplay(channel) }) }
+    items += LiveTVRecordAction.actions(for: program, on: channel, recordings: model.store.recordings).map { record in
+      let action = item(record.isLoading ? record.loadingTitle : record.title, record.systemImage) {
+        record.perform(onStop: actions.confirmStop)
+      }
+      if record.isLoading { action.attributes = .disabled }
+      return action
+    }
+    items.append(
+      item(isFavorite ? "取消收藏" : "收藏频道", isFavorite ? AppSymbol.unfavorite : AppSymbol.favorite) {
+        favorites.toggle(channel)
+      })
+    if let program { items.append(item("详情", AppSymbol.details) { actions.showDetails(channel, program) }) }
+    return items
   }
 }

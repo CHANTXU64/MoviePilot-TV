@@ -2,6 +2,7 @@ import Combine
 import Foundation
 import UIKit
 import XCTest
+import os
 
 @testable import MoviePilot_TV
 
@@ -143,12 +144,21 @@ final class LiveTVPlaybackTests: XCTestCase {
   }
 
   func testFailedGuideDoesNotBlockChannelsOrDelayRecovery() async throws {
-    let first = store(guide: { _, _, _ in throw LiveTVSourceError.unreachable })
+    let downloads = OSAllocatedUnfairLock(initialState: 0)
+    let first = store(guide: { _, _, _ in
+      downloads.withLock { $0 += 1 }
+      throw LiveTVSourceError.unreachable
+    })
     _ = try await first.connect(source)
     await first.refresh()
     XCTAssertNotNil(first.guideError)
     XCTAssertNil(first.updatedAt)
     XCTAssertEqual(first.channels.count, 4)
+    let tried = downloads.withLock { $0 }
+    await first.refreshIfNeeded()
+    XCTAssertEqual(downloads.withLock { $0 }, tried, "看完一个频道回来，不能马上又下载一遍")
+    await first.refreshIfNeeded(now: Date().addingTimeInterval(31 * 60))
+    XCTAssertEqual(downloads.withLock { $0 }, tried + 1)
     let reopened = store()
     await reopened.refreshIfNeeded()
     XCTAssertEqual(reopened.program(on: Self.lineup[0].id)?.title, "新闻")
@@ -302,7 +312,7 @@ final class LiveTVPlaybackTests: XCTestCase {
     let model = LiveGuideModel(store: store, favorites: LiveTVFavorites(apiService: manager.current))
     let controller = LiveGuideViewController(
       model: model, actions: .init(
-        play: { _ in }, showDetails: { _, _ in }, showReplay: { _ in }, showSearch: {}, showRecordings: {}))
+        play: { _ in }, showDetails: { _, _ in }, showReplay: { _ in }, confirmStop: { _ in }))
     let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
     let previous = scene.keyWindow
     let window = UIWindow(windowScene: scene)
@@ -366,7 +376,7 @@ final class LiveTVPlaybackTests: XCTestCase {
     controller.prepareForReturnFromPlayer()
     await Task.yield()
     XCTAssertNil(controller.restoreDeadline, "同一格返回后不要再校正下一次方向键")
-    let sideIndex = try XCTUnwrap(controller.sideItems.firstIndex(of: .category(.all)))
+    let sideIndex = try XCTUnwrap(controller.categories.firstIndex(of: .all))
     controller.collectionView(controller.categoryView, didSelectItemAt: IndexPath(item: sideIndex, section: 0))
     controller.cancelCategoryChange()
     XCTAssertEqual(model.category, .all, "点选分类立即生效，不受随后焦点离开的影响")
@@ -436,6 +446,7 @@ final class LiveTVPlaybackTests: XCTestCase {
     timing.zapSettle = .milliseconds(80)
     timing.bannerDuration = .milliseconds(80)
     timing.controlsDuration = .milliseconds(80)
+    timing.hintDuration = .milliseconds(80)
     timing.audioOnly = .milliseconds(80)
     timing.startup = .milliseconds(300)
     timing.reconnectDelay = .milliseconds(10)
@@ -499,16 +510,16 @@ final class LiveTVPlaybackTests: XCTestCase {
   func testRepeatedPressesTuneOnlyToLastChannel() async throws {
     let player = try await player()
     player.playback.onEvent?(.ready)
-    XCTAssertTrue(player.model.handle(.up))
-    XCTAssertTrue(player.model.handle(.up))
+    XCTAssertTrue(player.model.handle(.pageUp))
+    XCTAssertTrue(player.model.handle(.pageUp))
     XCTAssertEqual(player.model.displayedChannel.name, "丙")
     XCTAssertEqual(player.model.channel.name, "甲", "停下来之前还在看原来的频道")
     await wait("停下后换台") { player.model.channel.name == "丙" }
     await wait("载入新频道") { player.playback.loads == ["甲-1", "丙-1"] }
     XCTAssertEqual(player.model.guide.favorites.lastWatchedID, Self.lineup[0].id, "出了画面才算看过")
-    XCTAssertTrue(player.model.handle(.down))
-    XCTAssertTrue(player.model.handle(.down))
-    XCTAssertTrue(player.model.handle(.down))
+    XCTAssertTrue(player.model.handle(.pageDown))
+    XCTAssertTrue(player.model.handle(.pageDown))
+    XCTAssertTrue(player.model.handle(.pageDown))
     XCTAssertEqual(player.model.displayedChannel.name, "丁", "到头后接着从另一头开始")
     player.model.close()
   }
@@ -516,7 +527,7 @@ final class LiveTVPlaybackTests: XCTestCase {
   func testZapStaysInCategoryAndBackCancelsIt() async throws {
     let player = try await player(channel: 2, category: .group("央视"))
     player.playback.onEvent?(.ready)
-    XCTAssertTrue(player.model.handle(.up))
+    XCTAssertTrue(player.model.handle(.pageUp))
     XCTAssertEqual(player.model.displayedChannel.name, "甲")
     XCTAssertTrue(player.model.handle(.menu))
     XCTAssertEqual(player.exits(), 0, "先放弃换台，不退出")
@@ -529,7 +540,7 @@ final class LiveTVPlaybackTests: XCTestCase {
   func testZapUsesAllChannelsWhenCategoryHasOnlyThisOne() async throws {
     let player = try await player(channel: 3, category: .group("地方"))
     player.playback.onEvent?(.ready)
-    XCTAssertTrue(player.model.handle(.down))
+    XCTAssertTrue(player.model.handle(.pageDown))
     XCTAssertEqual(player.model.displayedChannel.name, "丙")
     player.model.close()
   }
@@ -546,19 +557,6 @@ final class LiveTVPlaybackTests: XCTestCase {
       message(PlaybackFailureMessage.initializationKind), PlaybackFailureMessage.playerInitializationFailed)
   }
 
-  func testFirstPressAfterLongIdleOnlyShowsInfo() async throws {
-    let player = try await player()
-    player.playback.onEvent?(.ready)
-    await wait("信息条自己收起") { player.model.overlay == .none }
-    let later = Date().addingTimeInterval(600)
-    XCTAssertTrue(player.model.handle(.up, now: later))
-    XCTAssertNil(player.model.pendingChannel)
-    XCTAssertEqual(player.model.overlay, .banner)
-    XCTAssertTrue(player.model.handle(.up, now: later.addingTimeInterval(1)))
-    XCTAssertEqual(player.model.pendingChannel?.name, "乙")
-    player.model.close()
-  }
-
   func testTriesEveryStreamThenExplains() async throws {
     let player = try await player(channel: 1)
     for next in 2...3 {
@@ -572,8 +570,12 @@ final class LiveTVPlaybackTests: XCTestCase {
     XCTAssertTrue(player.playback.isStopped)
     XCTAssertTrue(player.model.isInteractive)
 
-    // 失败时上下键仍能换台。
-    XCTAssertTrue(player.model.handle(.up))
+    XCTAssertFalse(player.model.handle(.up), "方向键在「重试」「下一个频道」之间移动")
+    player.model.show(.channels)
+    XCTAssertTrue(player.model.handle(.menu))
+    XCTAssertEqual(player.model.overlay, .none, "回到说明，没有控制条")
+    XCTAssertEqual(player.exits(), 0)
+    player.model.zap(by: 1)
     await wait("换到下一个频道") { player.model.channel.name == "丙" }
     XCTAssertEqual(player.model.phase, .loading)
     player.model.close()
@@ -592,18 +594,38 @@ final class LiveTVPlaybackTests: XCTestCase {
     XCTAssertEqual(player.model.phase, .playing)
   }
 
-  func testSelectTunesPendingChannelAndLeftCancelsPendingTune() async throws {
+  func testSelectTunesPendingChannelAtOnceAndLeftCancelsIt() async throws {
     let player = try await player()
     defer { player.model.close() }
-    XCTAssertTrue(player.model.handle(.up))
+    XCTAssertTrue(player.model.handle(.pageUp))
     XCTAssertTrue(player.model.handle(.select))
     XCTAssertEqual(player.model.channel.name, "乙")
     XCTAssertNil(player.model.pendingChannel)
-    XCTAssertTrue(player.model.handle(.up))
+    XCTAssertTrue(player.model.handle(.pageUp))
     XCTAssertTrue(player.model.handle(.left))
     try await Task.sleep(for: .milliseconds(130))
     XCTAssertEqual(player.model.channel.name, "乙")
-    XCTAssertEqual(player.model.overlay, .channels)
+  }
+
+  func testButtonsZapRepeatedlyWithoutClosingControls() async throws {
+    let player = try await player()
+    defer { player.model.close() }
+    player.playback.onEvent?(.ready)
+    XCTAssertTrue(player.model.handle(.up))
+    XCTAssertEqual(player.model.overlay, .controls, "上下键和点播一样呼出控制条")
+    XCTAssertNil(player.model.pendingChannel)
+    player.model.controlsFocusDidChange(isOnControls: true)
+    player.model.zap(by: 1)
+    XCTAssertFalse(player.model.handle(.select), "确认键还是按按钮")
+    player.model.zap(by: 1)
+    await wait("停下后换台") { player.model.channel.name == "丙" }
+    XCTAssertEqual(player.model.overlay, .controls, "还可以接着按")
+
+    player.model.zap(by: 1)
+    player.model.show(.channels)
+    XCTAssertEqual(player.model.channel.name, "丁", "打开频道列表时马上换过去")
+    try await Task.sleep(for: .milliseconds(130))
+    XCTAssertEqual(player.model.overlay, .channels, "换台不能把频道列表关掉")
   }
 
   func testReconnectsSameStreamAfterInterruption() async throws {
@@ -615,6 +637,21 @@ final class LiveTVPlaybackTests: XCTestCase {
     player.playback.onEvent?(.ready)
     XCTAssertEqual(player.model.phase, .playing)
     XCTAssertNil(player.model.notice)
+    player.model.close()
+  }
+
+  func testKeepsRetryingOnlyAfterPicture() async throws {
+    let player = try await player()
+    player.playback.onEvent?(.ready)
+    player.model.show(.info)
+    for next in 2...4 {
+      player.playback.onEvent?(.stopped(nil))
+      await wait("第 \(next - 1) 次重连") { player.playback.loads.count == next }
+    }
+    XCTAssertEqual(player.model.phase, .loading)
+    player.playback.onEvent?(.stopped(nil))
+    guard case .failed = player.model.phase else { return XCTFail("三次都连不上才提示") }
+    XCTAssertEqual(player.model.overlay, .none, "失败说明不能和信息面板叠在一起")
     player.model.close()
   }
 
@@ -640,45 +677,82 @@ final class LiveTVPlaybackTests: XCTestCase {
     player.model.close()
   }
 
-  func testKeysGoToButtonsWhileControlsAreShown() async throws {
+  func testKeysMatchOnDemandPlayer() async throws {
     let player = try await player()
+    let model = player.model
+    defer { model.close() }
     player.playback.onEvent?(.ready)
-    XCTAssertTrue(player.model.handle(.select))
-    XCTAssertEqual(player.model.overlay, .controls)
-    for key in [LiveTVPlayerModel.Key.left, .select] {
-      XCTAssertFalse(player.model.handle(key), "\(key) 交给按钮")
-    }
-    player.model.controlsFocusDidChange(isOnControls: false)
+    await wait("频道和进度自己收起") { model.overlay == .none }
+    model.touch()
+    XCTAssertEqual(model.overlay, .banner)
+    XCTAssertTrue(model.handle(.menu))
+    XCTAssertEqual(model.overlay, .none)
+
+    XCTAssertTrue(model.handle(.down))
+    XCTAssertEqual(model.overlay, .controls)
+    XCTAssertFalse(model.handle(.down), "控制条出来后方向键移动焦点")
+    model.controlsFocusDidChange(isOnControls: false)
+    for key in [LiveTVPlayerModel.Key.left, .select] { XCTAssertFalse(model.handle(key), "\(key) 交给按钮") }
     try await Task.sleep(for: .milliseconds(150))
-    XCTAssertEqual(player.model.overlay, .controls, "菜单开着时不收起")
-    player.model.controlsFocusDidChange(isOnControls: true)
-    await wait("一会儿没动就收起") { player.model.overlay == .none }
+    XCTAssertEqual(model.overlay, .controls, "菜单开着时不收起")
+    model.controlsFocusDidChange(isOnControls: true)
+    await wait("一会儿没动就收起") { model.overlay == .none }
 
-    XCTAssertTrue(player.model.handle(.select))
-    XCTAssertFalse(player.model.handle(.up), "上下键在按钮和进度条之间移动")
-    XCTAssertTrue(player.model.handle(.pageUp), "翻页键仍然换台")
-    XCTAssertEqual(player.model.pendingChannel?.name, "乙")
-    XCTAssertTrue(player.model.handle(.menu))
+    XCTAssertTrue(model.handle(.select))
+    XCTAssertTrue(model.isPaused)
+    XCTAssertEqual(model.overlay, .controls)
+    try await Task.sleep(for: .milliseconds(150))
+    XCTAssertEqual(model.overlay, .controls, "暂停时一直在")
+    XCTAssertTrue(model.handle(.select), "焦点在进度条上，接着播放")
+    XCTAssertFalse(model.isPaused)
+    await wait("播放后收起") { model.overlay == .none }
 
-    XCTAssertTrue(player.model.handle(.playPause))
-    XCTAssertTrue(player.model.isPaused)
-    XCTAssertEqual(player.model.overlay, .controls, "暂停时显示进度条")
-    XCTAssertTrue(player.model.handle(.playPause))
-    XCTAssertFalse(player.model.isPaused)
-    XCTAssertTrue(player.model.handle(.menu))
-    XCTAssertTrue(player.model.handle(.left))
-    XCTAssertEqual(player.model.overlay, .channels)
-    XCTAssertTrue(player.model.handle(.menu))
-    XCTAssertEqual(player.model.overlay, .none)
+    model.show(.info)
+    XCTAssertFalse(model.handle(.left))
+    try await Task.sleep(for: .milliseconds(150))
+    XCTAssertEqual(model.overlay, .info, "看简介时不收起")
+    XCTAssertTrue(model.handle(.menu))
+    XCTAssertEqual(model.overlay, .controls)
+    XCTAssertTrue(model.handle(.menu))
+    XCTAssertEqual(model.overlay, .none)
     XCTAssertEqual(player.exits(), 0)
-    player.model.close()
+    XCTAssertTrue(model.handle(.menu))
+    XCTAssertEqual(player.exits(), 1)
+  }
+
+  func testLeftRewindsFromHiddenControlsAndExplainsWhenItCannot() async throws {
+    let player = try await player()
+    let model = player.model
+    defer { model.close() }
+    player.playback.onEvent?(.ready)
+    await wait("收起") { model.overlay == .none }
+    func press(_ key: LiveTVPlayerModel.Key) {
+      XCTAssertTrue(model.handle(key))
+      model.keyDidEnd()
+    }
+    press(.left)
+    XCTAssertEqual(model.hint, "刚开始看，还不能倒退")
+    XCTAssertEqual(model.overlay, .banner)
+    XCTAssertNil(model.seekTarget)
+    await wait("说明自己消失") { model.hint == nil }
+
+    player.playback.onEvent?(.timeshift(LiveTVTimeshift(behind: 0, depth: 15)))
+    press(.left)
+    press(.left)
+    press(.left)
+    XCTAssertEqual(model.hint, "已经退到最早的地方")
+    await wait("跳到最早处") { player.playback.seeks == [15] }
+    press(.right)
+    XCTAssertNil(model.hint)
+    press(.right)
+    await wait("追上就回到直播") { player.playback.seeks == [15, 0] }
   }
 
   func testRewindsOnTimelineAndReturnsToLive() async throws {
     let player = try await player()
     let model = player.model, playback = player.playback
     playback.onEvent?(.ready)
-    XCTAssertTrue(model.handle(.select))
+    XCTAssertTrue(model.handle(.up))
     model.controlsFocusDidChange(isOnControls: true, isOnTimeline: true)
     XCTAssertTrue(model.handle(.left))
     model.keyDidEnd()
@@ -724,6 +798,16 @@ final class LiveTVPlaybackTests: XCTestCase {
     XCTAssertEqual(player.playback.audioLoads, [nil, 2])
     player.playback.onEvent?(.audioTracks([], selected: nil))
     XCTAssertEqual(player.model.audioTracks, tracks)
+    player.playback.onEvent?(.ready)
+    player.playback.onEvent?(.stopped(nil))
+    await wait("断线重连") { player.playback.loads.count == 3 }
+    player.model.suspend()
+    player.model.resume()
+    await wait("回到前台") { player.playback.loads.count == 4 }
+    XCTAssertEqual(player.playback.audioLoads, [nil, 2, 2, 2], "选过的音轨接着用")
+    player.model.selectStream(1)
+    await wait("换线路") { player.playback.loads.count == 5 }
+    XCTAssertEqual(player.playback.audioLoads.last, .some(nil))
     player.model.close()
   }
 }

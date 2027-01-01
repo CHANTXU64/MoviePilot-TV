@@ -226,20 +226,14 @@ final class LiveGuideCategoryCell: LiveGuideFocusCell {
   nonisolated deinit {}
 
   static let reuseID = "LiveGuideCategoryCell"
-  private let iconView = UIImageView()
 
   override init(frame: CGRect) {
     super.init(frame: frame)
     titleLabel.numberOfLines = 1
-    iconView.contentMode = .scaleAspectFit
-    contentView.addSubview(iconView)
   }
 
-  /// `icon` 用来和分类区分：它不筛选频道，按下打开另一页。
-  func configure(_ title: String, icon: String? = nil, isCurrent: Bool) {
+  func configure(_ title: String, isCurrent: Bool) {
     titleLabel.text = title
-    iconView.image = icon.flatMap(UIImage.init(systemName:))
-    setNeedsLayout()
     restingFill = isCurrent ? .white.withAlphaComponent(0.2) : .clear
     accessibilityLabel = title
     accessibilityTraits = isCurrent ? [.button, .selected] : .button
@@ -247,18 +241,7 @@ final class LiveGuideCategoryCell: LiveGuideFocusCell {
 
   override func layoutSubviews() {
     super.layoutSubviews()
-    var area = plate.frame.insetBy(dx: 18, dy: 0)
-    if iconView.image != nil {
-      iconView.frame = CGRect(x: area.minX, y: area.midY - 16, width: 36, height: 32)
-      area.origin.x += 48
-      area.size.width -= 48
-    }
-    titleLabel.frame = area
-  }
-
-  override func updateColors() {
-    super.updateColors()
-    iconView.tintColor = titleLabel.textColor
+    titleLabel.frame = plate.frame.insetBy(dx: 18, dy: 0)
   }
 }
 

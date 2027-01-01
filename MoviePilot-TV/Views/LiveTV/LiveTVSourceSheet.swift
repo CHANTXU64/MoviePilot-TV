@@ -6,7 +6,6 @@ struct LiveTVSourceSheet: View {
   let apiService: APIService
 
   @Environment(\.dismiss) private var dismiss
-  @EnvironmentObject private var notifications: NotificationManager
   @State private var kind: LiveTVSource.Kind
   // 每种来源各留一份，来回切换不会丢掉填好的。
   @State private var playlist = LiveTVPlaylistAddress()
@@ -174,8 +173,7 @@ struct LiveTVSourceSheet: View {
     let draft = draft
     saving = Task {
       do {
-        let count = try await store.connect(draft)
-        notifications.show(message: "已载入 \(count) 个频道", type: .success)
+        _ = try await store.connect(draft)
         dismiss()
       } catch {
         if !Task.isCancelled {

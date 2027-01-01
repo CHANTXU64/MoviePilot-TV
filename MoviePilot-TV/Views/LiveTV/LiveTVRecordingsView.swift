@@ -132,7 +132,7 @@ struct LiveTVRecordingsView: View {
           action: { Task { await recordings.load() } })
       } else if library.isEmpty, scheduled.isEmpty, rules.isEmpty {
         EmptyDataView(
-          title: "还没有录像", systemImage: AppSymbol.recordings, description: "在节目单里长按一个节目，打开详情就可以录制")
+          title: "还没有录像", systemImage: AppSymbol.recordings, description: "在节目单里长按一个节目就可以录制")
       } else {
         ScrollView {
           LazyVStack(alignment: .leading, spacing: 15) {

@@ -4,9 +4,9 @@
 // 按 GPL-3.0（附应用商店例外）提供，原文见仓库根目录的 LICENSE。
 //
 // 修改（CHANTXU64，2026-12）：
-// - 左侧加了一列分类；频道长按弹出系统菜单，不再直接收藏。
+// - 左侧加了一列分类；节目和频道长按弹出系统菜单，不再直接收藏。
 // - 去掉类型筛选、触屏的处理和诊断日志；录制标记改为从 `LiveTVRecordings` 读取。
-// - 搜索单独一页，从左侧进入，不在节目单上筛选。
+// - 搜索单独一页，从页面上方进入，不在节目单上筛选。
 
 import Observation
 import SwiftUI
@@ -30,15 +30,8 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
     var play: (LiveTVChannel) -> Void
     var showDetails: (LiveTVChannel, LiveTVProgram?) -> Void
     var showReplay: (LiveTVChannel) -> Void
-    var showSearch: () -> Void
-    var showRecordings: () -> Void
-  }
-
-  /// 左边一列的一项。「搜索」和「录像」排在分类上面，不能录制时没有「录像」。
-  enum SideItem: Hashable {
-    case search
-    case recordings
-    case category(LiveTVCategory)
+    /// 停止正在录的、取消整部剧要先确认。
+    var confirmStop: (LiveTVRecordingStop) -> Void
   }
 
   let model: LiveGuideModel
@@ -66,7 +59,7 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
     size: CGSize(width: LiveGuideMetrics.slotWidth, height: LiveGuideMetrics.rulerHeight), .horizontal)
 
   private(set) var rows: [Row] = []
-  private(set) var sideItems: [SideItem] = []
+  private(set) var categories: [LiveTVCategory] = []
   private var slots: [Date] = []
   private var shownCategory: LiveTVCategory?
 
@@ -140,7 +133,7 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
     model.refreshAxis()
     model.anchorToLastWatched()
     applyAxis()
-    sideItems = currentSideItems
+    categories = model.categories
     shownCategory = model.category
     rebuildRows()
     showAnchorChannelIfNeeded()
@@ -325,13 +318,9 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
 
   // MARK: 数据
 
-  private var currentSideItems: [SideItem] {
-    [.search] + (model.store.recordings == nil ? [] : [.recordings]) + model.categories.map(SideItem.category)
-  }
-
   private func observeContent() {
     withObservationTracking {
-      _ = currentSideItems
+      _ = model.categories
       _ = model.channels
       _ = model.store.programs
     } onChange: { [weak self] in
@@ -368,8 +357,8 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
   }
 
   private func applyContentChange() {
-    if sideItems != currentSideItems {
-      sideItems = currentSideItems
+    if categories != model.categories {
+      categories = model.categories
       categoryView.reloadData()
     }
     let isNewCategory = shownCategory != model.category
@@ -536,7 +525,7 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
   func collectionView(_ collectionView: UICollectionView, numberOfItemsInSection section: Int) -> Int {
     if collectionView === gridView { return rows[section].cells.count }
     if collectionView === channelView { return rows.count }
-    return collectionView === categoryView ? sideItems.count : slots.count
+    return collectionView === categoryView ? categories.count : slots.count
   }
 
   func collectionView(
@@ -583,12 +572,9 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
       let channel = rows[indexPath.item].channel
       cell.configure(channel, isFavorite: model.favorites.contains(channel))
     case let cell as LiveGuideCategoryCell:
-      guard indexPath.item < sideItems.count else { return }
-      switch sideItems[indexPath.item] {
-      case .search: cell.configure("搜索", icon: AppSymbol.search, isCurrent: false)
-      case .recordings: cell.configure("录像", icon: AppSymbol.recordings, isCurrent: false)
-      case .category(let category): cell.configure(category.title, isCurrent: category == model.category)
-      }
+      guard indexPath.item < categories.count else { return }
+      let category = categories[indexPath.item]
+      cell.configure(category.title, isCurrent: category == model.category)
     case let cell as LiveGuideRulerCell:
       guard indexPath.item < slots.count else { return }
       let slot = slots[indexPath.item]
@@ -621,16 +607,14 @@ struct LiveGuideContainer: UIViewControllerRepresentable {
   let onPlay: (LiveTVChannel) -> Void
   let onShowDetails: (LiveTVChannel, LiveTVProgram?) -> Void
   let onShowReplay: (LiveTVChannel) -> Void
-  let onShowSearch: () -> Void
-  let onShowRecordings: () -> Void
+  let onConfirmStop: (LiveTVRecordingStop) -> Void
 
   final class Coordinator {
     nonisolated deinit {}
     var onPlay: (LiveTVChannel) -> Void = { _ in }
     var onShowDetails: (LiveTVChannel, LiveTVProgram?) -> Void = { _, _ in }
     var onShowReplay: (LiveTVChannel) -> Void = { _ in }
-    var onShowSearch: () -> Void = {}
-    var onShowRecordings: () -> Void = {}
+    var onConfirmStop: (LiveTVRecordingStop) -> Void = { _ in }
     var returnCount = 0
   }
 
@@ -643,7 +627,7 @@ struct LiveGuideContainer: UIViewControllerRepresentable {
       model: model,
       actions: .init(
         play: { coordinator.onPlay($0) }, showDetails: { coordinator.onShowDetails($0, $1) },
-        showReplay: { coordinator.onShowReplay($0) }, showSearch: { coordinator.onShowSearch() }, showRecordings: { coordinator.onShowRecordings() }))
+        showReplay: { coordinator.onShowReplay($0) }, confirmStop: { coordinator.onConfirmStop($0) }))
   }
 
   func updateUIViewController(
@@ -653,8 +637,7 @@ struct LiveGuideContainer: UIViewControllerRepresentable {
     coordinator.onPlay = onPlay
     coordinator.onShowDetails = onShowDetails
     coordinator.onShowReplay = onShowReplay
-    coordinator.onShowSearch = onShowSearch
-    coordinator.onShowRecordings = onShowRecordings
+    coordinator.onConfirmStop = onConfirmStop
     controller.runsClock = isActive
     if coordinator.returnCount != returnCount {
       coordinator.returnCount = returnCount

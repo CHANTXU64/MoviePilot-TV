@@ -1,10 +1,11 @@
-// 换台部分（停顿后才换、闲置后第一下只唤醒）改自 Sodalite：Sodalite/Player/LiveZapInput.swift、PlayerViewModel+Zap.swift
+// 换台部分（停顿后才真正换）改自 Sodalite：Sodalite/Player/LiveZapInput.swift、PlayerViewModel+Zap.swift
 // https://github.com/superuser404notfound/Sodalite
 // Copyright (C) 2026 Vincent Herbst
 // 按 GPL-3.0（附应用商店例外）提供，原文见仓库根目录的 LICENSE。
 //
 // 修改（CHANTXU64，2026-12）：
-// - 换台直接在播放列表的当前分类里走，不经过媒体服务器；加上多线路自动切换、频道面板和信息条。
+// - 换台直接在播放列表的当前分类里走，不经过媒体服务器；加上多线路自动切换。
+// - 遥控器按键和点播一样：上下键呼出控制条，换台用控制条上的按钮、左侧的频道列表或遥控器的频道加减键。
 
 import Foundation
 import Observation
@@ -23,10 +24,12 @@ final class LiveTVPlayerModel: Identifiable {
 
   enum Overlay: Equatable {
     case none
-    /// 只显示频道和节目，过几秒自己收起。
+    /// 只显示频道、节目和进度，过几秒自己收起。
     case banner
-    /// 带按钮的信息条。
+    /// 带按钮的控制条。
     case controls
+    /// 控制条下面的节目信息。
+    case info
     /// 左侧的频道列表。
     case channels
   }
@@ -41,6 +44,7 @@ final class LiveTVPlayerModel: Identifiable {
     var zapSettle: Duration = .milliseconds(1200)
     var bannerDuration: Duration = .seconds(4)
     var controlsDuration: Duration = .seconds(10)
+    var hintDuration: Duration = .seconds(3)
     /// 倒退、快进停下来这么久才跳过去，连续按时不用每一下都等。
     var seekSettle: Duration = .milliseconds(600)
     /// 按住左右键超过这个时间就连续倒退、快进。
@@ -52,26 +56,26 @@ final class LiveTVPlayerModel: Identifiable {
     var reconnectDelay: Duration = .seconds(2)
     /// 稳定播放这么久之后再断开，重连次数重新算。
     var stable: TimeInterval = 60
-    /// 遥控器放下这么久会休眠，唤醒它的那一下也会送到，不能算换台。
-    var remoteSleep: TimeInterval = 60
   }
 
   private static let reconnectLimit = 3
   private static let skipSeconds: TimeInterval = 10
+  /// 留下的不到这么多秒时倒不回去，引擎会直接跳回直播。
+  private static let shortestRewind: TimeInterval = 2
+  /// 出画面后这么久还没有留下内容，就是这个频道不支持倒退。
+  private static let timeshiftWarmup: TimeInterval = 20
 
   let guide: LiveGuideModel
   let playback: any LiveTVPlayback
   private(set) var channel: LiveTVChannel
-  /// 上下键在这个分类里换台。
+  /// 上一个、下一个频道在这个分类里换。
   private(set) var category: LiveTVCategory
   private(set) var streamIndex = 0
   private(set) var phase: Phase = .loading
   private(set) var isPaused = false
   private(set) var overlay: Overlay = .banner
-  /// 还没换过去的频道：连续按上下键时先显示它的名字。
+  /// 还没换过去的频道：连着换台时先显示它的名字。
   private(set) var pendingChannel: LiveTVChannel?
-  /// 换台方向，1 是往后，-1 是往前，0 不显示箭头。
-  private(set) var zapDirection = 0
   /// 正在换线路或重连时的说明。
   private(set) var notice: String?
   private(set) var audioTracks: [LiveTVAudioTrack] = []
@@ -80,6 +84,8 @@ final class LiveTVPlayerModel: Identifiable {
   private(set) var timeshift: LiveTVTimeshift?
   /// 正要跳去的时刻。
   private(set) var seekTarget: Date?
+  /// 进度条旁边的一句话：为什么倒不回去，或者刚按下的按钮有什么结果。
+  private(set) var hint: String?
 
   @ObservationIgnored private let timing: Timing
   @ObservationIgnored private let onExit: () -> Void
@@ -87,7 +93,10 @@ final class LiveTVPlayerModel: Identifiable {
   @ObservationIgnored private var reconnects = 0
   /// 这条线路出过画面的时间。
   @ObservationIgnored private var playingSince: Date?
-  @ObservationIgnored private var lastPress = Date()
+  /// 换到这个频道之后出过画面。
+  @ObservationIgnored private var hasPlayed = false
+  /// 自己选过的音轨，重新连接时接着用。
+  @ObservationIgnored private var chosenAudioID: Int?
   @ObservationIgnored private var isSuspended = false
   @ObservationIgnored private var startupTask: Task<Void, Never>?
   /// 正在播的这一路，换台或退出时要还给服务器。
@@ -99,6 +108,7 @@ final class LiveTVPlayerModel: Identifiable {
   @ObservationIgnored private var hideTask: Task<Void, Never>?
   @ObservationIgnored private var seekTask: Task<Void, Never>?
   @ObservationIgnored private var holdTask: Task<Void, Never>?
+  @ObservationIgnored private var hintTask: Task<Void, Never>?
   @ObservationIgnored private var isTimelineFocused = false
 
   init(
@@ -113,14 +123,13 @@ final class LiveTVPlayerModel: Identifiable {
     category = guide.category
   }
 
-  /// 信息条上显示的频道。
+  /// 画面上显示的频道。
   var displayedChannel: LiveTVChannel { pendingChannel ?? channel }
 
   /// 焦点在界面的按钮上，方向键归界面用。
-  var isInteractive: Bool {
-    if case .failed = phase { return true }
-    return overlay == .controls || overlay == .channels
-  }
+  var isInteractive: Bool { isFailed || [.controls, .info, .channels].contains(overlay) }
+
+  private var isFailed: Bool { if case .failed = phase { true } else { false } }
 
   // MARK: 播放
 
@@ -133,15 +142,19 @@ final class LiveTVPlayerModel: Identifiable {
     channel = next
     failedStreams = []
     reconnects = 0
+    hasPlayed = false
+    chosenAudioID = nil
     notice = nil
     open(streamAt: 0)
-    show(.banner)
+    // 用控制条上的按钮换台时留着它，可以接着按。
+    show(overlay == .controls ? .controls : .banner)
   }
 
   func selectStream(_ index: Int) {
     guard index != streamIndex || phase != .playing else { return }
     failedStreams = []
     reconnects = 0
+    chosenAudioID = nil
     notice = nil
     open(streamAt: index)
   }
@@ -149,12 +162,14 @@ final class LiveTVPlayerModel: Identifiable {
   func selectAudio(_ id: Int) {
     guard id != selectedAudioID else { return }
     // 直播读过的数据不能回头再读，换音轨要重新连接。
-    open(streamAt: streamIndex, audioTrackID: id)
+    chosenAudioID = id
+    open(streamAt: streamIndex)
   }
 
   func retry() { tune(to: channel) }
 
-  private func open(streamAt index: Int, audioTrackID: Int? = nil) {
+  private func open(streamAt index: Int) {
+    let audioTrackID = chosenAudioID
     streamIndex = index
     phase = .loading
     isPaused = false
@@ -217,7 +232,7 @@ final class LiveTVPlayerModel: Identifiable {
   }
 
   private func receive(_ event: LiveTVPlaybackEvent) {
-    if case .failed = phase { return }
+    if isFailed { return }
     switch event {
     case .ready:
       guard phase == .loading else { return }
@@ -225,10 +240,13 @@ final class LiveTVPlayerModel: Identifiable {
       phase = .playing
       notice = nil
       playingSince = Date()
+      hasPlayed = true
       guide.favorites.recordWatched(channel)
-      if overlay == .banner { scheduleHide(after: timing.bannerDuration) }
+      if overlay == .banner { refreshHide() }
     case .paused(let paused):
-      if phase == .playing, isPaused != paused { isPaused = paused }
+      guard phase == .playing, isPaused != paused else { return }
+      isPaused = paused
+      refreshHide()
     case .audioTracks(let tracks, let selected):
       // 重新连接时引擎会先清空，留着上一份，按钮不闪。
       if !tracks.isEmpty { audioTracks = tracks }
@@ -241,23 +259,25 @@ final class LiveTVPlayerModel: Identifiable {
     }
   }
 
-  /// 播过画面的先重连同一条；一直连不上，或者根本没出过画面，就换下一条线路；都不行才提示。
+  /// 播过画面的先重连同一条，连不上就换下一条线路。都不行时，刚才还能看的频道多半是网络或服务器一时断开，
+  /// 隔一会儿再试几次；一直没出过画面的直接提示。
   private func streamDidStop(message: String) {
     startupTask?.cancel()
-    if let playingSince {
-      if Date().timeIntervalSince(playingSince) >= timing.stable {
-        reconnects = 0
-        failedStreams = []
-      }
-      if reconnects < Self.reconnectLimit {
-        reconnects += 1
-        notice = "直播断开，正在重新连接"
-        reopen(streamIndex, after: timing.reconnectDelay)
-        return
-      }
+    if let playingSince, Date().timeIntervalSince(playingSince) >= timing.stable {
+      reconnects = 0
+      failedStreams = []
+    }
+    let next = channel.streams.indices.first { $0 != streamIndex && !failedStreams.contains($0) }
+    if playingSince != nil || (hasPlayed && next == nil), reconnects < Self.reconnectLimit {
+      if playingSince == nil { failedStreams = [] }
+      reconnects += 1
+      notice = "直播断开，正在重新连接"
+      reopen(streamIndex, after: timing.reconnectDelay * reconnects)
+      return
     }
     failedStreams.insert(streamIndex)
-    if let next = channel.streams.indices.first(where: { !failedStreams.contains($0) }) {
+    if let next {
+      chosenAudioID = nil
       notice = "\(channel.streamTitle(at: streamIndex))无法播放，正在尝试\(channel.streamTitle(at: next))"
       reopen(next, after: .zero)
       return
@@ -265,7 +285,7 @@ final class LiveTVPlayerModel: Identifiable {
     playback.stop()
     release()
     notice = nil
-    if overlay == .banner || overlay == .controls { show(.none) }
+    if overlay != .channels { show(.none) }
     phase = .failed(message)
   }
 
@@ -290,14 +310,14 @@ final class LiveTVPlayerModel: Identifiable {
     startupTask?.cancel()
     playback.stop()
     release()
-    if case .failed = phase { return }
+    if isFailed { return }
     phase = .loading
   }
 
   func resume() {
     guard isSuspended else { return }
     isSuspended = false
-    if case .failed = phase { return }
+    if isFailed { return }
     open(streamAt: streamIndex)
   }
 
@@ -305,6 +325,7 @@ final class LiveTVPlayerModel: Identifiable {
     settleTask?.cancel()
     startupTask?.cancel()
     hideTask?.cancel()
+    hintTask?.cancel()
     cancelSeek()
     playback.onEvent = nil
     playback.stop()
@@ -325,7 +346,7 @@ final class LiveTVPlayerModel: Identifiable {
     // 已经在直播上，再往前没有内容。
     if seekTarget == nil, timeshift.behind == 0, target == now { return }
     seekTarget = target
-    if overlay == .controls { scheduleHide(after: timing.controlsDuration) }
+    refreshHide()
     commitSeek(after: timing.seekSettle)
   }
 
@@ -353,8 +374,27 @@ final class LiveTVPlayerModel: Identifiable {
   }
 
   private func skip(by seconds: TimeInterval) {
-    let now = Date()
-    seek(to: position(at: now).addingTimeInterval(seconds), now: now)
+    guard phase == .playing else { return }
+    let now = Date(), position = position(at: now), depth = timeshift?.depth ?? 0
+    if seconds < 0 {
+      if depth < Self.shortestRewind {
+        let watched = playingSince.map { now.timeIntervalSince($0) } ?? 0
+        return showHint(watched < Self.timeshiftWarmup ? "刚开始看，还不能倒退" : "这个频道不能倒退")
+      }
+      if position <= now.addingTimeInterval(1 - depth) { return showHint("已经退到最早的地方") }
+    }
+    showHint(nil)
+    seek(to: position.addingTimeInterval(seconds), now: now)
+  }
+
+  func showHint(_ text: String?) {
+    hintTask?.cancel()
+    if hint != text { hint = text }
+    guard text != nil else { return }
+    hintTask = Task { [timing] in
+      try? await Task.sleep(for: timing.hintDuration)
+      if !Task.isCancelled { hint = nil }
+    }
   }
 
   private func startSkipping(by seconds: TimeInterval) {
@@ -377,7 +417,7 @@ final class LiveTVPlayerModel: Identifiable {
       playback.play()
     } else {
       playback.pause()
-      if overlay != .channels { show(.controls) }
+      if overlay != .info, overlay != .channels { show(.controls) }
     }
   }
 
@@ -389,48 +429,71 @@ final class LiveTVPlayerModel: Identifiable {
     return channels.count > 1 && channels.contains { $0.id == channel.id } ? channels : guide.channels(in: .all)
   }
 
-  private func zap(by step: Int) {
+  var canZap: Bool { lineup.count > 1 }
+
+  /// 换到分类里的上一个或下一个频道。连着按时先只换名字，停下来才真正换。
+  func zap(by step: Int) {
     let lineup = lineup
     guard lineup.count > 1, let index = lineup.firstIndex(where: { $0.id == displayedChannel.id }) else { return }
     let target = lineup[(index + step + lineup.count) % lineup.count]
     pendingChannel = target
-    zapDirection = step
-    show(.banner)
+    show(overlay == .controls ? .controls : .banner)
     settleTask?.cancel()
     settleTask = Task { [timing] in
       try? await Task.sleep(for: timing.zapSettle)
       guard !Task.isCancelled else { return }
-      if target.id == channel.id {
-        pendingChannel = nil
-        show(.banner)
-      } else {
-        tune(to: target)
-      }
+      commitZap()
     }
+  }
+
+  private func commitZap() {
+    guard let target = pendingChannel else { return }
+    cancelZap()
+    if target.id != channel.id { tune(to: target) } else { show(isFailed ? .none : overlay) }
+  }
+
+  private func cancelZap() {
+    settleTask?.cancel()
+    pendingChannel = nil
+    refreshHide()
   }
 
   // MARK: 界面
 
   func show(_ next: Overlay) {
-    if next != .banner || pendingChannel == nil { zapDirection = 0 }
-    if overlay != next { overlay = next }
-    hideTask?.cancel()
-    switch next {
-    case .banner where phase == .playing && pendingChannel == nil: scheduleHide(after: timing.bannerDuration)
-    case .controls: scheduleHide(after: timing.controlsDuration)
-    default: break
+    // 刚按过上一个、下一个频道时马上换过去。等打开之后再换，会把它关掉。
+    if next == .info || next == .channels { commitZap() }
+    if overlay != next {
+      // 控制条出来时焦点就在进度条上。界面还没画好时，接着按左右键也要有反应。
+      isTimelineFocused = next == .controls
+      overlay = next
+      if next != .banner, next != .controls { showHint(nil) }
     }
+    refreshHide()
   }
 
-  /// 焦点在信息条的按钮之间移动时重新计时；按钮的菜单打开后焦点不在按钮上，先不收起。
+  /// 手指碰到触控板，和点播一样先显示频道和进度。
+  func touch() {
+    if overlay == .none, !isInteractive { show(.banner) } else { refreshHide() }
+  }
+
+  /// 焦点在控制条的按钮之间移动时重新计时；按钮的菜单打开后焦点不在按钮上，先不收起。
   func controlsFocusDidChange(isOnControls: Bool, isOnTimeline: Bool = false) {
     isTimelineFocused = isOnTimeline
     guard overlay == .controls else { return }
-    if isOnControls { scheduleHide(after: timing.controlsDuration) } else { hideTask?.cancel() }
+    if isOnControls { refreshHide() } else { hideTask?.cancel() }
   }
 
-  private func scheduleHide(after delay: Duration) {
+  /// 重新算什么时候自己收起。暂停时一直在，和点播一样。
+  private func refreshHide() {
     hideTask?.cancel()
+    let delay: Duration
+    switch overlay {
+    case .banner where phase == .playing && pendingChannel == nil: delay = timing.bannerDuration
+    case .controls where pendingChannel == nil: delay = timing.controlsDuration
+    default: return
+    }
+    guard !isPaused else { return }
     hideTask = Task {
       try? await Task.sleep(for: delay)
       guard !Task.isCancelled else { return }
@@ -441,65 +504,55 @@ final class LiveTVPlayerModel: Identifiable {
   // MARK: 遥控器
 
   /// 返回 false 时按键交给系统（焦点移动、按下按钮）。
-  func handle(_ key: Key, now: Date = Date()) -> Bool {
-    let wasAsleep = now.timeIntervalSince(lastPress) >= timing.remoteSleep
-    lastPress = now
-    if let pendingChannel, key == .select || key == .left || key == .playPause {
-      settleTask?.cancel()
-      self.pendingChannel = nil
-      if key == .select {
-        if pendingChannel.id != channel.id { tune(to: pendingChannel) } else { show(.banner) }
-        return true
-      }
-      show(.none)
-    }
+  func handle(_ key: Key) -> Bool {
     switch key {
     case .menu:
       if pendingChannel != nil {
-        settleTask?.cancel()
-        pendingChannel = nil
-        show(.none)
+        cancelZap()
+        if overlay == .banner { show(.none) }
       } else if seekTarget != nil {
         cancelSeek()
-      } else if overlay == .controls || overlay == .channels {
+      } else if overlay == .info {
+        show(.controls)
+      } else if overlay == .channels || overlay == .controls || (overlay == .banner && phase == .playing) {
         show(.none)
       } else {
         onExit()
       }
       return true
     case .playPause:
+      cancelZap()
       togglePause()
       return true
     case .pageUp, .pageDown:
-      if overlay != .channels { zap(by: key == .pageUp ? 1 : -1) }
+      if overlay != .info, overlay != .channels { zap(by: key == .pageUp ? 1 : -1) }
       return true
     case .up, .down:
-      // 按钮和进度条上下排着，这时方向键用来移动焦点。
-      guard overlay != .channels, overlay != .controls else { return false }
-      if wasAsleep, phase == .playing {
-        show(.banner)
-      } else {
-        zap(by: key == .up ? 1 : -1)
-      }
-      return true
-    case .left, .right:
-      if overlay == .controls, isTimelineFocused {
-        startSkipping(by: key == .left ? -Self.skipSeconds : Self.skipSeconds)
-        return true
-      }
-      guard key == .left, !isInteractive else { return false }
-      show(.channels)
-      return true
-    case .select:
-      if overlay == .controls, isTimelineFocused {
-        togglePause()
-        return true
-      }
       guard !isInteractive else { return false }
       show(.controls)
       return true
+    case .left, .right:
+      if !isInteractive {
+        cancelZap()
+        show(.banner)
+      } else if overlay != .controls || !isTimelineFocused {
+        return false
+      }
+      startSkipping(by: key == .left ? -Self.skipSeconds : Self.skipSeconds)
+      return true
+    case .select:
+      if isInteractive, overlay != .controls || !isTimelineFocused { return false }
+      if pendingChannel != nil {
+        commitZap()
+      } else if phase == .playing {
+        togglePause()
+      } else {
+        show(.controls)
+      }
+      return true
     }
   }
+
   /// 按键松开。
   func keyDidEnd() { holdTask?.cancel() }
 }

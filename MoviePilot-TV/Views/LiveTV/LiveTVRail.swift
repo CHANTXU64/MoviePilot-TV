@@ -5,7 +5,7 @@
 //
 // 修改（CHANTXU64，2026-12）：
 // - 位置一律用时刻表示，节目来自播放列表的节目单；去掉预览图、整刻钟的刻度和拖动时的读数。
-// - 滑动用点播播放界面的 `SliderContainer`。
+// - 滑动用点播播放界面的 `SliderContainer`，外观也和它一样。
 
 import SwiftUI
 
@@ -41,40 +41,43 @@ nonisolated struct LiveTVRail: Equatable, Sendable {
   func date(at fraction: Double) -> Date { start.addingTimeInterval(fraction * end.timeIntervalSince(start)) }
 }
 
-/// 四段：没有留下的最暗，看过的最亮，留下了还没看的半亮，还没播的和底色一样。
-struct LiveTVRailStyle: SliderContainerStyle {
+/// 进度条的外观和点播一样。只有能看的部分是亮的：看过的最亮，倒退后还没看到的半亮；更早的退不回去，和底色一样。
+struct LiveTVRailTrack: View {
   let rail: LiveTVRail
 
-  func makeBody(configuration: SliderContainerStyleConfiguration) -> some View {
-    let isFocused = configuration.isFocused
-    GeometryReader { geometry in
-      let width = geometry.size.width
-      let knob: CGFloat = isFocused ? 30 : 16
-      ZStack(alignment: .leading) {
-        ZStack(alignment: .leading) {
-          Rectangle().fill(.white.opacity(0.22))
-          segment(0, rail.availableFrom, width).fill(.black.opacity(0.5))
-          segment(rail.playhead, rail.liveEdge, width).fill(.white.opacity(0.35))
-          segment(rail.availableFrom, rail.playhead, width).fill(.white)
+  var body: some View {
+    // 亮的部分画在玻璃上面：画在玻璃里面会被冲淡，看不出能退到哪。
+    Capsule()
+      .fill(.primary.opacity(0.14))
+      .playerGlass(in: Capsule())
+      .overlay {
+        GeometryReader { geometry in
+          let width = geometry.size.width
+          ZStack(alignment: .leading) {
+            segment(rail.playhead, rail.liveEdge, width).fill(.white.opacity(0.4))
+            segment(rail.availableFrom, rail.playhead, width).fill(.white)
+            Rectangle()
+              .fill(.white)
+              .frame(width: 6)
+              .offset(x: min(width - 6, max(0, width * rail.playhead - 3)))
+          }
         }
-        .frame(height: isFocused ? 14 : 8)
         .clipShape(Capsule())
-        Capsule()
-          .fill(.white)
-          .frame(width: 4, height: 26)
-          .offset(x: min(width - 4, width * rail.liveEdge))
-        Circle()
-          .fill(.white)
-          .shadow(color: .black.opacity(0.5), radius: 5)
-          .frame(width: knob, height: knob)
-          .offset(x: width * rail.playhead - knob / 2)
       }
-      .frame(maxHeight: .infinity)
-    }
-    .animation(.easeInOut(duration: 0.2), value: isFocused)
+      .overlay { Capsule().strokeBorder(.primary.opacity(0.22), lineWidth: 0.5) }
   }
 
   private func segment(_ from: Double, _ to: Double, _ width: CGFloat) -> some Shape {
     Rectangle().size(width: max(0, to - from) * width, height: 40).offset(x: from * width)
+  }
+}
+
+struct LiveTVRailStyle: SliderContainerStyle {
+  let rail: LiveTVRail
+
+  func makeBody(configuration: SliderContainerStyleConfiguration) -> some View {
+    LiveTVRailTrack(rail: rail)
+      .opacity(configuration.isFocused ? 1 : 0.7)
+      .animation(.easeInOut(duration: 0.2), value: configuration.isFocused)
   }
 }
