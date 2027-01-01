@@ -206,9 +206,9 @@ struct EmbyClient {
   }
 
   /// 404 或返回了其他条目时，所请求的条目不可用。播放和进度写回都不能借用其他条目的数据。
-  func item(id: String, userID: String, timeout: TimeInterval? = nil) async throws -> EmbyItem? {
+  func item(id: String, userID: String, timeout: TimeInterval? = nil, forProgress: Bool = false) async throws -> EmbyItem? {
     do {
-      let data = try await send(url(["Users", userID, "Items", id]), timeout: lookupTimeout(timeout))
+      let data = try await send(url(["Users", userID, "Items", id]), timeout: lookupTimeout(timeout), forProgress: forProgress)
       let item = try await Self.decode(EmbyItem.self, from: data)
       return item.id == id ? item : nil
     } catch EmbyClientError.http(404) {
@@ -395,7 +395,8 @@ struct EmbyClient {
   /// 直接写入用户观看数据（续播点、已看完）。系统密钥上报的播放状态可能不归属任何用户，续播点以此为准。
   func updateUserData(userID: String, itemID: String, userData: [String: JSONValue]) async throws {
     _ = try await send(
-      url(["Users", userID, "Items", itemID, "UserData"]), semantics: .mutation(method: "POST"), body: .object(userData))
+      url(["Users", userID, "Items", itemID, "UserData"]), semantics: .mutation(method: "POST"), body: .object(userData),
+      forProgress: true)
   }
 
   /// 可选的媒体库和各自的文件夹（MoviePilot 叫 Emby 刷新时也按它找媒体库）。
@@ -438,7 +439,8 @@ struct EmbyClient {
   }
 
   private func send(
-    _ url: URL, semantics: RequestSemantics = .read, body: JSONValue? = nil, timeout: TimeInterval? = nil
+    _ url: URL, semantics: RequestSemantics = .read, body: JSONValue? = nil, timeout: TimeInterval? = nil,
+    forProgress: Bool = false
   ) async throws -> Data {
     var request = URLRequest(url: url)
     request.httpMethod = semantics.httpMethod
@@ -470,6 +472,7 @@ struct EmbyClient {
     } catch let error as URLError {
       if error.code == .cancelled { throw CancellationError() }
       if let failure = redirect.failure(on: error) { throw EmbyClientError.untrustedRedirect(failure) }
+      if forProgress, APIError.failedBeforeSending(error) { throw APIError.networkError(URLError(error.code)) }
       if MediaServerHTTP.certificateErrors.contains(error.code) { throw EmbyClientError.certificate }
       throw EmbyClientError.unreachable(
         transportSecurity: error.code == .appTransportSecurityRequiresSecureConnection)

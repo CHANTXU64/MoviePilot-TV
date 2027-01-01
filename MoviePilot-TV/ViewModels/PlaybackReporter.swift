@@ -88,6 +88,10 @@ final class PlaybackReporter {
     running?.kind == .finish || pending.contains { $0.kind == .finish }
   }
 
+  func canRetryFinish(for item: Item) -> Bool {
+    scope.canContinue && !pending.contains { $0.item == item && $0.kind != .localPosition }
+  }
+
   var hasPendingProgress: Bool {
     running?.hasPendingProgress == true || pending.contains { $0.hasPendingProgress }
   }

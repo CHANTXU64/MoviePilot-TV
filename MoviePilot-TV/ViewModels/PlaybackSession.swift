@@ -710,7 +710,9 @@ final class PlaybackSession: Identifiable {
     }
 
     func finish(_ update: PlaybackReporter.Update?, on reporter: PlaybackReporter) {
-      let ending = PlaybackEnd(stream: stream, positionSeconds: position, progress: update?.progress, tracks: tracks)
+      let ending = PlaybackEnd(
+        stream: stream, positionSeconds: position, progress: update?.progress, tracks: tracks,
+        canRetry: { [weak reporter, item] in reporter?.canRetryFinish(for: item) == true })
       reporter.enqueue(.finish, for: item, update: update, reports: stream.reporting) { [connection] in
         await connection.finish(ending)
       }

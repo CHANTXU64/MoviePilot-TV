@@ -8713,6 +8713,48 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(body["LastPlayedDate"] as? String, "1970-01-01T00:00:00Z")
   }
 
+  func testExitRetriesUnsentEmbyProgressWithFreshDataWithoutRepeatingStopped() async throws {
+    let path = "/Users/u-admin/Items/e1"
+    for failure in [path, path + "/UserData"] {
+      PlaybackURLProtocol.stub.reset()
+      PlaybackURLProtocol.stub.configure {
+        $0.items["\(Self.lan)|e1"] = #"{"Id":"e1","Type":"Episode","UserData":{"IsFavorite":true}}"#
+        $0.transportFailures[failure] = [.cannotConnectToHost]
+      }
+      await stubEmbyConnection.finish(stoppedItem())
+      let requests = PlaybackURLProtocol.stub.requests()
+      XCTAssertEqual(requests.filter { $0.url.path == "/Sessions/Playing/Stopped" }.count, 1)
+      XCTAssertEqual(requests.filter { $0.url.path == path }.count, 2)
+      XCTAssertEqual(requests.last?.url.path, path + "/UserData")
+      let body = try lastPlaybackRequestBody(path: path + "/UserData")
+      XCTAssertEqual(body["IsFavorite"] as? Bool, true)
+      XCTAssertEqual(body["PlaybackPositionTicks"] as? Int, 600_000_000)
+    }
+  }
+
+  func testExitDoesNotReplayUnconfirmedOrSupersededEmbyProgress() async throws {
+    let path = "/Users/u-admin/Items/e1/UserData"
+    for error: URLError.Code in [.timedOut, .networkConnectionLost, .notConnectedToInternet] {
+      PlaybackURLProtocol.stub.reset()
+      PlaybackURLProtocol.stub.configure {
+        $0.items["\(Self.lan)|e1"] = #"{"Id":"e1","Type":"Episode","UserData":{"IsFavorite":true}}"#
+        $0.transportFailures[path] = [error]
+      }
+      var ending = stoppedItem()
+      ending.canRetry = { error != .notConnectedToInternet }
+      await stubEmbyConnection.finish(ending)
+      XCTAssertEqual(PlaybackURLProtocol.stub.requests().filter { $0.url.path == path }.count, 1)
+    }
+    PlaybackURLProtocol.stub.reset()
+    PlaybackURLProtocol.stub.configure {
+      $0.items["\(Self.lan)|e1"] =
+        #"{"Id":"e1","Type":"Episode","UserData":{"LastPlayedDate":"2026-01-01T09:01:02Z"}}"#
+      $0.transportFailures["/Users/u-admin/Items/e1"] = [.cannotFindHost]
+    }
+    await stubEmbyConnection.finish(stoppedItem())
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path == path })
+  }
+
   func testStoppingAfterFinishingMarksPlayedAndClearsResumePoint() async throws {
     PlaybackURLProtocol.stub.configure {
       $0.items = [
@@ -30640,6 +30682,7 @@ private final class PlaybackStub: @unchecked Sendable {
     /// 本地库在生成清单时分配会话，收到请求与真正生成清单的顺序可能不同。
     var beginLocalSession: (@Sendable (String) -> Void)?
     var progressReceipts: [String: String] = [:]
+    var transportFailures: [String: [URLError.Code]] = [:]
     var progressGates: [String: DispatchSemaphore] = [:]
     var playedStatus = 200
     var bindings: String?
@@ -30779,6 +30822,9 @@ private final class PlaybackStub: @unchecked Sendable {
     defer { lock.unlock() }
     recorded.append(request)
     var response = scenario
+    if scenario.transportFailures[request.url.path]?.isEmpty == false {
+      scenario.transportFailures[request.url.path]?.removeFirst()
+    }
     if !scenario.unavailableOnce.isEmpty, request.url.path.hasSuffix("/storage/list"),
       let file = try? JSONDecoder().decode(DiscFileItem.Input.self, from: request.body),
       scenario.unavailableOnce.remove(file.path) != nil {
@@ -30822,6 +30868,10 @@ private final class PlaybackURLProtocol: URLProtocol {
       timeout: request.timeoutInterval, cachePolicy: request.cachePolicy, method: request.httpMethod ?? "GET", url: url,
       headers: request.allHTTPHeaderFields ?? [:], body: Self.body(of: request))
     let scenario = Self.stub.record(recorded)
+    if let code = scenario.transportFailures[url.path]?.first {
+      client?.urlProtocol(self, didFailWithError: URLError(code))
+      return
+    }
 
     if host == "mp.playback-tests.local" {
       if url.path == "/api/v1/system/setting/MediaServers" {
@@ -52199,6 +52249,42 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(mpWrites.count, 4)
     XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/user/current") })
     XCTAssertEqual(bindingRequests.count, 2)
+  }
+
+  func testMPExitRetriesOnlyUnsentStopOnceWithSameSequenceAndSession() async throws {
+    for code: URLError.Code in [.cannotConnectToHost, .notConnectedToInternet, .timedOut, .networkConnectionLost] {
+      PlaybackURLProtocol.stub.reset()
+      let (coordinator, _, session) = try await mpProgressSession()
+      session.itemDidLoadForTesting()
+      session.handleCurrent(.positionConfirmed(7000, isPlaying: true))
+      await coordinator.reporterForTesting.waitForQueued()
+      PlaybackURLProtocol.stub.configure {
+        $0.transportFailures["/api/v1/mediaserver/progress"] = code == .notConnectedToInternet ? [code, code] : [code]
+      }
+      coordinator.endCurrentSession()
+      await coordinator.reporterForTesting.waitForQueued()
+      let retried = code == .cannotConnectToHost || code == .notConnectedToInternet
+      XCTAssertEqual(mpEventNames, retried ? ["Start", "Stop", "Stop"] : ["Start", "Stop"])
+      XCTAssertEqual(mpEvents.compactMap { $0["seq"] as? Int }, retried ? [1, 2, 2] : [1, 2])
+      XCTAssertEqual(Set(mpEvents.compactMap { $0["play_session_id"] as? String }), ["p42"])
+      XCTAssertEqual(mpWrites.filter { $0.url.lastPathComponent == "played" }.count, code == .cannotConnectToHost ? 1 : 0)
+    }
+  }
+
+  func testMPExitDoesNotRetryAfterPersonalBindingChanged() async throws {
+    let (coordinator, _, session) = try await mpProgressSession()
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.positionConfirmed(7000, isPlaying: true))
+    await coordinator.reporterForTesting.waitForQueued()
+    PlaybackURLProtocol.stub.configure {
+      $0.transportFailures["/api/v1/mediaserver/progress"] = [.cannotConnectToHost]
+    }
+    coordinator.endCurrentSession()
+    try await waitUntil { self.mpEventNames.last == "Stop" }
+    PlaybackURLProtocol.stub.configure { $0.bindings = "[]" }
+    await coordinator.reporterForTesting.waitForQueued()
+    XCTAssertEqual(mpEventNames, ["Start", "Stop"])
+    XCTAssertFalse(mpWrites.contains { $0.url.lastPathComponent == "played" })
   }
 
   func testMPProgressStopRequiresSuccessfulReportedReceiptBeforePlayed() async throws {

@@ -481,29 +481,42 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
       }
     }
     if let progress = ending.progress {
-      await saveProgress(ending.stream, progress: progress)
+      await save(ending.stream, progress: progress, ending: ending)
     }
   }
 
   func saveProgress(_ stream: PreparedStream, progress: WatchProgress, tracks: PlaybackTrackIndices = .init()) async {
+    await save(stream, progress: progress, ending: nil)
+  }
+
+  private func save(_ stream: PreparedStream, progress: WatchProgress, ending: PlaybackEnd?) async {
     guard usesUserData, stream.capabilities.contains(.writesProgress) else { return }
     do {
-      try await writeProgress(progress)
+      try await PlaybackEnd.write(ending: ending) { retry in
+        try Task.checkCancellation()
+        try await writeProgress(progress, retrying: retry ? ending : nil)
+      }
+    } catch is CancellationError {
+      return
     } catch {
-      Logger.warning("[Playback] 保存观看进度：\(error.localizedDescription)")
+      Logger.warning("[Playback] Emby 观看进度保存未确认")
     }
   }
 
   /// 写回前重新读取单条条目的用户数据，只改续播位置、已看完和最后播放时间：开播时的条目可能来自剧集列表，
   /// Emby 列表里的 `PlayCount` 恒为 0（最后播放时间也要点名才给），整份写回会把真实播放次数改成 0。
   /// 读不到用户数据就不写，不用残缺对象覆盖收藏等字段。
-  private func writeProgress(_ progress: WatchProgress) async throws {
+  private func writeProgress(_ progress: WatchProgress, retrying ending: PlaybackEnd?) async throws {
     try await perform(.saveProgress) {
-      guard let item = try await client.item(id: progress.itemID, userID: userID),
+      guard let item = try await client.item(id: progress.itemID, userID: userID, forProgress: true),
         var userData = item.userData
       else {
         Logger.warning("[Playback] 读不到条目的用户数据，未保存观看进度")
         return
+      }
+      try Task.checkCancellation()
+      if let ending {
+        guard ending.canRetry(), item.lastPlayedAt.map({ $0 <= progress.playedAt }) ?? true else { return }
       }
       userData["PlaybackPositionTicks"] = .int(
         progress.completed ? 0 : EmbyTicks.from(seconds: progress.positionSeconds))
