@@ -159,7 +159,7 @@ private struct LiveTVGuidePage: View {
   }
 
   private var guidePage: some View {
-    VStack(spacing: 24) {
+    VStack(spacing: 16) {
       LiveGuideHero(
         channel: guide.heroChannel, program: guide.heroProgram, guideError: store.guideError,
         canRecord: store.recordings != nil, focusedButton: $focusedHeroButton
@@ -216,56 +216,46 @@ private struct LiveGuideHero: View {
 
   enum Item { case search, recordings }
 
-  private static let logoSize = CGSize(width: 220, height: 124)
-
   var body: some View {
     HStack(alignment: .top, spacing: 28) {
-      LiveTVLogo(url: channel?.logo, size: Self.logoSize, name: channel?.name)
       TimelineView(.periodic(from: .now, by: 30)) { context in
         VStack(alignment: .leading, spacing: 8) {
           Text(program?.title ?? channel?.name ?? "")
             .font(.title3.weight(.semibold))
             .lineLimit(1)
             .minimumScaleFactor(0.78)
-          Text(subtitle)
-            .font(.caption)
-            .foregroundStyle(.secondary)
-            .lineLimit(1)
-          if let program, program.isAiring(at: context.date) {
-            HStack(spacing: 16) {
+          HStack(spacing: 20) {
+            if let program, program.isAiring(at: context.date) {
+              Text(subtitle)
               LiveTVProgressBar(program: program, now: context.date).frame(width: 240)
               Text("还有 \(max(1, Int(ceil(program.end.timeIntervalSince(context.date) / 60)))) 分钟")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .layoutPriority(1)
+            } else {
+              Text([subtitle, program?.overview].compactMap { $0 }.joined(separator: " · "))
             }
           }
-          if let overview = program?.overview, program?.isAiring(at: context.date) != true {
-            Text(overview)
-              .font(.caption)
-              .foregroundStyle(.secondary)
-              .lineLimit(1)
-          }
+          .font(.caption)
+          .foregroundStyle(.secondary)
+          .lineLimit(1)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
       }
       .accessibilityElement(children: .combine)
-      VStack(alignment: .trailing, spacing: 14) {
+      HStack(spacing: 24) {
         TimelineView(.everyMinute) { context in
           Text(LiveTVTimeText.clock(context.date)).font(.title3.monospacedDigit().weight(.medium))
         }
-        HStack(spacing: 24) {
-          Button("搜索", systemImage: AppSymbol.search) { onOpen(.search) }
-            .focused(focusedButton, equals: .search)
-          if canRecord {
-            Button("录像", systemImage: AppSymbol.recordings) { onOpen(.recordings) }
-              .focused(focusedButton, equals: .recordings)
-          }
+        Button("搜索", systemImage: AppSymbol.search) { onOpen(.search) }
+          .focused(focusedButton, equals: .search)
+        if canRecord {
+          Button("录像", systemImage: AppSymbol.recordings) { onOpen(.recordings) }
+            .focused(focusedButton, equals: .recordings)
         }
-        .font(.callout)
       }
+      .font(.callout)
       .fixedSize()
     }
-    .frame(height: 150, alignment: .top)
+    .frame(height: 96, alignment: .top)
     .focusSection()
   }
 

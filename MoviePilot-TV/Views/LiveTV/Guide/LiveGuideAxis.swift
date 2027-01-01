@@ -12,7 +12,11 @@ import Foundation
 
 nonisolated enum LiveGuideMetrics {
   static let rulerHeight: CGFloat = 44
-  static let rowHeight: CGFloat = 100
+  static let rowHeight: CGFloat = 96
+  /// 往下翻以后，最上面露出上一行的这么多，看得出上面还有。
+  static let rowPeek: CGFloat = 56
+  /// 上下边缘渐隐的高度，和设置页切换页面时的一样。
+  static let edgeFade: CGFloat = 44
   static let categoryColumnWidth: CGFloat = 250
   static let categoryRowHeight: CGFloat = 72
   static let columnGap: CGFloat = 24

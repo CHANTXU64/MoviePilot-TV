@@ -133,6 +133,21 @@ final class LiveTVGuideTests: XCTestCase {
     XCTAssertEqual(rail.availableFrom, 1.0 / 3, accuracy: 0.001)
   }
 
+  func testScrollStopsWithPreviousRowPeeking() {
+    func resting(_ y: CGFloat, rows: CGFloat = 20) -> CGFloat {
+      LiveGuideRowMath.restingOffset(y, rowHeight: 100, peek: 50, contentHeight: rows * 100, viewport: 780)
+    }
+    XCTAssertEqual(resting(-30), 0)
+    XCTAssertEqual(resting(0), 0)
+    XCTAssertEqual(resting(20), 0)
+    XCTAssertEqual(resting(30), 50)
+    XCTAssertEqual(resting(175), 150)
+    // 翻到底时上面同样露出一点，最后一行整行露出来。
+    XCTAssertEqual(resting(5000), 1250)
+    XCTAssertEqual(resting(60, rows: 7), 0)
+    XCTAssertEqual(resting(60, rows: 8), 50)
+  }
+
   func testRevealsProgramShowingOnlyItsEdge() throws {
     let long = LiveGuideSpan(x: 0, width: 1000)
     XCTAssertNil(LiveGuideRowMath.offsetToReveal(long, offset: 200, viewport: 800, minimumVisible: 200, maxOffset: 5000))

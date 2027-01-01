@@ -63,6 +63,10 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
   private lazy var rulerView = Self.makeList(
     size: CGSize(width: LiveGuideMetrics.slotWidth, height: LiveGuideMetrics.rulerHeight), .horizontal)
 
+  /// 频道列和节目一起滚动，共用一层渐隐；分类列自己滚动，单独一层。
+  private let rowsContainer = LiveGuideEdgeFadeView()
+  private let categoryContainer = LiveGuideEdgeFadeView()
+
   private(set) var rows: [Row] = []
   private(set) var categories: [LiveTVCategory] = []
   private var slots: [Date] = []
@@ -127,8 +131,13 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
       collectionView.showsHorizontalScrollIndicator = false
       collectionView.dataSource = self
       collectionView.delegate = self
-      view.addSubview(collectionView)
     }
+    view.addSubview(categoryContainer)
+    view.addSubview(rowsContainer)
+    view.addSubview(rulerView)
+    categoryContainer.addSubview(categoryView)
+    rowsContainer.addSubview(channelView)
+    rowsContainer.addSubview(gridView)
     // 频道列可以自己滚动：焦点只能去滚得到的格子，不让它滚就会困在看得见的几行里。
     gridView.remembersLastFocusedIndexPath = true
     categoryView.remembersLastFocusedIndexPath = true
@@ -182,11 +191,19 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
     let channelX = LiveGuideMetrics.categoryColumnWidth + LiveGuideMetrics.columnGap
     let gridX = channelX + LiveGuideMetrics.channelColumnWidth
     let gridWidth = view.bounds.width - gridX
-    categoryView.frame = CGRect(x: 0, y: ruler, width: LiveGuideMetrics.categoryColumnWidth, height: height)
-    channelView.frame = CGRect(x: channelX, y: ruler, width: LiveGuideMetrics.channelColumnWidth, height: height)
     rulerView.frame = CGRect(x: gridX, y: 0, width: gridWidth, height: ruler)
-    gridView.frame = CGRect(x: gridX, y: ruler, width: gridWidth, height: height)
-    fadeCutOffRows()
+    categoryContainer.frame = CGRect(x: 0, y: ruler, width: LiveGuideMetrics.categoryColumnWidth, height: height)
+    categoryView.frame = categoryContainer.bounds
+    rowsContainer.frame = CGRect(x: channelX, y: ruler, width: view.bounds.width - channelX, height: height)
+    channelView.frame = CGRect(x: 0, y: 0, width: LiveGuideMetrics.channelColumnWidth, height: height)
+    gridView.frame = CGRect(x: LiveGuideMetrics.channelColumnWidth, y: 0, width: gridWidth, height: height)
+    for collectionView in [gridView, channelView, categoryView] {
+      collectionView.contentInset.bottom = LiveGuideRowMath.bottomInset(
+        rowHeight: rowHeight(of: collectionView), peek: LiveGuideMetrics.rowPeek, viewport: height)
+      // 排好以后才知道内容有多高，底部要不要渐隐。
+      collectionView.layoutIfNeeded()
+    }
+    updateEdgeFades()
     if !hasScrolledInitially, gridView.bounds.width > 0 {
       hasScrolledInitially = true
       scrollGrid(to: model.anchorTime)
@@ -207,7 +224,17 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
     } else if scrollView === channelView {
       gridView.contentOffset.y = channelView.contentOffset.y
     }
-    fadeCutOffRows()
+    updateEdgeFades()
+  }
+
+  private func rowHeight(of scrollView: UIScrollView) -> CGFloat {
+    scrollView === categoryView ? LiveGuideMetrics.categoryRowHeight : LiveGuideMetrics.rowHeight
+  }
+
+  func restingOffset(_ y: CGFloat, in scrollView: UIScrollView) -> CGFloat {
+    LiveGuideRowMath.restingOffset(
+      y, rowHeight: rowHeight(of: scrollView), peek: LiveGuideMetrics.rowPeek,
+      contentHeight: scrollView.contentSize.height, viewport: scrollView.bounds.height)
   }
 
   private var maxOffsetX: CGFloat { max(0, model.axis.totalWidth - gridView.bounds.width) }
@@ -227,16 +254,10 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
     (cell as? LiveGuideProgramCell)?.hiddenWidth = max(0, gridView.contentOffset.x - cell.frame.minX)
   }
 
-  /// 屏幕底部被切掉一半的行按露出的比例变淡，看得出下面还有，又不像被切坏。
-  private func fadeCutOffRows() {
-    for collectionView in [gridView, channelView, categoryView] {
-      for cell in collectionView.visibleCells { fade(cell, in: collectionView) }
-    }
-  }
-
-  func fade(_ cell: UICollectionViewCell, in collectionView: UICollectionView) {
-    let visible = (collectionView.bounds.maxY - cell.frame.minY) / max(1, cell.frame.height)
-    cell.alpha = min(1, max(0, visible))
+  /// 上面或下面还有内容的那一边渐隐，到头了就不遮。
+  private func updateEdgeFades() {
+    rowsContainer.update(for: gridView)
+    categoryContainer.update(for: categoryView)
   }
 
   /// 聚焦的节目只露出一点边时滚动到看得清。
@@ -362,9 +383,12 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
   }
 
   private func applyContentChange() {
+    // 频道或分类的数量变了，下面还有没有内容也会变。
+    defer { updateEdgeFades() }
     if categories != model.categories {
       categories = model.categories
       categoryView.reloadData()
+      categoryView.layoutIfNeeded()
     }
     let isNewCategory = shownCategory != model.category
     shownCategory = model.category
@@ -500,7 +524,9 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
     let viewport = gridView.bounds.height
     let offset = gridView.contentOffset.y
     guard top < offset || top + height > offset + viewport else { return }
-    let target = min(max(0, top - (viewport - height) / 2), max(0, CGFloat(rows.count) * height - viewport))
+    let target = LiveGuideRowMath.restingOffset(
+      top - (viewport - height) / 2, rowHeight: height, peek: LiveGuideMetrics.rowPeek,
+      contentHeight: CGFloat(rows.count) * height, viewport: viewport)
     gridView.setContentOffset(CGPoint(x: gridView.contentOffset.x, y: target), animated: false)
     gridView.layoutIfNeeded()
     channelView.layoutIfNeeded()
@@ -549,8 +575,7 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
   func collectionView(
     _ collectionView: UICollectionView, willDisplay cell: UICollectionViewCell, forItemAt indexPath: IndexPath
   ) {
-    // 重用的格子还带着上一次的透明度和文字位置。
-    if collectionView !== rulerView { fade(cell, in: collectionView) }
+    // 重用的格子还带着上一次的文字位置。
     if collectionView === gridView { pinTitle(of: cell) }
   }
 
@@ -602,6 +627,38 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
       return
     }
     actions.play(rows[row].channel)
+  }
+}
+
+/// 上下边缘渐隐。遮罩不能直接加在滚动的列表上，会跟着内容一起滚走。
+private final class LiveGuideEdgeFadeView: UIView {
+  nonisolated deinit {}
+
+  private let fade = CAGradientLayer()
+
+  override init(frame: CGRect) {
+    super.init(frame: frame)
+    layer.mask = fade
+  }
+
+  @available(*, unavailable)
+  required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+  /// 刚开始滚动时逐渐出现，不突然变淡。
+  func update(for scrollView: UIScrollView) {
+    guard bounds.height > 0 else { return }
+    let height = LiveGuideMetrics.edgeFade
+    let above = scrollView.contentOffset.y
+    let below = scrollView.contentSize.height - above - scrollView.bounds.height
+    func edge(_ hidden: CGFloat) -> CGColor {
+      UIColor.black.withAlphaComponent(1 - min(1, max(0, hidden / height))).cgColor
+    }
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    fade.frame = bounds
+    fade.colors = [edge(above), UIColor.black.cgColor, UIColor.black.cgColor, edge(below)]
+    fade.locations = [0, height / bounds.height, 1 - height / bounds.height, 1].map { NSNumber(value: Double($0)) }
+    CATransaction.commit()
   }
 }
 

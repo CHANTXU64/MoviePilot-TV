@@ -83,11 +83,13 @@ extension LiveGuideViewController {
     return IndexPath(item: item, section: row)
   }
 
-  /// 上下移动时系统会把落到的格子整个滚进屏幕，长节目会让网格横着跳一小时以上，这里保持横向不动。
+  /// 上下移动时系统会把落到的格子整个滚进屏幕，长节目会让网格横着跳一小时以上，这里保持横向不动；
+  /// 竖向每次都停在上面露出一点边的位置。
   func scrollViewWillEndDragging(
     _ scrollView: UIScrollView, withVelocity velocity: CGPoint,
     targetContentOffset: UnsafeMutablePointer<CGPoint>
   ) {
+    targetContentOffset.pointee.y = restingOffset(targetContentOffset.pointee.y, in: scrollView)
     guard scrollView === gridView, focusMoveIsVertical else { return }
     targetContentOffset.pointee.x = scrollView.contentOffset.x
   }

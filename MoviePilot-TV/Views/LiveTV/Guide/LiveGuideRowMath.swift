@@ -117,6 +117,22 @@ nonisolated enum LiveGuideRowMath {
 
   // MARK: 滚动
 
+  /// 离 `y` 最近的停靠位置：要么在最顶上，要么上面正好露出上一行的 `peek`。
+  static func restingOffset(
+    _ y: CGFloat, rowHeight: CGFloat, peek: CGFloat, contentHeight: CGFloat, viewport: CGFloat
+  ) -> CGFloat {
+    // 最顶上到第一个停靠位置不足一行，单独比较离哪边近。
+    guard y > (rowHeight - peek) / 2 else { return 0 }
+    let hiddenRows = max(1, ((y + peek) / rowHeight).rounded())
+    let last = contentHeight + bottomInset(rowHeight: rowHeight, peek: peek, viewport: viewport) - viewport
+    return min(max(0, hiddenRows * rowHeight - peek), max(0, last))
+  }
+
+  /// 底部多留一点，翻到最后也能停在上面那样的位置。
+  static func bottomInset(rowHeight: CGFloat, peek: CGFloat, viewport: CGFloat) -> CGFloat {
+    max(0, viewport - peek).truncatingRemainder(dividingBy: rowHeight)
+  }
+
   /// 让聚焦的格子看得清需要滚到的位置；已经看得清时为 nil。
   /// 上下移动保持时间不变，焦点可能落在只露出一点边的长节目上，系统不会为它滚动。
   static func offsetToReveal(
