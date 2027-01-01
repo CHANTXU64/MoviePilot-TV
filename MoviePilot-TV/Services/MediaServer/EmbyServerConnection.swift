@@ -491,10 +491,11 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
 
   private func save(_ stream: PreparedStream, progress: WatchProgress, ending: PlaybackEnd?) async {
     guard usesUserData, stream.capabilities.contains(.writesProgress) else { return }
+    var previous: [String: JSONValue]?
     do {
       try await PlaybackEnd.write(ending: ending) { retry in
         try Task.checkCancellation()
-        try await writeProgress(progress, retrying: retry ? ending : nil)
+        try await writeProgress(progress, retrying: retry ? ending : nil, previous: &previous)
       }
     } catch is CancellationError {
       return
@@ -506,7 +507,9 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
   /// 写回前重新读取单条条目的用户数据，只改续播位置、已看完和最后播放时间：开播时的条目可能来自剧集列表，
   /// Emby 列表里的 `PlayCount` 恒为 0（最后播放时间也要点名才给），整份写回会把真实播放次数改成 0。
   /// 读不到用户数据就不写，不用残缺对象覆盖收藏等字段。
-  private func writeProgress(_ progress: WatchProgress, retrying ending: PlaybackEnd?) async throws {
+  private func writeProgress(
+    _ progress: WatchProgress, retrying ending: PlaybackEnd?, previous: inout [String: JSONValue]?
+  ) async throws {
     try await perform(.saveProgress) {
       guard let item = try await client.item(id: progress.itemID, userID: userID, forProgress: true),
         var userData = item.userData
@@ -517,6 +520,15 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
       try Task.checkCancellation()
       if let ending {
         guard ending.canRetry(), item.lastPlayedAt.map({ $0 <= progress.playedAt }) ?? true else { return }
+        // 时间可能只精确到秒，另一个客户端也可能只改位置。保留新读到的收藏等无关字段。
+        if let previous {
+          let fields = ["PlaybackPositionTicks", "Played", "LastPlayedDate", "PlayCount"]
+          guard fields.allSatisfy({ previous[$0] == userData[$0] }) else { return }
+        } else if item.lastPlayedAt == nil && (item.playbackPositionTicks > 0 || item.isPlayed) {
+          return
+        }
+      } else {
+        previous = userData
       }
       userData["PlaybackPositionTicks"] = .int(
         progress.completed ? 0 : EmbyTicks.from(seconds: progress.positionSeconds))

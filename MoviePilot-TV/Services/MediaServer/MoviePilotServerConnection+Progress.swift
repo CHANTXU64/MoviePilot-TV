@@ -20,6 +20,7 @@ extension MoviePilotServerConnection {
     private var resumedAt: ContinuousClock.Instant?
     let sessionID: String
     let hasServerSession: Bool
+    private let canRetryStop: Bool
     private var sequence = 0
     private var authorization = UUID()
     private var writeConditions: AnyCancellable?
@@ -44,6 +45,8 @@ extension MoviePilotServerConnection {
       sourceID = version.uniqueSourceID ?? info.media_source_id?.nilIfBlank
       let serverSession = info.play_session_id?.nilIfBlank
       hasServerSession = serverSession != nil
+      // 外部服务器的 userdata 按条目覆盖位置，序号只能在同一次取流内去重。
+      canRetryStop = serverSession != nil && (client.server.isMoviePilotLocal || info.progress_sync_mode == "session")
       sessionID = serverSession ?? UUID().uuidString
       binding = client.scope.binding(for: client.server)
       writeConditions = client.scope.apiService?.automaticWriteConditionsChanged.sink { [weak self] in
@@ -110,7 +113,7 @@ extension MoviePilotServerConnection {
         play_method: "DirectPlay")
       do {
         let credential = client.scope.apiService?.session.credentialID
-        let receipt: ApiResponse<ProgressReceipt> = try await PlaybackEnd.write(ending: ending) { retry in
+        let receipt: ApiResponse<ProgressReceipt> = try await PlaybackEnd.write(ending: canRetryStop ? ending : nil) { retry in
           if retry {
             guard writeAuthorization == authorization,
               await verifyBinding(for: event, authorization: authorization),

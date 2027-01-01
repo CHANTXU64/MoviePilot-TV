@@ -8732,6 +8732,56 @@ final class PlaybackCoordinatorTests: XCTestCase {
     }
   }
 
+  func testExitRetryComparesEmbyProgressEvenWhenLastPlayedDateDoesNotChange() async throws {
+    let path = "/Users/u-admin/Items/e1/UserData"
+    for field in [#""PlaybackPositionTicks":800000000"#, #""Played":true"#, #""IsFavorite":true"#] {
+      PlaybackURLProtocol.stub.reset()
+      let original = #"{"Id":"e1","Type":"Episode","UserData":{"LastPlayedDate":"1970-01-01T00:00:00Z"}}"#
+      PlaybackURLProtocol.stub.configure {
+        $0.items["\(Self.lan)|e1"] = original
+        $0.transportFailures[path] = [.cannotConnectToHost]
+      }
+      let write = Task { await self.stubEmbyConnection.finish(self.stoppedItem()) }
+      try await waitUntil { PlaybackURLProtocol.stub.requests().contains { $0.url.path == path } }
+      PlaybackURLProtocol.stub.configure {
+        $0.items["\(Self.lan)|e1"] = String(original.dropLast(2)) + "," + field + "}}"
+      }
+      await write.value
+      let favorite = field.contains("IsFavorite")
+      XCTAssertEqual(PlaybackURLProtocol.stub.requests().filter { $0.url.path == path }.count, favorite ? 2 : 1)
+      if favorite {
+        let body = try lastPlaybackRequestBody(path: path)
+        XCTAssertEqual(body["IsFavorite"] as? Bool, true)
+      }
+    }
+  }
+
+  func testEmbyRetryKeepsManualMarkWaitingOnThePlaybackDestination() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSessionWithUserData(coordinator)
+    let catalog = try await coordinator.playbackServerCatalog()
+    let destination = try XCTUnwrap(catalog.server(named: "emby")?.destination)
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.positionConfirmed(60, isPlaying: true))
+    await coordinator.reporterForTesting.waitForQueued()
+    let path = "/Users/u-admin/Items/e1"
+    PlaybackURLProtocol.stub.configure { $0.transportFailures[path + "/UserData"] = [.cannotConnectToHost] }
+    coordinator.endSession(session)
+    try await waitUntil { PlaybackURLProtocol.stub.requests().contains { $0.url.path == path + "/UserData" } }
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    let count = PlaybackURLProtocol.stub.requests().count
+    PlaybackURLProtocol.stub.configure { $0.itemGate = gate }
+    try await waitUntilBlocked(on: "GET " + path, after: count)
+    XCTAssertTrue(coordinator.reporterForTesting.hasReports(for: destination))
+    XCTAssertThrowsError(try coordinator.beginWatchMark(.unknown, on: destination))
+    gate.signal()
+    await coordinator.waitForReports(beforeMarking: destination)
+    XCTAssertFalse(coordinator.reporterForTesting.hasReports(for: destination))
+    let mark = try coordinator.beginWatchMark(.unknown, on: destination)
+    coordinator.finishWatchMark(mark)
+  }
+
   func testExitDoesNotReplayUnconfirmedOrSupersededEmbyProgress() async throws {
     let path = "/Users/u-admin/Items/e1/UserData"
     for error: URLError.Code in [.timedOut, .networkConnectionLost, .notConnectedToInternet] {
@@ -52367,6 +52417,20 @@ extension PlaybackCoordinatorTests {
       XCTAssertEqual(Set(mpEvents.compactMap { $0["play_session_id"] as? String }), ["p42"])
       XCTAssertEqual(mpWrites.filter { $0.url.lastPathComponent == "played" }.count, code == .cannotConnectToHost ? 1 : 0)
     }
+  }
+
+  func testMPExternalUserDataDoesNotOverwriteAnotherDevicesProgressOnRetry() async throws {
+    let (coordinator, _, session) = try await mpProgressSession(mode: "userdata", type: "emby")
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.positionConfirmed(7000, isPlaying: true))
+    await coordinator.reporterForTesting.waitForQueued()
+    PlaybackURLProtocol.stub.configure {
+      $0.transportFailures["/api/v1/mediaserver/progress"] = [.cannotConnectToHost]
+    }
+    coordinator.endCurrentSession()
+    await coordinator.reporterForTesting.waitForQueued()
+    XCTAssertEqual(mpEventNames, ["Start", "Stop"])
+    XCTAssertFalse(mpWrites.contains { $0.url.lastPathComponent == "played" })
   }
 
   func testMPExitDoesNotRetryAfterPersonalBindingChanged() async throws {

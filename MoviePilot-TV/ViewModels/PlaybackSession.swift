@@ -700,11 +700,12 @@ final class PlaybackSession: Identifiable {
     let connection: any MediaServerConnection
     let stream: PreparedStream
     let item: PlaybackReporter.Item
+    let destination: PlaybackServer.Destination?
     let position: Double
     let tracks: PlaybackTrackIndices
 
     func save(_ update: PlaybackReporter.Update, on reporter: PlaybackReporter) {
-      reporter.enqueue(.saveProgress, for: item, update: update, reports: stream.reporting) {
+      reporter.enqueue(.saveProgress, for: item, destination: destination, update: update, reports: stream.reporting) {
         await connection.saveProgress(stream, progress: update.progress, tracks: tracks)
       }
     }
@@ -713,14 +714,15 @@ final class PlaybackSession: Identifiable {
       let ending = PlaybackEnd(
         stream: stream, positionSeconds: position, progress: update?.progress, tracks: tracks,
         canRetry: { [weak reporter, item] in reporter?.canRetryFinish(for: item) == true })
-      reporter.enqueue(.finish, for: item, update: update, reports: stream.reporting) { [connection] in
+      reporter.enqueue(.finish, for: item, destination: destination, update: update, reports: stream.reporting) { [connection] in
         await connection.finish(ending)
       }
     }
   }
 
   private var fileReport: FileReport {
-    FileReport(connection: connection, stream: prepared.stream, item: reportedItem, position: currentSeconds,
+    FileReport(connection: connection, stream: prepared.stream, item: reportedItem,
+      destination: prepared.playbackDestination, position: currentSeconds,
       tracks: mainProgress.disc?.tracks ?? player?.reportedTracks ?? .init())
   }
 
@@ -1110,7 +1112,8 @@ final class PlaybackSession: Identifiable {
       tracks = player?.reportedTracks ?? .init()
       update = snapshot
     }
-    reporter.enqueue(event == .start ? .start : kind, for: reportedItem, update: update, reports: reports) {
+    reporter.enqueue(event == .start ? .start : kind, for: reportedItem, destination: prepared.playbackDestination,
+      update: update, reports: reports) {
       do {
         try await connection.report(event, for: stream, position: position, isPaused: isPaused, tracks: tracks)
       } catch {
