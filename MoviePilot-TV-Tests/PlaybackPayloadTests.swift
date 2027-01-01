@@ -107,6 +107,84 @@ final class PlaybackPayloadTests: XCTestCase {
     }
   }
 
+  private func mkvProbe(
+    size: Int64? = 100_000_000, subtitle: String = "ass", fast: Bool = true, verified: String? = "main",
+    remote: Bool = false, link: Bool = false, sparse: Bool = false
+  ) throws -> PlaybackProbe? {
+    let payload = PlaybackPayload(media: .url(try url("https://example.com/stream.mkv"), verifiedMediaSourceID: verified))
+    var source = ServerMediaSource(
+      id: "main", container: "MKV", isRemote: remote, fileSize: size,
+      streams: ["video", "audio", "subtitle", "attachment"].enumerated().map {
+        .init(index: $0.offset, type: $0.element, isExternal: false)
+      }, droppedMediaStreams: sparse, tracks: [
+        .init(kind: .audio, serverStreamIndex: 1, position: 1, codec: "aac", channels: 2),
+        .init(kind: .subtitle, serverStreamIndex: 2, position: 2, codec: subtitle),
+      ], video: .init(codec: "h264", width: 1280, height: 720))
+    source.discHint.link = link
+    var tuning = PlaybackTuning()
+    tuning.fastStart = fast
+    let options = AetherPlayer.makeLoadOptions(
+      payload: payload, preferences: .init(), matchContentEnabled: false, source: source, tuning: tuning)
+    return PlaybackProbe(payload: payload, selection: .init(source: source), options: options)
+  }
+
+  func testFastProbeRequiresVerifiedLargeFileAndCheckableTracks() throws {
+    XCTAssertNotNil(try mkvProbe())
+    XCTAssertNil(try mkvProbe(size: nil))
+    XCTAssertNil(try mkvProbe(size: 10_000_000))
+    XCTAssertNil(try mkvProbe(subtitle: "hdmv_pgs_subtitle"))
+    XCTAssertNil(try mkvProbe(fast: false))
+    XCTAssertNil(try mkvProbe(verified: nil))
+    XCTAssertNil(try mkvProbe(verified: "other"))
+    XCTAssertNil(try mkvProbe(remote: true))
+    XCTAssertNil(try mkvProbe(link: true))
+    XCTAssertNil(try mkvProbe(sparse: true))
+  }
+
+  func testFastProbeRestoresDefaultBudgetOnceForIncompleteMedia() async throws {
+    let policy = try XCTUnwrap(mkvProbe())
+    let media = try url("https://example.com/stream.mkv")
+    for missing in ["none", "video", "size", "fps", "duration", "audio", "channels", "rate", "selected", "subtitle", "header", "probe"] {
+      var calls: [LoadOptions] = []
+      try await policy.open(options: .init(), audioIndex: missing == "selected" ? 3 : 1, failure: { nil }, log: { _, _ in }) {
+        calls.append($0)
+        if missing == "probe" { return nil }
+        return SourceProbe(url: media, durationSeconds: missing == "duration" ? 0 : 300, videoFormat: .sdr, videoCodecID: 27,
+          videoCodecName: missing == "video" ? "hevc" : "h264", videoWidth: missing == "size" ? 0 : 1280,
+          videoHeight: 720, videoFrameRate: missing == "fps" ? nil : 24, isDolbyVision: false, audioTracks: missing == "audio" ? [] : [
+            .init(id: 1, name: "Main", codec: "aac", language: nil, channels: missing == "channels" ? 1 : 2,
+              isDefault: true, sampleRate: missing == "rate" ? 0 : 48000)
+          ], subtitleTracks: missing == "subtitle" ? [] : [
+            .init(id: 2, name: "Sub", codec: "ass", language: nil, isDefault: false,
+              assHeader: missing == "header" ? nil : "[Script Info]")
+          ])
+      }
+      XCTAssertEqual(calls.count, missing == "none" ? 1 : 2, missing)
+      XCTAssertEqual(calls.first?.probesize, 16 * 1024 * 1024)
+      XCTAssertEqual(calls.first?.maxAnalyzeDuration, 10_000_000)
+      if calls.count == 2 {
+        XCTAssertNil(calls.last?.probesize)
+        XCTAssertNil(calls.last?.maxAnalyzeDuration)
+      }
+    }
+  }
+
+  func testFastProbeOnlyRetriesAnUnresolvedDemuxProbe() async throws {
+    let policy = try XCTUnwrap(mkvProbe())
+    for kind: PlaybackErrorKind in [.sourceOpenFailed, .sourceRefused, .sourceRateLimited, .sourceCertificateRejected] {
+      var count = 0
+      let info = PlaybackErrorInfo(kind: kind, message: "", ffmpegErrorCode: -1)
+      do {
+        try await policy.open(options: .init(), audioIndex: nil, failure: { info }, log: { _, _ in }) { _ in
+          count += 1
+          throw URLError(.badServerResponse)
+        }
+        XCTFail("最后的错误需要交给原有恢复流程")
+      } catch is URLError {}
+      XCTAssertEqual(count, kind == .sourceOpenFailed ? 2 : 1)
+    }
+  }
+
   func testNativeFrameDiagnosticsRequireOptInAndNeverEnableRecovery() throws {
     let key = PlaybackPreferences.nativeVideoFrameDiagnosticsKey
     let defaults = UserDefaults.standard

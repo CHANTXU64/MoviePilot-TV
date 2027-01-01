@@ -439,14 +439,7 @@ final class AetherPlayer {
   /// 跳过附件后无法在切换样式时补读。直连地址与流表须指向同一份本地 MKV，且每条字幕都不依赖字体。
   /// MoviePilot 的版本编号不能排除远端 STRM，中转也可能回退到条目路径。
   private static func canSkipSubtitleFonts(_ source: ServerMediaSource?, payload: PlaybackPayload) -> Bool {
-    guard let source, case .url(_, let verifiedID?) = payload.media, verifiedID == source.id,
-      !source.isRemote, !source.droppedMediaStreams, source.container?.lowercased() == "mkv",
-      payload.discTitle == nil, payload.externalSubtitles.isEmpty,
-      source.streams.contains(where: { $0.type == "video" }),
-      source.streams.contains(where: { $0.type == "audio" }),
-      source.streams.allSatisfy({ !$0.isExternal && ["video", "audio", "subtitle", "attachment"].contains($0.type ?? "") }),
-      source.streams.compactMap(\.index).sorted() == Array(source.streams.indices)
-    else { return false }
+    guard let source = payload.verifiedMKV(source) else { return false }
     let subtitles = source.tracks.filter { $0.kind == .subtitle }
     let indices = source.streams.filter { $0.type == "subtitle" }.compactMap(\.index)
     guard !indices.isEmpty, subtitles.count == indices.count,
@@ -635,7 +628,7 @@ final class AetherPlayer {
     var videoReader: ProtectedVideoReader?
     var readerReconnecting = false
     var discReader: MoviePilotDiscDirectoryReader?
-    var validatingDisc = false
+    var validatingOpen = false
     var startTime: Double?
     var preferences: LoadPreferences?
     var selection = TrackSelectionPolicy()
@@ -1060,7 +1053,7 @@ final class AetherPlayer {
     var next = ActiveLoad(generation: active.generation &+ 1)
     next.payload = payload
     next.diagnostics = PlaybackDiagnostics(playbackID: playbackID, log: diagnosticLog)
-    next.validatingDisc = payload.disc != nil
+    next.validatingOpen = payload.disc != nil
     for (offset, track) in payload.externalSubtitles.enumerated() where track.delivery != .engine {
       next.deferredSubtitles[track.menuID(at: offset)] = track
     }
@@ -1140,10 +1133,7 @@ final class AetherPlayer {
             guard !Task.isCancelled, self?.generation == loadGeneration else { reader.close(); return }
             try disc.verify(engine.selectedDiscTitle, expected: title)
             if let failure = reader.failure.error { throw failure }
-            self?.active.validatingDisc = false
-            if case .ended = engine.state {
-              self?.engineStateWillChange(to: .ended)
-            } else if self?.wantsPlayback == true { engine.play() } else { self?.setStatus(.paused) }
+            self?.finishValidatedOpen()
           case .url(let url, _):
             if !url.isFileURL, payload.checksSTRMRedirects || self?.routeCredentials != nil
               || !options.httpHeaders.isEmpty || !payload.otherVersionSizes.isEmpty {
@@ -1164,10 +1154,24 @@ final class AetherPlayer {
               }
               options.httpHeaders = [:]
             }
-            try await engine.load(
-              source: self?.active.videoReader.map { .custom($0) } ?? .url(url), startPosition: startTime, options: options,
-              audioSourceStreamIndex: preferences.audioSourceStreamIndex, discTitleID: discTitleID,
-              discPlaylist: discPlaylist)
+            let reader = self?.active.videoReader
+            func open(_ settings: LoadOptions) async throws -> SourceProbe? {
+              try await engine.load(
+                source: reader.map { .custom($0) } ?? .url(url), startPosition: startTime, options: settings,
+                audioSourceStreamIndex: preferences.audioSourceStreamIndex, discTitleID: discTitleID,
+                discPlaylist: discPlaylist)
+            }
+            if reload == nil, self?.active.videoReader == nil, let log = self?.diagnosticLog,
+              let probe = PlaybackProbe(payload: payload, selection: selection, options: options) {
+              self?.active.validatingOpen = true
+              options.autoplay = false
+              try await probe.open(options: options, audioIndex: preferences.audioSourceStreamIndex,
+                failure: { engine.errorInfo }, log: log, load: open)
+              guard !Task.isCancelled, self?.generation == loadGeneration else { return }
+              self?.finishValidatedOpen()
+            } else {
+              _ = try await open(options)
+            }
           }
         }
         guard !Task.isCancelled else { return }
@@ -1279,7 +1283,7 @@ final class AetherPlayer {
 
   func play() {
     presentation.wantsPlayback = true
-    guard !active.validatingDisc else { return }
+    guard !active.validatingOpen else { return }
     guard needsVideoRestore || resumeTask != nil || routeCredentials?.needsRenewal == true else {
       engine.play()
       return
@@ -2368,7 +2372,7 @@ final class AetherPlayer {
   /// 跳转目标照常给进度条。引擎可能先发布 deferred 目标再发「开始」，观看记录从请求发出时就开始等。
   /// 引擎在原位置重建（换音轨、调音频延迟、回前台）时会先把时钟清零，新条目出画面后才恢复，这段时间进度条停在原处。
   func clockDidChange(_ time: Double, status: Status, hasFirstFrame: Bool, isSeeking: Bool, isBuffering: Bool) {
-    guard !active.validatingDisc else { return }
+    guard !active.validatingOpen else { return }
     let restoringPosition = active.reloadState != nil && (active.startTime ?? 0) > 0
     let isRebuilding = (active.isReturned || restoringPosition) && !hasFirstFrame && !isSeeking && seekWaiter == nil
     if !isRebuilding { positions.send(time) }
@@ -2385,7 +2389,7 @@ final class AetherPlayer {
   }
 
   private func setStatus(_ next: Status) {
-    if active.validatingDisc && (next == .playing || next == .paused || next == .ended) { return }
+    if active.validatingOpen && (next == .playing || next == .paused || next == .ended) { return }
     if next == .playing || next == .paused, wantsPlayback != (next == .playing) {
       presentation.wantsPlayback = next == .playing
     }
@@ -2432,6 +2436,17 @@ final class AetherPlayer {
     }
     #endif
     if active.pendingAudio != nil || !active.didConfirmInitialTracks || active.downloadedSubtitle != nil { scheduleUpdate() }
+  }
+
+  private func finishValidatedOpen() {
+    active.validatingOpen = false
+    if case .ended = engine.state {
+      engineStateWillChange(to: .ended)
+    } else if wantsPlayback {
+      engine.play()
+    } else {
+      setStatus(.paused)
+    }
   }
 
   private func loadDidReturn(_ loadGeneration: UInt64) {
@@ -2635,7 +2650,7 @@ final class AetherPlayer {
     switch event.outcome {
     case .landed(let time):
       // 暂停时落点可能是最后一次位置通知。只更新进度条，观看记录仍等播放时钟确认。
-      if time.isFinite, !active.validatingDisc { positions.send(max(0, time)) }
+      if time.isFinite, !active.validatingOpen { positions.send(max(0, time)) }
       resolveSeekWaiter(true)
     case .superseded where event.origin == .deferred: seekWaiter?.eventID = nil
     case .stalled, .rejected, .superseded: resolveSeekWaiter(false)

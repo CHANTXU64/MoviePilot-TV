@@ -933,7 +933,7 @@ nonisolated struct ServerStream: Equatable, Sendable {
 /// 条目的一个版本（片源）。
 nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
   var discHint = BluRayHint()
-  /// 主视频流的参数，只供起播前显示。服务器没给的项为 nil。
+  /// 主视频流的参数，供起播前显示和快速探测复核。服务器没给的项为 nil。
   struct Video: Equatable, Sendable {
     var codec: String?
     var width: Int?
@@ -963,7 +963,7 @@ nonisolated struct ServerMediaSource: Equatable, Sendable, Identifiable {
   let supportsDirectPlay: Bool?
   /// 这个版本的片长（秒）；服务器没给时为 nil。同一条目的各版本可能长短不一（如加长版）。
   let runtimeSeconds: Double?
-  /// 文件大小（字节）；服务器没给时为 nil。只供播放界面的「媒体信息」显示。
+  /// 文件大小（字节）；服务器没给时为 nil，沿用完整探测。
   let fileSize: Int64?
   /// 用版本名和文件名识别明确标注的附加内容。菜单只展示版本标签。
   let versionHint: PlaybackVersionPolicy.Hint
