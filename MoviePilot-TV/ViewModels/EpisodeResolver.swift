@@ -53,7 +53,12 @@ final class EpisodeResolver {
   private var scope: PlaybackScope { serverPool.scope }
   let serverPool: PlaybackServerPool
   private let reporter: PlaybackReporter
-  private let episodeIndexes: CoalescingCache<String, ServerEpisodeIndex>
+  private nonisolated struct IndexKey: Hashable, Sendable {
+    let series: Int
+    let lookup: String
+    let panel: Bool
+  }
+  private let episodeIndexes: CoalescingCache<IndexKey, ServerEpisodeIndex>
   private let groupHints: CoalescingCache<String, EpisodeGroupRecovery.Hints>
   private var groupHintUpdates: [String: Task<Void, Never>] = [:]
   /// 同一账号与授权来源下，按 TMDB 整剧编号和查询词合并各台服务器的读取。
@@ -171,8 +176,14 @@ final class EpisodeResolver {
   }
 
   /// 一次播放结束、进度写回发完后作废集索引（里面记的续播点、已看完是旧的），下次详情页重读时重建。
-  func invalidateEpisodeIndexes() {
-    episodeIndexes.invalidateAll()
+  func invalidateEpisodeIndexes(for changes: [WatchStateChange] = []) {
+    let ids = changes.compactMap(\.tmdbID)
+    guard !ids.isEmpty, ids.count == changes.count else {
+      episodeIndexes.invalidateAll()
+      return
+    }
+    // 同剧的不同连接、文件副本、编排和选版面板一起失效。
+    episodeIndexes.invalidate { ids.contains($0.series) }
   }
 
   /// 一部剧在媒体服务器上的观看进度：详情页的「继续播放」和集列表默认停的位置用。
@@ -1731,9 +1742,9 @@ final class EpisodeResolver {
       connection.cacheIdentity.uuidString, context.seriesLookupKey, policy.rawValue, partition, "evidence\(version)"
     ].joined(separator: "|")
     let panel = refresh?.panel != nil
-    let key = base + (panel ? "|panel" : "|standard")
+    let key = IndexKey(series: context.tmdbID, lookup: base, panel: panel)
     // 两种查询不能共用在途请求。强刷时另一种查询的旧结果和旧请求也一并失效。
-    if refresh?.forced == true { episodeIndexes.invalidate(base + (panel ? "|standard" : "|panel")) }
+    if refresh?.forced == true { episodeIndexes.invalidate(IndexKey(series: context.tmdbID, lookup: base, panel: !panel)) }
     func accepts(_ index: ServerEpisodeIndex) -> Bool {
       guard !index.nativeEvidence.values.contains(where: { $0.superseded }) else { return false }
       guard let copy = context.copy,
@@ -1742,7 +1753,7 @@ final class EpisodeResolver {
     }
 
     // 选轨、选版绑定面板展示的文件。卡片清单可能早于新文件入库，不能只按集号判断它是否适用。
-    let panelKey = base + "|panel"
+    let panelKey = IndexKey(series: context.tmdbID, lookup: base, panel: true)
     if refresh == nil, let file = panelFile, file.episode == target?.tmdbEpisodeID,
       let copy = context.copy, copy.id == file.ownerID, copy.destination == file.destination,
       let server = serverPool.currentServer(named: connection.serverName, destination: file.destination),

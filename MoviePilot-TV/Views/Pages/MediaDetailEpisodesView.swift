@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// 详情页「剧集」行：行头选季（和剧集组），下面是这一季的单集卡片。
-/// 应用内播放可用时，能播的集按下即播，其余的打开单集面板（试看在面板里）；长按有播放、试看、取消试看和详情。
+/// 应用内播放可用时，能播的集按下即播，其余的打开单集面板；长按总是打开单集面板，播放、试看和取消试看都在里面。
 struct MediaDetailEpisodesView: View {
   @EnvironmentObject private var apiService: APIService
   let media: MediaInfo
@@ -20,6 +20,8 @@ struct MediaDetailEpisodesView: View {
   var onDefaultSeasonsLoaded: (([TmdbSeason]) -> Void)? = nil
   /// 入库查询还没结束时，展开页也需要知道应该继续查。
   var seriesSource = SubscribeSeasonRequest.FavoriteSeries.known(nil)
+  var showsSeasonPanel = true
+  var separateSeason: WatchMarkTarget?
   let allowsRequests: Bool
   let isContentVisible: Bool
   /// 第一页底部只露出卡片：本行是第二页首行时，行头在翻到第二页后才出现，与其他行一致。
@@ -60,7 +62,8 @@ struct MediaDetailEpisodesView: View {
       defaultSeasons: defaultSeasons,
       onDefaultSeasonsLoaded: onDefaultSeasonsLoaded,
       seriesSource: seriesSource,
-      hasSeasonPanel: subscriptionSeasons != nil,
+      hasSeasonPanel: showsSeasonPanel && subscriptionSeasons != nil,
+      separateSeason: separateSeason,
       showDefaultSeasons: showDefaultSeasons,
       onSeasonChange: onSeasonChange,
       onCannotReportSeasonChange: onCannotReportSeasonChange
@@ -168,10 +171,10 @@ private enum EpisodeBrowserLayout {
   case shelf(showsHeader: Bool, onExpand: (MediaEpisodeGridRequest) -> Void)
   case grid(PageImageLifecycle)
 
-  var episodePageSize: Int {
+  func episodePages(count: Int) -> [Range<Int>] {
     switch self {
-    case .shelf: 50
-    case .grid: 100
+    case .shelf: DetailPageRanges.episodeShelf(count: count)
+    case .grid: DetailPageRanges.ranges(count: count, size: 100)
     }
   }
 }
@@ -204,6 +207,7 @@ private struct EpisodeBrowser: View {
   var onDefaultSeasonsLoaded: (([TmdbSeason]) -> Void)? = nil
   var seriesSource = SubscribeSeasonRequest.FavoriteSeries.known(nil)
   var hasSeasonPanel = false
+  var separateSeason: WatchMarkTarget?
   @State private var resolvedSeason: (child: FavoriteChild, target: WatchMarkTarget)?
   /// 切回默认分季（不选剧集组）：`panelRequest` 指的是默认顺序里的集，选着剧集组时先切回来。
   var showDefaultSeasons: (() -> Void)? = nil
@@ -471,7 +475,7 @@ private struct EpisodeBrowser: View {
 
   private var showsEpisodePagePicker: Bool {
     guard seasonNumber != nil, case .episodes(let episodes) = rowContent else { return false }
-    return episodes.count > layout.episodePageSize
+    return layout.episodePages(count: episodes.count).count > 1
   }
 
   private var showsAvailabilityRetry: Bool {
@@ -481,21 +485,14 @@ private struct EpisodeBrowser: View {
 
   private func episodePage(count: Int, season: Int) -> Range<Int> {
     let hintedOffset = hintedEpisode.flatMap { $0.seasonNumber == season ? $0.index : nil }
-    let initialOffset = season == initialSeason ? initialEpisodeOffset : hintedOffset
-    return DetailPageRanges.current(
-      count: count, size: layout.episodePageSize,
-      offset: group.episodePageOffsets[season] ?? initialOffset ?? 0
-    )
+    let initialOffset = season == initialSeason ? initialEpisodeOffset : nil
+    return DetailPageRanges.page(
+      containing: group.episodePageOffsets[season] ?? initialOffset ?? hintedOffset ?? 0, in: layout.episodePages(count: count))
   }
 
   private func visibleEpisodes(_ episodes: [MoviePilotEpisode]) -> ArraySlice<MoviePilotEpisode> {
     guard let seasonNumber else { return episodes[...] }
     return episodes[episodePage(count: episodes.count, season: seasonNumber)]
-  }
-
-  private var visibleEpisodeOffset: Int? {
-    guard let seasonNumber, case .episodes(let episodes) = rowContent else { return nil }
-    return episodePage(count: episodes.count, season: seasonNumber).lowerBound
   }
 
   private var showsExpandButton: Bool {
@@ -523,12 +520,13 @@ private struct EpisodeBrowser: View {
       case .shelf(let showsHeader, let onExpand):
         EpisodeShelf(
           seasons: seasonOptions, season: seasonNumber, content: pageContent, groupID: groupID,
-          hintedEpisodeID: hintedEpisode?.id, showsHeader: showsHeader, hasControls: hasFocusableHeaderControls,
+          hintedEpisodeID: hintedEpisode?.id, seasonChipLimit: groupMenu == nil ? .standard : .crowdedShelf,
+          showsHeader: showsHeader, hasControls: hasFocusableHeaderControls,
           focus: $focus, focusedSeason: $focusedSeason,
           onSelectSeason: { group.selectedSeason = $0 },
-          onBrowse: { if group.selectedSeason != $0 { group.selectedSeason = $0 } }
-        ) {
-          shelfControls(onExpand: onExpand)
+          onBrowse: { if group.selectedSeason != $0.seasonNumber { group.selectedSeason = $0.seasonNumber } }
+        ) { episodeOffset in
+          shelfControls(episodeOffset: episodeOffset, onExpand: onExpand)
         } card: { episode, loadsImage in
           episodeCard(episode, stillSize: EpisodeCardLayout.stillSize, loadsImage: loadsImage)
         }
@@ -691,14 +689,26 @@ private struct EpisodeBrowser: View {
   // MARK: 行头
 
   private var seasonMarkRequest: FavoriteChild? {
-    guard allowsRequests, !hasSeasonPanel || seasons.count == 1,
+    // 分季面板里有同样的按钮。
+    guard allowsRequests, !hasSeasonPanel, !usesHeroScope,
       let number = seasonNumber, let season = seasons.first(where: { $0.season_number == number }),
       let series = seriesSource.target,
       apiService.sessionScope.watchMarks.bound(.init(item: series, kind: .series)) != nil else { return nil }
     return .season(season, series: series, media: media, group: groupID, seasons: seasons)
   }
 
+  /// 默认顺序只有一季时复用首屏核实的分季结果。展开页仍可单独标记。
+  private var usesHeroScope: Bool {
+    guard case .shelf = layout, groupID == nil else { return false }
+    return MediaDetailEpisodeSeasons.only(seasons, media: media) != nil
+  }
+
   private var seasonMarkTarget: WatchMarkTarget? {
+    if usesHeroScope {
+      guard allowsRequests, !hasSeasonPanel, let separateSeason,
+        case .librarySeason(let number, _) = separateSeason.seriesScope, number == seasonNumber else { return nil }
+      return apiService.sessionScope.watchMarks.bound(separateSeason)
+    }
     guard let resolvedSeason, resolvedSeason.child == seasonMarkRequest else { return nil }
     return apiService.sessionScope.watchMarks.bound(resolvedSeason.target)
   }
@@ -712,13 +722,17 @@ private struct EpisodeBrowser: View {
   }
 
   @ViewBuilder
-  private func shelfControls(onExpand: @escaping (MediaEpisodeGridRequest) -> Void) -> some View {
+  private func shelfControls(episodeOffset: Int?, onExpand: @escaping (MediaEpisodeGridRequest) -> Void) -> some View {
+    // 只有剧集组的名字可能很长，可以截短，其余按钮的文字都要完整。
     seasonMarkButton
+      .fixedSize(horizontal: true, vertical: false)
     episodePagePicker
       .focused($focusedHeaderControl, equals: .page)
     supplementalSeasonRetry
+      .fixedSize(horizontal: true, vertical: false)
       .focused($focusedHeaderControl, equals: .seasonRetry)
     availabilityRetry
+      .fixedSize(horizontal: true, vertical: false)
       .focused($focusedHeaderControl, equals: .availabilityRetry)
     groupMenu?.control(defaultSeasons: defaultMenuSeasons)
       .focused($focusedHeaderControl, equals: .group)
@@ -726,10 +740,11 @@ private struct EpisodeBrowser: View {
       Button("展开") {
         onExpand(MediaEpisodeGridRequest(
           mediaInfo: media, tmdbID: tmdbID, initialSeason: seasonNumber,
-          initialEpisodeGroup: groupID, initialEpisodeOffset: visibleEpisodeOffset, playback: playback,
+          initialEpisodeGroup: groupID, initialEpisodeOffset: episodeOffset, playback: playback,
           defaultSeasons: defaultSeasons, seriesSource: seriesSource
         ))
       }
+      .fixedSize(horizontal: true, vertical: false)
       .accessibilityLabel("展开剧集")
       .focused($focusedHeaderControl, equals: .expand)
     }
@@ -740,22 +755,22 @@ private struct EpisodeBrowser: View {
       title: media.cleanedTitle ?? media.title ?? "剧集", cardImageSize: EpisodeCardLayout.gridStillSize
     ) {
       HStack(spacing: 20) {
-        Group {
-          if let seasonNumber {
-            EpisodeSeasonPicker(
-              options: seasonOptions, selection: seasonNumber, showsMenuTitle: false, focused: $focusedSeason,
-              onSelect: { group.selectedSeason = $0 })
-          }
+        if let seasonNumber {
+          EpisodeSeasonPicker(
+            options: seasonOptions, selection: seasonNumber, limit: .grid, showsMenuTitle: false,
+            focused: $focusedSeason, onSelect: { group.selectedSeason = $0 })
+            // 同详情页的行头：先排选季，右边挤的时候只截短剧集组的名字。
+            .layoutPriority(1)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        Spacer(minLength: 0)
         seasonMarkButton
+          .fixedSize(horizontal: true, vertical: false)
         episodePagePicker
         supplementalSeasonRetry
+          .fixedSize(horizontal: true, vertical: false)
         availabilityRetry
-        if let groupMenu, groupMenu.isVisible {
-          groupMenu.control(defaultSeasons: defaultMenuSeasons)
-            .frame(maxWidth: 540, alignment: .trailing)
-        }
+          .fixedSize(horizontal: true, vertical: false)
+        groupMenu?.control(defaultSeasons: defaultMenuSeasons)
       }
       .font(.callout)
       .focusSection()
@@ -785,7 +800,7 @@ private struct EpisodeBrowser: View {
   private var episodePagePicker: some View {
     if showsEpisodePagePicker, let seasonNumber, case .episodes(let episodes) = rowContent {
       EpisodePageRangePicker(
-        episodes: episodes, pageSize: layout.episodePageSize,
+        episodes: episodes, pages: layout.episodePages(count: episodes.count),
         offset: episodePage(count: episodes.count, season: seasonNumber).lowerBound
       ) { offset in
         group.selectedSeason = seasonNumber
@@ -840,11 +855,9 @@ private struct EpisodeBrowser: View {
       status: canPlayDisc ? .playable : entry?.cardStatus,
       watchProgress: entry == nil ? nil : currentAvailability(season: episode.seasonNumber)?.watchProgress[episode.id],
       accessibilityStatus: canPlayDisc ? "可播放蓝光原盘" : entry?.accessibilityStatus,
-      // 没有应用内播放时长按只有「详情」，和有播放时一样都有长按菜单。
-      menuActions: canPlayDisc ? [.play, .details] : entry?.menuActions ?? [.details],
       onSelect: { select(episode) },
       onPlayPause: { playPause(episode) },
-      onMenuAction: { perform($0, on: episode) },
+      onShowDetails: { presentEpisode(episode) },
       onFocus: onFocus
     )
     .focused($focus, equals: .episode(episode.id))
@@ -930,7 +943,7 @@ private struct EpisodeBrowser: View {
       serverTarget: target)
   }
 
-  /// 一集的入口状态；没有应用内播放时为 nil（按下只看简介，长按只有详情）。
+  /// 一集的入口状态；没有应用内播放时为 nil（按下和长按都只看简介）。
   private func entry(for episode: MoviePilotEpisode) -> EpisodeEntry? {
     guard playback != nil else { return nil }
     let state = currentAvailability(season: episode.seasonNumber)
@@ -984,15 +997,6 @@ private struct EpisodeBrowser: View {
     case .openPanel: presentEpisode(episode)
     case .explain(let message): notificationManager.show(message: message, type: .info)
     case nil: break
-    }
-  }
-
-  private func perform(_ action: EpisodeEntry.MenuAction, on episode: MoviePilotEpisode) {
-    switch action {
-    case .play: select(episode)
-    case .startTrial: startTrial(episode)
-    case .cancelTrial(let id): cancelTrial(id)
-    case .details: presentEpisode(episode)
     }
   }
 
@@ -1097,7 +1101,7 @@ private struct EpisodeBrowser: View {
     presentEpisode(episode)
   }
 
-  /// 发起试看（面板和长按菜单都从这里发起，面板已经关了）。结果显示在卡片上；卡片上看不出结果时（比如这一季已有订阅）
+  /// 发起试看（从面板发起，面板已经关了）。结果显示在卡片上；卡片上看不出结果时（比如这一季已有订阅）
   /// 另外提示，这时又打开了这一集的面板就由面板说明。
   private func startTrial(_ episode: MoviePilotEpisode) {
     guard let request = trialRequest(for: episode), startingTrials.insert(request.key).inserted else { return }
@@ -1277,7 +1281,9 @@ private struct EpisodeBrowser: View {
         state.combinedLabels = lookup.combinedLabels
         state.pendingFiles = lookup.pendingFiles
         state.candidates = lookup.keepingPending(from: previous?.candidates ?? [:])
-        state.issues = EpisodeReadIssues(servers: lookup.incompleteServers, parts: lookup.missingParts)
+        // 还没返回的服务器不在部分结果里。读完前沿用上一轮的缺口，面板的「重新读取」不会撤下又加回来。
+        state.issues = partial && previous?.results != nil ? previous?.issues ?? .init()
+          : EpisodeReadIssues(servers: lookup.incompleteServers, parts: lookup.missingParts)
         state.canSupplementEpisodes = lookup.canSupplementEpisodes
         state.serverRuntimes = Dictionary(
           zip(episodes.map(\.id), lookup.serverRuntimeSeconds).compactMap { id, seconds in seconds.map { (id, $0) } },
@@ -1331,10 +1337,6 @@ private struct EpisodeBrowser: View {
 
 /// 剧集行的季列表规则，单独拆出便于测试。
 enum MediaDetailEpisodeSeasons {
-  /// 胶囊最多放几季（含特别篇）、标题总字数上限。超过任一项改用下拉菜单：行头一排按钮太长不好看，也不好扫。
-  static let maxChipCount = 4
-  static let maxChipCharacters = 24
-
   static func tmdbID(for media: MediaInfo) -> Int? {
     guard media.type == "电视剧", media.identity?.source == "themoviedb" else { return nil }
     return MediaIdentifier.validNumericIdentifier(media.tmdb_id)
@@ -1364,6 +1366,11 @@ enum MediaDetailEpisodeSeasons {
     guard let expected = media.reportedSeasonCount else { return false }
     // 第 0 季是特别篇，不计入 TMDB 的常规季总数。
     return seasons.count(where: { ($0.season_number ?? 0) > 0 }) < expected
+  }
+
+  /// 整部剧只有这一季时返回它。季目录还不完整时不算。
+  static func only(_ seasons: [TmdbSeason], media: MediaInfo) -> TmdbSeason? {
+    seasons.count == 1 && !needsLookup(seasons, media: media) ? seasons.first : nil
   }
 
   static func fetch(
@@ -1398,10 +1405,6 @@ enum MediaDetailEpisodeSeasons {
     if let selected, available.contains(selected) { return selected }
     if let preferred, available.contains(preferred) { return preferred }
     return available.first(where: { $0 > 0 }) ?? available.first
-  }
-
-  static func fitsChips(titles: [String]) -> Bool {
-    titles.count <= maxChipCount && titles.reduce(0) { $0 + $1.count } <= maxChipCharacters
   }
 
   static func menuGroups(_ options: [EpisodeSeasonOption]) -> [ShelfMenuOptionGroup<Int>] {

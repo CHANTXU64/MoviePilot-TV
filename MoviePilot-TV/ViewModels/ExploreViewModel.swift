@@ -1344,7 +1344,7 @@ class ExploreViewModel: ObservableObject {
     return result
   }
 
-  func refreshSources() async {
+  func refreshSources(forceRefresh: Bool = true) async {
     loadLocalConfig()
     // 先按最新显隐/权限重建可用来源，不沿用上一次 applySources 留下的旧列表。
     applySources()
@@ -1352,7 +1352,7 @@ class ExploreViewModel: ObservableObject {
     guard apiService.accessPolicy.canExplore else { return }
     sourceCatalogState = .loading
     do {
-      let sources = try await apiService.fetchDiscoverSources()
+      let sources = try await apiService.fetchDiscoverSources(forceRefresh: forceRefresh)
       // 页面已离开（.task 取消）时旧回包不得应用；同一会话的重复刷新由页面任务自行取消。
       guard !Task.isCancelled else { return }
       extraSourceSnapshot = Self.updatedExtraSourceSnapshot(

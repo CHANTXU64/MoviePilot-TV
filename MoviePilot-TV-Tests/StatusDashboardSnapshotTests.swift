@@ -80,6 +80,39 @@ final class StatusDashboardSnapshotTests: XCTestCase {
     XCTAssertTrue(StatusDashboardURLProtocol.stub.requestPaths().isEmpty)
   }
 
+  func testPollingRefreshesOnlyLiveMetricsAndExplicitRefreshRechecksAll() async {
+    let model = StatusViewModel(apiService: makeService())
+    await model.refreshAllData()
+    await model.refreshAllData(isPolling: true)
+    await model.refreshAllData(isPolling: true)
+    await model.refreshAllData()
+    let paths = StatusDashboardURLProtocol.stub.requestPaths()
+    XCTAssertEqual(paths.filter { $0 == "/api/v1/dashboard/downloader" }.count, 4)
+    XCTAssertEqual(paths.filter { $0 == "/api/v1/dashboard/storage" }.count, 2)
+    XCTAssertEqual(paths.filter { $0 == "/api/v1/dashboard/statistic" }.count, 2)
+  }
+
+  func testPollRetriesFailedForcedRefreshBeforeCachedSnapshotExpires() async {
+    for endpoint in ["storage", "statistic"] {
+      let stub = StatusDashboardURLProtocol.stub
+      stub.reset()
+      let path = "/api/v1/dashboard/" + endpoint
+      let model = StatusViewModel(apiService: makeService())
+      await model.refreshAllData()
+      stub.setStatusCode(for: path, 500)
+      await model.refreshAllData()
+      XCTAssertNotNil(model.refreshFailureReason)
+      await model.refreshAllData(isPolling: true)
+      XCTAssertNotNil(model.refreshFailureReason, "旧值不能证明服务已恢复")
+      XCTAssertEqual(stub.requestPaths().filter { $0 == path }.count, 3)
+      stub.setStatusCode(for: path, 200)
+      await model.refreshAllData(isPolling: true)
+      XCTAssertNil(model.refreshFailureReason)
+      await model.refreshAllData(isPolling: true)
+      XCTAssertEqual(stub.requestPaths().filter { $0 == path }.count, 4)
+    }
+  }
+
   func testPartialFailureKeepsPreviousCompleteSnapshot() async throws {
     let service = makeService()
     let viewModel = StatusViewModel(apiService: service)

@@ -891,6 +891,32 @@ final class EpisodeMatchingTests: XCTestCase {
     }
   }
 
+  func testHistoryChangeDoesNotHideLaterExactEpisodeOrConflictingRecord() async throws {
+    let path = "/tv/show/unknown.mkv"
+    let other = "/tv/show/other.mkv"
+    func row(_ id: Int, _ path: String? = nil, _ episode: String = "E01") -> EpisodeTransferRecord {
+      EpisodeTransferRecord(id: id, mediaID: path == nil ? "200" : "100", seasons: "S01", episodes: episode, path: path)
+    }
+    for duplicate in [false, true] {
+      let batch = try await TransferRecordQuery.readBatch(
+        queries: ["Show"], tmdbID: 100, previous: [:], pageSize: 2, budget: .init(3)
+      ) { _, page in
+        switch page {
+        case 1: return ([row(7, other), row(6)], duplicate ? 6 : 7)
+        case 2: return ([row(duplicate ? 6 : 5), row(4)], 6)
+        default: return ([row(3, path, "E03"), row(2, other, "E02")], 6)
+        }
+      }
+      XCTAssertFalse(batch.complete)
+      let result = ServerEpisodeIndex(
+        serverName: "emby", hasSeries: true,
+        episodes: [file("found", episode: nil, path: path), file("conflict", episode: nil, path: other)],
+        lists: lists, history: .init(batch: batch, prefixes: []))
+      XCTAssertEqual(result.playableEpisode(tmdbEpisodeID: 103)?.id, "found")
+      XCTAssertNil(result.playableEpisode(tmdbEpisodeID: 101), "后页同路径的集号冲突仍须否决首页的单集")
+    }
+  }
+
   func testWeakMultiEpisodePrefixStillSearchesForExactRecord() async throws {
     let batch = try await TransferRecordQuery.readBatch(
       queries: ["Show*", "Show"], tmdbID: 100,

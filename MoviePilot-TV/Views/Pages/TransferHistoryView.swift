@@ -2,7 +2,8 @@ import SwiftUI
 
 struct TransferHistoryView: View {
   @EnvironmentObject private var apiService: APIService
-  static let initialMountedRowCount = 3
+  /// 没有概览和下载任务时，一屏最多露出 4 行。
+  static let initialMountedRowCount = 4
 
   @ObservedObject var viewModel: TransferHistoryViewModel
   private let isSelected: Bool
@@ -171,7 +172,8 @@ struct TransferHistoryView: View {
       batchReorganizeIntent = nil
     }
     .sheet(item: $itemForInfoSheet) { item in
-      TransferHistoryDetailSheet(item: item, storageDict: viewModel.storageDict)
+      TransferHistoryDetailSheet(item: item, storageDict: viewModel.storageDict,
+        showsRules: apiService.backendVersion.supportsReading("v3.3.7"))
     }
     .sheet(
       item: $reorganizeIntent,
@@ -651,9 +653,10 @@ private struct TransferPathLine: View {
 struct TransferHistoryDetailSheet: View {
   let item: TransferHistory
   let storageDict: [String: String]
+  var showsRules = false
 
   var body: some View {
-    ReadingSheet(title: Self.title(for: item), blocks: Self.blocks(for: item, storageDict: storageDict))
+    ReadingSheet(title: Self.title(for: item), blocks: Self.blocks(for: item, storageDict: storageDict, showsRules: showsRules))
   }
 
   /// 片名；电视剧在后面附上季集。
@@ -665,13 +668,14 @@ struct TransferHistoryDetailSheet: View {
 
   /// 正文：「标签 + 值」两列。源文件、目标文件、失败原因（仅失败记录）一组，
   /// 分隔线后是状态、分类、转移方式、日期、大小。
-  static func blocks(for item: TransferHistory, storageDict: [String: String]) -> [ReadingBlock] {
+  static func blocks(for item: TransferHistory, storageDict: [String: String], showsRules: Bool = false) -> [ReadingBlock] {
     let srcStorageName = item.src_storage.flatMap { storageDict[$0] ?? $0 } ?? "未知"
     let destStorageName = item.dest_storage.flatMap { storageDict[$0] ?? $0 } ?? "未知"
     var blocks: [ReadingBlock] = [
       .field("源文件", "[\(srcStorageName)] \(item.src ?? "N/A")"),
       .field("目标文件", "[\(destStorageName)] \(item.dest ?? "N/A")"),
     ]
+    if showsRules { blocks += item.episodeRuleBlocks }
     if let reason = item.failureReason() {
       blocks.append(.field("失败原因", reason))
     }
@@ -686,5 +690,15 @@ struct TransferHistoryDetailSheet: View {
       blocks.append(.field("大小", size.formattedBytes()))
     }
     return blocks
+  }
+}
+
+extension TransferHistory {
+  var episodeRuleBlocks: [ReadingBlock] {
+    [("集数定位", episode_format), ("指定集数", episode_detail), ("集数偏移", episode_offset), ("指定 Part", episode_part)]
+      .compactMap { label, value in
+        guard let value, !value.isEmpty else { return nil }
+        return .field(label, value)
+      }
   }
 }

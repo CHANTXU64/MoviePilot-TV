@@ -530,7 +530,7 @@ class SubscribeSeasonViewModel: ObservableObject {
 
     do {
       let result = try await apiService.checkSeasonsNotExists(
-        mediaInfo: seasonAvailabilityMedia(episodeGroup: episodeGroup)
+        mediaInfo: seasonAvailabilityMedia(episodeGroup: episodeGroup), forDisplay: true
       )
       guard apiService.isSessionUnchanged(from: snapshot), isCurrent() else {
         throw CancellationError()
@@ -628,7 +628,9 @@ class SubscribeSeasonViewModel: ObservableObject {
 
   /// 查询当前媒体所有分季订阅摘要，填充 seasonSubscriptions 和 subscribedSeasons
   @discardableResult
-  func checkSubscriptionStatus(forceRefresh: Bool = false) async -> Bool {
+  func checkSubscriptionStatus(
+    forceRefresh: Bool = false, verifiedSince: ContinuousClock.Instant? = nil
+  ) async -> Bool {
     guard let apiService else { return false }
     guard apiService.accessPolicy.canSubscribe(to: "电视剧") else {
       seasonSubscriptions = [:]
@@ -637,7 +639,7 @@ class SubscribeSeasonViewModel: ObservableObject {
     }
 
     do {
-      let summaries = try await loadSubscriptionSummaries(forceRefresh: forceRefresh)
+      let summaries = try await loadSubscriptionSummaries(forceRefresh: forceRefresh, verifiedSince: verifiedSince)
       applySubscriptionSummaries(summaries)
       return true
     } catch {
@@ -656,11 +658,11 @@ class SubscribeSeasonViewModel: ObservableObject {
     )
   }
 
-  private func loadSubscriptionSummaries(forceRefresh: Bool, checkingSeason: Int? = nil) async throws
-    -> [Int: SeasonSubscriptionSummary]
-  {
+  private func loadSubscriptionSummaries(
+    forceRefresh: Bool, checkingSeason: Int? = nil, verifiedSince: ContinuousClock.Instant? = nil
+  ) async throws -> [Int: SeasonSubscriptionSummary] {
     guard let apiService else { throw CancellationError() }
-    let subscriptions = try await apiService.fetchSubscriptions(forceRefresh: forceRefresh)
+    let subscriptions = try await apiService.fetchSubscriptions(forceRefresh: forceRefresh, verifiedSince: verifiedSince)
     let trials = apiService.sessionScope.episodeTrial
     return try SeasonSubscriptionSummary.indexBySeason(from: subscriptions, matching: mediaInfo) {
       // 按季删除还会影响同季未显示的其他剧集组。只核对本次要删除的季。
@@ -868,6 +870,11 @@ class SubscribeSeasonViewModel: ObservableObject {
     case 2: return "缺失"
     default: return "已入库"
     }
+  }
+
+  /// 已确认媒体库里至少有这一季的一部分。状态还没读到时为 false。
+  func isSeasonInLibrary(_ seasonNumber: Int) -> Bool {
+    isSeasonAvailabilityLoaded && seasonsNotExisted[seasonNumber] != 2
   }
 
   func isSeasonSubscribed(_ seasonNumber: Int) -> Bool {

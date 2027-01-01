@@ -278,6 +278,13 @@ class DownloadTaskViewModel: ObservableObject {
     errorMessage = message
   }
 
+  func settingsTarget(for item: DownloadingInfo, clientName: String) -> DownloadTaskTarget? {
+    guard isPresentationActive, canOperateDownloads, loadedClient == clientName,
+      apiService.accessPolicy.canManageDownloads, downloads.contains(where: { $0 === item }),
+      let client = clients.first(where: { $0.name == clientName }) else { return nil }
+    return DownloadTaskTarget(client: client, item: item, version: apiService.backendVersion)
+  }
+
   private func performDownloadAction(
     clientName: String, hash: String,
     _ action: (String, String) async throws -> (success: Bool, message: String?)

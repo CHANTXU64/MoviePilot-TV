@@ -152,6 +152,12 @@ final class FeaturePermissionTests: XCTestCase {
       for: card, server: "emby", origin: nil, using: handler, source: nil, resume: true)
     XCTAssertNil(latest)
     XCTAssertNil(resume)
+    XCTAssertEqual(notices.count(), 2)
+    var stale = card
+    stale.homeDestination = PlaybackServer.Destination()
+    let old = await home.cardDestination(for: stale, server: "emby", using: handler, source: nil)
+    XCTAssertNil(old)
+    XCTAssertEqual(notices.count(), 2, "来源已失效的卡片不应误报详情权限不足")
     let opened = await handler.openMediaDetail(media, in: stack, sourceToken: stack.sourceToken())
     XCTAssertNil(opened)
     stack.push(media)

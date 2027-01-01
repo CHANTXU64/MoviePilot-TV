@@ -148,6 +148,15 @@ final class PlaybackPrewarmStore {
     cache.invalidateAll()
   }
 
+  /// 缺少作品编号或在途结果尚未确认归属时仍作废，保留已确认属于其他作品的预热。
+  func invalidate(for change: WatchStateChange) {
+    guard let id = change.tmdbID else { return invalidate() }
+    cache.invalidate { key in
+      guard !change.itemIDs.contains(key.itemID), let work = cache.cachedValue(for: key)?.workTMDBID else { return true }
+      return work == id
+    }
+  }
+
   #if TESTING
     /// 已按下播放并在等待共享加载的调用方数。
     private(set) var resolvingWaitersForTesting = 0

@@ -29,16 +29,6 @@ nonisolated enum SubscribeRuleChoices {
     (title: "SDR", value: "[\\s.]+SDR[\\s.]+"),
   ]
 
-  /// 订阅和试看规则沿用 Web 的 `download_path`（添加下载用 `save_path`）；先 trim、再丢空、最后去重。
-  static func savePaths(from directories: [DownloadDirectory]) -> [String] {
-    var seen = Set<String>()
-    return directories.compactMap {
-      $0.download_path?.trimmingCharacters(in: .whitespacesAndNewlines)
-    }.filter {
-      !$0.isEmpty && seen.insert($0).inserted
-    }
-  }
-
   /// 站点摘要：不选表示使用默认站点；选了一个显示站点名，找不到名字或选了多个时显示数量。
   static func sitesSummary(
     _ ids: [Int]?, sites: [Site], empty: String = "默认", count: (Int) -> String = { "已选 \($0) 个" }
@@ -70,7 +60,7 @@ nonisolated enum SubscribeRuleChoices {
 struct SubscribeRuleOptions {
   var sites: [Site] = []
   var downloaders: [DownloaderConf] = []
-  var savePaths: [String] = []
+  var savePaths: [PickerOption<String>] = []
   var filterGroups: [FilterRuleGroup] = []
 }
 
@@ -115,7 +105,7 @@ struct SubscribeRuleFieldRow: View {
       SheetPicker(
         title: field.title, selection: optionalText(\.save_path),
         options: [PickerOption(title: "自动", value: "")]
-          + options.savePaths.map { PickerOption(title: $0, value: $0) })
+          + options.savePaths)
     case .searchImdb:
       Toggle(
         field.title,
@@ -141,7 +131,7 @@ struct SubscribeRuleFieldRow: View {
         label: { $0.name })
     case .customWords:
       SheetInlineTextField(title: field.title, text: optionalText(\.custom_words))
-    case .totalEpisode, .startEpisode, .subscribeMode, .episodeGroup, .season, .mediaCategory:
+    case .searchInterval, .totalEpisode, .startEpisode, .subscribeMode, .episodeGroup, .season, .mediaCategory:
       EmptyView()
     }
   }

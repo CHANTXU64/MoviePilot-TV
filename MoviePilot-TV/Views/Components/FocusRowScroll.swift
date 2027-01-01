@@ -168,6 +168,12 @@ final class FocusRowScroll {
     }
   }
 
+  /// 详情页的布局调整可以等停稳。主动翻页或换行立即取代它，保留焦点引擎为本次移动选好的终点。
+  func schedulePageMove(waitForIdle: Bool, _ action: @escaping () -> Void) {
+    if !waitForIdle { deferred = nil }
+    schedule(waitForIdle: waitForIdle, action)
+  }
+
   func schedule(waitForIdle: Bool = false, _ action: @escaping () -> Void) {
     // 焦点在滚动中从页外重入时，先让系统选定落点，期间经过的行只替换待执行目标。
     if isScrolling && (waitForIdle || deferred != nil) {

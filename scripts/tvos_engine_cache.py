@@ -8,7 +8,6 @@ import os
 from pathlib import Path
 import platform
 import plistlib
-import re
 import shutil
 import subprocess
 import tempfile
@@ -21,9 +20,9 @@ ENGINE = "AetherEngine"
 BUNDLE = "AetherEngine_AetherEngine.bundle"
 # Keep this adapter tied to the package graph it was verified against.
 REVISIONS = {
-    "aetherengine": "f32055fa42e52ef42a200e04e7e0351bac3c1141",
-    "ffmpegbuild": "d893893cbb4959c7478f143337d7682cb679fe08",
-    "libdovi": "caff700968700467c089a3f38c8b4180620518b5",
+    "aetherengine": "ce54e63fe1f8ac9b57044c18e47682ed03d74140",
+    "ffmpegbuild-spm": "804de5f59c7eb51a49aeb2e1188919974cbc7b05",
+    "libdovi": "3d77238a9be6d07d1a27c1b6bc8080e10bb3cbf7",
 }
 
 
@@ -32,7 +31,7 @@ def read_tool(*command):
 
 
 def matching_checkouts(packages, *, allow_missing):
-    for name in ("AetherEngine", "FFmpegBuild", "LibDovi"):
+    for name in ("AetherEngine", "FFmpegBuild-SPM", "LibDovi"):
         path = packages / "checkouts" / name
         if allow_missing and not path.exists():
             continue
@@ -43,7 +42,7 @@ def matching_checkouts(packages, *, allow_missing):
     return True
 
 
-def manifest(trait):
+def manifest(traits):
     # A binaryTarget cannot declare dependencies. Keep a source target in the
     # product so Xcode imports Dovi's headers and embeds FFmpeg's frameworks.
     return f"""// swift-tools-version: 6.1
@@ -53,20 +52,44 @@ let package = Package(
     name: "AetherEngine",
     platforms: [.tvOS("17.4")],
     products: [.library(name: "AetherEngine", targets: ["AetherEngine", "EngineLinkage"])],
-    traits: [{trait}],
+    traits: [{traits}],
     dependencies: [
-        .package(url: "https://github.com/superuser404notfound/FFmpegBuild", exact: "4.2.3"),
-        .package(url: "https://github.com/superuser404notfound/LibDovi", exact: "2.2.0"),
+        .package(url: "https://github.com/superuser404notfound/FFmpegBuild-SPM", exact: "4.5.0"),
+        .package(url: "https://github.com/superuser404notfound/LibDovi", exact: "2.4.0"),
     ],
     targets: [
         .binaryTarget(name: "AetherEngine", path: "AetherEngine.xcframework"),
         .target(name: "EngineLinkage", dependencies: [
-            .product(name: "AetherFFmpegBuild", package: "FFmpegBuild"),
+            .product(name: "AetherFFmpegBuild", package: "FFmpegBuild-SPM"),
             .product(name: "Dovi", package: "LibDovi"),
         ]),
     ]
 )
 """
+
+
+def engine_traits(pbx):
+    # Xcode can reorder the keys of a package reference when saving a project.
+    try:
+        objects = json.loads(read_tool("/usr/bin/plutil", "-extract", "objects", "json", "-o", "-", str(pbx)))
+    except (subprocess.CalledProcessError, ValueError):
+        return None
+    if not isinstance(objects, dict):
+        return None
+    matches = [obj for obj in objects.values() if isinstance(obj, dict)
+               and obj.get("repositoryURL") == "https://github.com/superuser404notfound/AetherEngine"]
+    if len(matches) != 1:
+        return None
+    spec = matches[0]
+    if (spec.get("isa") != "XCRemoteSwiftPackageReference"
+            or spec.get("requirement") != {"kind": "exactVersion", "version": "8.0.0"}
+            or spec.keys() - {"isa", "repositoryURL", "requirement", "traits"}):
+        return None
+    traits = spec.get("traits", [])
+    if not isinstance(traits, list) or not all(isinstance(name, str) for name in traits):
+        return None
+    supported = {"DolbyVisionStillReshaping", "DolbyVisionFelCurves", "BitstreamMediaClock"}
+    return set(traits) if supported.issuperset(traits) else None
 
 
 def prepare(repo, cache, configuration, swift_flags=()):
@@ -75,28 +98,24 @@ def prepare(repo, cache, configuration, swift_flags=()):
     )):
         return None
     project = repo / PROJECT
-    project_text = (project / "project.pbxproj").read_text()
-    spec = re.search(r'repositoryURL = "https://github.com/superuser404notfound/AetherEngine";'
-                     r'\s*(traits\s*=\s*\(\s*BitstreamMediaClock,\s*\);)?\s*'
-                     r'requirement = \{\s*kind = exactVersion;\s*version = 7\.86\.0;', project_text)
-    if not spec:
+    traits = engine_traits(project / "project.pbxproj")
+    if traits is None:
         return None
     lock = project / "project.xcworkspace" / LOCKFILE
     mirror = lock.parent / "configuration/mirrors.json"
-    if not mirror.is_file():
-        return None
     resolved = lock.read_bytes()
     revisions = {p["identity"]: p["state"].get("revision") for p in json.loads(resolved)["pins"]}
     if not REVISIONS.items() <= revisions.items():
         return None
-    package = manifest('.trait(name: "BitstreamMediaClock")' if spec[1] else "")
+    package = manifest(", ".join(f'.trait(name: "{name}")' for name in sorted(traits)))
     # The compiled swiftmodule is only portable within an identical toolchain.
     inputs = [read_tool("git", "-C", str(repo), "rev-parse", "--path-format=absolute", "--git-common-dir"),
               read_tool("xcodebuild", "-version"), read_tool("xcrun", "--sdk", "appletvsimulator",
                                                            "--show-sdk-build-version"),
-              configuration, package, "v1", *swift_flags]
+              configuration, package, "v2", *swift_flags]
     key = hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
-    return EngineCache(cache / key / ENGINE, package, resolved, mirror.read_bytes(), configuration)
+    return EngineCache(cache / key / ENGINE, package, resolved, mirror.read_bytes() if mirror.is_file() else None,
+                       configuration)
 
 
 class EngineCache:
@@ -152,7 +171,9 @@ class EngineCache:
             ET.SubElement(xml, "FileRef", location="absolute:" + str(path))
         for path, data in [(workspace / "contents.xcworkspacedata", ET.tostring(xml, encoding="utf-8")),
                            (lock, self.resolved), (mirror, self.mirror)]:
-            if not path.exists() or path.read_bytes() != data:
+            if data is None:
+                path.unlink(missing_ok=True)
+            elif not path.exists() or path.read_bytes() != data:
                 path.write_bytes(data)
         return workspace
 
@@ -179,7 +200,7 @@ class EngineCache:
             (framework / "Info.plist").write_bytes(plistlib.dumps(dict(
                 CFBundleExecutable=ENGINE, CFBundleIdentifier="org.chantxu.MoviePilot-TV.LocalEngine",
                 CFBundlePackageType="FMWK", CFBundleName=ENGINE, CFBundleVersion="1",
-                CFBundleShortVersionString="7.86.0", MinimumOSVersion="17.4",
+                CFBundleShortVersionString="8.0.0", MinimumOSVersion="17.4",
                 CFBundleSupportedPlatforms=["AppleTVSimulator"],
             )))
             sdk = ["xcrun", "--sdk", "appletvsimulator"]

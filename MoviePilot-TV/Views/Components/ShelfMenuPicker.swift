@@ -91,10 +91,25 @@ struct MenuButtonLabel: View {
   }
 }
 
-/// 按钮后面的上下箭头，表示点开是选项菜单。
-struct MenuDisclosureMark: View {
+/// 详情页头部只有图标的菜单按钮：图标后面跟向上的箭头，表示按下是展开，不是立刻执行。
+struct HeroMenuLabel: View {
+  let systemImage: String
+
   var body: some View {
-    Image(systemName: AppSymbol.menuDisclosure)
+    HStack(spacing: 12) {
+      Image(systemName: systemImage)
+        .foregroundStyle(.primary)
+      MenuDisclosureMark(systemImage: AppSymbol.actionMenuDisclosure)
+    }
+  }
+}
+
+/// 按钮后面的箭头，表示点开是菜单：选一个值用上下箭头，展开一组操作用 `AppSymbol.actionMenuDisclosure`。
+struct MenuDisclosureMark: View {
+  var systemImage = AppSymbol.menuDisclosure
+
+  var body: some View {
+    Image(systemName: systemImage)
       .font(.caption.bold())
       .foregroundStyle(.secondary)
       .accessibilityHidden(true)

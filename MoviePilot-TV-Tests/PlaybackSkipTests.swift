@@ -228,22 +228,91 @@ final class PlaybackSkipTests: XCTestCase {
     XCTAssertEqual(resolve([(0, "OP"), (90, "[02] Chapter 2")]), [])
   }
 
+  /// 被打断后只补完剩下的时间，显示满 5 秒后不再自动出现；呼出控制条或换了文件才重新计时。
   @MainActor
-  func testHintRearmsOnControlsRevealWithoutRepeatingVoiceOver() {
-    var history = VideoPlayer.SegmentHintHistory()
-    let intro = MediaSegment.intro(start: 0, end: 90)
-    let action = MediaSegmentObserver.Action(generation: 1, segment: intro)
-    XCTAssertTrue(history.show(action, voiceOver: true))
-    history.changePresentation(from: .controls, to: .controls)
-    XCTAssertTrue(history.hasShown)
-    history.changePresentation(from: .controls, to: .hidden)
-    XCTAssertTrue(history.hasShown)
-    history.changePresentation(from: .hidden, to: .controls)
-    XCTAssertFalse(history.hasShown)
-    XCTAssertFalse(history.show(action, voiceOver: true))
-    history.enterSegment()
-    XCTAssertFalse(history.hasShown)
-    XCTAssertTrue(history.show(.init(generation: 2, segment: intro), voiceOver: true))
+  func testHintShowsForFiveSecondsInTotalUntilControlsAreRevealed() {
+    let hint = SegmentHintTimer()
+    let intro = MediaSegmentObserver.Action(generation: 1, segment: .intro(start: 0, end: 90))
+    let credits = MediaSegmentObserver.Action(generation: 1, segment: .credits(start: 1300))
+    let now = ContinuousClock.now
+    XCTAssertFalse(hint.accepts(intro, at: now))
+    hint.offer(intro, at: now)
+    XCTAssertEqual(hint.show(intro, at: now), .seconds(5))
+    XCTAssertTrue(hint.accepts(intro, at: now))
+    XCTAssertFalse(hint.accepts(credits, at: now))
+
+    hint.offer(nil, at: now + .seconds(2))
+    XCTAssertNil(hint.visible)
+    XCTAssertFalse(hint.accepts(intro, at: now + .seconds(2)), "被跳转打断不留宽限")
+    hint.offer(intro, at: now + .seconds(3))
+    XCTAssertEqual(hint.show(intro, at: now + .seconds(3)), .seconds(3))
+    hint.expire(at: now + .seconds(6))
+    XCTAssertNil(hint.visible)
+    XCTAssertTrue(hint.accepts(intro, at: now + .milliseconds(6400)))
+    XCTAssertFalse(hint.accepts(intro, at: now + .milliseconds(6500)))
+
+    hint.offer(nil, at: now + .seconds(7))
+    hint.offer(intro, at: now + .seconds(8))
+    XCTAssertEqual(hint.show(intro, at: now + .seconds(8)), .zero)
+    hint.expire(at: now + .seconds(8))
+    hint.offer(credits, at: now + .seconds(9))
+    XCTAssertEqual(hint.show(credits, at: now + .seconds(9)), .seconds(5), "片头和片尾分开计时")
+    hint.offer(intro, at: now + .milliseconds(13500))
+    hint.offer(credits, at: now + .seconds(14))
+    XCTAssertEqual(hint.show(credits, at: now + .seconds(14)), .zero, "剩不到 1 秒就不再补")
+
+    hint.rearm()
+    XCTAssertEqual(hint.show(credits, at: now + .seconds(15)), .seconds(5))
+    let next = MediaSegmentObserver.Action(generation: 2, segment: intro.segment)
+    hint.expire(at: now + .seconds(20))
+    hint.offer(next, at: now + .seconds(21))
+    XCTAssertEqual(hint.show(next, at: now + .seconds(21)), .seconds(5))
+    hint.offer(nil)
+  }
+
+  @MainActor
+  func testHintRearmRestartsOnlyTheVisibleSegmentAndInterruptUsesTheNewStart() {
+    let hint = SegmentHintTimer()
+    let intro = MediaSegmentObserver.Action(generation: 1, segment: .intro(start: 0, end: 90))
+    let credits = MediaSegmentObserver.Action(generation: 1, segment: .credits(start: 1300))
+    let now = ContinuousClock.now
+    hint.offer(intro, at: now)
+    hint.show(intro, at: now)
+    hint.expire(at: now + .seconds(5))
+    hint.offer(nil, at: now + .milliseconds(5100))
+    XCTAssertFalse(hint.accepts(intro, at: now + .milliseconds(5200)))
+    hint.rearm(at: now + .seconds(6))
+    hint.offer(credits, at: now + .seconds(7))
+    hint.show(credits, at: now + .seconds(7))
+    hint.rearm(at: now + .seconds(11))
+    XCTAssertEqual(hint.visible, credits)
+    hint.offer(nil, at: now + .seconds(12))
+    hint.offer(credits, at: now + .seconds(13))
+    XCTAssertEqual(hint.show(credits, at: now + .seconds(13)), .seconds(4))
+    hint.expire(at: now + .seconds(17))
+    hint.rearm(at: now + .milliseconds(17100))
+    XCTAssertFalse(hint.accepts(credits, at: now + .milliseconds(17110)))
+    hint.offer(intro, at: now + .seconds(18))
+    XCTAssertEqual(hint.show(intro, at: now + .seconds(18)), .zero)
+    hint.offer(nil)
+  }
+
+  @MainActor
+  func testHintRearmCancelsThePreviousExpiration() async throws {
+    let hint = SegmentHintTimer()
+    let intro = MediaSegmentObserver.Action(generation: 1, segment: .intro(start: 0, end: 90))
+    hint.offer(intro)
+    defer { hint.offer(nil) }
+    hint.show(intro)
+    hint.rearm(at: .now - .milliseconds(4800))
+    try await Task.sleep(for: .milliseconds(50))
+    hint.rearm()
+    try await Task.sleep(for: .milliseconds(300))
+    XCTAssertEqual(hint.visible, intro)
+    hint.offer(nil)
+    hint.offer(intro)
+    try await Task.sleep(for: .milliseconds(250))
+    XCTAssertEqual(hint.visible, intro)
   }
 
   func testUnorderedServerNamesAndDuplicateTimestamps() {

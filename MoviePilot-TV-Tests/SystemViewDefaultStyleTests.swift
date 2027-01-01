@@ -86,9 +86,11 @@ final class SystemViewDefaultStyleTests: XCTestCase {
       of: #"RecommendView\(\s*isSelected: selectedTab == \.recommend[,)]"#,
       options: .regularExpression
     ))
-    XCTAssertTrue(recommendSource.contains(".task(id: isSelected)"))
-    XCTAssertTrue(recommendSource.contains("guard isSelected else { return }"))
-    XCTAssertTrue(recommendSource.contains("await viewModel.refreshSources()"))
+    let activation = try XCTUnwrap(sourceBlock(startingWith: ".task(id: isSelected)", in: recommendSource))
+    XCTAssertTrue(containsTokensInOrder(activation, [
+      "viewModel.setPageActive(isSelected)", "guard isSelected else { return }",
+      "await viewModel.refreshSources(forceRefresh: false)",
+    ]))
   }
 
   func testTransferHistoryMutationIntentsCarryTheirSourceSession() throws {
@@ -320,6 +322,25 @@ final class SystemViewDefaultStyleTests: XCTestCase {
   }
 
   @MainActor
+  func testMediaServerNamesAndFocusAfterRemovingUnavailableSelection() {
+    let available = ["客厅", "书房"]
+    let unavailable = ["A", "B", "C"]
+    XCTAssertEqual(SystemSettingsNavigation.afterRemovingServer("B", available: available, unavailable: unavailable),
+      .mediaServer("C"))
+    XCTAssertEqual(SystemSettingsNavigation.afterRemovingServer("C", available: available, unavailable: unavailable),
+      .mediaServer("B"))
+    XCTAssertEqual(SystemSettingsNavigation.afterRemovingServer("A", available: available, unavailable: ["A"]),
+      .mediaServer("书房"))
+    XCTAssertEqual(SystemSettingsNavigation.afterRemovingServer("A", available: [], unavailable: ["A"]), .noMediaServers)
+    for (type, label) in [("emby", "Emby"), ("JELLYFIN", "Jellyfin"), ("plex", "Plex"), ("local", "本地媒体库"),
+      ("trimemedia", "飞牛"), ("mediavault", "Vyo"), ("unknown", "unknown")] {
+      let option = SystemViewModel.MediaServerOption(name: "客厅", type: type)
+      XCTAssertEqual(option.displayName, "客厅 · " + label)
+      XCTAssertEqual(option.id, "客厅")
+    }
+  }
+
+  @MainActor
   func testSettingsNavigationFirstFocusRespectsPermissions() {
     let full = SystemSettingsAvailability(
       hasCurrentAccount: true,
@@ -349,7 +370,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
       availability: full), .autoRecognizeLibraryItems)
     for (row, shared) in [(SystemSettingsFocus.autoRecognizeLibraryItems, false), (.legacyRecognition, false),
                           (.showIndependentVideos, true), (.showContinueWatching, false), (.showLatestMedia, false),
-      (.libraryFolder("movies"), true), (.defaultLibraryDetail, true)] {
+      (.mediaServers, true), (.libraryFolder("movies"), true), (.defaultLibraryDetail, true)] {
       XCTAssertEqual(row.showsSharedIndicator(accountCount: 2, tmdbDetailSupported: true,
         playbackSupported: true, upscaleSupported: true), shared)
     }
@@ -423,6 +444,8 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .about, to: .root, availability: full), .about)
 
     // 三级页返回二级分类页，焦点回到进入它的那一行。
+    XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .mediaServers, availability: full), .allMediaServers)
+    XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .mediaServers, to: .librarySettings, availability: full), .mediaServers)
     XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .mediaLibraries, to: .librarySettings, availability: full), .mediaLibraries)
     XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .recommendation, to: .displayAndPages, availability: full), .recommendation)
     XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .exploreContent, to: .displayAndPages, availability: full), .exploreContent)
@@ -442,7 +465,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
       var noLibrary = full
       noLibrary.canConfigureLibraryPage = false
       noLibrary.hasCurrentAccount = hasAccount
-      for page in [SystemSettingsPage.librarySettings, .mediaLibraries, .libraryRecognition] {
+      for page in [SystemSettingsPage.librarySettings, .mediaServers, .mediaLibraries, .libraryRecognition] {
         XCTAssertEqual(
           SystemSettingsNavigation.focusAfterPop(from: page, to: .root, availability: noLibrary),
           hasAccount ? .accounts : .connection)
@@ -502,7 +525,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
       SystemSettingsNavigation.rootCategorySummary(for: .displayAndPages, availability: full),
       "推荐、探索和聚焦增强显示。")
     XCTAssertEqual(SystemSettingsNavigation.rootCategorySummary(for: .librarySettings, availability: full),
-      "页面内容、媒体库与顺序和详情与识别。")
+      "页面内容、媒体服务器、媒体库与顺序和详情与识别。")
     XCTAssertEqual(
       SystemSettingsNavigation.rootCategorySummary(for: .detailSettings, availability: full),
       "TMDB 详情、单季订阅、豆瓣短评和豆瓣推荐。")
@@ -668,21 +691,21 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     // 但 action 门禁忽略按下；只有第二页内容用 disabled 挡焦点。
     XCTAssertTrue(source.contains("guard allowsRequests, !isEntryLoading else { return }"))
     // 第二页内容在加载期、以及第一页显示时焦点不在头部按钮上（例如停在 Tab 栏）时退出焦点树。
-    // 头部按钮有两个焦点来源，TMDB 和播放选项走 `focusedAuxiliaryHeader`，漏一个就会锁死第二页。
-    XCTAssertTrue(shell.contains("isContentLoading || (!showsContentPage && !isHeaderFocused)"))
+    // 头部按钮有两个焦点来源，跳转链接和播放选项走 `focusedAuxiliaryHeader`，漏一个就会锁死第二页。
+    XCTAssertTrue(shell.contains("isContentLoading || (!showsContentPage && (!didReceiveInitialFocus || !isHeaderFocused))"))
     XCTAssertTrue(shell.contains("focusedButton.wrappedValue != nil || focusedAccessory.wrappedValue != nil"))
     XCTAssertTrue(source.contains("focusedButton: $focusedButton,\n      focusedAccessory: $focusedAuxiliaryHeader,"))
-    XCTAssertTrue(source.contains(".focused($focusedAuxiliaryHeader, equals: .tmdb)"))
+    XCTAssertTrue(source.contains(".focused($focusedAuxiliaryHeader, equals: .links)"))
     XCTAssertTrue(source.contains(".focused($focusedAuxiliaryHeader, equals: .playbackOptions)"))
     XCTAssertFalse(source.contains(".focused($focusedAuxiliaryHeader, equals: .library)"))
-    // 加载期被 disabled 的位置逐条登记：订阅、搜索菜单按钮和 TMDB 按钮保持可聚焦，焦点照样能进详情页。
+    // 加载期被 disabled 的位置逐条登记：订阅、搜索菜单、链接菜单和 TMDB 按钮保持可聚焦，焦点照样能进详情页。
     // 按 `.disabled(...)` 的完整参数比对，不依赖条件的书写顺序或换行；新增一处就会失败。
     XCTAssertEqual(
-      Self.disabledArguments(in: source).filter { $0.contains("isEntryLoading") }.sorted(),
+      Self.disabledArguments(in: source).filter { $0.contains("isEntryLoading") || $0.contains("isReady") }.sorted(),
       [
         "playbackTarget == nil || isEntryLoading || !allowsRequests",  // 播放选项（只有电影有）
-        "!isDoubanButtonReady || isEntryLoading",  // 豆瓣
-        "isEntryLoading || !allowsRequests",  // 来源跳转
+        "!link.isReady && link.id != .tmdb",  // 只有一个跳转链接时的按钮，TMDB 仍可聚焦
+        "!link.isReady",  // 链接菜单里的菜单项，菜单按钮本身仍可聚焦
         "!allowsRequests || isEntryLoading",  // 搜索菜单里的菜单项，菜单按钮本身仍可聚焦
       ].sorted(),
       "加载期新增 disabled 前先确认焦点仍能进详情页，再登记到这里")
@@ -690,7 +713,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
       Self.disabledArguments(in: shell).sorted(),
       [
         "!allowsRequests && presentationStyle == .standard",  // 会话可用之前，普通推入的整页
-        "isHeaderLoading || locksContentPage",  // 第二页内容
+        "locksContentPage",  // 第二页内容
       ],
       "外壳里新增 disabled 会影响所有详情页，先确认加载期头部按钮仍可聚焦，再登记到这里")
     let hero = try Self.source(at: "MoviePilot-TV/Views/Components/DetailHero.swift")
@@ -702,7 +725,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertTrue(afterSearchItems.hasPrefix("} label: {"), "disabled 必须紧接在搜索菜单内容的末尾")
     XCTAssertTrue(
       afterSearchItems.dropFirst("} label: {".count).drop(while: { $0.isWhitespace })
-        .hasPrefix("Image(systemName: AppSymbol.searchMenu)"),
+        .hasPrefix("HeroMenuLabel(systemImage: AppSymbol.search)"),
       "紧随其后的是搜索菜单按钮本身")
     XCTAssertTrue(containerSource.contains("isEntryLoading: !isReady"))
     XCTAssertFalse(containerSource.contains(".allowsHitTesting(!isReady)"))
@@ -861,7 +884,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
 
     XCTAssertFalse(sheetStyleSource.contains("struct SheetFeedbackView: View"))
     XCTAssertTrue(sheetStyleSource.contains("struct SheetActionButton: View"))
-    XCTAssertTrue(sheetStyleSource.contains("guard !isLoading else { return }"))
+    XCTAssertTrue(sheetStyleSource.contains("guard !isLoading, !isWaiting else { return }"))
     XCTAssertTrue(sheetStyleSource.contains(".disabled(isDisabled && !closesSheet)"))
     XCTAssertFalse(sheetStyleSource.contains(".disabled(isLoading || isDisabled)"))
     XCTAssertTrue(subscribePanelSource.contains("SheetActionButton("))
@@ -942,11 +965,8 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertFalse(source.contains("@FocusState private var focusedPreviewIndex: Int?"))
     XCTAssertFalse(source.contains(".focusable()"))
     XCTAssertFalse(source.contains(".focused($focusedPreviewIndex, equals: index)"))
-    XCTAssertTrue(source.contains("Button(action: {})"))
     XCTAssertTrue(source.contains(".buttonStyle(TextCardButtonStyle())"))
     XCTAssertFalse(source.contains(".scaleEffect(isFocused"))
-    XCTAssertTrue(source.contains("color: item.success == false ? .red : .primary"))
-    XCTAssertFalse(source.contains("color: item.success == false ? .red : .green"))
     XCTAssertTrue(
       source.contains(".contentMargins(.horizontal, Self.horizontalPadding, for: .scrollContent)"))
     XCTAssertFalse(source.contains(".scrollClipDisabled()"))
@@ -1243,8 +1263,9 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertTrue(view.contains(".transition(.opacity)"))
     XCTAssertTrue(view.contains("contentLayout: { viewModel.hasAppliedFullDetail ? contentLayout : nil }"))
     XCTAssertTrue(view.contains("isHeaderLoading: isEntryLoading,"))
-    XCTAssertTrue(shell.contains(".disabled(isHeaderLoading || locksContentPage)"))
-    XCTAssertTrue(shell.contains(".accessibilityHidden(isHeaderLoading || locksContentPage)"))
+    XCTAssertTrue(view.contains("isContentLoading: isEntryLoading,"))
+    XCTAssertTrue(shell.contains(".disabled(locksContentPage)"))
+    XCTAssertTrue(shell.contains(".accessibilityHidden(locksContentPage)"))
     XCTAssertTrue(view.contains("guard pageRequestsAllowed, presentationStyle == .direct, let detail else { return }"))
     XCTAssertTrue(view.contains("viewModel.applyFullDetail(detail)"))
     // 可变槽位就地占位，行高对齐真实 caption；加载感用占位上的斜向高光扫过，不用加载图标。

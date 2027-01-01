@@ -115,6 +115,13 @@ struct EpisodePanelSelection {
     return .episode(selected, versionItemID: id)
   }
 
+  /// 版本还没读完，或按钮暂时不能用时，先按这份文件占住「标为已看」的位置。确定没有这个按钮时为 nil。
+  func pendingWatchMarkTarget(failed: Bool) -> WatchMarkTarget? {
+    guard !failed, request != nil, let selected = choice.file else { return nil }
+    if active != nil { return watchMarkTarget(rechecking: false, saving: false) }
+    return .episode(selected, versionItemID: nil)
+  }
+
   var playTitle: String {
     panel.proceedsDespiteWarning && choice.file?.usesCardPermission != true ? "仍要播放" : "播放"
   }
@@ -137,12 +144,15 @@ struct EpisodePanelSelection {
     let preview = active?.details.candidate
     let dateWarning = current?.match?.requiredCardDate != nil && preview?.match?.acceptsCardPlayback == false
     let displayed = preview?.isManualOnly == true || dateWarning ? preview : current
+    let content: EpisodeEntry.Panel
     if pending.catalogUnavailable {
       // 试看入库状态可以跨重读保留，但不能替代本轮服务器目录。
-      panel = .init(.caution, "未能读取媒体服务器配置", entry.availability?.message, buttons: [.recheck])
+      content = .init(.caution, "未能读取媒体服务器配置", entry.availability?.message, buttons: [.recheck])
     } else {
-      panel = offersPlayback ? Self.panel(for: entry, chosen: dateWarning ? displayed : selection, current: displayed) : entry.panel
+      content = offersPlayback ? Self.panel(for: entry, chosen: dateWarning ? displayed : selection, current: displayed) : entry.panel
     }
+    // 取消针对本机的试看订阅，和文件是否可播、服务器目录是否可读无关。
+    panel = entry.cancellableSubscriptionID.map { content.adding(.cancelTrial(subscriptionID: $0)) } ?? content
     // 选轨已经绑定预览的文件。仅因仍在搜索、保留草稿而锁定它，不代表用户另选了副本。
     let lockFile = dateWarning || displayed?.isManualOnly == true || pin?.selectedFromMenu == true
       || (active?.pick == nil && (searching || selection != nil))
@@ -169,9 +179,7 @@ struct EpisodePanelSelection {
     } else {
       panel = EpisodeEntry(availability: .playable(server: current.id.server)).panel
     }
-    guard current.sidecar == .canCheck, !panel.buttons.contains(.recheck) else { return panel }
-    return .init(panel.tone, panel.headline, panel.detail, buttons: panel.buttons + [.recheck],
-      proceedsDespiteWarning: panel.proceedsDespiteWarning, trialNote: panel.trialNote)
+    return current.sidecar == .canCheck ? panel.adding(.recheck) : panel
   }
 }
 
@@ -213,6 +221,8 @@ struct EpisodeActionSheet: View {
   @State private var file: EpisodePanelFile?
   /// 只延续本面板按下重读后、清单已返回但对应轨道仍未就绪的加载状态。
   @State private var pendingTrackRetry: Int?
+  /// 用户在本面板按下重读，到这一轮清单读完为止。自动核对不算，不让按钮转圈。
+  @State private var isReloading = false
   @State private var pin: EpisodePanelFile.Pin?
   private var chosen: EpisodeFileCandidate? { pin?.candidate }
   @State private var pending: EpisodeFileCandidate?
@@ -249,13 +259,12 @@ struct EpisodeActionSheet: View {
   private var fileRequest: EpisodePanelFile.Request? { presentation.request }
   private var activeFile: EpisodeFileSelection? { presentation.active }
   private var readingRetry: Bool {
-    load.isRetrying || (pendingTrackRetry == retry && fileRequest?.retry == retry && activeFile == nil && fileProblem == nil)
+    (isReloading && load.isRetrying) || (pendingTrackRetry == retry && fileRequest?.retry == retry && activeFile == nil && fileProblem == nil)
   }
 
-  private var fileProblem: String? {
-    if file?.request == fileRequest && file?.failed == true { return "未能读取文件信息，请重新读取" }
-    return problem
-  }
+  private var fileFailed: Bool { file?.request == fileRequest && file?.failed == true }
+
+  private var fileProblem: String? { fileFailed ? "未能读取文件信息，请重新读取" : problem }
 
   /// 列表首项改变后，起播仍要复核面板正在显示的文件。
   private var displayedChoice: EpisodePanelFile.Pin? {
@@ -331,6 +340,7 @@ struct EpisodeActionSheet: View {
       if !Task.isCancelled, pendingTrackRetry == request.retry { pendingTrackRetry = nil }
     }
     .onChange(of: load) { _, state in
+      if !state.isReading, !state.blocksControls { isReloading = false }
       if state == .ready, fileRequest?.retry != pendingTrackRetry { pendingTrackRetry = nil }
     }
     .alert(pending?.remembered == true ? "不再优先播放这个文件？" : "以后优先播放这个文件？",
@@ -528,12 +538,13 @@ struct EpisodeActionSheet: View {
         }
         if !pendingFiles.catalogUnavailable {
           let selected = presentation.choice.file
-          if let favorites, let favoriteChild {
-            ChildFavoriteButton(favorites: favorites, child: favoriteChild.selecting(selected),
+          if let favorites, let child = favoriteChild?.selecting(selected) {
+            ChildFavoriteButton(favorites: favorites, child: child, expected: favorites.expects(child),
               watchMarks: selected == nil && chosen == nil && !isRechecking && saving == nil ? watchMarks : nil)
           }
-          if let watchMarks, selectedDisc == nil, let target = presentation.watchMarkTarget(rechecking: isRechecking, saving: saving != nil) {
-            WatchMarkButton(marks: watchMarks, target: target)
+          let mark = presentation.watchMarkTarget(rechecking: isRechecking, saving: saving != nil)
+          if let watchMarks, selectedDisc == nil, let target = mark ?? presentation.pendingWatchMarkTarget(failed: fileFailed) {
+            WatchMarkButton(marks: watchMarks, target: target, waitingForDetail: mark == nil)
           }
         }
       }
@@ -602,9 +613,15 @@ struct EpisodeActionSheet: View {
     }
   }
 
+  /// 刷新后还在核对用户改过的版本、音轨、字幕或原盘标题，读完才能按原来的选择起播。
+  private var isRestoringChoice: Bool {
+    guard selectedDisc == nil else { return false }
+    return file?.isRestoringPick(for: fileRequest) == true
+      || (discs.manualTitle && file?.restoringSelection(for: fileRequest)?.discTitlePick != nil)
+  }
+
   private var canPlay: Bool {
-    guard selectedPanel.buttons.contains(.play), !isRechecking, saving == nil else { return false }
-    if selectedDisc == nil, discs.manualTitle, file?.restoringSelection(for: fileRequest)?.discTitlePick != nil { return false }
+    guard selectedPanel.buttons.contains(.play), !isRechecking, !isRestoringChoice, saving == nil else { return false }
     return selectedDisc != nil || Self.canStartPlayback(
       chosen: chosen, current: current, needsConfirmation: entry.uncertainMatch?.match.requiresManualConfirmation == true,
       file: file, request: fileRequest)
@@ -624,11 +641,14 @@ struct EpisodeActionSheet: View {
     let systemImage: String
     var loadingTitle = ""
     var isLoading = false
+    var isWaiting = false
     let cautious = selectedPanel.proceedsDespiteWarning
     switch button {
     case .play:
       title = selectedDisc == nil ? presentation.playTitle : "播放"
       systemImage = AppSymbol.play
+      // 刷新和核对选择时灰着但不禁用，焦点能留在「播放」上，读完直接能按。
+      isWaiting = isRechecking || isRestoringChoice
     case .startTrial(let isRetry):
       title = cautious ? "仍要试看" : isRetry ? "重新试看" : "试看"
       systemImage = AppSymbol.subscriptionTrial
@@ -646,12 +666,13 @@ struct EpisodeActionSheet: View {
       let reload = readingRetry || !incompleteServers.isEmpty || fileProblem != nil || entry.availabilityFailed
       title = reload ? "重新读取" : "重新核对"
       systemImage = AppSymbol.retry
-      loadingTitle = reload ? "读取中" : "检查中"
-      isLoading = isSearching || readingRetry
+      loadingTitle = "读取中"
+      isLoading = readingRetry
+      isWaiting = isRechecking && !readingRetry
     }
     return SheetActionButton(
-      title: title, systemImage: systemImage, loadingTitle: loadingTitle, isLoading: isLoading,
-      isDisabled: saving != nil || (button == .play && !canPlay)
+      title: title, systemImage: systemImage, loadingTitle: loadingTitle, isLoading: isLoading, isWaiting: isWaiting,
+      isDisabled: saving != nil || (button == .play && !canPlay && !isWaiting)
     ) {
       guard button.isEnabled else {
         reasonHighlights += 1
@@ -663,7 +684,10 @@ struct EpisodeActionSheet: View {
       if button == .play, discs.manualTitle, let pick = titlePick {
         return onAction(button, .init(file: presentation.choice.file ?? pick.candidate, isFileChosen: true, pick: pick))
       }
-      if button == .recheck { pendingTrackRetry = retry + 1 }
+      if button == .recheck {
+        pendingTrackRetry = retry + 1
+        isReloading = true
+      }
       onAction(button, presentation.choice)
     }
     // 用不了的按钮仍能聚焦，没聚焦时调暗。

@@ -222,7 +222,8 @@ class SubscribeSheetViewModel: ObservableObject {
   /// 规则类设置行的可选值。
   var ruleOptions: SubscribeRuleOptions {
     SubscribeRuleOptions(
-      sites: sites, downloaders: downloaders, savePaths: savePathOptions, filterGroups: filterGroups)
+      sites: sites, downloaders: downloaders, savePaths: DownloadDirectory.choices(directories, for: .subscription),
+      filterGroups: filterGroups)
   }
 
   /// 分辨率的显示名；值不在选项里时照原样显示。
@@ -250,11 +251,44 @@ class SubscribeSheetViewModel: ObservableObject {
       && SubscribeIdentityResetConfirmation.backendResetsProgress(version: apiService.backendVersion)
   }
 
-  var saveVersion: BackendVersion { apiService.backendVersion }
+  private static let searchIntervalMinimumVersion = "v3.0.0"
+  @Published private(set) var supportsSearchInterval = false
 
-  var savePathOptions: [String] {
-    SubscribeRuleChoices.savePaths(from: directories)
+  // 非法输入留在原框里供修改，只有清空才表示恢复系统默认。
+  @Published private var invalidIntervalText: String?
+
+  var searchIntervalText: String {
+    get { invalidIntervalText ?? subscribe.search_interval.map(String.init) ?? "" }
+    set {
+      let text = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+      if text.isEmpty {
+        subscribe.search_interval = nil
+      } else if let hours = Int(text), (1...8760).contains(hours) {
+        subscribe.search_interval = hours
+      } else {
+        invalidIntervalText = newValue
+        return
+      }
+      invalidIntervalText = nil
+    }
   }
+
+  var searchIntervalError: String? {
+    invalidIntervalText == nil ? nil : "搜索周期请填 1 到 8760 的整数，或留空。"
+  }
+
+  var hasUnsupportedIntervalEdit: Bool {
+    !supportsSearchInterval && (invalidIntervalText != nil || subscribe.search_interval != original.search_interval)
+  }
+
+  func discardUnsupportedIntervalEdit() {
+    guard hasUnsupportedIntervalEdit, !isSaving, !mustClose else { return }
+    invalidIntervalText = nil
+    subscribe.search_interval = original.search_interval
+    if case .failure = saveIssue { saveIssue = nil }
+  }
+
+  var saveVersion: BackendVersion { apiService.backendVersion }
 
   init(request: SubscriptionEditorRequest, apiService: APIService) {
     self.subscribe = request.subscribe
@@ -262,6 +296,10 @@ class SubscribeSheetViewModel: ObservableObject {
     self.isNewSubscription = request.isNewSubscription
     self.apiService = apiService
     self.owner = apiService.sessionScope
+    apiService.backendVersionChanges.prepend(apiService.backendVersion)
+      .map { $0.supportsReading(Self.searchIntervalMinimumVersion) }
+      .removeDuplicates()
+      .assign(to: &$supportsSearchInterval)
     ruleAccessObservation = apiService.ruleAccessChanges.sink { [weak self] _ in
       guard let self, ownsCurrentSession, !shouldRollbackCreatedSubscription else { return }
       if case .idle = ruleGroupOptions { return }
@@ -323,9 +361,9 @@ class SubscribeSheetViewModel: ObservableObject {
     // 2. 加载配置选项
     do {
       if !isNewSubscription, try !canEditSubscription(original) { return false }
-      async let sitesTask = apiService.fetchSites()
-      async let downloadersTask = apiService.fetchDownloadClients()
-      async let directoriesTask = apiService.fetchDownloadDirectories()
+      async let sitesTask = apiService.fetchSitesOptions()
+      async let downloadersTask = apiService.fetchDownloadClientsOptions()
+      async let directoriesTask = apiService.fetchDownloadDirectoriesOptions()
 
       let (s, d, dir) = try await (sitesTask, downloadersTask, directoriesTask)
       try apiService.validateSessionSnapshot(sessionSnapshot)
@@ -384,7 +422,7 @@ class SubscribeSheetViewModel: ObservableObject {
       defer { if !Task.isCancelled { self?.filterGroupTask = nil } }
       do {
         try apiService.validateSessionSnapshot(snapshot)
-        let groups = try await apiService.fetchFilterRuleGroups()
+        let groups = try await apiService.fetchFilterRuleGroupsOptions()
         try apiService.validateSessionSnapshot(snapshot)
         guard let self else { return }
         guard canPublishLoadResult(from: snapshot), !shouldRollbackCreatedSubscription,
@@ -817,7 +855,7 @@ class SubscribeSheetViewModel: ObservableObject {
   /// 已经保存成功、只是后面的启用或搜索失败时，再调用不会重新保存：设置没改过就只补做没完成的步骤；
   /// 保存后又改了设置，才只写这次的改动。
   func save(from version: BackendVersion? = nil, onSave: ((Subscribe) -> Void)? = nil) async -> Bool {
-    guard !isSaving, !mustClose, !shouldRollbackCreatedSubscription, ownsCurrentSession,
+    guard !isSaving, !mustClose, searchIntervalError == nil, !shouldRollbackCreatedSubscription, ownsCurrentSession,
       createdSubscriptionReceipt == nil || hasPreparedSubscription else { return false }
     let savedDraft = subscribe
     // 本次新建且尚未保存的暂停记录没有历史进度，首次保存只需核对写入协议。
@@ -876,6 +914,10 @@ class SubscribeSheetViewModel: ObservableObject {
     do {
       guard apiService.accessPolicy.canSubscribe, let profileKey = apiService.profileKey else {
         return false
+      }
+      if savedDraft.search_interval != original.search_interval,
+        !apiService.backendVersion.confirmedSupports(Self.searchIntervalMinimumVersion) {
+        throw BackendChanged.server
       }
       if ownsCreatedSubscription, currentCreatedSubscriptionReceipt() == nil {
         try await revalidatePreparedReceipt(from: snapshot, followUpOnly: !needsWrite)

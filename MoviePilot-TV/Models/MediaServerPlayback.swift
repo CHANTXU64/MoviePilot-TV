@@ -192,6 +192,33 @@ nonisolated enum PlaybackLog {
   }
 }
 
+/// 选择在同一 MoviePilot 的账号间共用。只记录手动改动的名称，不从某个账号的可见列表反推其余服务器。
+nonisolated enum MediaServerSelection: Equatable, Sendable {
+  case excluding(Set<String>)
+  case only(Set<String>)
+
+  static let all = Self.excluding([])
+  static let disabled = Self.only([])
+
+  func contains(_ name: String) -> Bool {
+    switch self {
+    case .excluding(let names): !names.contains(name)
+    case .only(let names): names.contains(name)
+    }
+  }
+
+  func setting(_ name: String, enabled: Bool) -> Self {
+    switch self {
+    case .excluding(var names):
+      if enabled { names.remove(name) } else { names.insert(name) }
+      return .excluding(names)
+    case .only(var names):
+      if enabled { names.insert(name) } else { names.remove(name) }
+      return .only(names)
+    }
+  }
+}
+
 /// 应用内播放入口的统一判断，首页和详情页共用；单台服务器能否播放只看服务器目录摘要（`PlaybackServerPool.catalog`）。
 nonisolated struct InAppPlaybackAvailability {
   /// 直连需要季集列表的 TMDB 单集 ID 和入库条目所属的服务器。普通账号的入口与经 MoviePilot 播放使用同一版本门槛。
@@ -225,6 +252,7 @@ nonisolated struct InAppPlaybackAvailability {
     var canReadLatest = true
     var loadsCatalogOnly = false
     var supportsLocalMediaServer = false
+    var mediaServerSelection: MediaServerSelection = .all
   }
 
   /// 管理员在旧版也能浏览和跳转媒体库。浏览不受本机播放开关影响。
@@ -326,22 +354,6 @@ nonisolated enum PlaybackPreferences {
   static let discScanDiagnosticsKey = "playback.discScanDiagnostics"
   static let nativeVideoFrameDiagnosticsKey = "playback.nativeVideoFrameDiagnostics"
   #endif
-
-  static let upscalesFullHDVideoKey = "upscalesFullHDVideo"
-  /// 1080p 上采样默认关：引擎为此把会话切到软件解码路径，GPU 每帧多几毫秒，让用户自己权衡。
-  static let defaultUpscalesFullHDVideo = false
-
-  /// 把 SDR 1080p 片源放大到显示尺寸（`LoadOptions.upscalesFullHDVideo`）：缩放比能重复时（到 4K 的 2x）走
-  /// libplacebo 的 EWA Lanczos（见 `AetherPlayer.makeLoadOptions`），其他比例和持续超帧预算回落走可分离 Lanczos-3。
-  /// 引擎按「任一轴大于 1280x720 且不超过 1920x1080」取片源，所以 720p 及以下才真的不受影响；
-  /// HDR、杜比视界、显示尺寸不大于片源、无线 AirPlay 的会话也由引擎另走原路。
-  static var upscalesFullHDVideo: Bool {
-    bool(forKey: upscalesFullHDVideoKey, default: defaultUpscalesFullHDVideo)
-  }
-
-  static func setUpscalesFullHDVideo(_ enabled: Bool) {
-    UserDefaults.standard.set(enabled, forKey: upscalesFullHDVideoKey)
-  }
 
   static let losslessSurroundAudioKey = "losslessSurroundAudio"
   /// 无损环绕声默认关：引擎看不出音响接的是 eARC 还是老 ARC（开着「连续音频连接」时 tvOS 对所有 HDMI 设备都报 32 声道），
@@ -521,6 +533,17 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
 
   mutating func assignLibrarySeries(_ id: String) {
     if kind == .episode && seriesID == nil { seriesID = id }
+  }
+
+  /// 等待本人清单时只展示分集资料。不能从上次读取继承进度、可播性或文件核验时间。
+  func directoryPreview() -> Self {
+    var preview = Self(
+      id: id, kind: kind, name: name, seriesName: seriesName, seasonNumber: seasonNumber,
+      episodeNumber: episodeNumber, runtimeSeconds: runtimeSeconds, hasFile: false,
+      premiereDate: premiereDate, seriesID: seriesID, overview: overview,
+      communityRating: communityRating, officialRating: officialRating, thumbnailURL: thumbnailURL)
+    preview.episodeSeasonID = episodeSeasonID
+    return preview
   }
 
   init(
@@ -1083,7 +1106,7 @@ nonisolated enum LibraryItemLink: Equatable, Sendable {
 
 /// 详情页条目在服务器上应有的样子：条目类型，以及详情里已知的外部编号（TMDB、IMDb、TVDB、豆瓣、Bangumi）。
 /// 详情页只拿到 MoviePilot 入库表里的条目 ID，它可能来自别的服务器，不同服务器的数字 ID 还会撞号。
-nonisolated struct LibraryItemExpectation: Equatable, Sendable {
+nonisolated struct LibraryItemExpectation: Hashable, Sendable {
   /// 条目类型（电影 / 剧集）；MoviePilot 媒体类型无法对应时为 nil，不比类型。
   let kind: ServerMediaItem.Kind?
   /// 来源（小写，`themoviedb` 记作 `tmdb`）→ 编号；0、负数等无效编号不收（见 `ExternalMediaID.valid`）。

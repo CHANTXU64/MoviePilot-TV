@@ -475,7 +475,7 @@ struct SubscribeSeasonContentView: View {
     let episodeCount = season.episode_count ?? 0
     let bottomLeft = statusText.map { "\(episodeCount) 集 · \($0)" }
 
-    // 卡片只显示状态，不写「订阅」这类操作提示：按下打开季面板，在面板里订阅或取消。
+    // 卡片只显示状态，不写「订阅」这类操作提示：按下和长按都打开季面板，在面板里订阅或取消。
     MediaCard(
       title: title,
       posterUrl: apiService.getSeasonPosterURL(
@@ -493,43 +493,18 @@ struct SubscribeSeasonContentView: View {
       action: { selectedSeasonDetail = card },
       onFocus: onFocus
     )
-    .compositingGroup()
-    .contextMenu {
-      if let action = panel.action {
-        switch action {
-        case .cancelTrial:
-          Button(role: .destructive) {
-            guard !panel.isProcessing, let seasonNumber = season.subscriptionSeason else { return }
-            viewModel.episodeTrialNoticeSeason = seasonNumber
-          } label: {
-            Label(EpisodeTrialHoldNotice.cancelTitle, systemImage: AppSymbol.unsubscribe)
-          }
-        case .unsubscribe:
-          Button(role: .destructive) {
-            guard !panel.isProcessing else { return }
-            performSeasonAction(season, isSubscribed: true)
-          } label: {
-            Label("取消订阅", systemImage: AppSymbol.unsubscribe)
-          }
-        case .subscribe:
-          Button {
-            performSeasonAction(season, isSubscribed: false)
-          } label: {
-            Label("订阅", systemImage: AppSymbol.subscribe)
-          }
-        }
-      }
-    }
+    .cardLongPress { selectedSeasonDetail = card }
   }
 
-  /// 卡片角标、长按菜单和季面板共享同一季的状态。未知季只展示元数据。
+  /// 卡片角标和季面板共享同一季的状态。未知季只展示元数据。
   func seasonPanel(for season: TmdbSeason) -> SeasonDetailSheet.Panel {
     guard let seasonNumber = season.subscriptionSeason else { return .init() }
     let isSubscribed = viewModel.isSeasonSubscribed(seasonNumber)
     let isHeldByTrial = viewModel.isSeasonHeldByEpisodeTrial(seasonNumber)
     let isCancellingTrial = viewModel.isSeasonCancellingTrial(seasonNumber)
     let isProcessing = viewModel.isSeasonSubscribing(seasonNumber)
-    var panel = SeasonDetailSheet.Panel(libraryStatus: viewModel.getStatusText(season: seasonNumber))
+    var panel = SeasonDetailSheet.Panel(
+      libraryStatus: viewModel.getStatusText(season: seasonNumber), isInLibrary: viewModel.isSeasonInLibrary(seasonNumber))
     if isHeldByTrial {
       panel.subscriptionBadge = "试看中"
       panel.subscriptionStatus = isCancellingTrial ? "正在取消试看" : "试看中"
@@ -595,6 +570,8 @@ struct SeasonDetailSheet: View {
 
   struct Panel: Equatable {
     var libraryStatus: String?
+    /// 媒体库里至少有这一季的一部分，收藏和已看按钮先占住位置。
+    var isInLibrary = false
     var subscriptionBadge: String?
     var subscriptionStatus: String?
     /// nil 表示只能看（比如试看中但当前账号不能取消）。
@@ -643,7 +620,8 @@ struct SeasonDetailSheet: View {
           actionButton(action)
         }
         if let favorites, let favoriteChild {
-          ChildFavoriteButton(favorites: favorites, child: favoriteChild, watchMarks: watchMarks)
+          ChildFavoriteButton(
+            favorites: favorites, child: favoriteChild, expected: panel.isInLibrary, watchMarks: watchMarks)
         }
       }
     }

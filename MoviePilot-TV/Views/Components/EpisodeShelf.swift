@@ -83,6 +83,8 @@ struct EpisodeShelf<Controls: View, Card: View>: View {
   var groupID: String? = nil
   /// 开始浏览前停在哪一集，例如接着看的那一集。
   var hintedEpisodeID: MoviePilotEpisode.ID? = nil
+  /// 行头最多排几颗选季胶囊，见 `SeasonChipLimit`。
+  var seasonChipLimit = SeasonChipLimit.standard
   /// 首屏底部只露出卡片，翻到第二页才显示行头。
   let showsHeader: Bool
   /// 行头右侧有没有能接焦点的控件，条件要和 `controls` 实际画出来的一致。
@@ -90,9 +92,10 @@ struct EpisodeShelf<Controls: View, Card: View>: View {
   let focus: FocusState<EpisodeRowFocus?>.Binding
   let focusedSeason: FocusState<Int?>.Binding
   let onSelectSeason: (Int) -> Void
-  /// 焦点进入某一季的单集：从这时起按用户的位置停留，不再跟着默认季变。
-  let onBrowse: (Int) -> Void
-  @ViewBuilder let controls: Controls
+  /// 只上报实际获焦的单集，自动定位到续播集不算用户浏览。
+  let onBrowse: (MoviePilotEpisode) -> Void
+  /// 展开时沿用本行的焦点入口，传递它在整季中的位置。
+  @ViewBuilder let controls: (_ episodeOffset: Int?) -> Controls
   @ViewBuilder let card: (MoviePilotEpisode, Bool) -> Card
 
   /// 横排上报的浏览位置，绑定到对应的剧集组和页首集。
@@ -146,15 +149,18 @@ struct EpisodeShelf<Controls: View, Card: View>: View {
     HStack(spacing: 20) {
       if let season, EpisodeShelfHeader.showsSeasonControls(seasonNumber: season, seasonCount: seasons.count) {
         EpisodeSeasonPicker(
-          options: seasons, selection: season, showsMenuTitle: true, focused: focusedSeason,
-          onSelect: onSelectSeason)
+          options: seasons, selection: season, limit: seasonChipLimit, showsMenuTitle: true,
+          focused: focusedSeason, onSelect: onSelectSeason)
+          // 先排选季，剩下的再给右边：不然右边按钮多时只分到一半宽度，文字会被截短。
+          .layoutPriority(1)
       } else {
         // 只有独立标题才上移；菜单变体里「剧集」紧贴选季按钮，一起留在原位才不会错位。
         EpisodeShelfTitle(text: seasons.first?.title ?? "剧集")
           .focusLiftHeaderPart()
       }
       Spacer(minLength: 0)
-      HStack(spacing: 20) { controls }
+      let entry = entryEpisodeID
+      HStack(spacing: 20) { controls(content.episodes.firstIndex { $0.id == entry }) }
     }
     .font(.callout)
     .padding(.horizontal, 81)
@@ -179,9 +185,9 @@ struct EpisodeShelf<Controls: View, Card: View>: View {
         card: card
       )
       .id(rowID)
-      .onChange(of: focusedID != nil, initial: true) { _, focused in
-        guard focused, let season = page.first?.seasonNumber else { return }
-        onBrowse(season)
+      .onChange(of: focusedID, initial: true) { _, id in
+        guard let id, let episode = page.first(where: { $0.id == id }) else { return }
+        onBrowse(episode)
       }
     case .status(let status, let retry):
       EpisodeShelfStatusRow(status: status, focus: focus, stillSize: EpisodeCardLayout.stillSize, retry: retry)
@@ -193,17 +199,36 @@ struct EpisodeShelf<Controls: View, Card: View>: View {
   }
 }
 
+/// 选季最多排几颗胶囊（含特别篇），多了改用下拉菜单。
+///
+/// 按右边的按钮都出现时也放得下来定，不看当时空多少：集数范围等按钮要等这一季读完才出现，
+/// 看空位的话，切季时选季会在胶囊和菜单之间来回变。
+enum SeasonChipLimit: Int {
+  /// 右边只有集数范围和展开。
+  case standard = 7
+  /// 展开网格：右边有剧集组和标为已看。
+  case grid = 5
+  /// 详情页没有分季行时，剧集组、标为已看、集数范围和展开都在右边。
+  case crowdedShelf = 4
+
+  /// 季名长的也算多。「第 1 季」是 5 个字。
+  func allows(_ titles: [String]) -> Bool {
+    titles.count <= rawValue && titles.reduce(0) { $0 + $1.count } <= max(24, rawValue * 5)
+  }
+}
+
 /// 选季：季少时是一排胶囊，季多或季名放不下时改用下拉菜单。剧集行和展开网格共用。
 struct EpisodeSeasonPicker: View {
   let options: [EpisodeSeasonOption]
   let selection: Int
+  let limit: SeasonChipLimit
   /// 菜单左边要不要写「剧集」。已有页面标题时不写。
   let showsMenuTitle: Bool
   let focused: FocusState<Int?>.Binding
   let onSelect: (Int) -> Void
 
   var body: some View {
-    if MediaDetailEpisodeSeasons.fitsChips(titles: options.map(\.title)) {
+    if limit.allows(options.map(\.title)) {
       // 同一行的季按钮与剧集组都直接参与横向焦点；季名放不下时改用菜单。
       ViewThatFits(in: .horizontal) {
         HStack(spacing: 20) {
@@ -252,10 +277,10 @@ private struct EpisodeShelfTitle: View {
   }
 }
 
-/// 一季分成几页时选看哪一段，例如「1–50 集」。
+/// 一季分成几页时选看哪一段，例如「1–20 集」。
 struct EpisodePageRangePicker: View {
   let episodes: [MoviePilotEpisode]
-  let pageSize: Int
+  let pages: [Range<Int>]
   /// 当前页第一集的位置。
   let offset: Int
   let onSelect: (Int) -> Void
@@ -264,7 +289,7 @@ struct EpisodePageRangePicker: View {
     ShelfMenuPicker(
       title: "集数范围",
       selection: Binding(get: { offset }, set: onSelect),
-      options: DetailPageRanges.ranges(count: episodes.count, size: pageSize).map { range in
+      options: pages.map { range in
         PickerOption(
           title: DetailPageRanges.title(for: range, numbers: episodes[range].map(\.episodeNumber), unit: "集"),
           value: range.lowerBound

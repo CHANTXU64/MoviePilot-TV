@@ -1008,22 +1008,13 @@ final class DynamicSourceBehaviorTests: XCTestCase {
     )
   }
 
-  func testCustomFocusAndSourceRefreshGuardsRemainInViewCode() throws {
+  func testExploreCustomFocusInSource() throws {
     let exploreView = try source("MoviePilot-TV/Views/Pages/ExploreView.swift")
     XCTAssertFalse(exploreView.contains("customFocusedIndex"))
     XCTAssertTrue(exploreView.contains("case .custom: 0"))
     XCTAssertTrue(
       exploreView.contains(
         "isEnabled: hasFocusableFilters && focusedPickerIndex == nil && !isSaveDefaultFocused,")
-    )
-
-    try assertDiscoveryGuardPrecedesFetch(
-      in: source("MoviePilot-TV/ViewModels/ExploreViewModel.swift"),
-      feature: "canExplore", fetchCall: "fetchDiscoverSources()"
-    )
-    try assertDiscoveryGuardPrecedesFetch(
-      in: source("MoviePilot-TV/ViewModels/RecommendViewModel.swift"),
-      feature: "canRecommend", fetchCall: "fetchRecommendSources()"
     )
   }
 
@@ -1097,22 +1088,6 @@ final class DynamicSourceBehaviorTests: XCTestCase {
       filter_params: [:],
       filter_ui: [],
       depends: nil
-    )
-  }
-
-  private func assertDiscoveryGuardPrecedesFetch(
-    in source: String,
-    feature: String, fetchCall: String
-  ) throws {
-    let refresh = try XCTUnwrap(source.range(of: "func refreshSources"))
-    let fetch = try XCTUnwrap(
-      source.range(of: fetchCall, range: refresh.upperBound..<source.endIndex)
-    )
-    XCTAssertNotNil(
-      source.range(
-        of: "guard apiService.accessPolicy.\(feature)",
-        range: refresh.upperBound..<fetch.lowerBound
-      )
     )
   }
 

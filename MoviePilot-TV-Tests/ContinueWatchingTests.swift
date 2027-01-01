@@ -591,7 +591,12 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     stub.setLatestResult(server: "emby", .success)
     await viewModel.refreshData()
     viewModel.selectedLatestMediaServer = "emby"
-    XCTAssertFalse(viewModel.latestMedia.isEmpty)
+    let oldLatest = try XCTUnwrap(viewModel.latestMedia.first)
+    let oldResume = try XCTUnwrap(viewModel.continueWatching.first)
+    let original = try embyDestination(service)
+    XCTAssertEqual(oldLatest.homeDestination, original)
+    XCTAssertEqual(viewModel.continueWatchingAction(for: oldResume, server: "emby"),
+      .play(.serverEpisode(serverName: "emby", itemID: "e1", destination: original)))
     let latestReads = requestCount(path: "/api/v1/mediaserver/latest")
     stub.setServersBody(
       #"{"value":[{"name":"emby","type":"emby","enabled":true,"config":{"host":"http://new.local","apikey":"new"}}]}"#)
@@ -599,6 +604,14 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     XCTAssertEqual(requestCount(path: "/api/v1/mediaserver/latest"), latestReads + 1)
     XCTAssertEqual(viewModel.latestMedia.map(\.title), ["Emby Latest"])
     XCTAssertEqual(viewModel.latestMediaServers, ["emby"])
+    let replacement = try embyDestination(service)
+    XCTAssertNotEqual(replacement, original)
+    XCTAssertEqual(viewModel.latestMedia.first?.homeDestination, replacement)
+    let fresh = try XCTUnwrap(viewModel.continueWatching.first)
+    XCTAssertEqual(oldResume.id, fresh.id)
+    XCTAssertEqual(viewModel.continueWatchingAction(for: oldResume, server: "emby"), .detail)
+    XCTAssertEqual(viewModel.continueWatchingAction(for: fresh, server: "emby"),
+      .play(.serverEpisode(serverName: "emby", itemID: "e1", destination: replacement)))
     await viewModel.refreshContinueWatching()
     XCTAssertEqual(requestCount(path: "/api/v1/mediaserver/latest"), latestReads + 1, "目录未变时不重复读另一行")
   }
@@ -715,6 +728,7 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     try await waitUntil { Self.playingReads(server: "emby") == 1 }
     stub.setServersBody(HomeContinueWatchingURLProtocol.serversBody(jellyfinEnabled: false))
     stub.setPlayingBody(server: "emby", Self.resumeBody(percent: 64))
+    service.mediaServerCacheTimeForTesting = Date().addingTimeInterval(301)
     await viewModel.refreshData(includeContinueWatching: false)
     gate.signal()
     await slow.value
@@ -731,6 +745,7 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     stub.setServersBody(
       #"{"value":[{"name":"emby","type":"emby","enabled":true,"config":{"host":"http://new.local","apikey":"new"}},{"name":"jellyfin","type":"jellyfin","enabled":true}]}"#)
     stub.setPlayingResult(server: "emby", .httpStatus500)
+    service.mediaServerCacheTimeForTesting = Date().addingTimeInterval(301)
     await viewModel.refreshData(includeContinueWatching: false)
     XCTAssertEqual(Self.playingReads(server: "emby"), 2)
     XCTAssertTrue(viewModel.continueWatching.isEmpty, "新服务器失败时不能从旧服务器保留同名卡片")
@@ -1306,9 +1321,10 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     let slow = Task { await viewModel.refreshContinueWatching() }
     try await waitUntil { Self.playingReads(server: "emby") >= 1 }
 
-    // 期间停用了 jellyfin：轮询那一轮现拉配置，把新列表写回会话缓存。
+    // 期间停用了 jellyfin。配置到期后的轮询把新列表写回会话缓存。
     HomeContinueWatchingURLProtocol.stub.setServersBody(
       HomeContinueWatchingURLProtocol.serversBody(jellyfinEnabled: false))
+    service.mediaServerCacheTimeForTesting = Date().addingTimeInterval(301)
     await viewModel.refreshData(includeContinueWatching: false)
     await viewModel.refreshContinueWatching()
     XCTAssertEqual(viewModel.continueWatchingServers, ["emby"])
@@ -1364,6 +1380,7 @@ final class HomeContinueWatchingRowTests: XCTestCase {
 
     HomeContinueWatchingURLProtocol.stub.setServersBody(
       HomeContinueWatchingURLProtocol.serversBody(jellyfinEnabled: false))
+    service.mediaServerCacheTimeForTesting = Date().addingTimeInterval(301)
     await viewModel.refreshData(includeContinueWatching: false)
 
     XCTAssertEqual(viewModel.latestMediaServers, ["emby"])
@@ -1408,6 +1425,9 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     XCTAssertTrue(viewModel.latestMediaServers.isEmpty && viewModel.continueWatchingServers.isEmpty)
 
     // 让再次进入的那一轮停在读配置那一步。
+    var changes = 0
+    let observation = viewModel.objectWillChange.sink { changes += 1 }
+    defer { observation.cancel() }
     service.mediaServerConfigCache.invalidateAll()
     let gate = DispatchSemaphore(value: 0)
     HomeContinueWatchingURLProtocol.stub.gateNextConfigRead(gate)
@@ -1418,6 +1438,7 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     XCTAssertFalse(viewModel.showsLoadingPlaceholder, "再次进入不整页转圈")
     gate.signal()
     await reentry.value
+    XCTAssertEqual(changes, 0, "回到媒体库且结果相同时，不再通知卡片刷新")
   }
 
   private static func resumeBody(percent: Int) -> String {

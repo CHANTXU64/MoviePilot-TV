@@ -95,7 +95,7 @@ struct LibraryMovieDetailView: View {
 
   private var progressRead: ProgressRead? {
     guard active, !model.movie.isSeries, let target = model.playbackTarget else { return nil }
-    return ProgressRead(target: target, revision: model.progressRevision)
+    return ProgressRead(target: target, revision: model.progressRevision + model.contentRevision)
   }
 
   private func retryLoading() {
@@ -106,13 +106,15 @@ struct LibraryMovieDetailView: View {
   }
 
   var body: some View {
-    let revision = retry + (model.movie.isSeries ? model.progressRevision : 0)
+    let revision = retry + model.detailRevision
     DetailPageShell(
       routeID: routeID, imageLifecycle: imageLifecycle, background: model.background(allowsRequests: allowsRequests),
-      allowsRequests: allowsRequests, isHeaderLoading: showsEpisodes && model.directory == nil && model.episodeError == nil,
+      allowsRequests: allowsRequests, isHeaderLoading: model.loadingEpisodes,
       isContentLoading: false, title: model.title,
       showsContentPage: $contentPage, focusedButton: $button, focusedAccessory: $accessory, focusedRow: $focusedRow,
       preferredButton: { showsPlayButton ? .play : .otherInfo },
+      showsPlayButton: showsPlayButton,
+      hasPlaybackOptions: playbackOptionsTarget != nil,
       canReturnToPlay: { showsPlayButton },
       contentLayout: { layout }
     ) {
@@ -223,6 +225,10 @@ struct LibraryMovieDetailView: View {
 
   private var showsPlayButton: Bool { waitingForEpisode || model.playbackTarget != nil }
 
+  private var playbackOptionsTarget: PlaybackTarget? {
+    model.standalone == nil ? model.playbackTarget : nil
+  }
+
   private var hero: some View {
     DetailHero(
       title: model.title, primaryFacts: model.facts, overview: model.detail?.overview,
@@ -240,7 +246,7 @@ struct LibraryMovieDetailView: View {
           .accessibilityLabel(playLabel?.accessibilityLabel ?? (waitingForEpisode ? "正在读取剧集" : "播放"))
           .focused($button, equals: .play)
         }
-        if model.standalone == nil, let target = model.playbackTarget {
+        if let target = playbackOptionsTarget {
           Button {
             if case .libraryEpisode(let entry, _) = target {
               episodeSheet = EpisodeSheet(id: entry.id, focus: .detailHeader(routeID: routeID))
@@ -252,13 +258,15 @@ struct LibraryMovieDetailView: View {
           .accessibilityLabel("播放选项")
           .focused($accessory, equals: .playbackOptions)
         }
-        Button(action: showInformation) {
-          Label(model.movie.isVideo ? "视频信息" : "影片信息", systemImage: AppSymbol.details)
-        }
-        .focused($button, equals: .otherInfo)
+        // 收藏和「已看」读到后才出现，排在它们前面，位置才不会变。
+        Button(action: showInformation) { Image(systemName: AppSymbol.details) }
+          .buttonBorderShape(.circle)
+          .accessibilityLabel(model.movie.isVideo ? "视频信息" : "影片信息")
+          .focused($button, equals: .otherInfo)
         favorite
         if let target = model.watchMarkTarget {
-          WatchMarkButton(marks: api.sessionScope.watchMarks, target: target, compact: true, disabled: !active)
+          WatchMarkButton(marks: api.sessionScope.watchMarks, target: target, compact: true, disabled: !active,
+            prepareSave: { notifications.detailSuccess(on: navigation, routeID: routeID) })
             .focused($accessory, equals: .watchMark)
         }
         if api.accessPolicy.canViewDetails, model.isCurrent {
@@ -266,7 +274,7 @@ struct LibraryMovieDetailView: View {
             Label("TMDB", systemImage: AppSymbol.link)
           }
           .accessibilityHint("手动识别并打开 TMDB 详情")
-          .focused($accessory, equals: .tmdb)
+          .focused($accessory, equals: .links)
         }
         if (model.problem != nil || retrying) && !model.needsBrowseUpgrade {
           Button(action: retryLoading) { LoadingIcon(systemImage: AppSymbol.retry, isLoading: retrying) }
@@ -302,9 +310,13 @@ struct LibraryMovieDetailView: View {
       let action = api.sessionScope.favorites.presentation(of: target, listed: model.headerCard?.favorite) {
       Button {
         let favorites = api.sessionScope.favorites
+        let onSaved = notifications.detailSuccess(on: navigation, routeID: routeID)
         Task {
           guard active, card?.favoriteTarget(using: api)?.requestID == target.requestID else { return }
-          if let problem = await favorites.perform(action, on: target, card: model.headerCard), active {
+          let problem = await favorites.perform(action, on: target, card: model.headerCard) {
+            if active { onSaved($0) }
+          }
+          if let problem, active {
             notifications.show(message: problem, type: .error)
           }
         }

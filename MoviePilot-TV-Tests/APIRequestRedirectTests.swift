@@ -1169,8 +1169,8 @@ final class APIRequestRedirectTests: XCTestCase {
       $0.setCookie = "front=second; Path=/api/v1; Secure"
       $0.subtitle = URL(string: url.absoluteString.replacingOccurrences(of: "subtitle?", with: "subtitle/?"))
     }
-    let data = try await service.playbackSubtitle(limit: 1024, address: { url })
-    XCTAssertEqual(data, Data("字幕".utf8))
+    let file = try await service.playbackSubtitle(limit: 1024, address: { url })
+    XCTAssertEqual(try Data(contentsOf: file.url), Data("字幕".utf8))
     let hops = APIRequestRedirectURLProtocol.requests(host: "redirect-tests.local")
     XCTAssertEqual(hops.count, 2)
     XCTAssertEqual(hops.compactMap { $0.value(forHTTPHeaderField: "Cookie") }, ["front=first", "front=second"])

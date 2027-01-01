@@ -1201,6 +1201,7 @@ class DownloadingInfo: Codable, Identifiable, ObservableObject, Equatable {
   @Published var size: Int64?
   /// 当前选中文件的总大小。追加文件时会变，旧后端或下载器未提供时为空。
   @Published var selectedSize: Double?
+  @Published private(set) var taskSettings: DownloadTaskValues
   /// 关联的媒体信息
   @Published var media: DownloadingMediaInfo?
   // 季集格式 (如 S01E01)
@@ -1225,6 +1226,7 @@ class DownloadingInfo: Codable, Identifiable, ObservableObject, Equatable {
     let name: String?
     let size: Int64?
     let selectedSize: Double?
+    let taskSettings: DownloadTaskValues
     let media: DownloadingMediaInfo?
     let season_episode: String?
     let userid: String?
@@ -1248,6 +1250,7 @@ class DownloadingInfo: Codable, Identifiable, ObservableObject, Equatable {
       name = try container.decodeIfPresent(String.self, forKey: .name)
       size = try container.decodeIfPresent(Int64.self, forKey: .size)
       selectedSize = try? container.decodeIfPresent(Double.self, forKey: .selectedSize)
+      taskSettings = try DownloadTaskValues(from: decoder)
       media = try container.decodeIfPresent(DownloadingMediaInfo.self, forKey: .media)
       season_episode = try container.decodeIfPresent(String.self, forKey: .season_episode)
       userid = try container.decodeIfPresent(String.self, forKey: .userid)
@@ -1270,6 +1273,7 @@ class DownloadingInfo: Codable, Identifiable, ObservableObject, Equatable {
     name = snapshot.name
     size = snapshot.size
     selectedSize = snapshot.selectedSize
+    taskSettings = snapshot.taskSettings
     media = snapshot.media
     season_episode = snapshot.season_episode
     userid = snapshot.userid
@@ -1308,6 +1312,7 @@ class DownloadingInfo: Codable, Identifiable, ObservableObject, Equatable {
     try container.encode(upspeed, forKey: .upspeed)
     try container.encode(size, forKey: .size)
     try container.encodeIfPresent(selectedSize, forKey: .selectedSize)
+    try taskSettings.encode(to: encoder)
     try container.encode(left_time, forKey: .left_time)
     try container.encode(media, forKey: .media)
     try container.encode(season_episode, forKey: .season_episode)
@@ -1321,6 +1326,7 @@ class DownloadingInfo: Codable, Identifiable, ObservableObject, Equatable {
     if name != other.name { name = other.name }
     if size != other.size { size = other.size }
     if selectedSize != other.selectedSize { selectedSize = other.selectedSize }
+    if taskSettings != other.taskSettings { taskSettings = other.taskSettings }
     if media != other.media { media = other.media }
     if season_episode != other.season_episode { season_episode = other.season_episode }
     if state != other.state { state = other.state }
@@ -1772,6 +1778,8 @@ struct MediaServerPlayItem: Codable, Identifiable, Equatable {
   var watchText: String?
   /// 缺失时不显示已看角标，长按仍可选择标为已看。
   var played: Bool?
+  /// 首页读到条目时的服务器归属，只在本次会话内使用，不随接口数据编解码。
+  var homeDestination: PlaybackServer.Destination?
   /// 浏览接口的原始归属，只在当前列表复核单季和单集，不进入首页协议。
   var browseSeriesID: String?
   var browseSeason: Int?
@@ -3003,6 +3011,8 @@ struct TransferHistory: Codable, Identifiable {
   let title: String?
   // 类型：电影、电视剧
   let type: String?
+  private(set) var media_source: String? = nil
+  private(set) var media_id: String? = nil
   // 季Sxx
   let seasons: String?
   // 集Exx
@@ -3027,12 +3037,25 @@ struct TransferHistory: Codable, Identifiable {
   let src_fileitem: FileItem?
   // 目标文件项
   let dest_fileitem: FileItem?
+
+  // 历史可能只有存储和路径。保留清理范围，但不把不完整的对象当作可提交的文件。
+  struct SparseLocation: Decodable, Equatable {
+    let path: String?
+    let storage: String?
+  }
+  private(set) var sparseSource: SparseLocation? = nil
+  private(set) var sparseDestination: SparseLocation? = nil
+  var episode_format: String? = nil
+  var episode_detail: String? = nil
+  var episode_offset: String? = nil
+  var episode_part: String? = nil
   // 日期
   let date: String?
 
   enum CodingKeys: String, CodingKey {
-    case id, title, type, seasons, episodes, category, src, dest
+    case id, title, type, media_source, media_id, seasons, episodes, category, src, dest
     case src_storage, dest_storage, mode, status, errmsg, src_fileitem, dest_fileitem, date
+    case episode_format, episode_detail, episode_offset, episode_part
   }
 }
 
@@ -3042,6 +3065,8 @@ extension TransferHistory {
     id = try container.decode(Int.self, forKey: .id)
     title = try container.decodeIfPresent(String.self, forKey: .title)
     type = try container.decodeIfPresent(String.self, forKey: .type)
+    media_source = try? container.decode(String.self, forKey: .media_source)
+    media_id = (try? container.decode(FlexibleString.self, forKey: .media_id))?.value
     seasons = try container.decodeIfPresent(String.self, forKey: .seasons)
     episodes = try container.decodeIfPresent(String.self, forKey: .episodes)
     category = try container.decodeIfPresent(String.self, forKey: .category)
@@ -3055,6 +3080,16 @@ extension TransferHistory {
     // Web 会保留稀疏历史行；嵌套文件项不可用时只降级该字段，不能拖垮整页。
     src_fileitem = try? container.decodeIfPresent(FileItem.self, forKey: .src_fileitem)
     dest_fileitem = try? container.decodeIfPresent(FileItem.self, forKey: .dest_fileitem)
+    if src_fileitem == nil {
+      sparseSource = try? container.decodeIfPresent(SparseLocation.self, forKey: .src_fileitem)
+    }
+    if dest_fileitem == nil {
+      sparseDestination = try? container.decodeIfPresent(SparseLocation.self, forKey: .dest_fileitem)
+    }
+    episode_format = try? container.decodeIfPresent(String.self, forKey: .episode_format)
+    episode_detail = try? container.decodeIfPresent(String.self, forKey: .episode_detail)
+    episode_offset = try? container.decodeIfPresent(String.self, forKey: .episode_offset)
+    episode_part = try? container.decodeIfPresent(String.self, forKey: .episode_part)
     date = try container.decodeIfPresent(String.self, forKey: .date)
   }
 
@@ -3063,6 +3098,8 @@ extension TransferHistory {
     id == other.id
       && title == other.title
       && type == other.type
+      && media_source == other.media_source
+      && media_id == other.media_id
       && seasons == other.seasons
       && episodes == other.episodes
       && category == other.category
@@ -3075,6 +3112,12 @@ extension TransferHistory {
       && errmsg == other.errmsg
       && src_fileitem == other.src_fileitem
       && dest_fileitem == other.dest_fileitem
+      && sparseSource == other.sparseSource
+      && sparseDestination == other.sparseDestination
+      && episode_format == other.episode_format
+      && episode_detail == other.episode_detail
+      && episode_offset == other.episode_offset
+      && episode_part == other.episode_part
       && date == other.date
   }
 
@@ -3091,9 +3134,30 @@ extension TransferHistory {
   /// 重新整理时后端实际使用的源文件所在存储：成功且方式含 `move` 的记录改用目标侧文件
   /// （`app/api/endpoints/transfer.py` 的 `_resolve_manual_transfer_source_fileitems`），
   /// 其余记录仍用源侧文件。跨存储判断必须跟这条规则一致，否则同存储会被判成跨存储。
+  private var usesDestinationForRedo: Bool { status.value && mode?.contains("move") == true }
+
   var redoSourceStorage: String? {
-    if status.value, (mode ?? "").contains("move") { return dest_storage ?? src_storage }
-    return src_storage
+    usesDestinationForRedo
+      ? redoDestinationStorage ?? src_storage
+      : trimmedNonEmpty([src_fileitem?.storage, sparseSource?.storage, src_storage])
+  }
+
+  var redoSourcePath: String? {
+    if usesDestinationForRedo { return redoDestinationPath }
+    return [src_fileitem?.path, sparseSource?.path, src].compactMap { $0 }.first { !$0.isEmpty }
+  }
+
+  var redoDestinationStorage: String? {
+    trimmedNonEmpty([dest_fileitem?.storage, sparseDestination?.storage, dest_storage])
+  }
+
+  private var redoDestinationPath: String? {
+    [dest_fileitem?.path, sparseDestination?.path, dest].compactMap { $0 }.first { !$0.isEmpty }
+  }
+
+  /// 成功移动的目标已经成为本次源文件，后端不会把它当成旧产物删除。
+  var redoCleanupPath: String? {
+    usesDestinationForRedo ? nil : redoDestinationPath
   }
 
   /// 失败记录的后端失败原因：仅失败记录且 trim 后非空白才返回；成功记录与空白原因一律返回 nil。
@@ -3115,6 +3179,7 @@ struct FileItem: Codable, Equatable {
   let type: String
   // 文件大小
   let size: Int64?
+  var storage: String? = nil
 }
 
 struct StorageConf: Codable, Hashable {
@@ -3504,7 +3569,7 @@ nonisolated struct SubscribeShare: Codable, Identifiable, Hashable {
   }
 }
 
-struct ReorganizeForm: Codable {
+struct ReorganizeForm: Codable, Equatable {
   // 文件项
   var fileitem: FileItem?
   // 批量文件项；仅在调用方实际提供多文件上下文时编码，并优先于 fileitem。
@@ -3555,12 +3620,13 @@ struct ReorganizeForm: Codable {
   var library_category_folder: Bool?
   // 仅预览整理结果，不执行文件写入。
   var preview: Bool = false
+  var reorganize: Bool? = nil
 
   enum CodingKeys: String, CodingKey {
     case fileitem, fileitems, logid, target_storage, transfer_type, target_path, min_filesize, scrape, from_history,
       type_name, tmdbid, doubanid, bangumiid, anilistid, media_source, media_id, episode_group,
       season, episode_detail, episode_format, episode_offset,
-      episode_part, library_type_folder, library_category_folder, preview
+      episode_part, library_type_folder, library_category_folder, preview, reorganize
   }
 
   func encode(to encoder: Encoder) throws {
@@ -3602,6 +3668,7 @@ struct ReorganizeForm: Codable {
       try container.encodeNil(forKey: .scrape)
     }
     try container.encode(from_history, forKey: .from_history)
+    try container.encodeIfPresent(reorganize, forKey: .reorganize)
     try container.encodeIfPresent(type_name, forKey: .type_name)
     try container.encodeIfPresent(tmdbid, forKey: .tmdbid)
     try container.encodeIfPresent(doubanid, forKey: .doubanid)
@@ -3665,6 +3732,9 @@ nonisolated struct ManualTransferPreviewItem: Codable, Hashable {
   /// v3.1 起提供来源存储域，用于区分同路径的跨存储预览项。
   var source_storage: String? = nil
   var source_item: ManualTransferPreviewSourceItem? = nil
+  var failure_stage: String? = nil
+  var recovery_action: String? = nil
+  var overwrite_skipped: Bool? = nil
 }
 
 nonisolated struct ManualTransferPreviewData: Codable, Hashable {

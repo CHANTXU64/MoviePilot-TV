@@ -130,7 +130,7 @@ struct StatusView: View {
         try? await Task.sleep(for: .seconds(3))
         guard !Task.isCancelled else { break }
         await SessionOperation.$isBackground.withValue(true) {
-          await viewModel.refreshAllData()
+          await viewModel.refreshAllData(isPolling: true)
         }
       }
     }

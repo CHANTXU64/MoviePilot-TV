@@ -10,7 +10,8 @@ struct MediaDetailView: View {
   @ObservedObject private var apiService: APIService
   /// 预加载任务：订阅状态、TMDB 识别、分季信息的唯一数据源
   @ObservedObject var preloadTask: MediaPreloadTask
-  /// 第二页首行就绪时回写，避免焦点提前进入尚在布局的内容区。
+  @State private var heroMark = WatchMarkInteraction()
+  /// 预期首行加载完毕后回写。已经展示的其他行可以先接焦点。
   @Binding var isContentReady: Bool
   let routeID: UUID
   /// 本页面实例创建时呈现的媒体身份。目标交接会重建详情子树：
@@ -54,28 +55,34 @@ struct MediaDetailView: View {
   /// 默认详情入口正在确认 TMDB 目标。来源页的共享预载可能已经带回来源分季数据；
   /// 头部订阅按钮要保持加载态，目标页重新加载分季时不能出现「加载完又加载」。
   let isAwaitingDetailTarget: Bool
-  private let isContentPageLoading: Bool
+  private let isContainerLoading: Bool
   /// 播放、直接订阅等头部操作不必等第二页首行。
   private var isEntryLoading: Bool {
     MediaDetailLoadingCover.waitsForHeader(
-      contentPageLoading: isContentPageLoading, hasAppliedDetail: viewModel.hasAppliedFullDetail,
+      contentPageLoading: isContainerLoading, hasAppliedDetail: viewModel.hasAppliedFullDetail,
       awaitingTarget: isAwaitingDetailTarget, failed: preloadTask.isDetailFailed)
   }
   /// 无障碍值用：详情加载失败后 isEntryLoading 仍为 true（没拿到完整详情），但画面已显示失败，不能再读「加载中」。
   private var isEntryStillLoading: Bool { isEntryLoading && !preloadTask.isDetailFailed }
 
   private var contentEntry: MediaDetailLoadingCover.ContentEntry {
-    MediaDetailLoadingCover.contentEntry(
-      headerLoading: isEntryLoading, contentPageLoading: isContentPageLoading,
+    // 「其他信息」进当前首行，分季订阅只能进分季行。没有行时等首轮结束再提示空态。
+    let waiting = !isContentReady && (!shouldShowOtherInfo || firstVisibleRow.isEmpty)
+    return MediaDetailLoadingCover.contentEntry(
+      headerLoading: isEntryLoading, contentPageLoading: waiting,
       allowsRequests: allowsRequests, failed: preloadTask.isDetailFailed)
   }
   let entryStatusMessage: String?
   /// 详情页接到首焦点后回调：目标交接期间由它撤掉跨子树存活的焦点宿主。
   let onEntryFocusReady: () -> Void
   private var pageRequestsAllowed: Bool { allowsRequests && allowsPageRequests }
+  private var libraryPageActive: Bool {
+    pageRequestsAllowed && navigationCoordinator.isStackInteractive && navigationCoordinator.topEntryID == routeID
+  }
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.openURL) private var openURL
   @State private var showContentPage = false
+  @State private var didShowLibraryCardNotice = false
   @State private var seasonRowHeight: CGFloat?
   @State private var requestsSeasonFocus = false
   #if TESTING
@@ -406,8 +413,7 @@ struct MediaDetailView: View {
       playLabel: heroPlayLabel,
       showsFavorite: heroFavorite != nil,
       showsLibraryApp: viewModel.libraryJumpState != .hidden,
-      showsDouban: viewModel.doubanJumpButtonState != .hidden,
-      showsSource: viewModel.sourceJumpTarget != nil,
+      links: heroLinks.map(\.id),
       subscriptionTitle: subscriptionLabel.title,
       showsReplacedSourceButtons: keepsReplacedSourceButtons
     )
@@ -460,7 +466,7 @@ struct MediaDetailView: View {
     _trailerSeason = State(initialValue: initialEpisodeSeason
       ?? MediaDetailEpisodeSeasons.initialSeason(for: detail, routeMedia: routeMedia ?? detail))
     self.presentationStyle = presentationStyle
-    self.isContentPageLoading = isEntryLoading
+    self.isContainerLoading = isEntryLoading
     self.entryStatusMessage = entryStatusMessage
     self.onEntryFocusReady = onEntryFocusReady
     self.allowsRequests = allowsRequests
@@ -478,7 +484,7 @@ struct MediaDetailView: View {
       presentationStyle: presentationStyle,
       allowsRequests: allowsRequests,
       isHeaderLoading: isEntryLoading,
-      isContentLoading: isContentPageLoading,
+      isContentLoading: isEntryLoading,
       title: viewModel.detail.cleanedTitle ?? "",
       showsContentPage: $showContentPage,
       focusedButton: $focusedButton,
@@ -486,6 +492,8 @@ struct MediaDetailView: View {
       focusedRow: $focusedContentRow,
       rowEntry: contentFocusRequest,
       preferredButton: { preferredHeaderFocus },
+      showsPlayButton: showsHeaderPlay,
+      hasPlaybackOptions: playbackOptionsTarget != nil,
       canReturnToPlay: { viewModel.displayedPlaybackTarget != nil },
       // 第二页等完整详情应用后再挂载，避免剧集行用卡片数据提前查询。
       contentLayout: { viewModel.hasAppliedFullDetail ? contentLayout : nil },
@@ -514,7 +522,14 @@ struct MediaDetailView: View {
             && (!preloadTask.preloadsEpisodeGroups || seasons.episodeGroupCatalog.loadRequest > 0))
       }
     }
+    .onChange(of: libraryPageActive) { _, active in viewModel.setLibraryPageActive(active) }
+    .onChange(of: libraryPageActive && scenePhase == .active && viewModel.libraryCardNeedsReopen, initial: true) { _, needed in
+      guard needed, !didShowLibraryCardNotice else { return }
+      didShowLibraryCardNotice = true
+      notificationManager.show(message: "原媒体库连接已失效。如需收藏，请返回媒体库重新打开此条目。", type: .info)
+    }
     .onDisappear {
+      viewModel.setLibraryPageActive(false)
       cancelHeaderSubscriptionActions()
       requestsSeasonFocus = false
       tmdbJumpTask?.cancel()
@@ -522,6 +537,7 @@ struct MediaDetailView: View {
     }
     .onAppear {
       handleRouteRemovalIfNeeded()
+      viewModel.setLibraryPageActive(libraryPageActive)
     }
     .onChange(of: imageLifecycle.keepsDetailBackdrop, initial: true) { _, keepsBackground in
       apiService.mediaPreloader.setHeroPresented(
@@ -540,8 +556,8 @@ struct MediaDetailView: View {
       guard allowsRequests, !imageLifecycle.isRemoved else { return }
       await viewModel.settleCardStatus()
     }
-    .onChange(of: settlingHeroButtons) { _, checking in
-      if !checking, !showsHeaderPlay, focusedButton == .play, navigationCoordinator.topEntryID == routeID {
+    .onChange(of: showsHeaderPlay) { _, showsPlay in
+      if !showsPlay, focusedButton == .play, navigationCoordinator.topEntryID == routeID {
         focusedButton = preferredHeaderFocus
       }
     }
@@ -608,10 +624,13 @@ struct MediaDetailView: View {
     }
     .onChange(of: scenePhase) { _, phase in
       guard pageRequestsAllowed else { return }
+      let retryingLibrary = phase == .active && viewModel.retryFailedLibraryLookup()
       Task { @MainActor in
         await Self.refreshActiveSubscriptionStatusOnSceneActivation(
           scenePhase: phase,
-          refreshUnsubscribedMovie: { viewModel.refreshMovieLibraryForSubscription() },
+          refreshUnsubscribedMovie: {
+            if !retryingLibrary { viewModel.refreshMovieLibraryOnActivation() }
+          },
           shouldRefresh: {
             Self.shouldRefreshActiveSubscriptionStatus(
               preloadTask: preloadTask,
@@ -642,7 +661,7 @@ struct MediaDetailView: View {
       isContentReady = true
       guard !hasRefreshedSubscriptionAfterFullDetail else { return }
       Task { @MainActor in
-        hasRefreshedSubscriptionAfterFullDetail = await viewModel.refreshSubscriptionStatus()
+        hasRefreshedSubscriptionAfterFullDetail = await viewModel.refreshSubscriptionStatus(forceRefresh: false)
       }
     }
     // 首行就绪后只揭示一次，随后权限变化不让页面退回加载态。
@@ -657,7 +676,7 @@ struct MediaDetailView: View {
         && viewModel.detail.type == "电视剧"
       {
         Task { @MainActor in
-          let didRefresh = await viewModel.refreshSubscriptionStatus()
+          let didRefresh = await viewModel.refreshSubscriptionStatus(forceRefresh: false)
           hasRefreshedSubscriptionAfterFullDetail =
             didRefresh || hasRefreshedSubscriptionAfterFullDetail
         }
@@ -799,6 +818,8 @@ struct MediaDetailView: View {
               defaultSeasons: viewModel.episodeSeasons,
               onDefaultSeasonsLoaded: { viewModel.receivedEpisodeSeasons($0, tmdbID: episodeTMDBID) },
               seriesSource: viewModel.favoriteSeriesSource,
+              showsSeasonPanel: showsSeasonRow,
+              separateSeason: separateSeasonMark,
               allowsRequests: allowsRequests,
               isContentVisible: showContentPage,
               showsHeader: showsHeader,
@@ -926,10 +947,10 @@ struct MediaDetailView: View {
       return true
     }
 
-    return await viewModel.refreshSubscriptionStatus()
+    return await viewModel.refreshSubscriptionStatus(forceRefresh: false)
   }
 
-  static let activeSubscriptionRefreshIntervalNanoseconds: UInt64 = 60 * 1_000_000_000
+  static let activeSubscriptionRefreshIntervalNanoseconds = UInt64(MediaDetailViewModel.subscriptionRefreshSeconds) * 1_000_000_000
 
   @MainActor
   static func runActiveSubscriptionRefreshLoop(
@@ -1096,14 +1117,13 @@ struct MediaDetailView: View {
     return detail
   }
 
-  struct HeroButtonsAnimationKey: Equatable {
+  private struct HeroButtonsAnimationKey: Equatable {
     let showsPlay: Bool
     let showsTrailer: Bool
     let playLabel: HeroPlayLabel?
     let showsFavorite: Bool
     let showsLibraryApp: Bool
-    let showsDouban: Bool
-    let showsSource: Bool
+    let links: [HeroLink.ID]
     let subscriptionTitle: String
     let showsReplacedSourceButtons: Bool
   }
@@ -1150,6 +1170,10 @@ struct MediaDetailView: View {
     }
   }
 
+  private var separateSeasonMark: WatchMarkTarget? {
+    heroMark.separateSeason(for: apiService.sessionScope.watchMarks.bound(viewModel.heroWatchMarkTarget))
+  }
+
   /// 首位查询期间只有一个可聚焦的加载按钮。结果出来时原位换标签，避免删除焦点再创建按钮。
   private func heroActionRow<Other: View>(@ViewBuilder other: () -> Other) -> some View {
     let loadingButtonBecameSubscription = presentationStyle == .standard && viewModel.cardButtonState == .fallback
@@ -1167,9 +1191,11 @@ struct MediaDetailView: View {
           if canSubscribeMedia { heroActionButton(play: false) }
         }
         favoriteButton
-        if let target = viewModel.watchMarkTarget {
+        if let target = viewModel.heroWatchMarkTarget {
           WatchMarkButton(marks: apiService.sessionScope.watchMarks, target: target, compact: true,
-            disabled: !pageRequestsAllowed || isEntryLoading)
+            disabled: !pageRequestsAllowed || isEntryLoading, waitingForDetail: pageRequestsAllowed && isEntryLoading,
+            unavailable: isEntryLoading && preloadTask.isDetailFailed, sharedInteraction: heroMark,
+            prepareSave: { notificationManager.detailSuccess(on: navigationCoordinator, routeID: routeID) })
             .focused($focusedAuxiliaryHeader, equals: .watchMark)
             .transition(.opacity)
         }
@@ -1182,8 +1208,9 @@ struct MediaDetailView: View {
               presentedTrailer = trailerPlan
             }
           } label: {
-            Label(trailerPlan.title, systemImage: AppSymbol.trailer).foregroundStyle(.primary)
+            Label(trailerPlan.buttonTitle, systemImage: AppSymbol.trailer).foregroundStyle(.primary)
           }
+          .accessibilityLabel(trailerPlan.title)
           .accessibilityHint(trailerPlan.accessibilityHint)
           .focused($focusedAuxiliaryHeader, equals: .trailer)
           .transition(.opacity)
@@ -1234,8 +1261,9 @@ struct MediaDetailView: View {
       Button {
         guard allowsRequests, !isEntryLoading else { return }
         let favorites = apiService.sessionScope.favorites
+        let onSaved = notificationManager.detailSuccess(on: navigationCoordinator, routeID: routeID)
         Task {
-          guard let problem = await favorites.perform(presentation, on: itemID) else { return }
+          guard let problem = await favorites.perform(presentation, on: itemID, onSaved: onSaved) else { return }
           notificationManager.show(message: problem, type: .error)
         }
       } label: {
@@ -1260,9 +1288,13 @@ struct MediaDetailView: View {
       apiService, media: viewModel.detail, known: viewModel.movieDisc, serverTarget: selected ?? viewModel.movieServerTarget)
   }
 
+  private var playbackOptionsTarget: PlaybackTarget? {
+    viewModel.detail.type == "电影" ? viewModel.displayedPlaybackTarget : nil
+  }
+
   @ViewBuilder
   private var playbackOptionsButton: some View {
-    let playbackTarget = viewModel.displayedPlaybackTarget
+    let playbackTarget = playbackOptionsTarget
     // 剧在集列表里逐集选。
     if viewModel.detail.type == "电影" {
       Button {
@@ -1473,236 +1505,216 @@ struct MediaDetailView: View {
   private var heroCredits: [DetailHeroCredit] {
     let actors = viewModel.heroTopActors
     let cast = actors.isEmpty
-      ? [] : [DetailHeroCredit(id: "cast", label: "主演", names: actors.compactMap(\.name).joined(separator: ", "))]
+      ? [] : [DetailHeroCredit(id: "cast", label: "主演", names: actors.compactMap(\.name).joined(separator: "、"))]
     return cast + viewModel.heroTopStaff.map {
-      DetailHeroCredit(id: "crew:\($0.id)", label: $0.job, names: $0.names.joined(separator: ", "))
+      DetailHeroCredit(id: "crew:\($0.id)", label: $0.job, names: $0.names.joined(separator: "、"))
+    }
+  }
+
+  /// 头部的一个跳转链接。只有一个时是按钮，两个起收进一个菜单。
+  private struct HeroLink: Identifiable {
+    enum ID { case tmdb, douban, source, library }
+    let id: ID
+    let title: String
+    var isLoading = false
+    /// 现在按下有没有作用。
+    let isReady: Bool
+    /// 查过但没有对应条目：按钮或菜单项留在原处，灰着。
+    var isMissing = false
+    let open: () -> Void
+
+    var note: String? { isMissing ? "没有找到" : isLoading ? "正在查找" : nil }
+  }
+
+  private var heroLinks: [HeroLink] {
+    var links: [HeroLink] = []
+    if canJumpToTMDB {
+      // 识别期间也能按，按下后等这次识别的结果。
+      links.append(HeroLink(
+        id: .tmdb, title: "TMDB", isLoading: isIdentifyingTMDB, isReady: allowsRequests && !isEntryLoading,
+        open: openTMDB))
+    }
+    if !keepsReplacedSourceButtons {
+      let douban = viewModel.doubanJumpButtonState
+      if douban != .hidden {
+        links.append(HeroLink(
+          id: .douban, title: "豆瓣", isLoading: douban == .pending,
+          isReady: douban == .ready && allowsRequests && !isEntryLoading, isMissing: douban == .unavailable,
+          open: { if let target = viewModel.doubanJumpTarget { openLinkedDetail(target) } }))
+      }
+      // 来源条目：从 Bangumi / AniList 卡片进来时直接打开来源详情页，不随季切换。
+      if let target = viewModel.sourceJumpTarget, let title = viewModel.sourceJumpButtonTitle {
+        links.append(HeroLink(
+          id: .source, title: title, isReady: allowsRequests && !isEntryLoading,
+          open: { openLinkedDetail(target) }))
+      }
+    }
+    if let libraryMovie, apiService.playbackAvailability.canReadMediaRows {
+      links.append(HeroLink(
+        id: .library, title: "媒体库", isReady: allowsRequests, open: { openLibraryDetail(libraryMovie) }))
+    }
+    // 还在查、没查到的也算在内：按钮不会消失，也不会中途在按钮和菜单之间切换。
+    return links
+  }
+
+  @ViewBuilder
+  private var heroLinkButtons: some View {
+    let links = heroLinks
+    if links.count > 1 {
+      Menu {
+        ForEach(links) { link in
+          Button(action: link.open) {
+            Text(link.title)
+            if let note = link.note { Text(note) }
+          }
+          .disabled(!link.isReady)
+        }
+      } label: {
+        HeroMenuLabel(systemImage: AppSymbol.link)
+          .opacity(links.contains(where: \.isReady) ? 1 : 0.35)
+      }
+      .menuStyle(.button)
+      .focused($focusedAuxiliaryHeader, equals: .links)
+      .transition(.opacity)
+      .accessibilityLabel("打开其他详情页")
+      .accessibilityValue(
+        links.contains(where: \.isReady) ? "" : (isEntryStillLoading || links.contains(where: \.isLoading) ? "加载中" : "不可用"))
+    } else if let link = links.first {
+      Button(action: link.open) {
+        Label {
+          Text(link.title)
+        } icon: {
+          LoadingIcon(systemImage: AppSymbol.link, isLoading: link.isLoading)
+        }
+        .foregroundStyle(link.isReady || isEntryLoading ? Color.primary : Color.secondary)
+        .opacity(isEntryLoading && !link.isReady ? 0.35 : 1)
+      }
+      // TMDB 在加载期仍可聚焦，按下由 `openTMDB` 拦住；其他链接等能按了才接焦点。
+      .disabled(!link.isReady && link.id != .tmdb)
+      .focused($focusedAuxiliaryHeader, equals: .links)
+      .accessibilityValue(
+        link.isLoading || (!link.isReady && isEntryStillLoading) ? "加载中" : (link.isReady ? "" : "不可用"))
+      // 换成另一个链接时旧的淡出、新的淡入，不在原按钮上改字。
+      .id(link.id)
+      .transition(.opacity)
+    }
+    if keepsReplacedSourceButtons, replacedSourceShowsTMDB, !canJumpToTMDB {
+      // 来源页的 TMDB 按钮：只在替换后的首帧摆着，随即淡出，豆瓣或来源按钮在原位淡入。
+      Button(action: {}) {
+        Label("TMDB", systemImage: AppSymbol.link)
+          .foregroundStyle(.primary)
+          .opacity(isEntryLoading ? 0.35 : 1)
+      }
+      .disabled(true)
+      .accessibilityHidden(true)
+      .transition(.opacity)
+    }
+  }
+
+  private func openLinkedDetail(_ target: MediaInfo) {
+    guard allowsRequests, !isEntryLoading else { return }
+    navigationCoordinator.push(
+      target,
+      loadingPosterURL: viewModel.detail.imageURLs(using: apiService).poster,
+      sourcePosterSources: MediaDetailPlaceholderImage.posterSources(for: viewModel.detail, using: apiService),
+      ifCurrent: navigationCoordinator.sourceToken())
+  }
+
+  private func openLibraryDetail(_ movie: LibraryMovie) {
+    guard allowsRequests else { return }
+    let coordinator = apiService.sessionScope.playbackCoordinator
+    guard coordinator.libraryMovieServer(movie) != nil else {
+      coordinator.inform("媒体库已变更，请返回后重新打开")
+      return
+    }
+    navigationCoordinator.push(movie)
+  }
+
+  /// 还没有 TMDB 编号，识别也没结束。
+  private var isIdentifyingTMDB: Bool {
+    let media = Self.heroTMDBTargetMedia(detail: viewModel.detail, card: preloadTask.partialMedia)
+    let tmdbID = MediaIdentifier.validNumericIdentifier(preloadTask.tmdbTarget?.tmdb_id)
+      ?? MediaIdentifier.validNumericIdentifier(preloadTask.tmdbId)
+      ?? MediaIdentifier.validNumericIdentifier(media.tmdb_id)
+    return tmdbID == nil && (!preloadTask.isTmdbRecognitionFinished || preloadTask.isOpenedDetailTMDBPending)
+  }
+
+  /// 完整详情有编号用完整详情，没有时卡片有编号才用卡片，两边都没有则按完整详情的片名识别；
+  /// 选季通过 mappingMedia 借卡片的季。
+  private func openTMDB() {
+    guard allowsRequests, !isEntryLoading, tmdbJumpTask == nil else { return }
+    let navigationSource = navigationCoordinator.sourceToken()
+    let actionSource = MediaActionSource(
+      coordinator: navigationCoordinator, token: navigationSource)
+    let waitsForIdentification = isIdentifyingTMDB
+    // 只有确实在等预载识别时才提前开启识别进度；已有预载目标或 TMDB 编号时不触发进度抖动。
+    let attempt = waitsForIdentification
+      ? mediaActionHandler.beginRecognition(source: actionSource)
+      : nil
+    tmdbJumpTask = Task {
+      defer {
+        tmdbJumpTask = nil
+        if let attempt { mediaActionHandler.endRecognition(attempt) }
+      }
+      // 识别还没结束时等它的结果，不另起一次；按钮一直在转圈。
+      if waitsForIdentification { await preloadTask.waitForTMDBIdentification() }
+      guard !Task.isCancelled else { return }
+      let targetMedia = Self.heroTMDBTargetMedia(
+        detail: viewModel.detail, card: preloadTask.partialMedia)
+      let target: MediaInfo?
+      if let reused = Self.heroPreloadedJumpTarget(
+        preloadedTarget: preloadTask.tmdbTarget,
+        isBackendConfirmed: preloadTask.backendConfirmedTMDBTarget != nil,
+        targetMedia: targetMedia)
+      {
+        target = reused
+      } else if waitsForIdentification,
+        preloadTask.isTMDBUnrecognized(
+          for: viewModel.detail,
+          season: .some(
+            MediaActionHandler.mappingMedia(
+              for: viewModel.detail, card: preloadTask.partialMedia
+            ).season))
+      {
+        // 刚等完的识别已按当前片名、年份和类型确认没有匹配，直接提示。
+        if attempt?.canPublish ?? true {
+          mediaActionHandler.showTMDBNotFoundAlert = true
+        }
+        target = nil
+      } else {
+        // 编号直接在条目上时按条目身份处理并带来源；否则优先用预载编号，
+        // 两边都没有时按完整详情的片名和年份识别（由 getTMDBJumpTarget 按需绑定 source 进度）。
+        target = await mediaActionHandler.getTMDBJumpTarget(
+          for: targetMedia,
+          targetTmdbId: MediaIdentifier.validNumericIdentifier(preloadTask.tmdbId),
+          useSharedMapping: !waitsForIdentification,
+          mappingMedia: MediaActionHandler.mappingMedia(
+            for: viewModel.detail, card: preloadTask.partialMedia),
+          routeSourceSeason: MediaActionHandler.routeSourceSeason(
+            for: viewModel.detail, card: preloadTask.partialMedia),
+          source: actionSource,
+          attempt: attempt
+        )
+      }
+      if let target {
+        let images = viewModel.detail.imageURLs(using: apiService)
+        navigationCoordinator.push(
+          target,
+          loadingPosterURL: images.poster,
+          sourcePosterSources: MediaDetailPlaceholderImage.posterSources(
+            for: viewModel.detail, using: apiService),
+          ifCurrent: navigationSource
+        )
+      }
     }
   }
 
   private var heroButtons: some View {
     heroActionRow {
-      // TMDB Jump Button：完整详情有编号用完整详情，没有时卡片有编号才用卡片，
-      // 两边都没有则按完整详情的片名识别；选季通过 mappingMedia 借卡片的季。
-      if canJumpToTMDB {
-        let targetMedia = Self.heroTMDBTargetMedia(
-          detail: viewModel.detail, card: preloadTask.partialMedia)
-        let preloadedTarget = preloadTask.tmdbTarget
-        let targetTmdbId =
-          MediaIdentifier.validNumericIdentifier(preloadedTarget?.tmdb_id)
-          ?? MediaIdentifier.validNumericIdentifier(preloadTask.tmdbId)
-          ?? MediaIdentifier.validNumericIdentifier(targetMedia.tmdb_id)
-        let isButtonLoading =
-          targetTmdbId == nil
-          && (!preloadTask.isTmdbRecognitionFinished || preloadTask.isOpenedDetailTMDBPending)
-
-        Button(action: {
-          guard allowsRequests, !isEntryLoading, tmdbJumpTask == nil else { return }
-          let navigationSource = navigationCoordinator.sourceToken()
-          let actionSource = MediaActionSource(
-            coordinator: navigationCoordinator, token: navigationSource)
-          let waitsForIdentification = isButtonLoading
-          // 只有确实在等预载识别时才提前开启识别进度；已有预载目标或 TMDB 编号时不触发进度抖动。
-          let attempt = waitsForIdentification
-            ? mediaActionHandler.beginRecognition(source: actionSource)
-            : nil
-          tmdbJumpTask = Task {
-            defer {
-              tmdbJumpTask = nil
-              if let attempt { mediaActionHandler.endRecognition(attempt) }
-            }
-            // 识别还没结束时等它的结果，不另起一次；按钮一直在转圈。
-            if waitsForIdentification { await preloadTask.waitForTMDBIdentification() }
-            guard !Task.isCancelled else { return }
-            let targetMedia = Self.heroTMDBTargetMedia(
-              detail: viewModel.detail, card: preloadTask.partialMedia)
-            let target: MediaInfo?
-            if let reused = Self.heroPreloadedJumpTarget(
-              preloadedTarget: preloadTask.tmdbTarget,
-              isBackendConfirmed: preloadTask.backendConfirmedTMDBTarget != nil,
-              targetMedia: targetMedia)
-            {
-              target = reused
-            } else if waitsForIdentification,
-              preloadTask.isTMDBUnrecognized(
-                for: viewModel.detail,
-                season: .some(
-                  MediaActionHandler.mappingMedia(
-                    for: viewModel.detail, card: preloadTask.partialMedia
-                  ).season))
-            {
-              // 刚等完的识别已按当前片名、年份和类型确认没有匹配，直接提示。
-              if attempt?.canPublish ?? true {
-                mediaActionHandler.showTMDBNotFoundAlert = true
-              }
-              target = nil
-            } else {
-              // 编号直接在条目上时按条目身份处理并带来源；否则优先用预载编号，
-              // 两边都没有时按完整详情的片名和年份识别（由 getTMDBJumpTarget 按需绑定 source 进度）。
-              target = await mediaActionHandler.getTMDBJumpTarget(
-                for: targetMedia,
-                targetTmdbId: MediaIdentifier.validNumericIdentifier(preloadTask.tmdbId),
-                useSharedMapping: !waitsForIdentification,
-                mappingMedia: MediaActionHandler.mappingMedia(
-                  for: viewModel.detail, card: preloadTask.partialMedia),
-                routeSourceSeason: MediaActionHandler.routeSourceSeason(
-                  for: viewModel.detail, card: preloadTask.partialMedia),
-                source: actionSource,
-                attempt: attempt
-              )
-            }
-            if let target {
-              let images = viewModel.detail.imageURLs(using: apiService)
-              navigationCoordinator.push(
-                target,
-                loadingPosterURL: images.poster,
-                sourcePosterSources: MediaDetailPlaceholderImage.posterSources(
-                  for: viewModel.detail, using: apiService),
-                ifCurrent: navigationSource
-              )
-            }
-          }
-        }) {
-          Label(
-            title: { Text("TMDB") },
-            icon: {
-              LoadingIcon(systemImage: AppSymbol.link, isLoading: isButtonLoading)
-            }
-          )
-          .foregroundColor(.primary)
-          .opacity(isEntryLoading ? 0.35 : 1)
-        }
-        .transition(.opacity)
-        .accessibilityValue(isEntryStillLoading || isButtonLoading ? "加载中" : "")
-        .focused($focusedAuxiliaryHeader, equals: .tmdb)
-      } else if keepsReplacedSourceButtons, replacedSourceShowsTMDB {
-        // 来源页的 TMDB 按钮：只在替换后的首帧摆着，随即淡出，豆瓣或来源按钮在原位淡入。
-        Button(action: {}) {
-          Label(title: { Text("TMDB") }, icon: { Image(systemName: AppSymbol.link) })
-            .foregroundColor(.primary)
-            .opacity(isEntryLoading ? 0.35 : 1)
-        }
-        .disabled(true)
-        .accessibilityHidden(true)
-        .transition(.opacity)
-      }
-
-      // 豆瓣跳转按钮：固定占位，解析中就灰着转圈，解析好才可点。
-      // 用 tvOS 原生的 `.disabled` 变灰并跳过焦点，不学 TMDB 按钮那种「仍可聚焦 + 点击拦截」。
-      let doubanButtonState = viewModel.doubanJumpButtonState
-      if doubanButtonState != .hidden, !keepsReplacedSourceButtons {
-        let isDoubanButtonReady = doubanButtonState == .ready
-        Button {
-          guard allowsRequests, isDoubanButtonReady,
-            let doubanTarget = viewModel.doubanJumpTarget
-          else { return }
-          let navigationSource = navigationCoordinator.sourceToken()
-          let images = viewModel.detail.imageURLs(using: apiService)
-          navigationCoordinator.push(
-            doubanTarget,
-            loadingPosterURL: images.poster,
-            sourcePosterSources: MediaDetailPlaceholderImage.posterSources(
-              for: viewModel.detail, using: apiService),
-            ifCurrent: navigationSource
-          )
-        } label: {
-          Label(
-            title: { Text("豆瓣") },
-            icon: {
-              LoadingIcon(
-                systemImage: AppSymbol.link,
-                isLoading: doubanButtonState == .pending)
-            }
-          )
-          .foregroundStyle(isDoubanButtonReady ? Color.primary : Color.secondary)
-        }
-        .disabled(!isDoubanButtonReady || isEntryLoading)
-        .transition(.opacity)
-        .accessibilityValue(
-          doubanButtonState == .pending
-            ? "加载中" : (doubanButtonState == .unavailable ? "不可用" : ""))
-        .focused($focusedAuxiliaryHeader, equals: .douban)
-      }
-
-      // 来源条目按钮：从 Bangumi / AniList 卡片进来时直接打开来源详情页，不随季切换。
-      if !keepsReplacedSourceButtons,
-        let sourceJumpTarget = viewModel.sourceJumpTarget,
-        let sourceTitle = viewModel.sourceJumpButtonTitle
-      {
-        Button {
-          guard allowsRequests, !isEntryLoading else { return }
-          let navigationSource = navigationCoordinator.sourceToken()
-          let images = viewModel.detail.imageURLs(using: apiService)
-          navigationCoordinator.push(
-            sourceJumpTarget,
-            loadingPosterURL: images.poster,
-            sourcePosterSources: MediaDetailPlaceholderImage.posterSources(
-              for: viewModel.detail, using: apiService),
-            ifCurrent: navigationSource
-          )
-        } label: {
-          Label(
-            title: { Text(sourceTitle) },
-            icon: { Image(systemName: AppSymbol.link) }
-          )
-          .foregroundColor(.primary)
-          .opacity(isEntryLoading ? 0.35 : 1)
-        }
-        .disabled(isEntryLoading || !allowsRequests)
-        .accessibilityValue(
-          isEntryStillLoading ? "加载中"
-            : (preloadTask.isDetailFailed || !allowsRequests ? "不可用" : ""))
-        .transition(.opacity)
-        .focused($focusedAuxiliaryHeader, equals: .source)
-      }
-
-      if let libraryMovie, apiService.playbackAvailability.canReadMediaRows {
-        Button {
-          guard allowsRequests else { return }
-          let coordinator = apiService.sessionScope.playbackCoordinator
-          guard coordinator.libraryMovieServer(libraryMovie) != nil else {
-            coordinator.inform("媒体库已变更，请返回后重新打开")
-            return
-          }
-          navigationCoordinator.push(libraryMovie)
-        } label: {
-          Label("媒体库详情", systemImage: AppSymbol.details)
-            .foregroundStyle(.primary)
-        }
-        .focused($focusedAuxiliaryHeader, equals: .libraryDetail)
-      }
-
-      /* 暂停 Hero 媒体库跳转。恢复时同步打开初始化中的 allowsLibraryJump。
-      let libraryJumpState = viewModel.libraryJumpState
-      if libraryJumpState != .hidden {
-        // 已入库：打开媒体服务器 App（与媒体库页「跳转媒体库」同一个深链和图标）。
-        // 首页带入库快照时首帧先给 pending，深链到了再可点，不在页面就绪后凭空出现。
-        let libraryAppURL = libraryJumpState.url
-        Button {
-          guard allowsRequests, apiService.playbackAvailability.canReadMediaRows, !isEntryLoading, let libraryAppURL else { return }
-          openURL(libraryAppURL) { accepted in
-            if !accepted {
-              notificationManager.show(message: MediaLibraryAppLink.openFailureMessage, type: .error)
-            }
-          }
-        } label: {
-          Image(systemName: AppSymbol.openInLibrary)
-            .foregroundColor(libraryAppURL != nil ? .primary : .secondary)
-            .opacity(isEntryLoading ? 0.35 : 1)
-        }
-        // 只有图标的按钮用正圆，系统默认是胶囊。
-        .buttonBorderShape(.circle)
-        .disabled(libraryAppURL == nil || isEntryLoading || !allowsRequests)
-        .accessibilityLabel("跳转媒体库")
-        .accessibilityValue(
-          isEntryStillLoading || libraryJumpState == .pending
-            ? "加载中" : (libraryJumpState == .unavailable ? "不可用" : ""))
-        .transition(.opacity)
-        .focused($focusedAuxiliaryHeader, equals: .library)
-      }
-      */
+      heroLinkButtons
 
       if canSearchResources {
-        // 搜索资源、搜索字幕收进一个圆形按钮的菜单；选哪种搜索后在二级菜单里选站点再搜，不用来回切换。
+        // 搜索资源、搜索字幕收进一个按钮的菜单；选哪种搜索后在二级菜单里选站点再搜，不用来回切换。
         Menu {
           Group {
             Menu {
@@ -1756,13 +1768,10 @@ struct MediaDetailView: View {
           // 加载期按钮仍可聚焦（与其他头部按钮一致），菜单项不可用。
           .disabled(!allowsRequests || isEntryLoading)
         } label: {
-          Image(systemName: AppSymbol.searchMenu)
-            .foregroundColor(.primary)
+          HeroMenuLabel(systemImage: AppSymbol.search)
             .opacity(isEntryLoading ? 0.35 : 1)
         }
         .menuStyle(.button)
-        // 只有图标的按钮用正圆，系统默认是胶囊。
-        .buttonBorderShape(.circle)
         .focused($focusedButton, equals: .search)
         .transition(.opacity)
         .accessibilityLabel("搜索")
@@ -1786,6 +1795,36 @@ struct MediaDetailView: View {
         .accessibilityLabel("其他信息")
         .accessibilityValue(entry == .loading ? "加载中" : (entry == .unavailable ? "不可用" : ""))
       }
+
+      /* 暂停 Hero 媒体库跳转。恢复时同步打开初始化中的 allowsLibraryJump。
+      let libraryJumpState = viewModel.libraryJumpState
+      if libraryJumpState != .hidden {
+        // 已入库：打开媒体服务器 App（与媒体库页「跳转媒体库」同一个深链和图标）。
+        // 首页带入库快照时首帧先给 pending，深链到了再可点，不在页面就绪后凭空出现。
+        let libraryAppURL = libraryJumpState.url
+        Button {
+          guard allowsRequests, apiService.playbackAvailability.canReadMediaRows, !isEntryLoading, let libraryAppURL else { return }
+          openURL(libraryAppURL) { accepted in
+            if !accepted {
+              notificationManager.show(message: MediaLibraryAppLink.openFailureMessage, type: .error)
+            }
+          }
+        } label: {
+          Image(systemName: AppSymbol.openInLibrary)
+            .foregroundColor(libraryAppURL != nil ? .primary : .secondary)
+            .opacity(isEntryLoading ? 0.35 : 1)
+        }
+        // 只有图标的按钮用正圆，系统默认是胶囊。
+        .buttonBorderShape(.circle)
+        .disabled(libraryAppURL == nil || isEntryLoading || !allowsRequests)
+        .accessibilityLabel("跳转媒体库")
+        .accessibilityValue(
+          isEntryStillLoading || libraryJumpState == .pending
+            ? "加载中" : (libraryJumpState == .unavailable ? "不可用" : ""))
+        .transition(.opacity)
+        .focused($focusedAuxiliaryHeader, equals: .library)
+      }
+      */
     }
     .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: heroButtonsAnimationKey)
     .onChange(of: subscriptionLabel, initial: true) { _, label in

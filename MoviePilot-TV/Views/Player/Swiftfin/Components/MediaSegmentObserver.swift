@@ -37,6 +37,7 @@ final class MediaSegmentObserver {
   }
 
   @ObservationIgnored weak var controls: VideoPlayer.ViewState?
+  let hint = SegmentHintTimer()
   @ObservationIgnored private weak var screen: MediaSession?
   @ObservationIgnored private var preferences: AnyCancellable?
   @ObservationIgnored private var previous: Double?
@@ -94,6 +95,7 @@ final class MediaSegmentObserver {
     controls?.containerView?.cancelPlayPause()
     preferences = nil
     current = nil
+    hint.offer(nil)
     screen = nil
   }
 

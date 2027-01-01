@@ -32,8 +32,6 @@ nonisolated enum AppSymbol {
   // MARK: 操作
 
   static let search = "magnifyingglass"
-  /// 详情页头部的搜索菜单（里面是搜索资源、搜索字幕），和菜单里的「搜索资源」区分开。
-  static let searchMenu = "arrow.up.left.and.down.right.magnifyingglass"
   /// 打开详情（菜单项、按钮）。状态类的「提示信息」用实心的 `info`，右上角提示条除外（`noticeInfo`）。
   static let details = "info.circle"
   /// 订阅：订阅后会自动下载、可以观看，用加号表示「加进来」。爱心只表示收藏。
@@ -223,6 +221,8 @@ nonisolated enum AppSymbol {
   static let unselected = "circle"
   static let disclosure = "chevron.right"
   static let menuDisclosure = "chevron.up.chevron.down"
+  /// 按钮点开是一组操作（详情页头部的搜索、链接）；从几个值里选一个的菜单用 `menuDisclosure`。
+  static let actionMenuDisclosure = "chevron.up"
   /// 排序模式里可以拿起移动的行；拿起后换成 `reorderMoving`。
   static let reorderHandle = "line.3.horizontal"
   /// 已拿起、上下滑动移动位置：和传输总量同一个上下箭头。

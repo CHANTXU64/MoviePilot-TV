@@ -140,6 +140,22 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     try await checkOtherInfoEntry(.credits)
   }
 
+  func testOtherInfoCanEnterDoubanCommentsBeforePreloadedMovieCredits() async throws {
+    try await checkOtherInfoEntry(.discussion, preloaded: true, lateCast: true)
+  }
+
+  func testLastDiscussionRowDisappearingReturnsToHeroBeforeCreditsArrive() async throws {
+    try await checkOtherInfoEntry(.discussion, preloaded: true, lateCast: true, emptyDiscussion: true)
+  }
+
+  func testEmptyDiscussionKeepsContentPageWhenRecommendationsRemain() async throws {
+    try await checkOtherInfoEntry(.discussion, preloaded: true, emptyDiscussion: true)
+  }
+
+  func testOtherInfoEntersDoubanCommentsWhenPreloadedMovieHasNoCredits() async throws {
+    try await checkOtherInfoEntry(.discussion, preloaded: true)
+  }
+
   func testOtherInfoCanEnterRecommendationsWithoutCredits() async throws {
     try await checkOtherInfoEntry(.recommendations)
   }
@@ -154,7 +170,9 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
 
   private enum FirstRow { case credits, recommendations, discussion, episodes }
 
-  private func checkOtherInfoEntry(_ row: FirstRow) async throws {
+  private func checkOtherInfoEntry(
+    _ row: FirstRow, preloaded: Bool = false, lateCast: Bool = false, emptyDiscussion: Bool = false
+  ) async throws {
     let service = makeService(version: "v3.3.10")
     service.currentUserForTesting = Token(
       access_token: "mp-token", token_type: "bearer", super_user: FlexibleBool(false),
@@ -166,24 +184,30 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     let stub = DetailPlaceholderURLProtocol.stub
     stub.configure {
       $0.holdCredits = true
-      $0.hasRecommendation = row == .recommendations || row == .discussion
+      $0.hasRecommendation = row == .recommendations || (row == .discussion && !lateCast)
+      $0.holdEmptyDiscussion = emptyDiscussion
       $0.cardResponse = #"[{"item_id":null,"subscribed":false}]"#
     }
     let media = MediaInfo(
       tmdb_id: 1, source: "themoviedb", title: "其他信息", type: row == .episodes ? "电视剧" : "电影")
-    let entry = ImageNavigationEntry(route: .media(media))
+    let route = preloaded ? doubanMovieTarget(using: service, title: "其他信息") : media
+    let entry = ImageNavigationEntry(route: .media(route))
     let coordinator = ImageNavigationCoordinator(
       apiService: service, initialEntry: entry, startsInitialMediaLoad: false)
     coordinator.setStackForeground(true)
-    let task = MediaPreloadTask(partialMedia: media, apiService: service)
+    let task = MediaPreloadTask(partialMedia: route, apiService: service)
+    if preloaded {
+      task.fullDetail = media
+      task.isDetailReady = true
+    }
     let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
     let previous = scene.windows.first(where: \.isKeyWindow)
-    let window = UIWindow(windowScene: scene)
+    let window = CardFocusWindow(windowScene: scene)
     let presses = PassthroughSubject<Void, Never>()
     var pressCount = 0
     let host = UIHostingController(rootView: NavigationStack {
       MediaDetailContainerView(
-        media: media, preloadTask: task, routeID: entry.id, imageLifecycle: coordinator.lifecycle(for: entry))
+        media: route, preloadTask: task, routeID: entry.id, imageLifecycle: coordinator.lifecycle(for: entry))
         .buttonStyle(DetailHeaderPress(presses: presses, onPress: { pressCount += 1 }))
     }
     .environmentObject(coordinator)
@@ -194,6 +218,7 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     window.rootViewController = host
     window.makeKeyAndVisible()
     defer {
+      stub.release(.comments)
       stub.release(.credits)
       task.cancel()
       coordinator.retire()
@@ -204,29 +229,76 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     let system = try XCTUnwrap(UIFocusSystem.focusSystem(for: window))
     let appeared = await waitUntil { system.focusedItem != nil }
     XCTAssertTrue(appeared)
-    task.fullDetail = media
-    task.isDetailReady = true
+    if preloaded {
+      let comments = await waitUntil { stub.requestedComments }
+      XCTAssertTrue(comments)
+      await settle()
+    } else {
+      task.fullDetail = media
+      task.isDetailReady = true
+    }
     let waiting = await waitUntil { stub.isHeld(.credits) && (system.focusedItem?.frame.width ?? 0) > 150 }
     XCTAssertTrue(waiting)
     let button = try XCTUnwrap(system.focusedItem)
-    presses.send()
-    XCTAssertEqual(pressCount, 1)
-    await settle()
-    XCTAssertTrue(system.focusedItem === button)
-    stub.release(.credits)
-    await settle()
-    XCTAssertTrue(system.focusedItem === button, "首行就绪不能自动翻页")
-    presses.send()
-    XCTAssertEqual(pressCount, 2)
-    let entered = await waitUntil { system.focusedItem != nil && system.focusedItem !== button }
-    XCTAssertTrue(entered, "再次确认应进入 \(row)")
     let width: CGFloat = switch row {
     case .credits: PersonCard.imageSize.width
     case .recommendations: MediaCard.defaultPosterSize.width
     case .discussion: DoubanDiscussionCard.cardWidth
     case .episodes: EpisodeCardLayout.stillSize.width
     }
+    if row == .credits {
+      presses.send()
+      await settle()
+      XCTAssertTrue(system.focusedItem === button, "没有任何可用行时留在首屏")
+      stub.release(.credits)
+    }
+    let available = await waitUntil { window.card(width: width) != nil }
+    XCTAssertTrue(available, "应能进入已有的 \(row)，无需等待其他行")
+    await settle()
+    XCTAssertTrue(system.focusedItem === button, "首行就绪不能自动翻页")
+    presses.send()
+    XCTAssertEqual(pressCount, row == .credits ? 2 : 1)
+    let entered = await waitUntil { system.focusedItem != nil && system.focusedItem !== button }
+    XCTAssertTrue(entered, "主动确认应进入 \(row)")
     XCTAssertEqual(try XCTUnwrap(system.focusedItem).frame.width, width, accuracy: 1)
+    if row != .credits {
+      XCTAssertTrue(stub.isHeld(.credits))
+      let selected = try XCTUnwrap(system.focusedItem)
+      if emptyDiscussion {
+        let scroll = try XCTUnwrap(window.detailScroll)
+        let paged = await waitUntil { scroll.contentOffset.y > window.bounds.height * 0.9 }
+        XCTAssertTrue(paged)
+        XCTAssertTrue(stub.isHeld(.comments))
+        stub.release(.comments)
+        let recovered = await waitUntil {
+          guard window.card(width: width) == nil, window.detailFocusIsVisible else { return false }
+          if lateCast { return system.focusedItem === button && abs(scroll.contentOffset.y) < 1 }
+          return system.focusedItem?.frame.width == MediaCard.defaultPosterSize.width && scroll.contentOffset.y > 0
+        }
+        XCTAssertTrue(recovered, "整行撤掉后，有推荐就留在第二页，否则回到首屏")
+        XCTAssertTrue(stub.requests().contains { $0.path.hasPrefix("/api/v1/douban/reviews/1234/") })
+        if lateCast {
+          stub.release(.credits)
+          let loaded = await waitUntil { window.card(width: PersonCard.imageSize.width) != nil }
+          XCTAssertTrue(loaded)
+          await settle()
+          XCTAssertTrue(system.focusedItem === button)
+          XCTAssertEqual(scroll.contentOffset.y, 0, accuracy: 1)
+        }
+        return
+      }
+      stub.release(.credits)
+      if lateCast {
+        let inserted = await waitUntil { window.card(width: PersonCard.imageSize.width) != nil }
+        XCTAssertTrue(inserted)
+      }
+      await settle()
+      XCTAssertTrue(system.focusedItem === selected, "演员请求完成不能抢走当前焦点")
+      if lateCast {
+        let visible = await waitUntil { window.detailFocusIsVisible && system.focusedItem === selected }
+        XCTAssertTrue(visible, "翻页中途迟到的演员行不能挤走短评")
+      }
+    }
   }
 
   func testHeaderPrefersPlayableTargetAndSkipsMissingActions() {
@@ -251,6 +323,10 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     try await checkInitialFocus(.rejectedHint)
   }
 
+  func testPreloadedTMDBMovieKeepsHeroWhenDoubanCommentsBeatCreditsAndPlayIsRemoved() async throws {
+    try await checkInitialFocus(.doubanMovie)
+  }
+
   func testSlowBatchDoesNotTakeFocusBackWhenPlayArrivesAfterSubscription() async throws {
     try await checkInitialFocus(.slowBatch)
   }
@@ -259,7 +335,7 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     try await checkInitialFocus(.earlyDetail)
   }
 
-  private enum PlayEntry { case libraryHint, rejectedHint, fastBatch, slowBatch, earlyDetail }
+  private enum PlayEntry { case libraryHint, rejectedHint, fastBatch, slowBatch, earlyDetail, doubanMovie }
 
   private func checkInitialFocus(_ entryPoint: PlayEntry) async throws {
     let quickOpen = entryPoint == .fastBatch || entryPoint == .slowBatch || entryPoint == .earlyDetail
@@ -270,9 +346,17 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
       $0.existsResponse = entryPoint == .earlyDetail
         ? Self.existsJSON(itemID: nil) : Self.existsJSON(itemID: "m1", server: "Emby")
     }
-    let service = makeService(version: quickOpen ? "v3.3.10" : "v3.2.6")
+    let service = makeService(version: quickOpen || entryPoint == .doubanMovie ? "v3.3.10" : "v3.2.6")
     var movie = movie(title: "播放优先")
-    if quickOpen {
+    if entryPoint == .doubanMovie {
+      movie = doubanMovieTarget(using: service, title: "播放优先")
+      _ = try await service.mediaCardStatus(for: XCTUnwrap(movie.sourceCardStatusQuery))
+      stub.configure {
+        $0.holdExists = true
+        $0.holdCredits = true
+        $0.existsResponse = Self.existsJSON(itemID: nil)
+      }
+    } else if quickOpen {
       let query = try XCTUnwrap(MediaStatusQuery(movie))
       Task { _ = try? await service.mediaCardStatus(for: query) }
       let started = await waitUntil { stub.hasHeldCardStatus }
@@ -287,9 +371,13 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     coordinator.setStackForeground(true)
     let task = MediaPreloadTask(partialMedia: movie, apiService: service)
     task.isSubscribed = false
+    if entryPoint == .doubanMovie {
+      task.fullDetail = self.movie(title: "播放优先")
+      task.isDetailReady = true
+    }
     let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
     let previous = scene.windows.first(where: \.isKeyWindow)
-    let window = UIWindow(windowScene: scene)
+    let window = CardFocusWindow(windowScene: scene)
     let notifications = NotificationManager(manager: service.fixtureManager)
     var press: (() -> Void)?
     let host = UIHostingController(rootView: NavigationStack {
@@ -329,6 +417,45 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     XCTAssertTrue(entered)
     let first = try XCTUnwrap(system.focusedItem)
     XCTAssertLessThan(try XCTUnwrap(frame()).minX, 140, "首焦点应在最左侧按钮")
+    if entryPoint == .doubanMovie {
+      defer {
+        stub.release(.exists)
+        stub.release(.credits)
+      }
+      let ready = await waitUntil { stub.isHeld(.exists) && stub.isHeld(.credits) && stub.requestedComments }
+      XCTAssertTrue(ready)
+      await settle()
+      XCTAssertTrue(system.focusedItem === first)
+      XCTAssertNotNil(window.card(width: DoubanDiscussionCard.cardWidth))
+      stub.release(.exists)
+      let changed = await waitUntil {
+        system.focusedItem !== first && frame().map {
+          $0.minX < 140 && $0.midY > window.bounds.midY && $0.maxY < window.bounds.maxY
+        } == true
+      }
+      XCTAssertTrue(changed, "播放占位消失后应停在首屏最左侧按钮，实际 \(String(describing: frame()))")
+      await settle()
+      XCTAssertTrue(stub.isHeld(.credits))
+      let comment = try XCTUnwrap(window.card(width: DoubanDiscussionCard.cardWidth))
+      XCTAssertFalse(system.focusedItem === comment)
+      window.focus(comment)
+      let entered = await waitUntil { system.focusedItem === comment }
+      XCTAssertTrue(entered, "演员请求未完成也能主动下移到短评")
+      // 在首轮翻页接近结束时插入演员行，原来的短评卡会从首行变为第二行。
+      let scroll = try XCTUnwrap(window.detailScroll)
+      let paged = await waitUntil { scroll.contentOffset.y > window.bounds.height * 0.93 }
+      XCTAssertTrue(paged)
+      stub.release(.credits)
+      let inserted = await waitUntil { window.card(width: PersonCard.imageSize.width) != nil }
+      XCTAssertTrue(inserted)
+      await settle()
+      XCTAssertTrue(system.focusedItem === comment, "晚到的演员行不能抢走短评焦点")
+      let visible = await waitUntil {
+        window.detailFocusIsVisible && system.focusedItem === comment && scroll.contentOffset.y > window.bounds.height
+      }
+      XCTAssertTrue(visible, "短评应完整可见，实际偏移 \(scroll.contentOffset.y)")
+      return
+    }
     if entryPoint == .earlyDetail {
       // 完整详情补齐年份后要单独查库；让它先返回，卡片批查继续挂起。
       task.fullDetail = MediaInfo(tmdb_id: 1, source: "themoviedb", title: "播放优先", type: "电影", year: "2026")
@@ -670,6 +797,7 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
   func testLateMappingFindsFavoriteWithoutStartingPlayback() async throws {
     UserDefaults.standard.set(false, forKey: PlaybackPreferences.inAppPlaybackKey)
     let service = makeService(version: "v3.4.0")
+    defer { _ = service.accountData.setMediaServerSelection(.all) }
     let source = MediaInfo(douban_id: "1234", source: "douban", title: "来源", type: "电视剧", season: 2)
     let stub = DetailPlaceholderURLProtocol.stub
     stub.configure {
@@ -681,8 +809,21 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     model.applyFullDetail(source)
     await model.waitForMediaServerCheckForTesting()
     XCTAssertNil(model.favoriteTarget)
+    model.setLibraryPageActive(false)
+    XCTAssertTrue(service.accountData.setMediaServerSelection(.only(["Emby"])))
+    await settle()
+    let count = stub.batches().count
     stub.configure { $0.cardResponse = #"[{"item_id":"mapped","server":"Emby","subscribed":false}]"# }
     _ = try await service.fetchMediaMapping(identity: try XCTUnwrap(source.identity), type: "电视剧", season: 2)
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertEqual(stub.batches().count, count)
+    model.setLibraryPageActive(true)
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertEqual(model.favoriteTarget?.itemID, "mapped")
+    model.setLibraryPageActive(false)
+    XCTAssertTrue(service.accountData.setMediaServerSelection(.all))
+    await settle()
+    model.setLibraryPageActive(true)
     await model.waitForMediaServerCheckForTesting()
     XCTAssertEqual(model.favoriteTarget?.itemID, "mapped")
     XCTAssertNil(model.inAppPlaybackTarget)
@@ -1412,6 +1553,79 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
 
   // MARK: - 入库核对失败时保留已确认结果
 
+  func testLibraryChangeDiscardsOnlyMatchingPendingLookupIncludingTMDBAlias() async throws {
+    let stub = DetailPlaceholderURLProtocol.stub
+    let api = makeService(version: "v3.3.10")
+    let detail = MediaInfo(tmdb_id: 1, douban_id: "1234", source: "douban", title: "测试剧", type: "电视剧")
+    for type in ["movie", "tv"] {
+      stub.reset()
+      stub.configure {
+        $0.holdExists = true
+        $0.existsResponse = Self.existsJSON(itemID: "old", server: "Emby")
+      }
+      let pending = Task { try await api.fetchMediaServerItemRef(media: detail) }
+      let held = await waitUntil { stub.isHeld(.exists) }
+      XCTAssertTrue(held)
+      stub.configure {
+        $0.holdExists = false
+        $0.existsResponse = Self.existsJSON(itemID: "new", server: "Emby")
+      }
+      api.sessionScope.libraryContentChanged(.work(type: type, identities: [.init(source: "themoviedb", mediaId: "1")]))
+      stub.release(.exists)
+      let result = try await pending.value
+      XCTAssertEqual(result?.itemID, type == "tv" ? "new" : "old")
+      XCTAssertEqual(stub.requests().filter { $0.path.hasSuffix("/mediaserver/exists") }.count, type == "tv" ? 2 : 1)
+    }
+  }
+
+  func testFailedLibraryLookupRetriesOnceOnReturnAndOnlyRefreshesMatchingShow() async throws {
+    let stub = DetailPlaceholderURLProtocol.stub
+    stub.configure {
+      $0.mediaServers = Self.embyServerJSON
+      $0.existsStatus = 502
+    }
+    let api = makeService(version: "v3.3.10")
+    let detail = MediaInfo(tmdb_id: 1, source: "themoviedb", title: "测试剧", type: "电视剧")
+    let model = makeViewModel(detail: detail, apiService: api)
+    func reads() -> Int { stub.requests().filter { $0.path.hasSuffix("/mediaserver/exists") }.count }
+    model.applyFullDetail(detail)
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertNil(model.episodePlayback?.libraryItem)
+    model.setLibraryPageActive(true)
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertEqual(reads(), 1)
+    stub.configure {
+      $0.existsStatus = 200
+      $0.existsResponse = Self.existsJSON(itemID: "show", server: "Emby")
+    }
+    model.setLibraryPageActive(false)
+    model.setLibraryPageActive(true)
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertEqual(reads(), 2)
+    XCTAssertEqual(model.episodePlayback?.libraryItem?.itemID, "show")
+    XCTAssertFalse(model.retryFailedLibraryLookup())
+
+    let identity = try XCTUnwrap(detail.identity)
+    api.sessionScope.libraryContentChanged(.work(type: "movie", identities: [identity]))
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertEqual(reads(), 2, "同号电影不能刷新剧集")
+    model.setLibraryPageActive(false)
+    for _ in 0..<2 { api.sessionScope.libraryContentChanged(.work(type: "tv", identities: [identity])) }
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertEqual(reads(), 2)
+    stub.configure { $0.existsResponse = Self.existsJSON(itemID: "new", server: "Emby") }
+    model.setLibraryPageActive(true)
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertEqual(reads(), 3)
+    XCTAssertEqual(model.episodePlayback?.libraryItem?.itemID, "new")
+    stub.configure { $0.existsResponse = Self.existsJSON(itemID: nil) }
+    api.sessionScope.libraryContentChanged(.files)
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertEqual(reads(), 4)
+    XCTAssertNil(model.episodePlayback?.libraryItem)
+    XCTAssertNil(model.inAppPlaybackTarget)
+  }
+
   /// /exists 抛错不等于未入库：普通详情页已确认的跳转链接和剧集播放来源都要保留。
   func testExistsFailureKeepsConfirmedJumpAndEpisodeSource() async {
     DetailPlaceholderURLProtocol.stub.configure {
@@ -1634,7 +1848,202 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     }
   }
 
+  func testSelectedProxyCardKeepsPlaybackAndConfirmedJumpWhenGlobalHitIsExcluded() async throws {
+    let service = makeService(version: "v3.4.0")
+    defer { _ = service.accountData.setMediaServerSelection(.all) }
+    let stub = DetailPlaceholderURLProtocol.stub
+    stub.configure {
+      $0.mediaServers = #"[{"name":"Emby","type":"emby","enabled":true},{"name":"其他","type":"emby","enabled":true}]"#
+      $0.existsResponse = Self.existsJSON(itemID: "other", server: "其他")
+    }
+    XCTAssertTrue(service.accountData.setMediaServerSelection(.only(["Emby"])))
+    let catalog = try await service.sessionScope.playbackCoordinator.playbackServerCatalog()
+    let selected = try XCTUnwrap(catalog.server(named: "Emby"))
+    XCTAssertEqual(selected.access, .moviePilot)
+    let hint = MediaServerItemRef(itemID: "e1", server: selected.name, origin: .server(selected.destination))
+    for (kind, directHint) in [("Movie", true), ("Series", true), ("Movie", false), ("Series", false)] {
+      stub.configure { $0.itemDetail = #"{"item_id":"e1","item_type":"\#(kind)","title":"同片","tmdb_id":"1","can_play":true}"# }
+      service.sessionScope.playbackCoordinator.serverPoolForTesting.scope.items.invalidate(server: selected.identity)
+      var detail = MediaInfo(tmdb_id: 1, source: "themoviedb", title: "同片", type: kind == "Movie" ? "电影" : "电视剧")
+      detail.libraryCardServer = selected.name
+      detail.libraryCardDestination = selected.destination
+      let isChild = !directHint && kind == "Series"
+      if isChild { detail.librarySeriesHint = .confirmed("e1") }
+      let snapshot = isChild ? nil : embySnapshot(confirmedByNavigation: true)
+      let model = makeViewModel(detail: detail, apiService: service, libraryItemHint: directHint ? hint : nil,
+        libraryJumpSnapshot: snapshot)
+      model.applyFullDetail(detail)
+      await model.waitForMediaServerCheckForTesting()
+      XCTAssertEqual(model.libraryAppURL, snapshot?.appLink)
+      if kind == "Movie" { XCTAssertEqual(model.inAppPlaybackTarget?.libraryItemRef, hint) }
+      else { XCTAssertEqual(model.episodePlayback?.libraryItem, hint) }
+      model.cancelForPop()
+    }
+    let reads = stub.requests().filter { $0.path.hasSuffix("/mediaserver/detail") }
+    XCTAssertFalse(reads.isEmpty)
+    for url in reads {
+      let params = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+      XCTAssertEqual(params?.first { $0.name == "server" }?.value, "Emby")
+      XCTAssertEqual(params?.first { $0.name == "itemid" }?.value, "e1")
+    }
+    XCTAssertEqual(playLinkRequestCount(), 0)
+  }
+
+  func testExcludedCardOwnerKeepsGlobalStatusWithoutRepeatingLibraryReads() async throws {
+    let stub = DetailPlaceholderURLProtocol.stub
+    for kind in ["电影", "电视剧"] {
+      for multiple in [false, true] {
+        stub.reset()
+        let service = makeService(version: "v3.4.0")
+        defer { _ = service.accountData.setMediaServerSelection(.all) }
+        stub.configure {
+          $0.mediaServers = #"[{"name":"外部","type":"emby","enabled":true},{"name":"甲","type":"jellyfin","enabled":true},{"name":"乙","type":"emby","enabled":true}]"#
+          $0.cardResponse = #"[{"item_id":"outside","server":"外部","subscribed":false}]"#
+        }
+        XCTAssertTrue(service.accountData.setMediaServerSelection(.only(multiple ? ["甲", "乙"] : ["甲"])))
+        let detail = MediaInfo(tmdb_id: 1, source: "themoviedb", title: "其他服务器的作品", type: kind)
+        let query = try XCTUnwrap(MediaStatusQuery(detail))
+        let hit = try await service.mediaCardStatus(for: query)
+        XCTAssertEqual(hit.item?.server, "外部")
+        let model = makeViewModel(detail: detail, apiService: service)
+        model.applyFullDetail(detail)
+        await model.waitForMediaServerCheckForTesting()
+        XCTAssertNil(model.inAppPlaybackTarget)
+        XCTAssertNil(model.favoriteTarget)
+        XCTAssertEqual(service.sessionScope.mediaCardStatuses.cachedValue(for: query), hit)
+        XCTAssertEqual(stub.batches().count, 1)
+        XCTAssertFalse(stub.requests().contains { $0.path.hasSuffix("/mediaserver/exists") })
+        XCTAssertEqual(playLinkRequestCount(), 0)
+        model.cancelForPop()
+      }
+    }
+  }
+
+  func testDirectReturnToDetailRestoresSelectedFavoriteOwnerWithoutHome() async throws {
+    let stub = DetailPlaceholderURLProtocol.stub
+    for playback in [false, true] {
+      for warmCache in [false, true] {
+        UserDefaults.standard.set(playback, forKey: PlaybackPreferences.inAppPlaybackKey)
+        let service = makeService(version: "v3.4.0")
+        defer { _ = service.accountData.setMediaServerSelection(.all) }
+        stub.configure {
+          $0.mediaServers = #"[{"name":"Emby","type":"emby","enabled":true},{"name":"备用","type":"emby","enabled":true}]"#
+          $0.clients = "[]"
+          $0.existsResponse = Self.existsJSON(itemID: "show", server: "Emby")
+          $0.itemDetail = #"{"item_id":"show","item_type":"Series","title":"回到详情","tmdb_id":"1"}"#
+        }
+        let coordinator = service.sessionScope.playbackCoordinator
+        let original = try await coordinator.playbackServerCatalog(waitForConnections: false)
+        let show = MediaInfo(tmdb_id: 1, source: "themoviedb", title: "回到详情", type: "电视剧")
+        let model = makeViewModel(detail: show, apiService: service)
+        model.applyFullDetail(show)
+        await model.waitForMediaServerCheckForTesting()
+        model.setLibraryPageActive(false)
+        XCTAssertTrue(service.accountData.setMediaServerSelection(.disabled))
+        if !warmCache { service.mediaServerConfigCache.invalidateAll() }
+        XCTAssertTrue(service.accountData.setMediaServerSelection(warmCache ? .all : .only(["Emby"])))
+        await settle()
+        model.setLibraryPageActive(true)
+        await model.waitForMediaServerCheckForTesting()
+        let owner = try XCTUnwrap(coordinator.favoriteCatalog?.server(named: "Emby"))
+        XCTAssertNotEqual(owner.destination, original.server(named: "Emby")?.destination)
+        XCTAssertEqual(model.favoriteTarget?.destination, owner.destination)
+        XCTAssertEqual(model.favoriteTarget?.serverType, .emby)
+        XCTAssertFalse(model.libraryCardNeedsReopen)
+        XCTAssertNotNil(service.sessionScope.watchMarks.bound(model.watchMarkTarget))
+        model.cancelForPop()
+      }
+    }
+  }
+
+  func testRestoredLibraryCardRequiresReopeningBeforeFavoritingTheSameID() async throws {
+    UserDefaults.standard.set(false, forKey: PlaybackPreferences.inAppPlaybackKey)
+    let service = makeService(version: "v3.4.0")
+    defer { _ = service.accountData.setMediaServerSelection(.all) }
+    DetailPlaceholderURLProtocol.stub.configure {
+      $0.mediaServers = Self.embyServerJSON
+      $0.clients = "[]"
+      $0.existsResponse = Self.existsJSON(itemID: "e1", server: "Emby")
+    }
+    let coordinator = service.sessionScope.playbackCoordinator
+    _ = try await coordinator.playbackServerCatalog(waitForConnections: false)
+    let detail = movie(title: "原卡片")
+    let card = embySnapshot(confirmedByNavigation: true)
+    let model = makeViewModel(detail: detail, apiService: service, libraryJumpSnapshot: card)
+    model.applyFullDetail(detail)
+    await model.waitForMediaServerCheckForTesting()
+    let original = try XCTUnwrap(model.favoriteTarget?.destination)
+    XCTAssertFalse(model.libraryCardNeedsReopen)
+    model.setLibraryPageActive(false)
+    XCTAssertTrue(service.accountData.setMediaServerSelection(.disabled))
+    XCTAssertNil(model.favoriteTarget)
+    XCTAssertFalse(model.libraryCardNeedsReopen)
+    XCTAssertTrue(service.accountData.setMediaServerSelection(.all))
+    await settle()
+    model.setLibraryPageActive(true)
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertTrue(model.libraryCardNeedsReopen)
+    XCTAssertNil(model.favoriteTarget)
+    XCTAssertNil(model.libraryAppURL)
+    let reopened = makeViewModel(detail: detail, apiService: service, libraryJumpSnapshot: card)
+    let current = try XCTUnwrap(reopened.favoriteTarget?.destination)
+    XCTAssertNotEqual(current, original)
+    XCTAssertEqual(current, coordinator.favoriteCatalog?.server(named: "Emby")?.destination)
+    XCTAssertFalse(reopened.libraryCardNeedsReopen)
+    model.cancelForPop()
+    reopened.cancelForPop()
+  }
+
+  func testHiddenDetailRechecksOnlyFinalServerSelectionOnReturn() async throws {
+    let service = makeService()
+    defer { _ = service.accountData.setMediaServerSelection(.all) }
+    let detail = movie(title: "切换服务器")
+    let stub = DetailPlaceholderURLProtocol.stub
+    stub.configure { $0.mediaServers = Self.twoEmbyServersJSON }
+    let model = makeViewModel(detail: detail, apiService: service)
+    model.applyFullDetail(detail)
+    await model.waitForMediaServerCheckForTesting()
+    func reads() -> Int { stub.requests().filter { $0.path.hasSuffix("/mediaserver/exists") }.count }
+    XCTAssertEqual(reads(), 1)
+    model.setLibraryPageActive(false)
+    for selected in [[], ["Emby"], ["Emby2"]] {
+      XCTAssertTrue(service.accountData.setMediaServerSelection(.only(Set(selected))))
+      await settle()
+    }
+    XCTAssertEqual(reads(), 1)
+    model.setLibraryPageActive(true)
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertEqual(reads(), 2)
+  }
+
   /// 配置名不能证明同号条目的归属。多台 Emby 启用时，未确认的卡片不能按条目号逐台查跳转链接。
+  func testTVSelectionWithdrawsOldCardLinkAndBlocksUnscopedPlayQueries() async throws {
+    let service = makeService()
+    defer { _ = service.accountData.setMediaServerSelection(.all) }
+    DetailPlaceholderURLProtocol.stub.configure {
+      $0.mediaServers = Self.embyAndJellyfinServerJSON
+      $0.playLinks["e1"] = Self.embyPlayJSON(itemID: "e1")
+    }
+    let model = makeViewModel(detail: movie(title: "电影"), apiService: service,
+      libraryJumpSnapshot: embySnapshot(confirmedByNavigation: true))
+    XCTAssertNotNil(model.libraryAppURL)
+    XCTAssertTrue(service.accountData.setMediaServerSelection(.only(["Jellyfin"])))
+    XCTAssertNil(model.libraryAppURL)
+    let excluded = await service.resolveMediaServerAppURL(serverName: "Emby", itemID: "e1")
+    XCTAssertNil(excluded.url)
+    XCTAssertTrue(service.accountData.setMediaServerSelection(.only(["Emby"])))
+    let legacy = await service.resolveMediaServerAppURL(serverName: "Emby", itemID: "e1")
+    XCTAssertNil(legacy.url)
+    XCTAssertEqual(playLinkRequestCount(), 0)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0")
+    let scoped = await service.resolveMediaServerAppURL(serverName: "Emby", itemID: "e1")
+    XCTAssertNotNil(scoped.url)
+    XCTAssertEqual(playLinkRequestCount(), 1)
+    let link = try XCTUnwrap(DetailPlaceholderURLProtocol.stub.requests().last { $0.path.hasSuffix("/play/e1") })
+    XCTAssertEqual(URLComponents(url: link, resolvingAgainstBaseURL: false)?.queryItems,
+      [URLQueryItem(name: "server", value: "Emby")])
+  }
+
   func testMultipleEmbyServersWithoutConnectedServerIDSkipPlayLinkLookup() async {
     DetailPlaceholderURLProtocol.stub.configure {
       $0.mediaServers = Self.twoEmbyServersJSON
@@ -2075,6 +2484,8 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     DetailPlaceholderURLProtocol.stub.configure {
       $0.existsResponse = Self.existsJSON(itemID: "new", server: "Emby")
     }
+    // 分季面板盖住详情时由面板查新库。不要让详情的后台查询和面板竞速。
+    model.setLibraryPageActive(false)
     service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0", APP_EDITION: "lite")
     XCTAssertNil(model.favoriteTarget)
     let source = model.favoriteSeriesSource
@@ -2084,6 +2495,13 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     XCTAssertEqual(result?.itemID, "new")
     service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.10")
     XCTAssertEqual(model.favoriteSeriesSource, .known(nil))
+    // 旧版仍支持手动标记。回到详情并查完归属后，分季入口只认新库。
+    model.setLibraryPageActive(true)
+    let ready = await waitUntil { model.watchMarkTarget?.item.itemID == "new" }
+    XCTAssertTrue(ready)
+    XCTAssertNil(model.favoriteTarget)
+    XCTAssertEqual(model.favoriteSeriesSource.target?.requestID, result?.requestID)
+    model.cancelForPop()
   }
 
   func testExpandingAfterANegativeLibraryCheckDoesNotRequestAnotherCopy() async {
@@ -2311,6 +2729,37 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     stub.releaseCardStatus()
     await model.waitForMediaServerCheckForTesting()
     XCTAssertEqual(model.buildSubscribeRequest().best_version, 1)
+  }
+
+  func testSubscriptionEndAndForegroundDiscoveryPublishPlaybackWithoutDuplicateLookups() async throws {
+    for subscriptionEnded in [true, false] {
+      let stub = DetailPlaceholderURLProtocol.stub
+      let api = makeService(version: "v3.3.10")
+      let detail = movie(title: "刚入库")
+      let model = makeViewModel(detail: detail, apiService: api)
+      let preload = MediaPreloadTask(partialMedia: detail, apiService: api)
+      defer { preload.cancel() }
+      preload.isSubscribed = subscriptionEnded
+      model.preloadTask = preload
+      stub.configure {
+        $0.mediaServers = Self.embyServerJSON
+        $0.existsResponse = Self.existsJSON(itemID: nil)
+      }
+      model.applyFullDetail(detail)
+      await model.waitForMediaServerCheckForTesting()
+      XCTAssertNil(model.inAppPlaybackTarget)
+      let before = stub.requests().filter { $0.path.hasSuffix("/mediaserver/exists") }.count
+      stub.configure { $0.existsResponse = Self.existsJSON(itemID: "movie", server: "Emby") }
+      if subscriptionEnded {
+        preload.isSubscribed = false
+      } else {
+        model.refreshMovieLibraryOnActivation()
+      }
+      await model.waitForMediaServerCheckForTesting()
+      XCTAssertEqual(model.inAppPlaybackTarget?.libraryItemRef?.itemID, "movie")
+      XCTAssertTrue(model.offersMovieUpgrade)
+      XCTAssertEqual(stub.requests().filter { $0.path.hasSuffix("/mediaserver/exists") }.count, before + 1)
+    }
   }
 
   func testMovieSubscriptionCompletionAndForegroundRefreshUpdateUpgradeSilently() async throws {
@@ -2660,6 +3109,17 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     MediaInfo(tmdb_id: 1, source: "themoviedb", title: title, type: "电影")
   }
 
+  private func doubanMovieTarget(using service: APIService, title: String) -> MediaInfo {
+    let source = MediaInfo(tmdb_id: 1, douban_id: "1234", source: "douban", title: title, type: "电影")
+    let key = SystemViewModel.defaultOpenTMDBDetailKey
+    let saved = UserDefaults.standard.object(forKey: key)
+    defer { UserDefaults.standard.set(saved, forKey: key) }
+    UserDefaults.standard.set(true, forKey: key)
+    let target = MediaActionHandler.detailOpening(for: source, using: service).media
+    XCTAssertEqual(target.tmdbRouteOrigin?.source, "douban")
+    return target
+  }
+
   private func embySnapshot(confirmedByNavigation: Bool) -> LibraryJumpSnapshot {
     LibraryJumpSnapshot(
       server: "Emby",
@@ -2771,14 +3231,17 @@ private struct DetailHeaderPress: PrimitiveButtonStyle {
 private final class DetailPlaceholderStub: @unchecked Sendable {
   struct Scenario {
     var mediaServers = "[]"
+    var clients: String?
     var failsMediaServerConfig = false
     var cardResponse: String?
     var holdCardStatus = false
     var holdDetail = false
     var movieMapping = false
     var holdCredits = false
+    var holdEmptyDiscussion = false
     var hasRecommendation = false
     var holdExists = false
+    var itemDetail: String?
     var holdSubscription = false
     var existsStatus = 200
     var existsResponse = #"{"success":true,"data":{"item":{}}}"#
@@ -2790,7 +3253,7 @@ private final class DetailPlaceholderStub: @unchecked Sendable {
   private var scenario = Scenario()
   private var recorded: [URL] = []
   private var cardBatches: [[[String: Any]]] = []
-  enum Pending { case card, credits, exists, subscription }
+  enum Pending { case card, credits, comments, exists, subscription }
   private var held: [Pending: () -> Void] = [:]
 
   func recordBatch(_ batch: [[String: Any]]) { lock.withLock { cardBatches.append(batch) } }
@@ -2804,6 +3267,7 @@ private final class DetailPlaceholderStub: @unchecked Sendable {
   }
 
   var hasHeldCardStatus: Bool { isHeld(.card) }
+  var requestedComments: Bool { requests().contains { $0.path.hasPrefix("/api/v1/douban/interests/1234/") } }
   func releaseCardStatus() { release(.card) }
 
   func reset() {
@@ -2851,6 +3315,24 @@ private final class DetailPlaceholderURLProtocol: URLProtocol {
       return
     }
     let scenario = Self.stub.record(url)
+    if scenario.holdEmptyDiscussion {
+      let empty = #"{"success":true,"data":{"start":0,"count":0,"total":0,"items":[]}}"#
+      if url.path.hasPrefix("/api/v1/douban/interests/1234/") {
+        Self.stub.hold(.comments) { self.respond(statusCode: 200, body: empty) }
+        return
+      }
+      if url.path.hasPrefix("/api/v1/douban/reviews/1234/") {
+        respond(statusCode: 200, body: empty)
+        return
+      }
+    }
+    if url.path.hasPrefix("/api/v1/douban/interests/1234/") {
+      respond(statusCode: 200, body: """
+        {"success":true,"data":{"start":0,"count":1,"total":1,
+         "items":[{"id":"c1","comment":"短评","rating":4.0,"vote_count":1,"author":{"name":"用户"}}]}}
+        """)
+      return
+    }
     if scenario.holdDetail && url.path == "/api/v1/media/1" { return }
     if scenario.hasRecommendation && url.path.hasPrefix("/api/v1/tmdb/recommend/1/") {
       let params = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
@@ -2878,7 +3360,9 @@ private final class DetailPlaceholderURLProtocol: URLProtocol {
       Self.stub.hold(.subscription) { self.respond(statusCode: 200, body: "{}") }
       return
     }
-    if url.path == "/api/v1/system/setting/MediaServers" {
+    if url.path == "/api/v1/mediaserver/clients", let clients = scenario.clients {
+      respond(statusCode: 200, body: clients)
+    } else if url.path == "/api/v1/system/setting/MediaServers" {
       if scenario.failsMediaServerConfig {
         respond(statusCode: 500, body: #"{"detail":"MediaServers unavailable"}"#)
       } else {
@@ -2906,6 +3390,8 @@ private final class DetailPlaceholderURLProtocol: URLProtocol {
       } else {
         respond(statusCode: 200, body: body)
       }
+    } else if url.path == "/api/v1/mediaserver/detail", let item = scenario.itemDetail {
+      respond(statusCode: 200, body: item)
     } else if url.path == "/api/v1/mediaserver/exists" {
       respond(statusCode: scenario.existsStatus, body: scenario.existsResponse)
     } else if url.path.hasPrefix("/api/v1/mediaserver/play/") {

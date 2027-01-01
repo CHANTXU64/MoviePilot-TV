@@ -84,16 +84,16 @@ final class DirectoryOptionNormalizationTests: XCTestCase {
         name: "正常", storage: "local", downloadPath: "/downloads", savePath: "/downloads"),
     ])
 
-    XCTAssertEqual(viewModel.targetDirectories, ["/downloads"])
+    XCTAssertEqual(viewModel.directoryOptions.map(\.value), ["/downloads"])
     XCTAssertFalse(
-      viewModel.targetDirectories.contains(""),
+      viewModel.directoryOptions.map(\.value).contains(""),
       "空串路径会与内建「自动」选项撞成同一个 ID")
     XCTAssertFalse(
-      viewModel.targetDirectories.contains("u115:"),
+      viewModel.directoryOptions.map(\.value).contains("u115:"),
       "远程空白路径不能退化成只有存储前缀的伪路径")
   }
 
-  /// 下拉框实际渲染的是「自动」+ `targetDirectories`，此处按同样方式组合后断言身份唯一 ——
+  /// 下拉框实际渲染的是「自动」+ `directoryOptions`，此处按同样方式组合后断言身份唯一 ——
   /// 这就是审计要求的「保留唯一自动项」，不需要额外占位，靠列表里不再出现空串达成。
   func testComposedPickerOptionsKeepUniqueIdentities() {
     let viewModel = addDownloadViewModel([
@@ -103,9 +103,9 @@ final class DirectoryOptionNormalizationTests: XCTestCase {
     ])
 
     let options = [PickerOption(title: "自动", value: "")]
-      + viewModel.targetDirectories.map { PickerOption(title: $0, value: $0) }
+      + viewModel.directoryOptions
 
-    XCTAssertEqual(options.map(\.title), ["自动", "/downloads"])
+    XCTAssertEqual(options.map(\.title), ["自动", "目录（/downloads）"])
     XCTAssertEqual(Set(options.map(\.id)).count, options.count, "Picker ID 必须唯一")
   }
 
@@ -118,7 +118,7 @@ final class DirectoryOptionNormalizationTests: XCTestCase {
     ])
 
     XCTAssertEqual(
-      viewModel.targetDirectories, ["/downloads"],
+      viewModel.directoryOptions.map(\.value), ["/downloads"],
       "先 trim 再去重，同一路径的带空白写法应合并为一项")
   }
 
@@ -131,7 +131,7 @@ final class DirectoryOptionNormalizationTests: XCTestCase {
       directory(storage: "local", downloadPath: "/downloads", savePath: "/downloads"),
     ])
 
-    XCTAssertEqual(viewModel.targetDirectories, ["/downloads", "qbittorrent:/downloads"])
+    XCTAssertEqual(viewModel.directoryOptions.map(\.value), ["/downloads", "qbittorrent:/downloads"])
   }
 
   func testDeclarationOrderIsPreserved() {
@@ -140,7 +140,7 @@ final class DirectoryOptionNormalizationTests: XCTestCase {
       directory(storage: "local", downloadPath: "/local", savePath: "/local"),
     ])
 
-    XCTAssertEqual(viewModel.targetDirectories, ["qbittorrent:/remote", "/local"])
+    XCTAssertEqual(viewModel.directoryOptions.map(\.value), ["qbittorrent:/remote", "/local"])
   }
 
   // MARK: - 订阅：同一套规范化
@@ -154,7 +154,7 @@ final class DirectoryOptionNormalizationTests: XCTestCase {
       directory(name: "媒体库", downloadPath: "/media"),
     ])
 
-    XCTAssertEqual(viewModel.savePathOptions, ["/downloads", "/media"])
+    XCTAssertEqual(viewModel.ruleOptions.savePaths.map(\.value), ["/downloads", "/media"])
   }
 
   func testSubscribeSavePathOptionsDropsNilPaths() {
@@ -163,7 +163,7 @@ final class DirectoryOptionNormalizationTests: XCTestCase {
       directory(name: "正常", downloadPath: "/downloads"),
     ])
 
-    XCTAssertEqual(viewModel.savePathOptions, ["/downloads"])
+    XCTAssertEqual(viewModel.ruleOptions.savePaths.map(\.value), ["/downloads"])
   }
 
   // MARK: - `storage` 可选化加固

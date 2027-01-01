@@ -9,7 +9,11 @@ final class LibraryMovieDetailModel: ObservableObject {
   let movie: LibraryMovie
   private let api: APIService
   private let coordinator: PlaybackCoordinator
-  @Published private(set) var detail: MoviePilotMediaItem?
+  @Published private(set) var detail: MoviePilotMediaItem? {
+    didSet { recheckOnReturn = detail.map(coordinator.needsTransferCheck) ?? false }
+  }
+  // 离页期间复核期限也可能结束。回页时仍要核实一次当时未确认的快照。
+  private var recheckOnReturn = false
   @Published private(set) var failed = false
   @Published private(set) var standalone: ServerMediaItem?
   @Published private(set) var directory: LibraryEpisodeDirectory?
@@ -18,9 +22,11 @@ final class LibraryMovieDetailModel: ObservableObject {
   var episodeError: String? { seriesResolutionError ?? directoryError }
   private var completedRevision = 0
   @Published var progressRevision = 0
+  @Published private(set) var contentRevision = 0
+  var detailRevision: Int { contentRevision + (movie.isSeries ? progressRevision : 0) }
   @Published private var pendingProgressChange: WatchStateChange?
   var waitingForReports: Bool { pendingProgressChange != nil }
-  private var directoryProgressRevision = 0
+  private var directoryRevision = 0
   private(set) var requestedSeason: LibraryEpisodeDirectory.Season?
   private(set) var requestedEpisode: String?
   private var seriesTitle: String?
@@ -48,6 +54,19 @@ final class LibraryMovieDetailModel: ObservableObject {
     self.movie = movie
     coordinator = api.sessionScope.playbackCoordinator
     similar.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }.store(in: &observations)
+    api.sessionScope.libraryContentChanges.sink { [weak self] change in
+      guard let self, change.concernsLibraryItem(
+        type: movie.isVideo ? "video" : (movie.isSeries ? "tv" : "movie"), detail: detail
+      ) else { return }
+      contentRevision += 1
+    }.store(in: &observations)
+    coordinator.changedLibraryEpisodes.sink { [weak self] entry in
+      guard let self, directory?.series == entry.series, directory?.file(entry.id) != nil else { return }
+      directory = nil
+      directoryError = "分集已变化，请重新读取媒体库详情"
+      // 复用详情页的刷新任务。当前页立即重读，被覆盖的页面在重新激活时重读。
+      progressRevision += 1
+    }.store(in: &observations)
     coordinator.watchStateChanging.sink { [weak self] change in
       guard let self, automaticallySelectsEpisode, concerns(change) else { return }
       pendingProgressChange = change
@@ -97,8 +116,37 @@ final class LibraryMovieDetailModel: ObservableObject {
 
   func openTMDB(using handler: MediaActionHandler, source: MediaActionSource?) async -> MediaInfo? {
     guard isCurrent, api.requireDetailAccess() else { return nil }
-    return await handler.getTMDBJumpTarget(
-      for: presentation, useSharedMapping: false, refreshRecognition: true, source: source)
+    let media = presentation
+    let session = api.sessionSnapshot()
+    let history = api.sessionScope.libraryRecognition
+    // 只有同一目标、同一条目、完全相同的识别输入才与卡片共享历史。文件编号不能替代整剧编号。
+    let input = headerCard.map { LibraryRecognitionInput($0) }
+    var key: String?
+    var match: Int?
+    if serverTMDBID == nil, !movie.isVideo, standalone == nil, let input, !input.id.isEmpty,
+      input.title == media.title, input.year == media.year, input.type == media.type,
+      let namespace = coordinator.recognitionNamespace(for: movie.server) {
+      let candidate = input.key(namespace)
+      key = candidate
+      if let id = history.match(candidate, account: api.accountData), !history.shouldCheck(candidate) {
+        let rejected = await api.rejectedRecognitionTargets(for: input.origin)
+        guard !Task.isCancelled, api.isSessionUnchanged(from: session), isCurrent,
+          serverTMDBID == nil, api.accessPolicy.canViewDetails else { return nil }
+        if rejected.contains(where: { $0.id == id && $0.type == MediaTitleMatching.mediaKind(input.type) }) {
+          history.forgetMatch(candidate, account: api.accountData)
+        } else if history.match(candidate, account: api.accountData) == id {
+          match = id
+        }
+      }
+    }
+    let result = await handler.getTMDBJumpTarget(
+      for: media, targetTmdbId: match, useSharedMapping: false, retryRecognitionMiss: true, source: source)
+    guard !Task.isCancelled, api.isSessionUnchanged(from: session), isCurrent,
+      serverTMDBID == media.tmdb_id, title == media.title, year == media.year else { return nil }
+    if match == nil, let key, let id = result?.tmdb_id {
+      history.record(id, key: key, account: api.accountData)
+    }
+    return result
   }
 
   var loadingEpisodes: Bool {
@@ -113,8 +161,9 @@ final class LibraryMovieDetailModel: ObservableObject {
 
   /// 同一个播放或重试事件只强刷一次。离开时取消的读取留给下次激活补齐。
   func load(revision: Int) async {
+    let started = detailRevision
     await load(refresh: revision != completedRevision)
-    if !Task.isCancelled, isCurrent { completedRevision = revision }
+    if !Task.isCancelled, isCurrent, started == detailRevision, problem == nil { completedRevision = revision }
   }
 
   func load(refresh: Bool = false) async {
@@ -122,16 +171,17 @@ final class LibraryMovieDetailModel: ObservableObject {
       await loadSeries(refresh: refresh)
       return
     }
-    guard isCurrent, detail == nil || refresh else { return }
+    guard isCurrent, detail == nil || refresh || recheckOnReturn else { return }
     guard movie.itemID != nil, api.canBrowseLibrary(on: movie.server) else { return }
+    let started = contentRevision
     do {
       let result = try await coordinator.libraryMovieDetail(movie, refresh: refresh)
-      guard !Task.isCancelled, isCurrent else { return }
+      guard !Task.isCancelled, isCurrent, started == contentRevision else { return }
       detail = result
       failed = false
       setCredits(result.people)
     } catch {
-      guard !Task.isCancelled, isCurrent else { return }
+      guard !Task.isCancelled, isCurrent, started == contentRevision else { return }
       failed = true
     }
   }
@@ -139,9 +189,10 @@ final class LibraryMovieDetailModel: ObservableObject {
   /// 季、集入口只认服务器给出的所属剧。单集的 TMDB ID 不能用来查整剧。
   private func loadSeries(refresh: Bool) async {
     guard isCurrent, !waitingForReports else { return }
-    let progressAtStart = progressRevision
+    let started = detailRevision
     let canBrowse = api.canBrowseLibrary(on: movie.server)
-    if !refresh {
+    // 返回仍在整理的作品时走共享缓存核实，避免页面本身无限期保留排队时的快照。
+    if !refresh, !recheckOnReturn {
       if standalone != nil { return }
       if let directory, !directory.partial {
         if detail == nil, canBrowse {
@@ -168,7 +219,7 @@ final class LibraryMovieDetailModel: ObservableObject {
     var parent: MoviePilotMediaItem?
     if series == nil {
       if canBrowse, let actual = try? await coordinator.libraryMovieDetail(movie, refresh: refresh) {
-        guard !Task.isCancelled, isCurrent else { return }
+        guard !Task.isCancelled, isCurrent, started == detailRevision else { return }
         let type = actual.item_type.lowercased()
         guard kind == .unspecifiedTV || (type == "season" && kind == .season) || (type == "episode" && kind == .episode)
         else { seriesResolutionError = "媒体条目已变化，请重新打开"; return }
@@ -191,7 +242,7 @@ final class LibraryMovieDetailModel: ObservableObject {
           episodeID = type == "episode" ? id : nil
         }
       } else if let file = await coordinator.libraryCardItem(server: server, itemID: id) {
-        guard !Task.isCancelled, isCurrent else { return }
+        guard !Task.isCancelled, isCurrent, started == detailRevision else { return }
         if file.kind == .series, kind == .unspecifiedTV { series = id }
         if file.kind == .episode, kind != .season {
           series = file.seriesID
@@ -209,7 +260,7 @@ final class LibraryMovieDetailModel: ObservableObject {
         }
       }
     }
-    guard !Task.isCancelled, isCurrent else { return }
+    guard !Task.isCancelled, isCurrent, started == detailRevision else { return }
     guard let series else { seriesResolutionError = "无法确定所属剧集，请重试"; return }
     let ref = LibrarySeries(server: movie.server, id: series)
     if standalone != nil || (seriesID != nil && seriesID != series) {
@@ -227,17 +278,18 @@ final class LibraryMovieDetailModel: ObservableObject {
       let result = try await coordinator.libraryDirectory(
         ref, preferredSeason: number, anchor: kind == .season ? anchor : nil, refresh: refresh
       ) { [weak self] preview in
-        guard let self, directory == nil, isCurrent else { return }
+        guard let self, directory?.partial != false, isCurrent, !waitingForReports,
+          started == detailRevision else { return }
         directory = preview
       }
-      guard !Task.isCancelled, isCurrent, !waitingForReports, progressAtStart == progressRevision else { return }
-      directoryProgressRevision = progressAtStart
+      guard !Task.isCancelled, isCurrent, !waitingForReports, started == detailRevision else { return }
+      directoryRevision = started
       directory = result
       if requestedEpisode != nil, result.file(id) == nil { directoryError = "所选分集已不在当前目录中" }
       else if kind == .season, anchoredSeason == nil { directoryError = "所选季已不在当前目录中" }
       else if !result.gaps.isEmpty { directoryError = "部分剧集读取失败，请重试" }
     } catch {
-      guard !Task.isCancelled, isCurrent, !waitingForReports, progressAtStart == progressRevision else { return }
+      guard !Task.isCancelled, isCurrent, !waitingForReports, started == detailRevision else { return }
       directoryError = "剧集读取失败，请重试"
     }
     await metadata
@@ -245,9 +297,10 @@ final class LibraryMovieDetailModel: ObservableObject {
 
   private func loadSeriesInfo(_ id: String, known: MoviePilotMediaItem?, canBrowse: Bool, refresh: Bool) async {
     guard canBrowse else { return }
+    let started = contentRevision
     var result = known
     if result == nil { result = try? await coordinator.libraryMovieDetail(movie, itemID: id, refresh: refresh) }
-    guard !Task.isCancelled, isCurrent else { return }
+    guard !Task.isCancelled, isCurrent, started == contentRevision else { return }
     guard let result, result.item()?.kind == .series else { failed = true; return }
     failed = false
     detail = result
@@ -272,7 +325,7 @@ final class LibraryMovieDetailModel: ObservableObject {
 
   /// 旧目录仍可手动选集。只有写回后的新目录才能重新决定整剧或单季的播放目标。
   var needsEpisodeProgress: Bool {
-    automaticallySelectsEpisode && (waitingForReports || directoryProgressRevision != progressRevision)
+    automaticallySelectsEpisode && (waitingForReports || directoryRevision != detailRevision)
   }
 
   var heroEpisode: ServerMediaItem? {
@@ -307,12 +360,23 @@ final class LibraryMovieDetailModel: ObservableObject {
     return episodeTarget(selected.id, pick: pick)
   }
 
+  func canAddEpisodeFavorite(_ id: String) -> Bool {
+    guard let directory, !directory.partial, directoryRevision == detailRevision else { return false }
+    return directory.file(id) != nil
+  }
+
   func episodeWatchMarkTarget(_ item: FavoriteTarget, selection: EpisodeFileSelection?) -> WatchMarkTarget? {
     guard let directory, !directory.partial, let file = directory.file(item.itemID) else { return nil }
     guard episodeTarget(file.id) != nil else { return .libraryEpisode(item, file: file) }
     guard let selection, selection.details.file == ServerFileRef(server: item.server, itemID: file.id),
       let id = selection.watchMarkItemID else { return nil }
     return .libraryEpisode(item, file: file, versionItemID: id)
+  }
+
+  /// 版本还没读完时，先按这份文件占住「标为已看」的位置。
+  func pendingEpisodeWatchMarkTarget(_ item: FavoriteTarget) -> WatchMarkTarget? {
+    guard let directory, !directory.partial, let file = directory.file(item.itemID) else { return nil }
+    return .libraryEpisode(item, file: file)
   }
 
   var playbackTarget: PlaybackTarget? {

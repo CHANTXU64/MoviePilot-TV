@@ -285,6 +285,13 @@ class MediaPreloadTask: ObservableObject {
   private var didStartAuxiliaryLoads = false
   private var subscriptionAccessObservation: AnyCancellable?
   private var subscriptionLoad: Task<Void, Never>?
+  // 只有第一个接管这个预载的详情页可以沿用预载期间获取的订阅状态。
+  private var subscriptionHandoffStart: ContinuousClock.Instant? = .now
+
+  func takeSubscriptionHandoff() -> ContinuousClock.Instant {
+    defer { subscriptionHandoffStart = nil }
+    return subscriptionHandoffStart ?? .now
+  }
   private var didStartEpisodePreview = false
   @Published private(set) var preloadsEpisodeGroups = false
 
@@ -570,6 +577,14 @@ class MediaPreloadTask: ObservableObject {
       imageCacheEnabled: apiService.useImageCache
     )
     if preparedAsCandidate, canWarmOnMoviePilot {
+      // 使用与正式显示完全相同的成员分区、原始 URL 和处理尺寸。磁盘查询不占用主线程。
+      let source = apiService.imageSource(for: url)
+      let processor = MediaDetailBackgroundImage.heroProcessor(
+        for: UIScreen.main.bounds.size, usingPosterAsBackdrop: false, screenScale: UIScreen.main.scale)
+      let hit = await ImageCache.default.imageCachedTypeAsync(
+        forKey: source.cacheKey, processorIdentifier: processor.identifier)
+      guard !hit.cached, !Task.isCancelled, shouldWarmBackgroundImage(),
+        apiService.imageSource(for: url).cacheKey == source.cacheKey else { return }
       let handle = await imageWarmer.warm(url)
       guard !Task.isCancelled,
         shouldWarmBackgroundImage()
@@ -824,7 +839,9 @@ class MediaPreloadTask: ObservableObject {
     hasFinishedSharedMappingSubscriptionCheck = true
   }
 
-  func refreshDirectSubscription(for detail: MediaInfo, forceRefresh: Bool = false) async -> Bool {
+  func refreshDirectSubscription(
+    for detail: MediaInfo, forceRefresh: Bool = false, verifiedSince: ContinuousClock.Instant? = nil
+  ) async -> Bool {
     // 页面已离场、任务已冻结：不再发起查询，迟到的结果也不写回。
     guard !isFrozenForRemoval else { return false }
     guard let apiService else { return false }
@@ -846,12 +863,12 @@ class MediaPreloadTask: ObservableObject {
     }
     do {
       var subscribed = try await apiService.checkSubscription(
-        media: detail, forceRefresh: forceRefresh
+        media: detail, forceRefresh: forceRefresh, verifiedSince: verifiedSince
       )
       guard canPublish() else { return false }
       if !subscribed, let target = mappedMovieTarget(for: detail) {
         subscribed = try await apiService.checkSubscription(
-          media: target, forceRefresh: forceRefresh, requireExactMovieIdentity: true
+          media: target, forceRefresh: forceRefresh, requireExactMovieIdentity: true, verifiedSince: verifiedSince
         )
       }
       guard canPublish() else { return false }

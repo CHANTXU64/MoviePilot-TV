@@ -521,7 +521,7 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
   let `protocol`: String?
   let isRemoteFlag: Bool?
   /// 仅留在本次 PlaybackInfo 的原始片源中，不能进入条目、选版记忆或日志。
-  let directSTRMCandidate: URL?
+  let directSTRMCandidate: Result<URL, STRMOmission>
   let supportsDirectPlay: Bool?
   let mediaStreams: [EmbyMediaStream]
   private let droppedMediaStreams: Bool
@@ -545,7 +545,7 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
     self.container = container
     self.protocol = `protocol`
     isRemoteFlag = nil
-    directSTRMCandidate = nil
+    directSTRMCandidate = .failure(.invalidTarget)
     supportsDirectPlay = nil
     self.mediaStreams = mediaStreams
     droppedMediaStreams = false
@@ -610,11 +610,15 @@ nonisolated struct EmbyMediaSource: Decodable, Sendable, Equatable {
     }
     let transport = self.protocol?.nilIfBlank?.lowercased()
     let http = transport == "http" || transport == "https"
-    if noHeaders, supportsDirectPlay != false, let path,
-      http || (transport == nil && (isRemoteFlag == true || normalizedFormat == "strm")) {
-      directSTRMCandidate = Self.directSTRMURL(path)
+    if !noHeaders {
+      directSTRMCandidate = .failure(.requiredHeaders)
+    } else if supportsDirectPlay == false {
+      directSTRMCandidate = .failure(.directPlayDisabled)
+    } else if let path, http || (transport == nil && (isRemoteFlag == true || normalizedFormat == "strm")),
+      let url = Self.directSTRMURL(path) {
+      directSTRMCandidate = .success(url)
     } else {
-      directSTRMCandidate = nil
+      directSTRMCandidate = .failure(.invalidTarget)
     }
     let streams = try? container.decodeIfPresent([LossyDecodable<EmbyMediaStream>].self, forKey: .mediaStreams)
     mediaStreams = streams?.compactMap(\.value) ?? []

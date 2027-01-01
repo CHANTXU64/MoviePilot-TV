@@ -66,7 +66,7 @@ extension MoviePilotServerConnection {
       }
     }
 
-    private func routes() throws -> [PlaybackRoute] {
+    private func routes(strmOmission: inout STRMOmission?) throws -> [PlaybackRoute] {
       let multi = version.sources.count > 1
       // 已知 HLS 不接收凭据。其他带凭据的路由由 ProtectedVideoReader 提供字节。
       let hls = ["m3u8", "m3u", "hls"].contains(version.source.container?.lowercased() ?? "")
@@ -74,6 +74,9 @@ extension MoviePilotServerConnection {
       let candidates = raw.isEmpty
         ? [MoviePilotStreamInfo.Route(kind: "mp_proxy", url: info.content_url, priority: 100, requires_same_origin_auth: true, headers: nil)]
         : raw.compactMap(\.value)
+      if !target.isMoviePilotLocal, version.source.isRemote || version.source.container?.lowercased() == "strm" {
+        strmOmission = .noRoute
+      }
       var seen = Set<URL>()
       var conflictingSource = false
       let routes: [PlaybackRoute] = try candidates.sorted { ($0.priority ?? 100) < ($1.priority ?? 100) }.compactMap { route in
@@ -93,36 +96,41 @@ extension MoviePilotServerConnection {
           guard let proxy = resource(route.url, base: base, path: "stream", extra: params) else { return nil }
           url = proxy
           credentials = { [scope = client.scope] in MoviePilotResourceCookieKeeper(scope: scope, url: proxy) }
-        case "strm_direct", "server_lan", "server_wan":
+        case "strm_direct":
+          kind = .strmDirect
+          guard !target.isMoviePilotLocal, route.requires_same_origin_auth != true else {
+            strmOmission = .sameOrigin
+            return nil
+          }
+          guard !multi else { strmOmission = .ambiguousVersion; return nil }
+          guard route.headers?.isEmpty != false else { strmOmission = .requiredHeaders; return nil }
+          guard let direct = routeURL(route.url) else { strmOmission = .invalidTarget; return nil }
+          url = direct
+        case "server_lan", "server_wan":
           guard !target.isMoviePilotLocal, route.requires_same_origin_auth != true, let direct = routeURL(route.url) else { return nil }
           url = direct
-          if route.kind == "strm_direct" {
-            kind = .strmDirect
-            guard !multi, route.headers?.isEmpty != false else { return nil }
-          } else {
-            kind = .mediaServer
-            let match = sourceMatch(url)
-            if multi {
-              if match == .conflicts { conflictingSource = true }
-              guard match == .matches else { return nil }
-            } else if match == .conflicts {
-              // 文件被替换后 MP 仍可回显请求编号，并让代理退回新文件。旧详情里的唯一版本也须重新核对。
-              throw StaleSource()
-            }
-            // 只接受已知的服务器认证头及公开的客户端标识。
-            let allowed: Set<String> = [
-              "authorization", "x-emby-token", "x-emby-authorization", "x-mediabrowser-token",
-              "x-plex-token", "x-plex-client-identifier", "x-plex-product", "x-plex-version",
-              "x-plex-platform", "x-plex-device", "x-plex-device-name", "x-plex-session-identifier", "user-agent",
-            ]
-            for (key, value) in route.headers ?? [:] where allowed.contains(key.lowercased()) {
-              guard value.rangeOfCharacter(from: .controlCharacters) == nil,
-                !headers.keys.contains(where: { $0.lowercased() == key.lowercased() })
-              else { return nil }
-              headers[key] = value
-            }
-            if !headers.isEmpty && (hls || ["m3u", "m3u8"].contains(url.pathExtension.lowercased())) { return nil }
+          kind = .mediaServer
+          let match = sourceMatch(url)
+          if multi {
+            if match == .conflicts { conflictingSource = true }
+            guard match == .matches else { return nil }
+          } else if match == .conflicts {
+            // 文件被替换后 MP 仍可回显请求编号，并让代理退回新文件。旧详情里的唯一版本也须重新核对。
+            throw StaleSource()
           }
+          // 只接受已知的服务器认证头及公开的客户端标识。
+          let allowed: Set<String> = [
+            "authorization", "x-emby-token", "x-emby-authorization", "x-mediabrowser-token",
+            "x-plex-token", "x-plex-client-identifier", "x-plex-product", "x-plex-version",
+            "x-plex-platform", "x-plex-device", "x-plex-device-name", "x-plex-session-identifier", "user-agent",
+          ]
+          for (key, value) in route.headers ?? [:] where allowed.contains(key.lowercased()) {
+            guard value.rangeOfCharacter(from: .controlCharacters) == nil,
+              !headers.keys.contains(where: { $0.lowercased() == key.lowercased() })
+            else { return nil }
+            headers[key] = value
+          }
+          if !headers.isEmpty && (hls || ["m3u", "m3u8"].contains(url.pathExtension.lowercased())) { return nil }
         default: return nil
         }
         guard seen.insert(url).inserted else { return nil }
@@ -130,6 +138,7 @@ extension MoviePilotServerConnection {
           kind: kind, payload: PlaybackPayload(media: .url(url), headers: headers),
           makeCredentials: credentials, sourceDescription: sourceDescription(kind))
       }
+      if routes.contains(where: { $0.kind == .strmDirect }) { strmOmission = nil }
       guard multi, !target.isMoviePilotLocal else { return routes }
       // 同一清单中可单独核实的直连优先。若有任何一条明确指错版本，保留其余正确的直连，但不信代理回显。
       let verified = routes.filter { $0.kind == .mediaServer }
@@ -247,8 +256,10 @@ extension MoviePilotServerConnection {
 
     func prepare() async throws -> PreparedStream {
       try checkTarget()
-      var candidates = try routes()
+      var omission: STRMOmission?
+      var candidates = try routes(strmOmission: &omission)
       guard !candidates.isEmpty else {
+        if let omission { Logger.info("[Playback] 未取得可用线路，跳过 STRM 直链，\(omission.rawValue)") }
         if version.sources.count > 1 {
           if client.requiresPersonalBinding,
             !(info.playback_routes ?? []).contains(where: { ["server_lan", "server_wan"].contains($0.value?.kind) }) {
@@ -276,7 +287,7 @@ extension MoviePilotServerConnection {
         ? info.resume_position_ms?.value.flatMap { $0 >= 0 ? Double($0) / 1000 : nil } : nil
       return PreparedStream(
         version: result, reporting: reporting, primary: candidates[0], fallbacks: Array(candidates.dropFirst()),
-        manifestResumeSeconds: resume, progressNotice: notice)
+        strmOmission: omission, manifestResumeSeconds: resume, progressNotice: notice)
     }
 
     private func reportingForPlayback(_ result: PlaybackVersion) async throws -> (PlaybackReporting, String?) {

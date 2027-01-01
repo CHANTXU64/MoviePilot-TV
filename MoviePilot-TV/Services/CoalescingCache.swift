@@ -21,6 +21,8 @@ import Foundation
 ///   只有 `cachedValue(for:allowExpired: true)` 能读到它，供刷新期间不想让界面闪一下的调用方沿用上次的结果。
 /// - `ttlForValue`：按取到的值决定有效期，用于“查到的存多久、没查到的存多久”。返回 `nil` 表示这次结果不存，
 ///   也不会覆盖这个键已有的值；调用方照常拿到本次结果。不传时所有值都用 `ttl`。
+/// - ttlForEntry：判定还需要键时替代 ttlForValue。只在结果仍属于当前代际时执行。
+/// - `previewOnly`：只保存转换后的预览，供 `cachedValue` 展示。`value` 仍合并在途请求，但只返回本轮加载的原值。
 @MainActor
 final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
   /// 完成值按业务键共享。截止时间不同的调用只合并同组的在途请求，最后一位等待者退出时取消该组。
@@ -36,6 +38,8 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
     weak var pendingInterest: PendingInterest?
     let group: UUID?
     var mayStore = true
+    // 补图也能参与详情读取。只要有详情消费者加入，就保留完整响应。
+    var retainsResult = false
     let generation: UInt64
     /// 同 key 在本次之后发起的下一个加载。
     var successor: Flight?
@@ -97,6 +101,7 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
   }
 
   private struct Entry {
+    let receivedAt = ContinuousClock.now
     let value: Value
     let generation: UInt64
     /// 强刷期间和失败后仍可展示旧值，但不能把它当作最近一次核对成功的结果。
@@ -106,8 +111,8 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
     let lifetime: TimeInterval
   }
 
-  private let ttl: TimeInterval
-  private let ttlForValue: ((Value) -> TimeInterval?)?
+  private let ttlForEntry: (Key, Value) -> TimeInterval?
+  private let previewOnly: ((Value) -> Value)?
   private let capacity: Int
   private let renewsTTLOnAccess: Bool
   private let retainsExpiredValues: Bool
@@ -136,10 +141,15 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
     retainsExpiredValues: Bool = false,
     cancelsAbandonedLoads: Bool = false,
     ttlForValue: ((Value) -> TimeInterval?)? = nil,
+    ttlForEntry: ((Key, Value) -> TimeInterval?)? = nil,
+    previewOnly: ((Value) -> Value)? = nil,
     now: @escaping () -> Date = Date.init
   ) {
-    self.ttl = ttl
-    self.ttlForValue = ttlForValue
+    self.ttlForEntry = ttlForEntry ?? { _, value in
+      if let ttlForValue { return ttlForValue(value) }
+      return ttl
+    }
+    self.previewOnly = previewOnly
     self.capacity = max(1, capacity)
     self.renewsTTLOnAccess = renewsTTLOnAccess
     self.retainsExpiredValues = retainsExpiredValues
@@ -153,6 +163,7 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
     flightGroup: UUID? = nil,
     acceptsCachedValue: (Value) -> Bool = { _ in true },
     checkJoinedValue: Bool = false,
+    retainResult: Bool = true,
     validate: () throws -> Void,
     onInvalidatedFailure: (Error) -> Void = { _ in },
     shouldStore: @escaping @MainActor () -> Bool = { true },
@@ -166,7 +177,7 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
       try validate()
       // 换票后普通读取仍可命中旧缓存。被失效的在途请求只能接收新代的值或加入新代加载。
       let startsNewLoad = firstLookup && forceRefresh
-      if !startsNewLoad, firstLookup || entries[key]?.generation == generation,
+      if previewOnly == nil, !startsNewLoad, firstLookup || entries[key]?.generation == generation,
         let cached = cachedValue(for: key), acceptsCachedValue(cached) {
         return cached
       }
@@ -179,6 +190,7 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
       } else {
         flight = startFlight(for: identifier, refreshing: startsNewLoad, shouldStore: shouldStore, load: load)
       }
+      if retainResult { flight.retainsResult = true }
       firstLookup = false
 
       var result = try await flight.completion.wait()
@@ -305,6 +317,12 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
     return entry.value
   }
 
+  /// 首屏交接只接收本轮实际加载完成的结果。普通命中、续期和强刷失败都不算重新核实。
+  func wasVerified(for key: Key, since start: ContinuousClock.Instant) -> Bool {
+    guard let entry = entries[key], !entry.isRefreshFallback else { return false }
+    return entry.receivedAt >= start
+  }
+
   func isRefreshFallback(for key: Key) -> Bool {
     entries[key]?.isRefreshFallback == true
   }
@@ -345,7 +363,7 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
   private func finish(key: FlightKey, flight: Flight, result: Result<Value, Error>, shouldStore: () -> Bool) {
     // 调用方可能都已取消退出，完成时同样检查是否可以释放链尾。
     defer { releaseLatestIfSettled(for: key) }
-    guard flight.mayStore, !flight.isAbandoned, flight.successor == nil, flight.generation == generation,
+    guard flight.retainsResult, flight.mayStore, !flight.isAbandoned, flight.successor == nil, flight.generation == generation,
       case .success(let value) = result
     else { return }
     // 读取仍然有效，但分区已变时，只交给本轮调用者，不能留给后来切回原分区的请求。
@@ -377,13 +395,14 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
     if latestFlights[key.item]?.isEmpty == true { latestFlights.removeValue(forKey: key.item) }
   }
 
+  /// 用已核实的上游结果更新派生缓存，等候旧读取的调用方改读新值。
+  func replace(_ value: Value, for key: Key) {
+    invalidate(key)
+    _ = store(value, for: key)
+  }
+
   private func store(_ value: Value, for key: Key) -> Bool {
-    let lifetime: TimeInterval?
-    if let ttlForValue {
-      lifetime = ttlForValue(value)
-    } else {
-      lifetime = ttl
-    }
+    let lifetime = ttlForEntry(key, value)
     // 这个值不值得缓存（例如空列表）：不存，也不覆盖已有的非空值。
     guard let lifetime else {
       // 两次都读到相同的未缓存结果，仍然不入缓存，只解除刷新期间的待核实状态。
@@ -406,7 +425,8 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
       }
     }
     entries[key] = Entry(
-      value: value, generation: generation, expiresAt: now().addingTimeInterval(lifetime), lifetime: lifetime)
+      value: previewOnly?(value) ?? value, generation: generation,
+      expiresAt: now().addingTimeInterval(lifetime), lifetime: lifetime)
     return true
   }
 }

@@ -12,6 +12,16 @@ nonisolated enum MediaMappingCacheEntry: Equatable, Sendable {
 nonisolated struct TmdbArtwork: Equatable, Sendable {
   let posterPath: String?
   let backdropPath: String?
+  let confirmedEmpty: Bool
+
+  init(_ detail: MediaInfo, id: Int) {
+    let matches = detail.tmdb_id == nil || detail.tmdb_id == id
+    posterPath = matches ? detail.poster_path?.nilIfBlank : nil
+    backdropPath = matches ? detail.backdrop_path?.nilIfBlank : nil
+    confirmedEmpty = posterPath == nil && backdropPath == nil && detail.tmdb_id == id && detail.title?.nilIfBlank != nil
+  }
+
+  var hasImage: Bool { posterPath != nil || backdropPath != nil }
 }
 
 /// 会话内接口缓存的时长。读取不续期的缓存在这里集中写一份，避免 TTL 和按值定的 TTL 分叉。
@@ -55,6 +65,13 @@ final class SessionScope {
     let title: String?
     let year: String?
     let season: Int?
+
+    // 请求保留标题和年份。只有缓存与观察者按明确的 TMDB 剧号共用同一张表。
+    var cacheKey: Self {
+      guard identity.source == "themoviedb",
+        MediaIdentifier.positiveNumericSourceIdentifier(identity.mediaId) != nil else { return self }
+      return Self(identity: identity, title: nil, year: nil, season: season)
+    }
   }
   let mediaSeasonsCache = CoalescingCache<SeasonQuery, [TmdbSeason]>(
     ttl: SessionCacheLifetime.seasonCatalog, capacity: 20, renewsTTLOnAccess: false,
@@ -76,6 +93,7 @@ final class SessionScope {
     ttl: 60, capacity: 1024, renewsTTLOnAccess: false,
     ttlForValue: { $0.item == nil ? 20 : 60 })
   let mediaStatusBatcher: MediaStatusBatcher
+  let libraryContentChanges = PassthroughSubject<LibraryContentChange, Never>()
   let cardStatusInvalidations = PassthroughSubject<(identity: MediaIdentity, type: String)?, Never>()
   private var destinationChanges: AnyCancellable?
   private var watchMarkAvailability: AnyCancellable?
@@ -92,9 +110,36 @@ final class SessionScope {
   func invalidateCardStatuses() {
     mediaCardStatuses.invalidateAll()
     mediaStatusBatcher.discardPending()
+    playbackCoordinator.discardLibraryIDs()
   }
 
-  let subscriptionStatusCache = CoalescingCache<String, Bool>(ttl: 120, capacity: 100)
+  /// 先让写入前的在途结果失效，再通知可见卡片和详情。不可见页面回到前台再查。
+  func libraryContentChanged(_ change: LibraryContentChange) {
+    switch change {
+    case .files:
+      invalidateCardStatuses()
+      playbackCoordinator.invalidateLibraryReads()
+    case .work:
+      mediaCardStatuses.invalidate(where: change.concerns)
+      playbackCoordinator.discardLibraryIDs(matching: change)
+    }
+    reads.existence.invalidate { change.concerns($0.query, tmdbID: $0.tmdbID) }
+    reads.missing.invalidate { change.concerns($0.query, tmdbID: $0.tmdbID) }
+    reads.statistics.invalidateAll()
+    reads.space.invalidateAll()
+    libraryContentChanges.send(change)
+  }
+
+  nonisolated struct SubscriptionQuery: Hashable, Sendable {
+    let identity: MediaIdentity
+    let type: String?
+    let season: Int?
+    let exact: Bool
+    let title: String?
+    let year: String?
+  }
+  let subscriptionStatusCache = CoalescingCache<SubscriptionQuery, Bool>(
+    ttl: 120, capacity: 100, renewsTTLOnAccess: false)
   /// 长按菜单核实过的订阅。只用来显示下一次操作，不能用作删除目标。
   struct MenuSubscription: Hashable {
     let identity: MediaIdentity
@@ -137,9 +182,11 @@ final class SessionScope {
   let searchableSites = CoalescingCache<String, SearchSiteScope>(
     ttl: 0, capacity: 1, cancelsAbandonedLoads: true, ttlForValue: { _ in nil })
 
-  let mediaSourceCatalogCache = CoalescingCache<String, [MediaSourceInfo]>(ttl: 300, capacity: 1)
+  let reads = SessionReadCaches()
+  let mediaSourceCatalogCache = CoalescingCache<String, [MediaSourceInfo]>(
+    ttl: 300, capacity: 1, renewsTTLOnAccess: false, ttlForValue: { $0.isEmpty ? nil : 300 })
   /// 只合并在途的播放目录读取。两份配置各自保留原来的缓存和有效期。
-  let playbackServerReads = CoalescingCache<String, [MediaServerConf]>(
+  let playbackServerReads = CoalescingCache<String, (servers: [MediaServerConf], clientsError: (any Error)?)>(
     ttl: 0, capacity: 1, cancelsAbandonedLoads: true, ttlForValue: { _ in nil })
   /// 各台媒体服务器上的库通常存 10 分钟，本地分库未就绪时缩短到 15 秒，便于重新进入时发现恢复。
   let mediaServerLibrariesCache = CoalescingCache<MediaLibraryServer, [MediaServerLibrary]>(
@@ -161,7 +208,11 @@ final class SessionScope {
     })
   /// TMDB 条目的海报和背景图路径（没有的记为 nil），「最近添加」海报和「继续观看」剧照读不出来时替用。
   let tmdbArtworkCache = CoalescingCache<String, TmdbArtwork>(
-    ttl: 12 * 3600, capacity: 4096, renewsTTLOnAccess: false)
+    ttl: SessionCacheLifetime.mediaDetail, capacity: 4096, renewsTTLOnAccess: false,
+    ttlForValue: { artwork in
+      if artwork.hasImage { return SessionCacheLifetime.mediaDetail }
+      return artwork.confirmedEmpty ? 3600 : nil
+    })
   /// 订阅的更新日期。后端第一次要逐部查，存 10 分钟；订阅增减或换了季、剧集组时键会变，直接重读。
   let subscriptionCalendarCache = CoalescingCache<SubscriptionCalendarQuery, [SubscriptionCalendarEvent]>(
     ttl: 600, capacity: 2, renewsTTLOnAccess: false)
@@ -196,6 +247,8 @@ final class SessionScope {
   nonisolated struct DetailQuery: Hashable, Sendable {
     let identity: MediaIdentity
     let type: String?
+    var fallbackTitle: String?
+    var fallbackYear: String?
   }
   let mediaDetailCache = CoalescingCache<DetailQuery, MediaInfo>(
     ttl: SessionCacheLifetime.mediaDetail, capacity: 32, renewsTTLOnAccess: false,
@@ -205,7 +258,6 @@ final class SessionScope {
   init(apiService: APIService) {
     mediaStatusBatcher = MediaStatusBatcher(service: apiService)
     imageWarmer = MPImageWarmer(apiService: apiService)
-    favorites = MediaFavorites(apiService: apiService)
     watchMarks = ManualWatchMarks(api: apiService)
     mediaPreloader = MediaPreloader(apiService: apiService)
     #if TESTING
@@ -214,13 +266,15 @@ final class SessionScope {
       let playback = PlaybackCoordinator(apiService: apiService)
     #endif
     playbackCoordinator = playback
+    favorites = MediaFavorites(apiService: apiService, display: playback.displayDetails)
     episodeTrial = Self.makeTrial(apiService, playback: playback)
     watchMarkAvailability = playback.libraryCatalogChanges
-      .merge(with: apiService.localMediaServerAvailabilityChanges)
+      .merge(with: apiService.mediaServerAvailabilityChanges)
       .sink { [weak watchMarks] in watchMarks?.availabilityChanged() }
     destinationChanges = playback.libraryDestinationsRemoved.sink { [weak self] removed in
       guard let self else { return }
       // 离线快照只有配置名，其他服务器的变更不能撤销这条记录的保存。
+      self.reads.filters.invalidate { key in removed.contains { $0.destination == key.server.destination } }
       self.favorites.discard { target in
         removed.contains { server in
           if let owner = target.destination { return owner == server.destination }
@@ -269,8 +323,10 @@ final class SessionScope {
     subscriptionFilesCache.invalidateAll()
   }
 
-  /// 订阅和映射决定操作目标，站点范围取决于当前凭据。换票后只重建未完成的读取。
+  /// 换票重验媒体库绑定。同账号且权限未变的表单请求仍有效，切账号或角色由整个作用域拆除。
   func credentialChanged() {
+    playbackCoordinator.invalidateLibraryReads(preservingPlaybackDetails: true)
+    reads.filters.invalidateAll()
     mediaCardStatuses.invalidateInFlight()
     mediaStatusBatcher.discardPending()
     searchableSites.invalidateInFlight()
@@ -278,9 +334,16 @@ final class SessionScope {
     mediaMappingCache.invalidateInFlight()
   }
 
+  func mediaServerSelectionChanged(_ selection: MediaServerSelection) {
+    playbackCoordinator.mediaServerSelectionChanged(selection)
+    mediaServerLibrariesCache.invalidate { !selection.contains($0.name) }
+    favorites.discard { !selection.contains($0.server) }
+  }
+
   func retireLocalMediaServer() {
     favorites.discard { $0.isLocal }
     guard let destination = playbackCoordinator.retireLocalMediaServer() else { return }
+    reads.filters.invalidate { $0.server.destination == destination }
     mediaServerLibrariesCache.invalidate { $0.destination == destination }
   }
 
@@ -294,7 +357,10 @@ final class SessionScope {
     }
     if siteSourceChanged { searchableSites.invalidateAll() }
     playbackCoordinator.backendChanged(from: old, to: new)
-    if type(of: old.endpoints) != type(of: new.endpoints) {
+    let protocolChanged = type(of: old.endpoints) != type(of: new.endpoints)
+    if !protocolChanged && (old.readable != new.readable || siteSourceChanged) { reads.invalidateAccountOptions() }
+    if protocolChanged {
+      reads.invalidateAll()
       mediaDetailCache.invalidateAll()
       mediaSeasonsCache.invalidateAll()
       mediaSourceCatalogCache.invalidateAll()
@@ -318,6 +384,7 @@ final class SessionScope {
 
   /// 仅在会话拆除时清空全部接口缓存。
   func invalidateAllCaches() {
+    reads.invalidateAll()
     if !confirmedMenuSubscriptions.isEmpty { confirmedMenuSubscriptions.removeAll() }
     invalidateSubscriptionCaches()
     searchableSites.invalidateAll()

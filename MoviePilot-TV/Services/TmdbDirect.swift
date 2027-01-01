@@ -530,7 +530,8 @@ actor TmdbLookupStore: TmdbEpisodeDirectory {
       guard let decoded = try? JSONDecoder().decode(SeriesResponse.self, from: data) else {
         throw TmdbDirectError.invalidResponse
       }
-      return (.language(trimmedNonEmpty([decoded.originalLanguage])), Self.longLife)
+      let language = trimmedNonEmpty([decoded.originalLanguage])
+      return (.language(language), language == nil ? Self.missLife : Self.longLife)
     }
     guard case .language(let language) = payload else { throw TmdbDirectError.invalidResponse }
     return language
@@ -616,7 +617,13 @@ actor TmdbLookupStore: TmdbEpisodeDirectory {
       let decoded = try? JSONDecoder().decode([String: Entry].self, from: data)
     {
       let current = now()
-      loaded = decoded.filter { $0.value.expiresAt > current }
+      loaded = decoded.filter { _, entry in
+        // 旧版曾将 200 回包里的空语言存 60 天。只淘汰超出查空期限的旧记录，保留其他编号和集表。
+        if case .language(nil) = entry.payload, entry.expiresAt.timeIntervalSince(current) > Self.missLife {
+          return false
+        }
+        return entry.expiresAt > current
+      }
     }
     entries = loaded
     return loaded

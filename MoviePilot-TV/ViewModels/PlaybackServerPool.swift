@@ -96,6 +96,14 @@ final class PlaybackScope {
   let discRecords: CoalescingCache<DiscWorkKey, (rows: [DiscHistory], partial: Bool)>
   let discInventories: CoalescingCache<DiscWork, (checkedAt: Date, result: DiscInventory)>
 
+  /// 文件整理后，浏览提示、完整查找和盘内元数据都可能指向旧文件。手选目录与观看记录仍保留。
+  func invalidateDiscReads() {
+    discRecords.invalidateAll()
+    discHints.invalidateAll()
+    discMetadata.invalidateAll()
+    discInventories.invalidateAll()
+  }
+
   func libraryHints(for work: DiscWork) -> [DiscPath] {
     guard let api = apiService, let catalog else { return [] }
     return catalog.playable.flatMap { server -> [DiscPath] in
@@ -121,6 +129,15 @@ final class PlaybackScope {
   let strmReachability = STRMReachability()
   let removedDestinations = PassthroughSubject<[MediaLibraryServer], Never>()
   let catalogChanges = PassthroughSubject<Void, Never>()
+  let changedLibraryEpisodes = PassthroughSubject<LibraryQueuedEpisode, Never>()
+
+  func libraryEpisodeChanged(_ entry: LibraryQueuedEpisode) {
+    guard canContinue, let server = catalog?.server(named: entry.series.server.name),
+      server.destination == entry.series.server.destination else { return }
+    items.invalidateEpisode(entry.id, seriesID: entry.series.id, on: server)
+    changedLibraryEpisodes.send(entry)
+  }
+
   fileprivate(set) var catalog: PlaybackServerCatalog? {
     didSet {
       if oldValue != catalog { catalogChanges.send() }
@@ -290,7 +307,8 @@ final class PlaybackScope {
     self.now = now
     // 展示名和原名独立刷新。浏览时可沿用上次命中，播放仍须重新验盘。
     discHints = CoalescingCache(ttl: 300, capacity: 96, renewsTTLOnAccess: false,
-      retainsExpiredValues: true, cancelsAbandonedLoads: true, now: now)
+      retainsExpiredValues: true, cancelsAbandonedLoads: true,
+      ttlForValue: { !$0.partial && !$0.records.isEmpty ? 3600 : 300 }, now: now)
     discRecords = CoalescingCache(ttl: 60, capacity: 16, renewsTTLOnAccess: false,
       cancelsAbandonedLoads: true, ttlForValue: { $0.partial ? nil : 60 }, now: now)
     discInventories = CoalescingCache(ttl: 60, capacity: 24, renewsTTLOnAccess: false, retainsExpiredValues: true,
@@ -492,7 +510,7 @@ final class PlaybackServerPool {
     target.server = replacement
     connections.invalidate { $0.identity == target.connectionID && $0 != key }
     scope.catalog = scope.catalog.map { catalog in
-      PlaybackServerCatalog(servers: catalog.servers.map { $0 == server ? replacement : $0 })
+      catalog.replacing(server, with: replacement)
     }
   }
 
@@ -501,10 +519,7 @@ final class PlaybackServerPool {
   func tearDown() {
     adminProxyChanges = nil
     cancelConnectionChecks()
-    scope.discRecords.invalidateAll()
-    scope.discHints.invalidateAll()
-    scope.discMetadata.invalidateAll()
-    scope.discInventories.invalidateAll()
+    scope.invalidateDiscReads()
     scope.items.invalidateAll()
     scope.localStreams.cancelAll()
     scope.strmReachability.reset()
@@ -621,6 +636,39 @@ final class PlaybackServerPool {
     scope.catalog?.servers.contains { $0.destination == destination } == true
   }
 
+  /// 旧目录仍可校验保留的目标，但扩大范围后，不能把缺少的服务器判成不可用。
+  private var needsSelectionRefresh = false
+  var selectedCatalog: PlaybackServerCatalog? {
+    guard !needsSelectionRefresh, let catalog = scope.catalog else { return nil }
+    // 之前暂不可用的选项只在名单仍有效时沿用。过期、切换发行版后允许按需重查。
+    if let api = scope.apiService, case .only(let names) = api.accountData.mediaServerSelection,
+      !names.isSubset(of: catalog.readableServerNames), api.cachedPlaybackServers == nil { return nil }
+    return catalog
+  }
+
+  func applyMediaServerSelection(_ selection: MediaServerSelection) {
+    guard let catalog = scope.catalog else { return }
+    for server in catalog.servers where !selection.contains(server.name) {
+      if server.isMoviePilotLocal { scope.localStreams.cancelAll() }
+      checkingConnections.removeValue(forKey: server.name)?.task.cancel()
+      if let target = targets.removeValue(forKey: server.name) {
+        connections.invalidate { $0.identity == target.connectionID }
+      }
+      scope.items.invalidate(server: server.identity)
+    }
+    // 设置刚读到的名单可能比首页新。即使只关闭了一台，也要接纳同时恢复的其他服务器。
+    if let servers = scope.apiService?.cachedPlaybackServers {
+      _ = self.catalog(in: servers)
+      return
+    }
+    switch selection {
+    case .only(let names): needsSelectionRefresh = !names.isSubset(of: catalog.enabledServerNames)
+    case .excluding: needsSelectionRefresh = catalog.hasExcludedServers
+    }
+    let remaining = catalog.restricted(to: selection)
+    if remaining != catalog { scope.catalog = remaining }
+  }
+
   /// 立即撤下内置库，保留外部服务器的连接、目录身份和个人绑定。
   func retireLocalMediaServer() -> PlaybackServer.Destination? {
     scope.localStreams.cancelAll()
@@ -641,9 +689,26 @@ final class PlaybackServerPool {
 
   /// 配置只对管理员开放。普通账号的目录只接受 /clients 给出的名称和类型。
   func catalog(forceRefresh: Bool = false, waitForConnections: Bool = true) async throws -> PlaybackServerCatalog {
+    var refresh = forceRefresh
+    while true {
+      try scope.check()
+      let selection = scope.apiService?.accountData.mediaServerSelection
+      if selection == .disabled { return catalog(in: []) }
+      let result = try await loadCatalog(forceRefresh: refresh, waitForConnections: waitForConnections)
+      try scope.check()
+      // 等管理员直连核实期间也可能改选。新一轮复用刚读到的配置，只补新增服务器的检查。
+      if selection == scope.apiService?.accountData.mediaServerSelection && !needsSelectionRefresh {
+        return scope.catalog ?? result
+      }
+      refresh = false
+    }
+  }
+
+  private func loadCatalog(forceRefresh: Bool, waitForConnections: Bool) async throws -> PlaybackServerCatalog {
     let servers = try await scope.withAPI { try await $0.playbackServers(forceRefresh: forceRefresh) }
     let initial = catalog(in: servers)
-    guard !PlaybackPreferences.moviePilotOnly, let proxy = scope.apiService?.adminSessionProxy else { return initial }
+    guard initial.hasPlayableServer, !PlaybackPreferences.moviePilotOnly,
+      let proxy = scope.apiService?.adminSessionProxy else { return initial }
     if forceRefresh && waitForConnections && proxy.status == .unavailable {
       await proxy.prepare(retry: true)
       try scope.check()
@@ -673,7 +738,7 @@ final class PlaybackServerPool {
       guard server.type.lowercased() == "emby", catalog.servers.filter({ $0.name == server.name }).count == 1 else {
         return nil
       }
-      // 首页后台刷新只强制重读服务器列表，直连核实沿用连接有效期。
+      // 首页即使强制重读服务器列表，直连核实仍沿用连接有效期。
       return verifyConnection(server, proxy: proxy, forceRefresh: forceRefresh && waitForConnections)
     }
     if waitForConnections {
@@ -826,7 +891,7 @@ final class PlaybackServerPool {
     targets[server.name] = target
     connections.invalidate { $0.identity == target.connectionID }
     scope.items.invalidate(server: server.identity)
-    scope.catalog = scope.catalog.map { PlaybackServerCatalog(servers: $0.servers.map { $0 == server ? replacement : $0 }) }
+    scope.catalog = scope.catalog.map { $0.replacing(server, with: replacement) }
     scope.resetBinding(for: replacement, account: binding)
     onAccessChange?()
   }
@@ -849,8 +914,10 @@ final class PlaybackServerPool {
     let version = scope.apiService?.backendVersion ?? .unknown
     var next: [String: Target] = [:]
     var entries: [PlaybackServer] = []
+    let selection = scope.apiService?.accountData.mediaServerSelection ?? .all
     for configuration in servers {
       let name = configuration.name
+      guard selection.contains(name) else { continue }
       let old = targets[name]
       let availability = Self.availability(
         for: configuration, version: version, moviePilotOnly: PlaybackPreferences.moviePilotOnly)
@@ -891,7 +958,12 @@ final class PlaybackServerPool {
       scope.items.invalidate(server: old.server.identity)
     }
     targets = next
-    let catalog = PlaybackServerCatalog(servers: entries)
+    // MP 的入库记录仍来自全部启用的服务器，不能把筛剩的一台当作旧编号的唯一来源。
+    let enabled = servers.filter(\.isEnabled)
+    let catalog = PlaybackServerCatalog(servers: entries,
+      requiresStrictMatch: enabled.filter { !PlaybackServer.isMoviePilotLocal(name: $0.name, type: $0.type) }.count > 1,
+      hasExcludedServers: selection == .disabled || enabled.contains { !selection.contains($0.name) })
+    needsSelectionRefresh = false
     scope.catalog = catalog
     return catalog
   }
@@ -1248,7 +1320,12 @@ final class PlaybackServerPool {
     if let direct = target.delegatedConnection {
       try validate()
       try direct.validateForReading()
-      let result = try await body(direct)
+      var borrowed = direct
+      borrowed.client.validateRequest = {
+        try validate()
+        try direct.validateForReading()
+      }
+      let result = try await body(borrowed)
       try validate()
       return result
     }
@@ -1278,7 +1355,14 @@ final class PlaybackServerPool {
       }
       try validate()
       try accept(connection, for: server, key: key)
-      let result = try await body(connection)
+      // 缓存的连接可能沿用到新目录。只给本次借出的副本绑定当前目标。
+      let result: T
+      if var emby = connection as? EmbyServerConnection {
+        emby.client.validateRequest = validate
+        result = try await body(emby)
+      } else {
+        result = try await body(connection)
+      }
       try validate()
       return result
     } catch {
@@ -1357,7 +1441,7 @@ nonisolated enum LibraryItemOrigin: Hashable, Sendable {
 /// 由 `PlaybackServerPool.catalog(forceRefresh:)` 统一读取并构造（列表从哪来只由连接池决定），
 /// 播放层只读这里的摘要，不自己读 `MediaServerConf`。
 nonisolated struct PlaybackServerCatalog: Equatable, Sendable {
-  /// 全部服务器（含停用和不能播的），保持 MoviePilot 配置顺序。
+  /// TV 选择范围内的服务器（含 MP 停用和不能播的），保持 MoviePilot 配置顺序。
   let servers: [PlaybackServer]
   /// 启用的服务器名称，保持配置顺序。
   let enabledServerNames: [String]
@@ -1416,15 +1500,28 @@ nonisolated struct PlaybackServerCatalog: Equatable, Sendable {
     return source.map { .server($0.destination) } ?? .unconfirmed
   }
 
+  let hasExcludedServers: Bool
+
   var excludingLocalMediaServer: Self {
-    Self(servers: servers.filter { !$0.isMoviePilotLocal })
+    Self(servers: servers.filter { !$0.isMoviePilotLocal },
+      requiresStrictMatch: requiresStrictMatch, hasExcludedServers: hasExcludedServers)
   }
 
-  fileprivate init(servers: [PlaybackServer]) {
+  func restricted(to selection: MediaServerSelection) -> Self {
+    Self(servers: servers.filter { selection.contains($0.name) }, requiresStrictMatch: requiresStrictMatch,
+      hasExcludedServers: hasExcludedServers || servers.contains { $0.isEnabled && !selection.contains($0.name) })
+  }
+
+  fileprivate func replacing(_ server: PlaybackServer, with replacement: PlaybackServer) -> Self {
+    Self(servers: servers.map { $0 == server ? replacement : $0 },
+      requiresStrictMatch: requiresStrictMatch, hasExcludedServers: hasExcludedServers)
+  }
+
+  fileprivate init(servers: [PlaybackServer], requiresStrictMatch: Bool, hasExcludedServers: Bool) {
     self.servers = servers
+    self.requiresStrictMatch = requiresStrictMatch
+    self.hasExcludedServers = hasExcludedServers
     enabledServerNames = servers.filter(\.isEnabled).map(\.name)
-    // 内置本地库的条目编号是随机的，不会和其他服务器的撞号。
-    requiresStrictMatch = servers.filter { $0.isEnabled && !$0.isMoviePilotLocal }.count > 1
     playableNames = Set(servers.filter(\.isPlayable).map(\.name))
   }
 
@@ -1436,7 +1533,9 @@ nonisolated struct PlaybackServerCatalog: Equatable, Sendable {
   /// 只认实际按原编号核对过的服务器。无归属的旧记录需要排除每个可能的来源。
   func rejectsLibraryItem(owner: String?, origin: LibraryItemOrigin, rejectedBy: Set<PlaybackServer.Destination>) -> Bool {
     guard !rejectedBy.isEmpty else { return false }
-    guard let owner else { return servers.allSatisfy { !$0.isEnabled || rejectedBy.contains($0.destination) } }
+    guard let owner else {
+      return !hasExcludedServers && servers.allSatisfy { !$0.isEnabled || rejectedBy.contains($0.destination) }
+    }
     guard let server = server(named: owner), rejectedBy.contains(server.destination) else { return false }
     if case .server(let destination) = origin { return server.destination == destination }
     return true

@@ -58,7 +58,7 @@ final class EpisodeTrialService: ObservableObject {
   nonisolated static let activePollInterval = Duration.seconds(10)
   /// 后台的资源包下载、等待正式订阅或提交未确认时放慢到 60 秒。
   nonisolated static let slowPollInterval = Duration.seconds(60)
-  /// 下载历史按时间倒序，最多往后翻这么多页。只用于尽力而为的查找。
+  /// 下载历史、每个标题的整理历史按时间倒序查找，限制一次轮询的读取量。
   private static let historyPageLimit = 5
   /// 创建没确认的凭据不按时间淘汰，按条数只留最近这么多条。
   private static let unconfirmedLimit = 20
@@ -236,6 +236,10 @@ final class EpisodeTrialService: ObservableObject {
     /// 本机试看订阅的添加时间（MoviePilot 的时钟）。订阅 ID 会被复用，只认这之后写的下载记录。
     var notBefore: String? = nil
     var receipt: DownloadReceipt?
+    /// 按标题分别续查整理历史，nil 是全服查询。只在本次会话跟踪这份回执时使用。
+    var transferCursors: [String?: EpisodeTrialLookup.TransferPages.Prefix] = [:]
+    /// 只有本轮各项查询都正常、仅剩历史页面未读时，才在前台快速续查。
+    var continuingTransferScan = false
     /// 从什么时候起下载列表、整理队列和整理记录都明确查不到这一集。
     var missingSince: Date?
     /// 这次触发整理的机会是否已用掉。得到补催机会时重置。
@@ -740,7 +744,9 @@ final class EpisodeTrialService: ObservableObject {
     case .searching, .organizing: return isVisible ? Self.visibleTransitionPollInterval : Self.activePollInterval
     case .waitingForOrganization, .waitingForLibrary:
       return isVisible ? Self.visibleTransitionPollInterval : Self.backgroundWaitingPollInterval
-    case .submissionUnconfirmed: return Self.slowPollInterval
+    case .submissionUnconfirmed:
+      return isVisible && observations[key]?.continuingTransferScan == true
+        ? Self.visibleTransitionPollInterval : Self.slowPollInterval
     default: return Self.activePollInterval
     }
   }
@@ -940,6 +946,8 @@ final class EpisodeTrialService: ObservableObject {
     else {
       return unavailableProgress(for: request.key, api: api)
     }
+    // 页面可见时不弹后台通知，但首次就绪仍需更新同剧卡片和详情。普通查集不触发刷新。
+    let tracking = isTracked(request.key) && progress[request.key]?.isReady != true
     var result: EpisodeTrialProgress
     do {
       result = try await advance(request, kind: kind, operation: operation)
@@ -952,6 +960,9 @@ final class EpisodeTrialService: ObservableObject {
       result = reported
     }
     progress[request.key] = result
+    if tracking, result.isReady, !isTornDown {
+      api.sessionScope.libraryContentChanged(.work(type: "tv", identities: request.knownIdentities))
+    }
     return result
   }
 
@@ -1800,6 +1811,7 @@ final class EpisodeTrialService: ObservableObject {
       }
     }
     guard var observation = observations[key] else { return .notStarted }
+    observations[key]?.continuingTransferScan = false
     let receipt: DownloadReceipt
     if let saved = observation.receipt {
       receipt = saved
@@ -1867,7 +1879,8 @@ final class EpisodeTrialService: ObservableObject {
     // 已确认整理中的状态不能先清掉：整理历史暂时读不出来时还要靠它继续 fresh 查库。
     // 只有整理历史读全、队列读成功且下载查询没有失败，才有足够证据退出整理中。
     let wasOrganizing = observations[key]?.reconciled?.stage == .organize
-    var transfer = try await transferRecord(receipt: receipt, target: observation.target, operation: operation)
+    let cursors = observation.transferCursors
+    var transfer = try await transferRecord(receipt: receipt, target: observation.target, cursors: cursors, operation: operation)
     if let record = transfer.record, record.status == true {
       try setMissingSince(nil, for: key)
       confirmLibrary(record.location, key: key, receipt: receipt, request: request)
@@ -1887,10 +1900,14 @@ final class EpisodeTrialService: ObservableObject {
       confirmOrganizing(key: key, receipt: receipt)
       return .organizing
     }
-    // 要按整理记录退出整理中或写结局（整理失败，或用户在 TV 上删了下载）时，用读完队列之后的记录：先读的历史、后读的队列，
-    // 这一集可能在两次读取之间整理完（包括上次失败后重试成功）并移出了队列。
-    if queue != nil, wasOrganizing || transfer.record?.status == false || observations[key]?.deletedInTV == true {
-      transfer = try await transferRecord(receipt: receipt, target: observation.target, operation: operation)
+    // 整理可能在读历史和读队列之间完成并出队。退出整理中或结束跟踪前，用同一轮起点复查历史。
+    let checkedAt = now()
+    let since = observation.missingSince ?? checkedAt
+    let expired = checkedAt.timeIntervalSince(since) >= Self.missingDownloadLimit
+    if queue != nil, !transfer.isScanning,
+      wasOrganizing || transfer.record?.status == false || observations[key]?.deletedInTV == true || expired
+    {
+      transfer = try await transferRecord(receipt: receipt, target: observation.target, cursors: cursors, operation: operation)
       try operation.check()
       if let record = transfer.record, record.status == true {
         try setMissingSince(nil, for: key)
@@ -1932,7 +1949,12 @@ final class EpisodeTrialService: ObservableObject {
     }
 
     guard transfer.isComplete, queue != nil else {
-      try setMissingSince(nil, for: key)
+      // 正常分批读取不打断上次完整查空的计时，也不能据此结束跟踪。读取失败则重新计时。
+      if transfer.isScanning, queue != nil {
+        observations[key]?.continuingTransferScan = true
+      } else {
+        try setMissingSince(nil, for: key)
+      }
       return .submissionUnconfirmed
     }
     if observations[key]?.deletedInTV == true {
@@ -1951,11 +1973,7 @@ final class EpisodeTrialService: ObservableObject {
       try setMissingSince(nil, for: key)
       return .waitingForOrganization
     }
-    let checkedAt = now()
-    let since = observation.missingSince ?? checkedAt
-    guard checkedAt.timeIntervalSince(since) < Self.missingDownloadLimit else {
-      return conclude(key, Self.downloadGone)
-    }
+    if expired { return conclude(key, Self.downloadGone) }
     try setMissingSince(since, for: key)
     // 还没在下载器里看到过这个任务：多半是刚加进去、下载列表还没列出来，宽限内先按正在下载显示，不跳到整理再退回下载。
     let awaitingAppearance =
@@ -2097,7 +2115,8 @@ final class EpisodeTrialService: ObservableObject {
     request: EpisodeTrialRequest?, operation: Operation
   ) async {
     do {
-      let transfer = try await transferRecord(receipt: receipt, target: target, operation: operation)
+      let cursors = observations[key]?.transferCursors ?? [:]
+      let transfer = try await transferRecord(receipt: receipt, target: target, cursors: cursors, operation: operation)
       try operation.check()
       guard isCurrentDownload(key: key, receipt: receipt) else { return }
       if let record = transfer.record, record.status == true {
@@ -2120,7 +2139,7 @@ final class EpisodeTrialService: ObservableObject {
           // 整理失败也一样回到下载：资源包下完时 MoviePilot 会在失败重试次数内重新整理这一集，
           // 所以包还在下就继续等；下完离开下载列表后由完整对账按整理记录判定成功或失败。
           // 先读的历史、后读的队列，这一集可能在两次读取之间整理完：退出前按读完队列之后的记录再看一次。
-          let latest = try await transferRecord(receipt: receipt, target: target, operation: operation)
+          let latest = try await transferRecord(receipt: receipt, target: target, cursors: cursors, operation: operation)
           try operation.check()
           guard isCurrentDownload(key: key, receipt: receipt) else { return }
           if let record = latest.record, record.status == true {
@@ -2333,33 +2352,57 @@ final class EpisodeTrialService: ObservableObject {
     return records
   }
 
-  /// 整理历史只能按标题模糊查询。先用 MoviePilot 下载时识别的标题，再用页面标题，都查不到时看最新一页，
-  /// 按下载 hash 认定是哪一条。查不到不代表没整理；`isComplete` 表示这几次查询都成功了。
+  private struct TransferCheck {
+    var record: EpisodeTrialHistoryRecord?
+    var hasMore = false
+    var failed = false
+    var isScanning: Bool { hasMore && !failed }
+    var isComplete: Bool { !hasMore && !failed }
+  }
+
+  /// 优先按下载标题、页面标题查询，最后不指定标题。队列前后使用同一起点，避免补查又从头翻页。
   private func transferRecord(
-    receipt: DownloadReceipt, target: EpisodeTrialTarget, operation: Operation
-  ) async throws -> (record: EpisodeTrialHistoryRecord?, isComplete: Bool) {
+    receipt: DownloadReceipt, target: EpisodeTrialTarget, cursors: [String?: EpisodeTrialLookup.TransferPages.Prefix],
+    operation: Operation
+  ) async throws -> TransferCheck {
     var titles: [String?] = []
     for title in [receipt.title, target.title] {
       if let title = trimmedNonEmpty([title]), !titles.contains(title) { titles.append(title) }
     }
     titles.append(nil)
-    var isComplete = true
+    var result = TransferCheck()
+    var next = cursors
+    var needsUnfilteredCheck = false
     for title in titles {
+      if needsUnfilteredCheck, title != nil { continue }
       let history = await attempt("读取整理记录") {
-        try await operation.lookup.transferHistory(title: title, target: target, hash: receipt.hash)
+        try await operation.lookup.transferHistory(
+          title: title, target: target, receipt: receipt, resume: cursors[title],
+          pageLimit: Self.historyPageLimit, check: operation.check)
       }
       try operation.check()
-      if history == nil { isComplete = false }
-      if let record = history?.first(where: { record in
-        guard record.download_hash == receipt.hash, record.matches(target) else { return false }
-        // 下载和整理历史使用同一台 MoviePilot 的日期；同秒完成允许命中。
-        guard let submittedAt = receipt.date else { return true }
-        return record.date.map { $0 >= submittedAt } ?? false
-      }) {
-        return (record, true)
+      guard isCurrentDownload(key: target.episodeKey, receipt: receipt) else { throw CancellationError() }
+      switch history {
+      case .found(let record):
+        // 同一下载可能换标题、换源路径后成功。按标题查到失败时，以不限定标题的最新回执为准。
+        if title != nil, record.status != true {
+          needsUnfilteredCheck = true
+          continue
+        }
+        observations[target.episodeKey]?.transferCursors = [:]
+        return TransferCheck(record: record)
+      case .empty:
+        if needsUnfilteredCheck { result.failed = true }
+      case .more(let cursor):
+        result.hasMore = true
+        next[title] = cursor
+      case .inconsistent, nil:
+        next[title] = nil
+        result.failed = true
       }
     }
-    return (nil, isComplete)
+    observations[target.episodeKey]?.transferCursors = result.isComplete ? [:] : next
+    return result
   }
 
   private struct ActiveDownload {

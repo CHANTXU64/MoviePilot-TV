@@ -29,6 +29,7 @@ struct SystemView: View {
   @StateObject private var mediaSources: MediaSourceOptionsModel
   @ObservedObject private var moviePreferences = LibraryMoviePreferences.shared
   @StateObject private var mediaLibraries: MediaLibraryListModel
+  @State private var mediaServerRetry = 0
   @ObservedObject private var apiService: APIService
   @ObservedObject private var searchHistory: SearchHistoryStore
   private var memoryOptimization: MemoryOptimizationSettings
@@ -617,6 +618,8 @@ struct SystemView: View {
                 if canConfigureExplore { exploreContentPage }
               case .libraryRecognition:
                 if canConfigureLibraryRecognition { libraryRecognitionPage }
+              case .mediaServers:
+                if canConfigureLibraryPage { mediaServersPage }
               case .mediaLibraries:
                 if canConfigureMediaLibraries { mediaLibrariesPage }
               case .playback:
@@ -754,6 +757,12 @@ struct SystemView: View {
             .font(.body.bold())
             .focused($focusedItem, equals: .showLatestMedia)
         }
+        Button {
+          push(.mediaServers)
+        } label: {
+          row("媒体服务器", value: viewModel.mediaServerSummary, isShared: isShared(.mediaServers), showsDisclosure: true)
+        }
+        .focused($focusedItem, equals: .mediaServers)
         if canConfigureMediaLibraries {
           Toggle(isOn: $moviePreferences.showsIndependentVideos) {
             SettingTitle("显示独立视频", isShared: isShared(.showIndependentVideos))
@@ -1550,6 +1559,69 @@ struct SystemView: View {
     }
   }
 
+  private var mediaServersPage: some View {
+    let selection = viewModel.mediaServerSelection
+    return section("媒体服务器") {
+      Button { checkMediaServerSave(viewModel.selectMediaServers(.all)) } label: {
+        row("全部启用", value: selection == .all ? "已选择" : nil)
+      }
+      .focused($focusedItem, equals: .allMediaServers)
+      Button { checkMediaServerSave(viewModel.selectMediaServers(.disabled)) } label: {
+        row("全部关闭", value: selection == .disabled ? "已选择" : nil)
+      }
+      .disabled(viewModel.waitingForPlaybackFinish)
+      .focused($focusedItem, equals: .noMediaServers)
+
+      if viewModel.waitingForPlaybackFinish {
+        row("正在保存播放进度…").foregroundStyle(.secondary)
+      } else {
+        catalogStatusRow("媒体服务器列表", state: viewModel.mediaServerState) { mediaServerRetry += 1 }
+      }
+      if viewModel.mediaServerState == .loaded {
+        let options = viewModel.mediaServerOptions
+        if options.isEmpty {
+          row("MoviePilot 中没有可用的媒体服务器").foregroundStyle(.secondary)
+        }
+        ForEach(options) { server in
+          Toggle(isOn: Binding(
+            get: { selection.contains(server.name) },
+            set: { checkMediaServerSave(viewModel.setMediaServer(server.name, enabled: $0)) }
+          )) {
+            Text(server.displayName)
+              .font(.body.bold())
+              .fixedSize(horizontal: false, vertical: true)
+          }
+          .focused($focusedItem, equals: .mediaServer(server.name))
+        }
+        let recorded: Set<String> = switch selection {
+        case .only(let names), .excluding(let names): names
+        }
+        let unavailable = recorded.subtracting(options.map(\.name)).sorted()
+        ForEach(unavailable, id: \.self) { name in
+          Button {
+            let saved = viewModel.setMediaServer(name, enabled: !selection.contains(name))
+            checkMediaServerSave(saved)
+            if saved {
+              moveFocus(to: SystemSettingsNavigation.afterRemovingServer(name, available: options.map(\.name), unavailable: unavailable))
+            }
+          } label: {
+            row(name, value: selection.contains(name) ? "暂不可用 · 移除" : "暂不可用 · 取消排除")
+          }
+          .focused($focusedItem, equals: .mediaServer(name))
+        }
+      }
+    }
+    .task(id: mediaServerRetry) { await viewModel.loadMediaServerOptions() }
+    .onChange(of: apiService.supportsLocalMediaServer) { mediaServerRetry += 1 }
+  }
+
+  private func checkMediaServerSave(_ saved: Bool) {
+    guard !saved else { return }
+    let savingProgress = apiService.sessionScope.playbackCoordinator.isFinishingPlayback
+    notificationManager.show(message: savingProgress ? "正在保存播放进度，请稍后重试" : "未能保存媒体服务器选择，请重试",
+      type: savingProgress ? .info : .error)
+  }
+
   private var mediaLibrariesPage: some View {
     section("媒体库与顺序") {
       catalogStatusRow("媒体库列表", state: mediaLibraries.settingsState) {
@@ -1895,12 +1967,12 @@ struct SystemView: View {
       .focused($focusedItem, equals: focus)
   }
 
-  private var animationMenu: some View {
+  private var upscaleModeMenu: some View {
     let tuning = viewModel.playbackTuning
     return Menu {
       Picker("处理方式", selection: $viewModel.playbackTuning.animeMode) {
         ForEach(PlaybackTuning.Animation.allCases, id: \.self) { mode in
-          Text(mode.title).tag(mode)
+          Text(mode == .off ? mode.title : "Anime4K · \(mode.title)").tag(mode)
         }
       }
       .pickerStyle(.inline)
@@ -1913,11 +1985,22 @@ struct SystemView: View {
         .pickerStyle(.menu)
       }
     } label: {
-      let value = tuning.animeMode == .off ? "关闭" : "\(tuning.animeMode.title) · \(tuning.modelSize.title)"
-      row("Anime4K 动画超分", value: value, isShared: isShared(.anime4K))
+      let value = tuning.animeMode == .off ? "标准" : "Anime4K · \(tuning.animeMode.title) · \(tuning.modelSize.title)"
+      row("超分模式", value: value, isShared: isShared(.upscaleMode))
     }
     .menuOrder(.fixed)
-    .focused($focusedItem, equals: .anime4K)
+    .focused($focusedItem, equals: .upscaleMode)
+  }
+
+  private var dolbyVisionMenu: some View {
+    Menu {
+      Toggle("HDR10+ 转杜比视界", isOn: $viewModel.playbackTuning.convertsHDR10PlusToDolbyVision)
+      Toggle("P7 FEL 曲线增强", isOn: $viewModel.playbackTuning.foldsDolbyVisionFEL)
+    } label: {
+      row("杜比视界", value: viewModel.playbackTuning.dolbyVisionSummary, isShared: isShared(.dolbyVision))
+    }
+    .menuOrder(.fixed)
+    .focused($focusedItem, equals: .dolbyVision)
   }
 
   private var playbackPage: some View {
@@ -1983,33 +2066,32 @@ struct SystemView: View {
       } else {
         readOnlySettingRow("蓝光目录映射", value: "仅管理员可修改", focus: .discMappings)
       }
-    case .upscalesFullHDVideo:
+    case .upscaling:
       if UpscaleAvailability.isSupported {
-        Toggle(
-          isOn: Binding(
-            get: { viewModel.upscalesFullHDVideo },
-            set: { viewModel.upscalesFullHDVideo = $0 }
-          )
-        ) {
-          SettingTitle("1080P 超分", isShared: isShared(.upscalesFullHDVideo))
-        }
-        .font(.body.bold())
-        .focused($focusedItem, equals: .upscalesFullHDVideo)
+        playbackToggle("超分辨率", isOn: $viewModel.playbackTuning.upscaling, focus: .upscaling)
       } else {
-        unavailableUpscaleRow("1080P 超分", focus: .upscalesFullHDVideo)
+        unavailableUpscaleRow("超分辨率", focus: .upscaling)
       }
-    case .anime4K:
-      if UpscaleAvailability.isSupported {
-        animationMenu
-      } else {
-        unavailableUpscaleRow("Anime4K 动画超分", focus: .anime4K)
-      }
+    case .upscaleMode:
+      upscaleModeMenu
     case .preferAtmos:
-      if UpscaleAvailability.isSupported {
-        playbackToggle("超分时优先保留全景声", isOn: $viewModel.playbackTuning.preferAtmos, focus: .preferAtmos)
-      } else {
-        unavailableUpscaleRow("超分时优先保留全景声", focus: .preferAtmos)
+      Menu {
+        Picker("超分与全景声", selection: $viewModel.playbackTuning.preferAtmos) {
+          Text("优先超分").tag(false)
+          Text("优先全景声").tag(true)
+        }
+        .pickerStyle(.inline)
+      } label: {
+        row("超分与全景声", value: viewModel.playbackTuning.preferAtmos ? "优先全景声" : "优先超分",
+          isShared: isShared(.preferAtmos))
       }
+      .menuOrder(.fixed)
+      .focused($focusedItem, equals: .preferAtmos)
+    case .dolbyVision:
+      dolbyVisionMenu
+    case .nativeVideoFrameRecovery:
+      playbackToggle("画面冻结时自动恢复", isOn: $viewModel.playbackTuning.nativeVideoFrameRecovery,
+        focus: .nativeVideoFrameRecovery)
     case .fastStart:
       playbackToggle("快速起播和续播", isOn: $viewModel.playbackTuning.fastStart, focus: .fastStart)
     case .losslessSurroundAudio:
@@ -2329,7 +2411,7 @@ struct SystemView: View {
       } ?? .topShelfExploreSource
     case .root, .librarySettings, .displayAndPages, .detail, .search, .about, .advanced,
       .mediaSourceSelection, .siteSelection, .subtitleSiteSelection, .hardFilter, .softFilter,
-      .topShelfExplore, .recommendation, .exploreContent, .libraryRecognition, .mediaLibraries, .playback,
+      .topShelfExplore, .recommendation, .exploreContent, .libraryRecognition, .mediaServers, .mediaLibraries, .playback,
       .playbackPreferences, .logs:
       target = .accounts
     }
@@ -2344,7 +2426,7 @@ struct SystemView: View {
     case .root, .connection, .accounts, .librarySettings, .displayAndPages, .detail, .search, .about,
       .advanced, .changelog, .licenses, .logs, .mediaSourceSelection, .memoryOptimization,
       .siteSelection, .subtitleSiteSelection, .hardFilter, .playback, .playbackPreferences,
-      .recommendation, .exploreContent, .libraryRecognition, .mediaLibraries,
+      .recommendation, .exploreContent, .libraryRecognition, .mediaServers, .mediaLibraries,
       .topShelfSelection, .topShelfRecommendations, .topShelfExplore,
       .topShelfExploreSources, .topShelfExploreField, .none:
       return .hardFilterNone
@@ -2358,7 +2440,7 @@ struct SystemView: View {
     case .root, .connection, .accounts, .librarySettings, .displayAndPages, .detail, .search, .about,
       .advanced, .changelog, .licenses, .logs, .mediaSourceSelection, .memoryOptimization,
       .siteSelection, .subtitleSiteSelection, .hardFilter, .playback, .playbackPreferences,
-      .recommendation, .exploreContent, .libraryRecognition, .mediaLibraries,
+      .recommendation, .exploreContent, .libraryRecognition, .mediaServers, .mediaLibraries,
       .topShelfSelection, .topShelfRecommendations, .topShelfExplore,
       .topShelfExploreSources, .topShelfExploreField, .none:
       return .hardFilterRule(ruleId)
@@ -2431,7 +2513,7 @@ struct SystemView: View {
 
   private func previewText(for page: SystemSettingsPage, focusedItem: SystemSettingsFocus?) -> String? {
     let description = previewDescription(for: page, focusedItem: focusedItem)
-    guard let focusedItem, isShared(focusedItem) else { return description }
+    guard let focusedItem, focusedItem != .mediaServers, isShared(focusedItem) else { return description }
     return (description ?? "") + "所有账号共用这项设置。"
   }
 
@@ -2459,6 +2541,10 @@ struct SystemView: View {
       return "按文件夹设置影视信息识别。关闭后，该库的电影和剧集直接进入媒体库详情，不自动匹配或补图。最近添加和继续观看不受文件夹设置影响。"
     case .showIndependentVideos:
       return "在 Emby 和 Jellyfin 的混合媒体库中显示独立视频。点按直接打开媒体库详情，不自动识别影视信息。"
+    case .mediaServers, .allMediaServers, .mediaServer:
+      return pageDescription(for: .mediaServers)
+    case .noMediaServers:
+      return "同一 MoviePilot 的账号共用这份选择。只用几台时，可以先全部关闭，再打开常用的服务器。"
     case .showContinueWatching:
       return "在媒体库页显示继续观看。关闭后仍会记录播放进度。"
     case .showLatestMedia:
@@ -2510,13 +2596,17 @@ struct SystemView: View {
         return playbackVersionRequirement.detail + "按一下重新检查。"
       }
       return viewModel.inAppPlaybackDescription
-    case .upscalesFullHDVideo, .anime4K, .preferAtmos:
+    case .upscaling, .upscaleMode, .preferAtmos:
       return focusedItem.upscaleDescription(unavailableHint: UpscaleAvailability.isSupported ? nil : upscaleUnavailableHint)
+    case .dolbyVision:
+      return "电视支持杜比视界但不支持 HDR10+ 时，可尝试转换。P7 FEL 曲线增强可利用部分增强层亮度信息，起播和跳转可能变慢。下次播放生效。"
+    case .nativeVideoFrameRecovery:
+      return "原生播放时，若进度在走但画面无法显示，播放器会尝试在当前位置恢复。仅 SDR 视频会额外检测解码帧停顿。恢复可能短暂打断播放。下次播放生效。"
     case .fastStart:
       return "尝试缩短网络点播起播和跳转后的等待。部分服务器会多一次请求，变慢或出现卡顿时可关闭。"
     #if DEBUG || TESTING
     case .nativeVideoFrameDiagnostics:
-      return "下次播放时，对原生解码的 SDR 视频额外采样，记录解码帧输出停顿和恢复。不会自动重启播放。排查结束后建议关闭。"
+      return "下次播放时，对原生解码的 SDR 视频额外采样，记录解码帧输出停顿和恢复。此选项只记录日志，自动恢复需单独开启。"
     case .discScanDiagnostics:
       return "下次打开播放器时，若有蓝光扫描结果，在下方面板显示跳过的播放列表和扫描中止原因。"
     #endif
@@ -2531,8 +2621,8 @@ struct SystemView: View {
     case .skip(let kind):
       if let hint = viewModel.trackSettingUnavailableHint { return hint }
       return kind == .intro
-        ? "默认每季首集手动，后续集自动跳过。手动时，连按两下播放键跳过片头。播放器「…」里的「本剧片头片尾」会同时覆盖两项预设，所有季共用。"
-        : "默认手动，进入片尾时连按两下播放键播放下一集。自动切集可能错过彩蛋。关闭后仍可在播完时连播。播放器「…」里的「本剧片头片尾」会同时覆盖两项预设，所有季共用。"
+        ? "默认每季首集手动，后续集自动跳过。手动时，出现提示后连按两下播放键跳过片头。播放器「…」里的「本剧片头片尾」会同时覆盖两项预设，所有季共用。"
+        : "默认手动，进入片尾出现提示后，连按两下播放键播放下一集。自动切集可能错过彩蛋。关闭后仍可在播完时连播。播放器「…」里的「本剧片头片尾」会同时覆盖两项预设，所有季共用。"
     case .clearMemory:
       guard apiService.accountData.hasPreferenceAccount else { return "账号信息恢复后才能清除。" }
       return "清除选轨、选版、蓝光原盘和标题的选择、首选文件、上次播放的电影文件和剧集服务器、画面比例和各部剧的片头片尾记忆。播放进度和各项预设会保留。播放记忆仅保存在本机，存储空间不足时可能被系统清理。"
@@ -2578,6 +2668,8 @@ struct SystemView: View {
       return "减少内存占用，往回翻时图片可能要重新加载。"
     case .logs:
       return "最长保留 7 天。"
+    case .mediaServers:
+      return "同一 MoviePilot 的账号共用这份选择。从「全部启用」开始，只排除手动关闭的服务器。从「全部关闭」开始，只启用手动打开的服务器。"
     case .libraryRecognition:
       return "关闭后仍可在媒体库详情中手动选择 TMDB。"
     case .recommendation, .exploreContent, .mediaLibraries:
@@ -2666,6 +2758,7 @@ enum SystemSettingsPage: Hashable {
   case recommendation
   case exploreContent
   case libraryRecognition
+  case mediaServers
   case mediaLibraries
   case topShelfSelection
   case topShelfRecommendations
@@ -2701,6 +2794,11 @@ struct SystemSettingsAvailability: Equatable {
 
 /// 设置页的纯路由与焦点解析规则：把依赖权限的落点、返回焦点和入口摘要抽出来，方便直接验证。
 enum SystemSettingsNavigation {
+  static func afterRemovingServer(_ name: String, available: [String], unavailable: [String]) -> SystemSettingsFocus {
+    let neighbor = HomeRowFocus.neighbor(of: name, from: unavailable, in: unavailable.filter { $0 != name })
+    return (neighbor ?? available.last).map(SystemSettingsFocus.mediaServer) ?? .noMediaServers
+  }
+
   static func pendingRoute(
     for page: SystemSettingsPage,
     availability: SystemSettingsAvailability
@@ -2755,6 +2853,8 @@ enum SystemSettingsNavigation {
     case .libraryRecognition:
       if availability.canConfigureMediaLibraries, let firstLibraryID { return .libraryFolder(firstLibraryID) }
       return .legacyRecognition
+    case .mediaServers:
+      return .allMediaServers
     case .mediaLibraries:
       return .mediaLibrariesOrdering
     case .playback:
@@ -2788,7 +2888,7 @@ enum SystemSettingsNavigation {
         return .playbackSettings
       case .playbackPreferences:
         return availability.hasPlaybackPreferences ? .playbackPreferences : .playbackSettings
-      case .librarySettings, .libraryRecognition, .mediaLibraries:
+      case .librarySettings, .libraryRecognition, .mediaServers, .mediaLibraries:
         return availability.canConfigureLibraryPage ? .librarySettings : firstFocus(on: .root, availability: availability)
       case .displayAndPages, .recommendation, .exploreContent:
         return .displayAndPages
@@ -2803,6 +2903,8 @@ enum SystemSettingsNavigation {
       switch poppedPage {
       case .libraryRecognition where availability.canConfigureLibraryRecognition:
         return .autoRecognizeLibraryItems
+      case .mediaServers where availability.canConfigureLibraryPage:
+        return .mediaServers
       case .mediaLibraries where availability.canConfigureMediaLibraries:
         return .mediaLibraries
       default:
@@ -2864,7 +2966,7 @@ enum SystemSettingsNavigation {
   ) -> String? {
     switch item {
     case .librarySettings:
-      var parts = ["页面内容"]
+      var parts = ["页面内容", "媒体服务器"]
       if availability.canConfigureMediaLibraries { parts.append("媒体库与顺序") }
       if availability.canConfigureLibraryRecognition { parts.append("详情与识别") }
       return joinedList(parts)
@@ -2965,7 +3067,8 @@ enum SystemSettingsFocus: Hashable {
     guard accountCount > 1 else { return false }
     switch self {
     case .selectAccountAtLaunch, .preloadTMDBDetails, .memoryOptimization, .logRecording, .losslessSurroundAudio,
-      .moviePilotOnly, .fastStart, .discSearchButton, .defaultLibraryDetail, .showIndependentVideos, .libraryFolder:
+      .moviePilotOnly, .fastStart, .nativeVideoFrameRecovery, .dolbyVision, .discSearchButton, .mediaServers,
+      .defaultLibraryDetail, .showIndependentVideos, .libraryFolder:
       return true
     #if MPTV_YOUTUBE_IN_APP
     case .forceYouTubeApp:
@@ -2979,7 +3082,7 @@ enum SystemSettingsFocus: Hashable {
       return tmdbDetailSupported
     case .inAppPlayback:
       return playbackSupported
-    case .upscalesFullHDVideo, .anime4K, .preferAtmos:
+    case .upscaling, .upscaleMode, .preferAtmos:
       return upscaleSupported
     default:
       return false
@@ -2989,12 +3092,12 @@ enum SystemSettingsFocus: Hashable {
   func upscaleDescription(unavailableHint: String?) -> String? {
     let summary: String
     switch self {
-    case .upscalesFullHDVideo:
-      summary = "把 1080P SDR 影片放大到电视分辨率。开启 Anime4K 时优先用动画算法。超分会增加功耗，也可能影响全景声。"
-    case .anime4K:
-      summary = "用动画算法放大 1080P 及以下的 SDR 影片，真人影片也会受影响。模型越大越耗电，处理不及时会自动降低档位。"
+    case .upscaling:
+      summary = "自动把适合的 SDR 影片放大到电视分辨率，下次播放时生效。超分会改变解码方式、增加功耗，也可能影响全景声。"
+    case .upscaleMode:
+      summary = "标准模式适合日常观看。Anime4K 使用动画算法，也会影响真人影片。模型越大越耗电，处理不及时会自动降低档位。"
     case .preferAtmos:
-      summary = "起播音轨含杜比数字增强版全景声时，若超分会损失全景声，就跳过超分。中途换轨不重新判断。"
+      summary = "当超分会让起播音轨失去杜比全景声时，选择要保留的效果。中途换轨不重新判断。"
     default:
       return nil
     }
@@ -3048,8 +3151,8 @@ enum SystemSettingsFocus: Hashable {
   case playbackSettings
   case playbackPreferences
   case inAppPlayback
-  case upscalesFullHDVideo
-  case anime4K, preferAtmos, fastStart
+  case upscaling
+  case upscaleMode, preferAtmos, dolbyVision, fastStart, nativeVideoFrameRecovery
   #if DEBUG || TESTING
   case discScanDiagnostics, nativeVideoFrameDiagnostics
   #endif
@@ -3082,6 +3185,10 @@ enum SystemSettingsFocus: Hashable {
   case exploreContent
   case exploreContentOrdering
   case exploreContentResetOrder
+  case mediaServers
+  case allMediaServers
+  case noMediaServers
+  case mediaServer(String)
   case mediaLibraries
   case mediaLibrariesOrdering
   case mediaLibrariesResetOrder

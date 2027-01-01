@@ -10,23 +10,33 @@ struct LibraryEpisodeShelf: View {
   let play: (PlaybackTarget, PlaybackFocusTarget) -> Void
   let options: (String, PlaybackFocusTarget) -> Void
 
-  @State private var selected: LibraryEpisodeDirectory.Season?
-  @State private var pageStart: Int?
+  private struct Selection {
+    let season: LibraryEpisodeDirectory.Season
+    var pageStart: Int?
+    var episodeID: MoviePilotEpisode.ID?
+  }
+
+  @State private var selected: Selection?
   @State private var restore = PlaybackFocusRestore<EpisodeRowFocus>()
   @FocusState private var focus: EpisodeRowFocus?
   @FocusState private var focusedSeason: Int?
-  private let pageSize = 50
 
   var body: some View {
     let directory = model.directory
     let seasons = directory?.seasons ?? []
-    let season = selected.flatMap { seasons.contains($0) ? $0 : nil } ?? model.initialSeason
+    let selection = selected.flatMap { seasons.contains($0.season) ? $0 : nil }
+    let season = selection?.season ?? model.initialSeason
     let rows = directory?.rows.filter { $0.season == season } ?? []
     let episodes = rows.enumerated().map { MoviePilotEpisode(library: $0.element, index: $0.offset) }
-    let hint = model.episodeHint.flatMap { directory?.row(containing: $0.id)?.id }
-    let index = hint.flatMap { id in episodes.firstIndex { $0.id == id } } ?? 0
-    let start = min(pageStart ?? (index / pageSize * pageSize), max(0, (episodes.count - 1) / pageSize * pageSize))
-    let page = episodes[start..<min(episodes.count, start + pageSize)]
+    // 新集入库会拆开合并的尾页。按原条目在新目录中的位置选页，条目消失才退回原页。
+    let browsed = selection?.episodeID.flatMap { directory?.row(containing: $0) }
+    let anchor = browsed?.season == season ? browsed?.id : nil
+    let hint = anchor ?? model.episodeHint.flatMap { directory?.row(containing: $0.id)?.id }
+    let offset = anchor == nil ? selection?.pageStart : nil
+    let index = offset ?? hint.flatMap { id in episodes.firstIndex { $0.id == id } } ?? 0
+    let pages = DetailPageRanges.episodeShelf(count: episodes.count)
+    let range = DetailPageRanges.page(containing: index, in: pages)
+    let page = episodes[range]
     let choices = seasons.enumerated().map { offset, value in
       EpisodeSeasonOption(id: offset, title: directory?.titles[value]?.nilIfBlank ??
         value.number.map { $0 == 0 ? "特别篇" : "第 \($0) 季" } ?? "未编号季 \(offset + 1)", number: value.number)
@@ -35,18 +45,18 @@ struct LibraryEpisodeShelf: View {
       seasons: choices, season: season.flatMap { seasons.firstIndex(of: $0) },
       content: page.isEmpty ? status : .episodes(page),
       groupID: season.map { "\($0.id ?? "")|\($0.number.map(String.init) ?? "")" },
-      hintedEpisodeID: hint, showsHeader: showsHeader, hasControls: episodes.count > pageSize,
+      hintedEpisodeID: hint, showsHeader: showsHeader, hasControls: pages.count > 1,
       focus: $focus, focusedSeason: $focusedSeason,
       onSelectSeason: { index in
         guard seasons.indices.contains(index) else { return }
-        selected = seasons[index]
-        pageStart = nil
-      }, onBrowse: { _ in selected = season; pageStart = start }
-    ) {
-      if episodes.count > pageSize {
-        EpisodePageRangePicker(episodes: episodes, pageSize: pageSize, offset: start) {
-          selected = season
-          pageStart = $0
+        selected = Selection(season: seasons[index])
+      }, onBrowse: { episode in
+        if let season { selected = Selection(season: season, pageStart: range.lowerBound, episodeID: episode.id) }
+      }
+    ) { _ in
+      if pages.count > 1 {
+        EpisodePageRangePicker(episodes: episodes, pages: pages, offset: range.lowerBound) {
+          if let season { selected = Selection(season: season, pageStart: $0) }
         }
       }
     } card: { episode, loadsImage in
@@ -81,9 +91,8 @@ struct LibraryEpisodeShelf: View {
       episode: episode, stillURL: file.thumbnailURL, stillSize: EpisodeCardLayout.stillSize,
       loadsImage: loadsImage, status: target == nil ? nil : .playable, watchProgress: file.watchState.fraction,
       accessibilityStatus: file.watchState.completed ? "已看" : nil,
-      menuActions: target == nil ? [.details] : [.play, .details],
       onSelect: row.copies.filter(\.hasFile).count > 1 ? show : start, onPlayPause: start,
-      onMenuAction: { if $0 == .play { start() } else { show() } }, onFocus: nil)
+      onShowDetails: show, onFocus: nil)
       .focused($focus, equals: .episode(episode.id))
   }
 }
@@ -175,10 +184,16 @@ struct LibraryEpisodeOptions: View {
           }
         }
         if let item {
-          SheetFavoriteButton(favorites: api.sessionScope.favorites, itemID: item, target: "这一集",
-            allowsRemovingMissing: saved, focus: $focusesFavorite)
-          if !missing, let mark = model.episodeWatchMarkTarget(item, selection: selection) {
-            WatchMarkButton(marks: api.sessionScope.watchMarks, target: mark)
+          let verified = model.canAddEpisodeFavorite(file.id)
+          if verified || saved {
+            SheetFavoriteButton(favorites: api.sessionScope.favorites, itemID: item, target: "这一集",
+              allowsRemovingMissing: saved, allowsAdding: verified, focus: $focusesFavorite)
+          }
+          let mark = model.episodeWatchMarkTarget(item, selection: selection)
+          // 换文件的那一刻选择还是旧文件的，也算没读完。
+          let isReading = selection?.details.file.itemID != file.id && !failed
+          if !missing, let shown = mark ?? (isReading ? model.pendingEpisodeWatchMarkTarget(item) : nil) {
+            WatchMarkButton(marks: api.sessionScope.watchMarks, target: shown, waitingForDetail: mark == nil)
           }
         }
       }

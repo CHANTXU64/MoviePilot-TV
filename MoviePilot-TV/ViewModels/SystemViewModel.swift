@@ -150,6 +150,79 @@ class SystemViewModel: ObservableObject {
     set { apiService.accountData.setBool(newValue, for: .focusEmphasis) }
   }
 
+  // MARK: - 这台 Apple TV 上共用的媒体服务器选择
+
+  struct MediaServerOption: Identifiable, Equatable {
+    let name: String
+    let type: String
+    var id: String { name }
+
+    var displayName: String {
+      let label: String = switch MediaServerType(rawValue: type.lowercased()) {
+      case .emby: "Emby"
+      case .jellyfin: "Jellyfin"
+      case .plex: "Plex"
+      case .trimemedia: "飞牛"
+      case .ugreen: "绿联"
+      case .zspace: "极空间"
+      case .vyo: "Vyo"
+      case .local: "本地媒体库"
+      default: type
+      }
+      return name.caseInsensitiveCompare(label) == .orderedSame ? name : "\(name) · \(label)"
+    }
+  }
+
+  @Published private(set) var mediaServerOptions: [MediaServerOption] = []
+  @Published private(set) var mediaServerState: SourceCatalogState = .idle
+  @Published private(set) var waitingForPlaybackFinish = false
+
+  var mediaServerSelection: MediaServerSelection { apiService.accountData.mediaServerSelection }
+
+  var mediaServerSummary: String {
+    switch mediaServerSelection {
+    case .excluding(let names): names.isEmpty ? "全部" : "已排除 \(names.count) 台"
+    case .only(let names): names.isEmpty ? "全部关闭" : "已选 \(names.count) 台"
+    }
+  }
+
+  /// 只读名单，不经过连接池，打开选项时不会逐台探测连接或统计媒体库。
+  func loadMediaServerOptions() async {
+    let session = apiService.sessionSnapshot()
+    mediaServerState = .loading
+    do {
+      let playback = apiService.sessionScope.playbackCoordinator
+      if playback.isFinishingPlayback {
+        waitingForPlaybackFinish = true
+        defer { waitingForPlaybackFinish = false }
+        await playback.waitForPlaybackFinish()
+        try apiService.validateSessionSnapshot(session)
+      }
+      let servers = try await apiService.playbackServers(forceRefresh: true, requireComplete: true)
+      try apiService.validateSessionSnapshot(session)
+      var seen = Set<String>()
+      mediaServerOptions = servers.compactMap { server in
+        guard server.isEnabled, server.type.nilIfBlank != nil, seen.insert(server.name).inserted else { return nil }
+        return MediaServerOption(name: server.name, type: server.type)
+      }
+      mediaServerState = .loaded
+    } catch {
+      guard !Task.isCancelled, apiService.isSessionUnchanged(from: session) else { return }
+      mediaServerState = .failed(APIError.readFailureReason(error) ?? "未能读取媒体服务器列表")
+    }
+  }
+
+  func selectMediaServers(_ selected: MediaServerSelection) -> Bool {
+    guard selected != mediaServerSelection else { return true }
+    guard selected == .all || !apiService.sessionScope.playbackCoordinator.isFinishingPlayback else { return false }
+    return apiService.accountData.setMediaServerSelection(selected)
+  }
+
+  func setMediaServer(_ name: String, enabled: Bool) -> Bool {
+    guard mediaServerState == .loaded else { return false }
+    return selectMediaServers(mediaServerSelection.setting(name, enabled: enabled))
+  }
+
   var showContinueWatching: Bool {
     get { apiService.accountData.bool(for: .showContinueWatching) }
     set { apiService.accountData.setBool(newValue, for: .showContinueWatching) }
@@ -206,11 +279,6 @@ class SystemViewModel: ObservableObject {
   /// 应用内播放开关，默认开；当前账号的后端版本不满足要求时设置页不让打开，入口也不显示（见 `InAppPlaybackAvailability`）。
   @Published var inAppPlaybackEnabled: Bool = true {
     didSet { PlaybackPreferences.setInAppPlaybackEnabled(inAppPlaybackEnabled) }
-  }
-
-  /// 1080p 上采样到显示尺寸。引擎为此把会话切到软件解码路径（GPU 每帧多几毫秒），默认关。
-  @Published var upscalesFullHDVideo: Bool = PlaybackPreferences.upscalesFullHDVideo {
-    didSet { PlaybackPreferences.setUpscalesFullHDVideo(upscalesFullHDVideo) }
   }
 
   /// 要转码的蓝光音轨（TrueHD、DTS-HD 等）用无损多声道输出，默认关（见 `PlaybackPreferences.losslessSurroundAudio`）。
@@ -327,9 +395,8 @@ class SystemViewModel: ObservableObject {
     case discSearchButton
     /// 媒体服务器和 MoviePilot 的目录对应关系。普通用户也列出，写明要管理员修改。
     case discMappings
-    /// 1080p 上采样到显示尺寸。只在应用内播放可用时才列出：它只作用于应用内播放器。
-    case upscalesFullHDVideo
-    case anime4K, preferAtmos, fastStart
+    case upscaling, upscaleMode, preferAtmos, dolbyVision
+    case fastStart, nativeVideoFrameRecovery
     /// 无损环绕声。同样只作用于应用内播放器。
     case losslessSurroundAudio
     case skip(PlaybackSkipKind)
@@ -356,23 +423,25 @@ class SystemViewModel: ObservableObject {
   var playbackSettingSections: [PlaybackSettingSection] {
     Self.playbackSettingSections(
       availability: apiService.playbackAvailability, inAppPlaybackEnabled: inAppPlaybackEnabled,
-      offersDiscSearch: apiService.canOfferDiscSearch)
+      offersDiscSearch: apiService.canOfferDiscSearch,
+      upscaling: UpscaleAvailability.resolved(preference: playbackTuning.upscaling))
   }
 
   var playbackSettingRows: [PlaybackSettingRow] {
     playbackSettingSections.flatMap(\.rows)
   }
 
-  /// 当前账号的后端版本不满足要求时只有版本说明，开关打不开；开关关着时，「1080p 上采样」「无损环绕声」都不显示
+  /// 当前账号的后端版本不满足要求时只有版本说明，开关打不开；开关关着时，「超分辨率」「无损环绕声」都不显示
   /// ——它们都只作用于应用内播放器，功能没启用时摆出来没有意义。
   static func playbackSettingSections(
-    availability: InAppPlaybackAvailability, inAppPlaybackEnabled: Bool, offersDiscSearch: Bool
+    availability: InAppPlaybackAvailability, inAppPlaybackEnabled: Bool, offersDiscSearch: Bool, upscaling: Bool = false
   ) -> [PlaybackSettingSection] {
     guard availability.isSupported else { return [.init(title: nil, rows: [.versionRequirement])] }
     guard inAppPlaybackEnabled else { return [.init(title: nil, rows: [.inAppPlayback])] }
     return [
       .init(title: nil, rows: offersDiscSearch ? [.inAppPlayback, .discSearchButton] : [.inAppPlayback]),
-      .init(title: "画面", rows: [.upscalesFullHDVideo, .anime4K, .preferAtmos]),
+      .init(title: "画面", rows: upscaling
+        ? [.upscaling, .upscaleMode, .preferAtmos, .dolbyVision] : [.upscaling, .dolbyVision]),
       .init(title: "声音", rows: [.losslessSurroundAudio]),
       .init(title: "播放记忆", rows: [.clearMemory]),
     ] + (offersDiscSearch ? [.init(title: nil, rows: [.discMappings])] : [])
@@ -404,7 +473,7 @@ class SystemViewModel: ObservableObject {
     availability: InAppPlaybackAvailability, inAppPlaybackEnabled: Bool
   ) -> [PlaybackSettingRow] {
     guard availability.isSupported, inAppPlaybackEnabled else { return [] }
-    var rows: [PlaybackSettingRow] = [.fastStart]
+    var rows: [PlaybackSettingRow] = [.fastStart, .nativeVideoFrameRecovery]
     if availability.backendVersion.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) {
       rows.append(.moviePilotOnly)
     }
@@ -456,8 +525,6 @@ class SystemViewModel: ObservableObject {
     reloadPlaybackMemoryStatus()
     let enabled = PlaybackPreferences.isInAppPlaybackEnabled
     if inAppPlaybackEnabled != enabled { inAppPlaybackEnabled = enabled }
-    let upscales = PlaybackPreferences.upscalesFullHDVideo
-    if upscalesFullHDVideo != upscales { upscalesFullHDVideo = upscales }
     let lossless = PlaybackPreferences.losslessSurroundAudio
     if losslessSurroundAudio != lossless { losslessSurroundAudio = lossless }
     let moviePilotOnly = PlaybackPreferences.moviePilotOnly
@@ -564,6 +631,10 @@ class SystemViewModel: ObservableObject {
       .store(in: &cancellables)
     // 同意或撤回只改变本机的保存状态，不会切换会话。
     activeManager?.objectWillChange
+      .sink { [weak self] in self?.objectWillChange.send() }
+      .store(in: &cancellables)
+
+    apiService.mediaServerAvailabilityChanges
       .sink { [weak self] in self?.objectWillChange.send() }
       .store(in: &cancellables)
 

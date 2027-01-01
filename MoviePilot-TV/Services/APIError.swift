@@ -240,15 +240,20 @@ extension APIError {
     return prefix + VerificationFailure(reason: reason, underlying: cause).localizedDescription
   }
 
-  /// 订阅创建、复用和重新订阅只展示明确的业务拒绝。地址、凭据及技术详情不进入面板或通知。
+  /// 业务提示可以说明下一步操作，地址、凭据及技术详情不进入面板或通知。
+  static func safeBusinessMessage(_ message: String?) -> String? {
+    guard let reason = trimmedNonEmpty([message]),
+      reason.range(of: #"(?i)://|[?&]\S+=|token|cookie|authorization|bearer|pass(word|key)|api[_-]?key|secret|密码|密钥|<html|traceback"#,
+        options: .regularExpression) == nil
+    else { return nil }
+    return reason
+  }
+
   static func subscriptionFailureText(_ error: Error?, fallback: String, forkTitle: String? = nil) -> String {
     guard case APIError.serverMessage(let message)? = error else {
       return failureText(error, fallback: fallback, prefix: forkTitle.map { "复用订阅《\($0)》时，" } ?? "")
     }
-    guard let reason = trimmedNonEmpty([message]),
-      reason.range(of: #"(?i)://|[?&]\S+=|token|cookie|authorization|bearer|pass(word|key)|api[_-]?key|secret|密码|密钥|<html|traceback"#,
-        options: .regularExpression) == nil
-    else { return fallback }
+    guard let reason = safeBusinessMessage(message) else { return fallback }
     return forkTitle.map { "复用订阅《\($0)》失败。\(reason)" } ?? reason
   }
 

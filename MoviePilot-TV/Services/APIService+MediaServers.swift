@@ -49,9 +49,14 @@ extension APIService {
       canRequestSuperUserEndpoints: canRequestSuperUserEndpoints, backendVersion: backendVersion)
   }
 
+  func usesMediaServer(_ name: String) -> Bool {
+    accountData.mediaServerSelection.contains(name)
+  }
+
   /// 标准版本地库卡片仅返回站内相对地址。-1/-2/-3 分别为海报、背景、缩略图，-4 为分库封面。
   func localMediaArtworkURL(_ path: String) -> URL? {
     guard supportsLocalMediaServer, path.hasPrefix("/api/v1/mediaserver/chapter-image?"),
+      usesMediaServer(PlaybackServer.localName),
       let parts = URLComponents(string: path), parts.fragment == nil,
       let query = parts.queryItems,
       let id = query.first(where: { $0.name == "itemid" })?.value,
@@ -81,7 +86,7 @@ extension APIService {
   /// - 应用场景: 获取已配置的媒体服务器（Emby/Jellyfin/Plex）列表。该接口是首页仪表盘展示“最新入库”、“正在播放”及“媒体库统计”的基础数据源。
   func fetchMediaServers() async throws -> [MediaServerConf] {
     // API returns { data: { value: [...] } }；上游把 name/type 声明为可选，列表逐条容错。
-    let data = try await bearerRequest(endpoint: "/system/setting/MediaServers")
+    let data = try await bearerRequest(endpoint: "/system/setting/MediaServers", semantics: .freshRead)
     let config = try await decodeOrUnwrap(MediaServerConfigList.self, from: data)
     return config.value
   }
@@ -98,50 +103,83 @@ extension APIService {
     }
   }
 
-  /// 普通账号只读启用的服务器名称和类型。跳转和播放目录共用资格和数据来源。
-  func playbackServers(forceRefresh: Bool = false) async throws -> [MediaServerConf] {
-    guard playbackAvailability.canReadMediaRows else { return [] }
+  /// 管理员读取内置库时，临时故障允许沿用旧列表，但下一轮轮询仍要核实。
+  var playbackServerConfigNeedsRetry: Bool {
+    (canRequestSuperUserEndpoints && mediaServerConfigCache.isRefreshFallback(for: "MediaServers"))
+      || ((!canRequestSuperUserEndpoints || supportsLocalMediaServer) && mediaServerConfigCache.isRefreshFallback(for: "clients"))
+  }
+
+  /// 外部配置只从管理员配置接口取，内置库只从已确认的标准版客户端名单补齐。
+  private func playbackServers(configured: [MediaServerConf], clients: [MediaServerConf]) -> [MediaServerConf] {
     func isLocal(_ server: MediaServerConf) -> Bool {
       PlaybackServer.isMoviePilotLocal(name: server.name, type: server.type)
     }
+    if !canRequestSuperUserEndpoints { return supportsLocalMediaServer ? clients : clients.filter { !isLocal($0) } }
+    return configured.filter { !isLocal($0) } + (supportsLocalMediaServer ? clients.filter(isLocal) : [])
+  }
+
+  /// 只复用当前会话仍有效的完整名单。选择变化时无需另存一份密钥或逐台建立连接。
+  var cachedPlaybackServers: [MediaServerConf]? {
+    guard isValid, playbackAvailability.canReadMediaRows else { return nil }
+    let configured = mediaServerConfigCache.cachedValue(for: "MediaServers")
+    let clients = mediaServerConfigCache.cachedValue(for: "clients")
+    if canRequestSuperUserEndpoints && configured == nil { return nil }
+    if (!canRequestSuperUserEndpoints || supportsLocalMediaServer) && clients == nil { return nil }
+    return playbackServers(configured: configured ?? [], clients: clients ?? [])
+  }
+
+  /// 保留 MP 的完整配置，供设置页重新选择和核对同号条目。TV 的请求范围在连接池建立目标前应用。
+  func playbackServers(forceRefresh: Bool = false, requireComplete: Bool = false) async throws -> [MediaServerConf] {
+    guard playbackAvailability.canReadMediaRows else { return [] }
+    if requireComplete, needsMediaServerEdition {
+      // 未核实的旧版本也可能已经升级，不能按不完整的名单保存显式选择。
+      _ = try await fetchSettings()
+      guard !needsMediaServerEdition else { throw APIError.requestRejected("未能确认 MoviePilot 发行版，请重试") }
+      guard playbackAvailability.canReadMediaRows else { return [] }
+    }
+    if !forceRefresh, let cachedPlaybackServers {
+      try Task.checkCancellation()
+      return cachedPlaybackServers
+    }
     guard canRequestSuperUserEndpoints else {
-      let servers = try await fetchMediaServerClients(forceRefresh: forceRefresh)
-      return supportsLocalMediaServer ? servers : servers.filter { !isLocal($0) }
+      let clients = try await fetchMediaServerClients(forceRefresh: forceRefresh)
+      return playbackServers(configured: [], clients: clients)
     }
     guard supportsLocalMediaServer else {
-      return try await fetchCachedMediaServers(forceRefresh: forceRefresh).filter { !isLocal($0) }
-    }
-    // 内置本地库只从 /clients 补上。两份缓存都有效时，起播不必等首页强刷完成。
-    func merged(_ configured: [MediaServerConf], _ clients: [MediaServerConf]) -> [MediaServerConf] {
-      configured.filter { !isLocal($0) } + clients.filter(isLocal)
-    }
-    if !forceRefresh, let configured = mediaServerConfigCache.cachedValue(for: "MediaServers"),
-      let clients = mediaServerConfigCache.cachedValue(for: "clients") {
-      guard isValid, !Task.isCancelled else { throw CancellationError() }
-      return merged(configured, clients)
+      let configured = try await fetchCachedMediaServers(forceRefresh: forceRefresh)
+      return playbackServers(configured: configured, clients: [])
     }
     // 两份回包一起被强刷取代，避免旧配置等到新 /clients 后重新发布。
-    return try await sessionCachedValue(
+    let result = try await sessionCachedValue(
       sessionScope.playbackServerReads, key: "catalog", forceRefresh: forceRefresh
     ) { [weak self] in
       guard let self else { throw CancellationError() }
-      async let clients = self.supportsLocalMediaServer ? self.localLibraryClients(forceRefresh: forceRefresh) : []
+      async let clients = self.localLibraryClients(forceRefresh: forceRefresh)
       let configured = try await self.fetchCachedMediaServers(forceRefresh: forceRefresh)
       let local = try await clients
-      return merged(configured, self.supportsLocalMediaServer ? local : [])
+      return (self.playbackServers(configured: configured, clients: local.servers), local.error)
     }
+    // 设置和首页可能共用同一次读取。设置不能把不完整的目录保存成用户的选择。
+    if requireComplete, let error = result.clientsError { throw error }
+    return result.servers
   }
 
-  private func localLibraryClients(forceRefresh: Bool) async throws -> [MediaServerConf] {
+  private var needsMediaServerEdition: Bool {
+    backendVersion.confirmed == nil
+      || (loadedSettings == nil && backendVersion.confirmedSupports(Self.localMediaServerMinimumVersion))
+  }
+
+  private func localLibraryClients(forceRefresh: Bool) async throws -> (servers: [MediaServerConf], error: (any Error)?) {
+    guard supportsLocalMediaServer else { return ([], nil) }
     // 强刷失败时沿用还没过期的上一份，偶发失败不把本地库从首页撤下。
     let previous = mediaServerConfigCache.cachedValue(for: "clients")
     do {
-      return try await fetchMediaServerClients(forceRefresh: forceRefresh)
+      return (try await fetchMediaServerClients(forceRefresh: forceRefresh), nil)
     } catch is CancellationError {
       throw CancellationError()
     } catch {
       Logger.warning("读取内置本地库失败: \(APIError.diagnosticCategory(error))")
-      return (error as? APIError)?.isTemporary == true ? previous ?? [] : []
+      return ((error as? APIError)?.isTemporary == true ? previous ?? [] : [], error)
     }
   }
 
@@ -151,7 +189,7 @@ extension APIService {
       mediaServerConfigCache, key: "clients", forceRefresh: forceRefresh
     ) { [weak self] in
       guard let self else { throw CancellationError() }
-      let data = try await self.bearerRequest {
+      let data = try await self.bearerRequest(semantics: .freshRead) {
         guard self.playbackAvailability.canReadMediaRows else { throw CancellationError() }
         return "/mediaserver/clients"
       }
@@ -175,11 +213,12 @@ extension APIService {
   /// - 应用场景: 首页仪表盘展示最近添加的影片
   func fetchMediaServerLatest(server: String) async throws -> [MediaServerPlayItem] {
     let requestedAt = ContinuousClock.now
-    let data = try await bearerRequest {
-      guard self.accessPolicy.canReadLatestMedia else { throw CancellationError() }
+    let data = try await bearerRequest(semantics: .freshRead) {
+      guard self.accessPolicy.canReadLatestMedia, self.usesMediaServer(server) else { throw CancellationError() }
       return try self.buildEndpoint(path: "/mediaserver/latest", params: ["server": server])
     }
     let rows = try await decodeOrUnwrap([MediaServerPlayItem].self, from: data)
+    guard usesMediaServer(server) else { throw CancellationError() }
     reconcileFavorites(rows, server: server, requestedAt: requestedAt)
     return rows
   }
@@ -191,10 +230,12 @@ extension APIService {
   /// - 备注: 接口与字段自 v3.0.4 起未变，各台已启用服务器分别读取，由调用方按行选择服务器。
   func fetchMediaServerPlaying(server: String, count: Int) async throws -> [MediaServerPlayItem] {
     let requestedAt = ContinuousClock.now
-    let endpoint = try buildEndpoint(
-      path: "/mediaserver/playing", params: ["server": server, "count": String(count)])
-    let data = try await bearerRequest(endpoint: endpoint)
+    let data = try await bearerRequest {
+      guard self.usesMediaServer(server) else { throw CancellationError() }
+      return try self.buildEndpoint(path: "/mediaserver/playing", params: ["server": server, "count": String(count)])
+    }
     let rows = try await decodeOrUnwrap([MediaServerPlayItem].self, from: data)
+    guard usesMediaServer(server) else { throw CancellationError() }
     reconcileFavorites(rows, server: server, requestedAt: requestedAt)
     return rows
   }
@@ -290,9 +331,16 @@ extension APIService {
   /// - 对应前端: 同 `browseMediaServer`（`mediaserver/filters`）
   /// - 备注: v3.2.10 起才有；后端读不到媒体服务器时也回空列表。
   func fetchMediaServerFilters(server: MediaLibraryServer, libraryID: String) async throws -> MediaServerFilterOptions {
-    let data = try await libraryData(
-      on: server, path: "/mediaserver/filters", params: ["server": server.name, "library_id": libraryID])
-    return try await decodeOrUnwrap(MediaServerFilterOptions.self, from: data)
+    guard canBrowseLibrary(on: server) else { throw CancellationError() }
+    let result = try await sessionCachedValue(
+      sessionScope.reads.filters, key: .init(server: server, libraryID: libraryID)
+    ) {
+      let data = try await self.libraryData(
+        on: server, path: "/mediaserver/filters", params: ["server": server.name, "library_id": libraryID])
+      return try await self.decodeOrUnwrap(MediaServerFilterOptions.self, from: data)
+    }
+    guard canBrowseLibrary(on: server) else { throw CancellationError() }
+    return result
   }
 
   /// 查询媒体是否已入库，返回媒体服务器中的条目（MoviePilot 媒体库同步表），未入库为 nil。
@@ -304,6 +352,16 @@ extension APIService {
   ///   v3.2.6 起 `data.item.server` 是条目所属服务器的配置名称，与 ID 取自同一条记录；更早的版本或旧缓存没有这个键，
   ///   这时配置多台服务器需要调用方逐台确认归属。服务器名称只是候选，不代替逐台查找。
   func fetchMediaServerItemRef(media: MediaInfo, sourceSeason: Int? = nil) async throws -> MediaServerItemRef? {
+    let spec = backendEndpoints.mediaServerExistsEndpoint(identity: media.identity, media: media)
+    var params = spec.params
+    if let sourceSeason { params["season"] = String(sourceSeason) }
+    let endpoint = try buildEndpoint(path: spec.path, params: params)
+    return try await sessionCachedValue(sessionScope.reads.existence, key: .init(endpoint, media: media)) {
+      try await self.readMediaServerItemRef(media: media, sourceSeason: sourceSeason)
+    }
+  }
+
+  private func readMediaServerItemRef(media: MediaInfo, sourceSeason: Int?) async throws -> MediaServerItemRef? {
     struct MediaServerExistsData: Decodable {
       let item: [String: String]?
     }
@@ -346,8 +404,10 @@ extension APIService {
     guard let encoded = encodeMediaIDPathSegment(itemID), !encoded.isEmpty else { throw APIError.invalidURL }
     // 重登后若已切到 Lite，不能把指定来源的查询重发成逐台查找。
     let scopedServer = supportsNamedPlayLink ? server : nil
+    let selection = accountData.mediaServerSelection
     let data = try await bearerRequest {
-      guard scopedServer == nil || self.supportsNamedPlayLink else { throw CancellationError() }
+      guard selection == self.accountData.mediaServerSelection, server.map(self.usesMediaServer) != false,
+        scopedServer == nil || self.supportsNamedPlayLink else { throw CancellationError() }
       return try self.buildEndpoint(path: "/mediaserver/play/\(encoded)", params: ["server": scopedServer])
     }
     return try await decodeOrUnwrap(MediaServerPlayLink.self, from: data)
@@ -358,10 +418,15 @@ extension APIService {
   func resolveMediaServerAppURL(
     serverName: String?, itemID: String, serverID: String? = nil
   ) async -> MediaServerAppLinkResult {
-    guard playbackAvailability.canReadMediaRows else { return .unavailable }
+    let selection = accountData.mediaServerSelection
+    guard playbackAvailability.canReadMediaRows, serverName.map(usesMediaServer) != false else { return .unavailable }
     do {
       let servers = try await playbackServers()
-      guard playbackAvailability.canReadMediaRows else { return .unavailable }
+      guard playbackAvailability.canReadMediaRows, selection == accountData.mediaServerSelection else { return .unavailable }
+      // 老版和 Lite 的无来源跳转会在 MP 上逐台查询，不能借此访问 TV 已排除的服务器。
+      if servers.contains(where: { $0.isEnabled && !selection.contains($0.name) }) {
+        guard supportsNamedPlayLink, let name = serverName, name.nilIfBlank != nil else { return .noItemLink }
+      }
       guard let serverType = MediaLibraryAppLink.serverType(named: serverName, in: servers),
         MediaLibraryAppLink.isSupported(serverType: serverType)
       else { return .unsupportedServer }
@@ -376,6 +441,7 @@ extension APIService {
       }
       guard let url = try await fetchMediaServerPlayLink(itemID: itemID, server: serverName).appURL(serverType: serverType)
       else { return .noItemLink }
+      guard selection == accountData.mediaServerSelection else { return .unavailable }
       if requiresNamedServer && !supportsNamedPlayLink { return .noItemLink }
       // 核对最终传给 App 的目标，包含从网页链接的片段补出的编号。
       if serverType == .emby {

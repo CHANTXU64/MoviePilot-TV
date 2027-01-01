@@ -33,25 +33,32 @@ nonisolated struct LibraryQueuedEpisode: Equatable, Sendable {
   }
 
   /// 选择时的文件必须仍在当前播放连接上，详情缺字段时只继承本人清单的归属。
-  @MainActor func verified(on connection: any MediaServerConnection) async throws -> ServerMediaItem {
-    guard connection.serverName == series.server.name, let listed = file, listed.hasFile,
-      let raw = try await connection.item(id: id, timeout: nil),
-      ServerEpisodeIndex.matchesDirectFile(listed, connection.playbackDetail(raw, matching: listed), matchedEpisode: false) else {
+  @MainActor func verified(on connection: any MediaServerConnection, scope: PlaybackScope) async throws -> ServerMediaItem {
+    guard connection.serverName == series.server.name, let listed = file, listed.hasFile else {
       throw PlaybackError.episodeUnavailable("这一集已变化，请刷新后重新选择")
     }
-    if let proxy = connection as? MoviePilotServerConnection {
-      return try await proxy.client.verifiedDetail(raw, for: listed, refreshing: false)
+    do {
+      guard let raw = try await connection.item(id: id, timeout: nil),
+        ServerEpisodeIndex.matchesDirectFile(listed, connection.playbackDetail(raw, matching: listed), matchedEpisode: false)
+      else { throw PlaybackError.notFound }
+      if let proxy = connection as? MoviePilotServerConnection {
+        return try await proxy.client.verifiedDetail(raw, for: listed, refreshing: false)
+      }
+      var result = raw
+      result.keepEpisodeIdentity(from: listed)
+      return result
+    } catch PlaybackError.notFound {
+      // 选版和起播共用同一复核入口。临时网络错误不作废目录，也不自动改播替换后的文件。
+      scope.libraryEpisodeChanged(self)
+      throw PlaybackError.episodeUnavailable("这一集已变化，请刷新后重新选择")
     }
-    var result = raw
-    result.keepEpisodeIdentity(from: listed)
-    return result
   }
 
   @MainActor func prepare(
     on connection: any MediaServerConnection, read: PlaybackProgressRead, pick: EpisodeFilePick? = nil,
     switchPosition: Double? = nil
   ) async throws -> PreparedPlayback {
-    let item = try await verified(on: connection)
+    let item = try await verified(on: connection, scope: read.scope)
     let file = ServerFileRef(server: connection.serverName, itemID: id)
     guard pick == nil || pick?.file == file else { throw PlaybackError.notFound }
     var plan = try await PlaybackPreparation.prepare(

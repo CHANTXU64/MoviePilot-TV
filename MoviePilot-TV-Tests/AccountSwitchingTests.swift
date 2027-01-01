@@ -291,6 +291,7 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertEqual(home.continueWatching.map(\.title), ["在看"])
 
     await stub.respond("/mediaserver/clients", json: #"[{"name":"Living","type":"jellyfin"}]"#)
+    api.mediaServerCacheTimeForTesting = Date().addingTimeInterval(301)
     await home.refreshData(includeContinueWatching: false)
     XCTAssertNotEqual(home.mediaServerDestination(named: "Living"), original)
     XCTAssertTrue(home.latestMedia.isEmpty)
@@ -2954,6 +2955,165 @@ extension AccountSwitchingTests {
     return (coordinator, server, connection)
   }
 
+  func testTVServerSelectionSurvivesSwitchAndRemovalButStaysWithMoviePilot() throws {
+    let manager = launch()
+    let accounts = book(manager)
+    let admin = try login(manager, id: 1)
+    let first = manager.current
+    XCTAssertTrue(SystemViewModel(apiService: first).selectMediaServers(.only(["Living"])))
+    let member = try login(manager, id: 2)
+    let settings = SystemViewModel(apiService: manager.current)
+    XCTAssertEqual(settings.mediaServerSelection, .only(["Living"]))
+    XCTAssertFalse(first.accountData.setMediaServerSelection(.all), "切换前的旧会话不能修改共用选择")
+    XCTAssertTrue(settings.selectMediaServers(.disabled))
+    XCTAssertNil(accounts.switchAccount(to: admin.id))
+    XCTAssertEqual(manager.current.accountData.mediaServerSelection, .disabled)
+    XCTAssertTrue(manager.removeAccount(member))
+    XCTAssertEqual(manager.current.accountData.mediaServerSelection, .disabled)
+    XCTAssertTrue(manager.current.accountData.setMediaServerSelection(.only(["Bedroom"])))
+    try login(manager, id: 1, base: server + "/other")
+    XCTAssertEqual(manager.current.accountData.mediaServerSelection, .all)
+    XCTAssertTrue(manager.current.accountData.setMediaServerSelection(.only(["Living"])))
+    XCTAssertNil(accounts.switchAccount(to: admin.id))
+    XCTAssertEqual(manager.current.accountData.mediaServerSelection, .only(["Bedroom"]))
+    let restored = launch()
+    XCTAssertEqual(restored.current.accountData.mediaServerSelection, .only(["Bedroom"]))
+  }
+
+  func testMemberExclusionPreservesAdminOnlyLocalLibraryAndNewServers() async throws {
+    await stub.reset()
+    let manager = launch()
+    defer { manager.current.invalidate() }
+    try login(manager, id: 1, backendVersion: "v3.4.0")
+    try login(manager, id: 2, backendVersion: "v3.4.0")
+    await stub.respond("/mediaserver/clients", json: #"[{"name":"A","type":"emby"},{"name":"B","type":"emby"}]"#)
+    let member = SystemViewModel(apiService: manager.current)
+    await member.loadMediaServerOptions()
+    XCTAssertEqual(member.mediaServerOptions.map(\.name), ["A", "B"])
+    XCTAssertTrue(member.setMediaServer("A", enabled: false))
+    XCTAssertEqual(member.mediaServerSelection, .excluding(["A"]))
+    XCTAssertEqual(member.mediaServerSummary, "已排除 1 台")
+    let adminReads = await stub.calls(under: "/system/setting/MediaServers")
+    XCTAssertTrue(adminReads.isEmpty, "改动筛选不需要借用管理员的名单")
+
+    try login(manager, id: 1, backendVersion: "v3.4.0")
+    await stub.respond("/system/setting/MediaServers", json: """
+      {"value":[{"name":"A","type":"emby","enabled":true},{"name":"B","type":"emby","enabled":true},
+        {"name":"C","type":"emby","enabled":true}]}
+      """)
+    await stub.respond("/mediaserver/clients", json: #"[{"name":"MoviePilot Local","type":"local"}]"#)
+    let api = manager.current
+    let admin = SystemViewModel(apiService: api)
+    await admin.loadMediaServerOptions()
+    let coordinator = api.sessionScope.playbackCoordinator
+    let catalog = try await coordinator.playbackServerCatalog(waitForConnections: false)
+    XCTAssertEqual(catalog.readableServerNames, ["B", "C", PlaybackServer.localName])
+    XCTAssertTrue(admin.setMediaServer("A", enabled: true))
+    XCTAssertEqual(admin.mediaServerSelection, .all)
+    XCTAssertTrue(admin.selectMediaServers(.disabled))
+    XCTAssertTrue(admin.setMediaServer("B", enabled: true))
+    XCTAssertEqual(admin.mediaServerSelection, .only(["B"]))
+    let limited = try await coordinator.playbackServerCatalog(waitForConnections: false)
+    XCTAssertEqual(limited.readableServerNames, ["B"])
+  }
+
+  func testMemberAndBorrowedDiscReaderUseTheSameTVServerSelection() async throws {
+    let manager = launch()
+    defer { manager.current.invalidate() }
+    let (coordinator, server, _) = try await memberPlayback(manager, secondServer: true) { admin in
+      XCTAssertTrue(admin.accountData.setMediaServerSelection(.only(["Bedroom"])))
+    }
+    XCTAssertEqual(server.name, "Bedroom")
+    XCTAssertEqual(coordinator.favoriteCatalog?.readableServerNames, ["Bedroom"])
+    let member = manager.current
+    try await member.readingDiscs { reader in
+      XCTAssertTrue(reader.canRequestSuperUserEndpoints)
+      XCTAssertFalse(member.canRequestSuperUserEndpoints)
+      XCTAssertEqual(reader.accountData.mediaServerSelection, .only(["Bedroom"]))
+      XCTAssertTrue(SystemViewModel(apiService: member).selectMediaServers(.only(["Living"])))
+      XCTAssertEqual(reader.accountData.mediaServerSelection, .only(["Living"]))
+      XCTAssertFalse(reader.usesMediaServer("Bedroom"))
+    }
+    let catalog = try await coordinator.playbackServerCatalog()
+    XCTAssertEqual(catalog.readableServerNames, ["Living"])
+    XCTAssertEqual(catalog.playable.first?.access, .embyDirect)
+  }
+
+  func testGrowingSelectionWhileCheckingConnectionReturnsCurrentCatalog() async throws {
+    let manager = launch()
+    try login(manager, id: 1)
+    try login(manager, id: 2)
+    let session = await familySession(secondServer: true)
+    let api = manager.current
+    defer { api.invalidate() }
+    api.makePlaybackCoordinatorForTesting = { PlaybackCoordinator(apiService: $0, mediaServerSession: session) }
+    let coordinator = api.sessionScope.playbackCoordinator
+    XCTAssertTrue(api.accountData.setMediaServerSelection(.only(["Living"])))
+    await stub.holdNext("/system/setting/MediaServers")
+    let read = Task { try await coordinator.playbackServerCatalog() }
+    await stub.waitForRequest(path: "/api/v1/system/setting/MediaServers")
+    let kept = coordinator.favoriteCatalog?.server(named: "Living")?.destination
+    XCTAssertTrue(api.accountData.setMediaServerSelection(.all))
+    await stub.resumeHeld()
+    let current = try await read.value
+    XCTAssertEqual(current.readableServerNames, ["Living", "Bedroom"])
+    XCTAssertEqual(current.server(named: "Living")?.destination, kept)
+    XCTAssertEqual(current.server(named: "Bedroom")?.access, .embyDirect)
+    XCTAssertEqual(current, coordinator.selectedServerCatalog)
+  }
+
+  func testSelectionWaitsForDelegatedProgressAndCancelledSettingsCanReopen() async throws {
+    let manager = launch()
+    defer { manager.current.invalidate() }
+    let (coordinator, _, connection) = try await memberPlayback(manager)
+    let playing = connection.forPlayback()
+    let stream = movieStream(.independent(sessionID: "ongoing", capabilities: .all))
+    let ending = PlaybackEnd(stream: stream, positionSeconds: 85, progress: watchPosition(85), tracks: .init())
+    let settings = SystemViewModel(apiService: manager.current)
+    await stub.holdNext("/Users/personal/Items/42")
+    coordinator.reporterForTesting.enqueue(.finish, for: .file("42", on: playing), reports: stream.reporting) {
+      await playing.finish(ending)
+    }
+    await stub.waitForRequest(path: "/api/v1/Users/personal/Items/42")
+    let readsBeforeCancel = await stub.calls(under: "/mediaserver/clients")
+    let cancelled = Task { await settings.loadMediaServerOptions() }
+    try await waitFor { settings.waitingForPlaybackFinish }
+    cancelled.cancel()
+    await cancelled.value
+    XCTAssertFalse(settings.waitingForPlaybackFinish)
+    let readsAfterCancel = await stub.calls(under: "/mediaserver/clients")
+    XCTAssertEqual(readsAfterCancel.count, readsBeforeCancel.count)
+    let reopened = Task { await settings.loadMediaServerOptions() }
+    try await waitFor { settings.waitingForPlaybackFinish }
+    XCTAssertFalse(settings.selectMediaServers(.disabled))
+    await stub.resumeHeld()
+    await reopened.value
+    let stops = await stub.calls(under: "/Sessions/Playing/Stopped")
+    let writes = await stub.calls(under: "/Users/personal/Items/42/UserData")
+    XCTAssertEqual(stops.count, 1)
+    XCTAssertEqual(writes.count, 1)
+    XCTAssertTrue(settings.selectMediaServers(.disabled))
+  }
+
+  func testUnselectedDelegatedConnectionCannotRetryLegacyFoldersAfter404() async throws {
+    let manager = launch()
+    defer { manager.current.invalidate() }
+    let (_, _, connection) = try await memberPlayback(manager)
+    await stub.respond("/Library/VirtualFolders/Query", status: 404)
+    await stub.respond("/Library/VirtualFolders", json: "[]")
+    await stub.holdNext("/Library/VirtualFolders/Query")
+    let lookup = Task { try await connection.libraryProfiles() }
+    await stub.waitForRequest(path: "/api/v1/Library/VirtualFolders/Query")
+    XCTAssertTrue(manager.current.accountData.setMediaServerSelection(.disabled))
+    await stub.resumeHeld()
+    do {
+      _ = try await lookup.value
+      XCTFail("服务器已停用")
+    } catch is PlaybackServerPool.CatalogChange {}
+    let requests = await stub.requestPaths()
+    XCTAssertFalse(requests.contains("/api/v1/Library/VirtualFolders"))
+  }
+
   func testAdministratorRemovalKeepsProgressOnlyWhileMemberVersionSupportsPlayback() async throws {
     let manager = launch()
     defer { manager.current.invalidate() }
@@ -3862,8 +4022,9 @@ extension AccountSwitchingTests {
     defaults.set("automatic", forKey: key)
     let manager = launch()
     try login(manager, id: 1)
+    XCTAssertTrue(manager.current.accountData.setMediaServerSelection(.only(["Bedroom"])))
     try login(manager, id: 2)
-    let session = await familySession()
+    let session = await familySession(secondServer: true)
     let api = manager.current
     defer { api.invalidate() }
     api.makePlaybackCoordinatorForTesting = {
@@ -3873,6 +4034,7 @@ extension AccountSwitchingTests {
     defer { app.cancelResolving() }
     let catalog = try await app.playbackServerCatalog()
     let server = try XCTUnwrap(catalog.playable.first)
+    XCTAssertEqual(catalog.readableServerNames, ["Bedroom"])
     XCTAssertEqual(server.access, .moviePilot)
     XCTAssertFalse(api.canReadLocalDisc)
     let media = MediaInfo(tmdb_id: 42, title: "Film", type: "电影")
@@ -4334,8 +4496,14 @@ extension AccountSwitchingTests {
     await stub.waitForRequest(path: "/api/v1/mediaserver/progress", count: 3)
     let writing = try await pool.catalog(forceRefresh: true)
     XCTAssertEqual(writing.playable.first, mp)
+    let settings = SystemViewModel(apiService: api)
+    let options = Task { await settings.loadMediaServerOptions() }
+    try await waitFor { settings.waitingForPlaybackFinish }
+    XCTAssertFalse(settings.selectMediaServers(.disabled))
     await stub.resumeHeld()
     await reporter.waitForQueued()
+    await options.value
+    XCTAssertFalse(settings.waitingForPlaybackFinish)
     let after = await stub.calls(under: "/mediaserver/progress")
     XCTAssertEqual(after.count, 3)
     XCTAssertTrue(notices.isEmpty, "\(notices)")
@@ -4346,9 +4514,10 @@ extension AccountSwitchingTests {
     XCTAssertEqual(direct.destination, mp.destination)
     XCTAssertEqual(direct.access, .embyDirect)
     XCTAssertThrowsError(try connection.validateForReading())
+    XCTAssertTrue(settings.selectMediaServers(.disabled))
   }
 
-  func testHomePollingRefreshesServerListWithoutRecheckingDirectConnectionUntilExpiry() async throws {
+  func testHomePollingReusesServerListAndChecksDirectConnectionOnItsOwnSchedule() async throws {
     let manager = launch()
     try login(manager, id: 1)
     try login(manager, id: 2)
@@ -4368,7 +4537,9 @@ extension AccountSwitchingTests {
       now.addTimeInterval(10)
     }
     let lists = await stub.calls(under: "/mediaserver/clients")
-    XCTAssertEqual(lists.count, 4)
+    XCTAssertEqual(lists.count, 1)
+    let latestReads = await stub.calls(under: "/mediaserver/latest")
+    XCTAssertEqual(latestReads.count, 4)
     for path in ["/system/setting/MediaServers", "/mediaserver/account-bindings", "/System/Info/Public", "/Users"] {
       let calls = await stub.calls(under: path)
       XCTAssertEqual(calls.count, 1, path)

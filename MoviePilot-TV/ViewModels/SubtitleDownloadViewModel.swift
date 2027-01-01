@@ -129,22 +129,7 @@ final class SubtitleDownloadViewModel: ObservableObject, Identifiable {
     canEdit && !normalizedMediaId.isEmpty && mediaSource.isValidManualId(normalizedMediaId)
   }
 
-  var savePathChoices: [String] {
-    var seen = Set<String>()
-    return directories.compactMap { directory in
-      // 远程目录的 save_path 是 `storage:download_path`；download_path 存在但为空时，
-      // save_path 会退化成 `u115:` 伪路径。缺 download_path 键的旧样本保持原行为。
-      if let downloadPath = directory.download_path,
-        downloadPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-      {
-        return nil
-      }
-      guard let path = directory.save_path,
-        !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-        seen.insert(path).inserted else { return nil }
-      return path
-    }
-  }
+  var savePathOptions: [PickerOption<String>] { DownloadDirectory.choices(directories, for: .subtitle) }
 
   func selectSource(_ source: MediaSearchSource) {
     guard canEdit, source != mediaSource else { return }
@@ -163,7 +148,7 @@ final class SubtitleDownloadViewModel: ObservableObject, Identifiable {
     directoryError = nil
     defer { isLoadingDirectories = false }
     do {
-      let directories = try await apiService.fetchDownloadDirectories()
+      let directories = try await apiService.fetchDownloadDirectoriesOptions()
       guard state != .closed, isSessionValid, !Task.isCancelled else { return }
       self.directories = directories
       directoryError = nil

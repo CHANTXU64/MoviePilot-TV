@@ -1000,7 +1000,7 @@ final class SubtitleSearchTests: XCTestCase {
     SubtitleSearchURLProtocol.directoryBody = Data(#"[{"name":"电影","save_path":" /media/A "}]"#.utf8)
     await model.loadDirectories()
     XCTAssertNil(model.directoryError)
-    XCTAssertEqual(model.savePathChoices, [" /media/A "])
+    XCTAssertEqual(model.savePathOptions.map(\.value), [" /media/A "])
     XCTAssertEqual(loadingStates, [false, true, false, true, false])
     XCTAssertNil(model.selectedSavePath)
     XCTAssertEqual(SubtitleSearchURLProtocol.requests.filter { $0.path.hasSuffix("/download/paths") }.count, 2)
@@ -1287,7 +1287,7 @@ final class SubtitleSearchTests: XCTestCase {
     model.mediaId = "42"
     SubtitleSearchURLProtocol.directoryBody = Data(#"[{"name":"电影","save_path":" /media/A "},{"save_path":""},{"save_path":" /media/A "}]"#.utf8)
     await model.loadDirectories()
-    XCTAssertEqual(model.savePathChoices, [" /media/A "])
+    XCTAssertEqual(model.savePathOptions.map(\.value), [" /media/A "])
     model.selectSavePath(" /media/A ")
     await model.submit()?.value
     let payload = try jsonObject(XCTUnwrap(SubtitleSearchURLProtocol.requests.last?.body))
@@ -1315,7 +1315,7 @@ final class SubtitleSearchTests: XCTestCase {
 
     await model.loadDirectories()
 
-    XCTAssertEqual(model.savePathChoices, ["u115:/media", " /media/A "])
+    XCTAssertEqual(model.savePathOptions.map(\.value), ["u115:/media", " /media/A "])
   }
 
   func testPrefilledSourceAndIdentityAreSubmittedWithoutReselectingMedia() async throws {

@@ -24,6 +24,7 @@ struct DownloadTaskView: View {
   @ObservedObject private var apiService: APIService
   @EnvironmentObject private var notificationManager: NotificationManager
   @State private var isExpanded = true
+  @State private var settingsTarget: DownloadTaskTarget?
   @FocusState private var focusedHeaderControl: HeaderFocus?
 
   /// 标题行里可聚焦的两个控件：从下面上来到哪一个都把页面滚回顶部。
@@ -108,7 +109,8 @@ struct DownloadTaskView: View {
               DownloadTaskRow(
                 item: item,
                 clientName: viewModel.loadedClient,
-                viewModel: viewModel
+                viewModel: viewModel,
+                edit: { settingsTarget = $0 }
               )
               .disabled(!viewModel.canOperateDownloads)
             }
@@ -119,6 +121,12 @@ struct DownloadTaskView: View {
         }
       }
     }
+    .sheet(item: $settingsTarget, onDismiss: {
+      Task { await viewModel.loadDownloads() }
+    }) { target in
+      DownloadTaskSettingsSheet(target: target, api: apiService)
+    }
+    .onReceive(apiService.navigationResets) { _ in settingsTarget = nil }
     .task(id: isSelected) {
       viewModel.setPresentationActive(isSelected)
       guard isSelected else { return }
@@ -183,6 +191,7 @@ private struct DownloadTaskRow: View {
   @ObservedObject var item: DownloadingInfo
   let clientName: String
   let viewModel: DownloadTaskViewModel
+  let edit: (DownloadTaskTarget) -> Void
 
   @State private var showingDeleteConfirm = false
 
@@ -191,7 +200,9 @@ private struct DownloadTaskRow: View {
   @State private var isDownloading: Bool
   @State private var isToggling = false
 
-  init(item: DownloadingInfo, clientName: String, viewModel: DownloadTaskViewModel) {
+  init(item: DownloadingInfo, clientName: String, viewModel: DownloadTaskViewModel,
+    edit: @escaping (DownloadTaskTarget) -> Void) {
+    self.edit = edit
     self.item = item
     self.clientName = clientName
     self.viewModel = viewModel
@@ -229,7 +240,7 @@ private struct DownloadTaskRow: View {
     let toggleActionTitle = isDownloading ? "暂停" : "继续"
     let toggleActionIcon = isDownloading ? AppSymbol.pause : AppSymbol.resume
 
-    return [
+    var actions = [
       ActionDescriptor(
         id: "toggle",
         title: toggleActionTitle,
@@ -246,6 +257,11 @@ private struct DownloadTaskRow: View {
         action: { showingDeleteConfirm = true }
       ),
     ]
+    if let target = viewModel.settingsTarget(for: item, clientName: clientName) {
+      actions.insert(ActionDescriptor(id: "settings", title: "任务设置", icon: AppSymbol.tabSettings,
+        isEnabled: !isToggling, action: { edit(target) }), at: 1)
+    }
+    return actions
   }
 
   var body: some View {

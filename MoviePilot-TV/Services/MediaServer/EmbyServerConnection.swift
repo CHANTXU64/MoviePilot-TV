@@ -105,8 +105,9 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
   private var playingItem = false
 
   func forPlayback() -> Self {
-    guard delegatedAuthorization?.permitsNewPlayback == true else { return self }
+    guard delegatedAuthorization?.permitsNewPlayback != false else { return self }
     var copy = self
+    copy.client.validateRequest = nil
     copy.playingItem = true
     return copy
   }
@@ -172,6 +173,8 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
     let trailers = try await perform(.readItem) {
       try await client.localTrailers(itemID: itemID, userID: userID)
     }
+    // 成功查空才确认文件消失。下方的临时取流失败仍返回 nil，保留入口供重试。
+    guard !trailers.isEmpty else { throw PlaybackError.notFound }
     for trailer in trailers.prefix(3) {
       try Task.checkCancellation()
       do {
@@ -364,18 +367,27 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
           media: .url(streamURL, verifiedMediaSourceID: localFile ? version.uniqueSourceID : nil),
           firstByteTimeout: selection.source.isRemote ? 10 : nil, externalSubtitles: sidecars),
         sourceDescription: "直连 Emby")
-      let direct = client.strmURL(for: version, source: selection.source).map { url in
-        PlaybackRoute(
+      let direct: PlaybackRoute?
+      var omission: STRMOmission?
+      switch client.strmURL(for: version, source: selection.source) {
+      case .success(let url):
+        direct = PlaybackRoute(
           kind: .strmDirect,
           payload: PlaybackPayload(
             media: .url(url), firstByteTimeout: 3, sizeProbeTimeout: 2, checksSTRMRedirects: true,
             externalSubtitles: sidecars),
           sourceDescription: "STRM 直链")
+      case .failure(let reason):
+        omission = reason
+        direct = nil
+      case nil:
+        direct = nil
       }
       return PreparedStream(
         version: version, reporting: reporting,
         primary: direct ?? server, fallbacks: direct == nil ? [] : [server],
-        routePolicy: direct == nil ? .ordered : .directSTRMWithServerFallback, progressNotice: progressNotice)
+        routePolicy: direct == nil ? .ordered : .directSTRMWithServerFallback,
+        strmOmission: omission, progressNotice: progressNotice)
     }
   }
 

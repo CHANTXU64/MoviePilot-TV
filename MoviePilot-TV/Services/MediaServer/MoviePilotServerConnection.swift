@@ -29,7 +29,7 @@ struct MoviePilotServerConnection: MediaServerConnection {
   var filePreparation: PlaybackFilePreparation { .itemOnly }
   func validateForReading() throws { try client.check() }
 
-  func downloadSubtitle(_ track: ExternalSubtitle, limit: Int) async throws -> Data {
+  func downloadSubtitle(_ track: ExternalSubtitle, limit: Int) async throws -> BoundedFileDownload.File {
     try await client.downloadSubtitle(track, limit: limit)
   }
 

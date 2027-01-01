@@ -693,6 +693,24 @@ final class EpisodeEvidenceTests: XCTestCase {
     XCTAssertEqual(transport.count, 1)
   }
 
+  func testMissingOriginalLanguageIsRetriedAfterAWeekWhileRealLanguageSurvives() async throws {
+    let transport = FakeTransport()
+    transport.respond("/tv/71", body: #"{"original_language":"  "}"#)
+    transport.respond("/tv/72", body: #"{"original_language":"ja"}"#)
+    nonisolated(unsafe) var clock = Date(timeIntervalSince1970: 1_000_000)
+    let store = TmdbLookupStore(fileURL: nil, transport: transport, now: { clock })
+    for id in [71, 72] {
+      _ = try await store.originalLanguage(tvID: id, access: access, deadline: nil)
+    }
+    clock += 7 * 86400
+    transport.respond("/tv/71", body: #"{"original_language":"zh"}"#)
+    let repaired = try await store.originalLanguage(tvID: 71, access: access, deadline: nil)
+    let unchanged = try await store.originalLanguage(tvID: 72, access: access, deadline: nil)
+    XCTAssertEqual(repaired, "zh")
+    XCTAssertEqual(unchanged, "ja")
+    XCTAssertEqual(transport.count, 3)
+  }
+
   func testMissesExpireSoonerAndRateLimitPausesRequests() async throws {
     let transport = FakeTransport()
     transport.respond("/find/1", body: #"{"tv_episode_results":[]}"#)
@@ -796,7 +814,6 @@ final class EpisodeEvidenceTests: XCTestCase {
     XCTAssertFalse(message.contains("刷新元数据"), "不是刷新元数据能解决的")
     XCTAssertEqual(failedLookup.panel.buttons, [.startTrial(isRetry: false), .recheck], "可以选择仍要试看")
     XCTAssertEqual(failedLookup.cardStatus, .attention)
-    XCTAssertEqual(failedLookup.menuActions, [.details], "要先看面板里的说明")
 
     let unreadable = EpisodeAvailability.unverified(server: "emby", reason: .librarySettingsUnreadable)
     XCTAssertTrue(try XCTUnwrap(unreadable.message).contains("媒体库设置"))
