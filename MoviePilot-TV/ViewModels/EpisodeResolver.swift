@@ -1948,14 +1948,9 @@ final class EpisodeResolver {
       try scope.check()
       return EpisodeGroupRecovery.unavailable(seasons).applying(to: native, hints: .init())
     }
-    guard groups.contains(where: { $0.episode_count > 0 }) else {
-      let unverified = Set(native.unplacedFiles.compactMap { file in
-        native.previousRecoveryIDs[file.id] == nil ? nil : file.seasonNumber
-      })
-      return EpisodeGroupRecovery.unavailable(unverified).applying(to: native, hints: .init())
-    }
+    let hasGroups = groups.contains { $0.episode_count > 0 }
     // 直连已按路径查过整理记录，不再发起中转专用的无路径线索查询。
-    let needsHints = manual == nil && native.unplacedFiles.contains { $0.path?.nilIfBlank == nil }
+    let needsHints = hasGroups && manual == nil && native.unplacedFiles.contains { $0.path?.nilIfBlank == nil }
     func currentHints() -> EpisodeGroupRecovery.Hints? {
       guard needsHints, scope.apiService?.canReadTransferHistory == true else { return nil }
       return groupHints.cachedValue(for: transferKey(context))
@@ -1991,10 +1986,22 @@ final class EpisodeResolver {
       proof.excludedGroups = proof.fallbackGroups
       evidence[season] = proof
     }
-    let result = directory.applying(
+    let unverified = hasGroups ? seasons.filter { evidence[$0]?.verified != true } : Set(native.unplacedFiles.compactMap { file in
+      native.previousRecoveryIDs[file.id]?.absolute == false ? file.seasonNumber : nil
+    })
+    var result = directory.applying(
       to: native, hints: hints ?? .init(), manual: manual != nil,
-      unverified: seasons.filter { evidence[$0]?.verified != true },
+      unverified: unverified,
       superseded: seasons.filter { evidence[$0]?.superseded == true }, evidence: evidence)
+    if manual == nil {
+      result = try await directory.addingAbsoluteEpisodes(to: result, reads: reads, seeking: ids)
+      try scope.check()
+      // 仍在本人清单里的旧文件若无法复核，只保护此前找回过的集，不按旧编号起播。
+      for input in native.recoveryInputs where native.previousRecoveryIDs[input.item.id]?.absolute == true
+        && result.recoveryEvidence[input.item.id] == nil {
+        result.recoveryFailures.insert(input.position.season)
+      }
+    }
     let verified = request.verifiedCopies(excluding: result.recoveryFailures)
     if manual == nil, !verified.isEmpty, let destination,
       serverPool.currentServer(named: native.serverName, destination: destination) != nil {

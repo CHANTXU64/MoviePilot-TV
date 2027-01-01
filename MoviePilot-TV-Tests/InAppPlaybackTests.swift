@@ -44951,6 +44951,104 @@ extension PlaybackCoordinatorTests {
     coordinator.endCurrentSession()
   }
 
+  private func absoluteEpisodeFixture(date: String = "2025-05-01", firstCount: Int = 2) throws -> QueuedEpisode {
+    let file = Self.mpEpisode.replacingOccurrences(of: "第一集", with: "第三集").replacingOccurrences(of: #""episode_number":1"#,
+      with: #""episode_number":3,"premiere_date":"\#(date)""#)
+    let original = try mpSeriesFixture(detail: #""played":false"#, episode: file)
+    let list = #"[{"id":21,"season_number":2,"episode_number":1,"air_date":"2025-05-01"},{"id":22,"season_number":2,"episode_number":2,"air_date":"2025-05-08"}]"#
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaSeasons = #"[{"season_number":0,"episode_count":5},{"season_number":1,"episode_count":\#(firstCount)},{"season_number":2,"episode_count":2}]"#
+      $0.tmdbEpisodes["/api/v1/media/groups/100"] = "[]"
+      $0.tmdbEpisodes["/api/v1/tmdb/100/2"] = list
+    }
+    let season = MoviePilotEpisode.list(try JSONDecoder().decode([TmdbEpisode].self, from: Data(list.utf8)), season: 2)
+    return QueuedEpisode(context: original.context, episode: season[0], seasonEpisodes: season)
+  }
+
+  func testAbsoluteEpisodeResumesFromVerifiedNextSeasonWithoutCountingSpecials() async throws {
+    let (coordinator, _, streams) = mpPlayback(admin: false)
+    defer { coordinator.endCurrentSession() }
+    let queued = try absoluteEpisodeFixture()
+    let result = await coordinator.episodePlaybackLookup(for: queued.seasonEpisodes, context: queued.context)
+    let row = try XCTUnwrap(result)
+    XCTAssertEqual(row.candidates[21]?.first?.id.itemID, "e1")
+    XCTAssertEqual(EpisodeEntry(availability: row.availability[0]).primaryAction, .play)
+    XCTAssertNil(row.candidates[22]?.first)
+    await run(coordinator, .episode(queued, accepting: .confirmedOnly))
+    XCTAssertEqual(coordinator.session?.item.id, "e1")
+    XCTAssertEqual(coordinator.session?.startSeconds, 60)
+    XCTAssertEqual(streams.selected, ["mp|e1|source1"])
+    XCTAssertTrue(transferHistoryQueries().isEmpty)
+  }
+
+  func testAbsoluteEpisodeRequiresCompleteCountsAndMatchingDate() async throws {
+    for (date, count) in [("2025-06-10", 2), ("", 2), ("2025-05-01", 1)] {
+      PlaybackURLProtocol.stub.reset()
+      let (coordinator, _, _) = mpPlayback(admin: false)
+      let queued = try absoluteEpisodeFixture(date: date, firstCount: count)
+      let result = await coordinator.episodePlaybackLookup(for: queued.seasonEpisodes, context: queued.context)
+      let row = try XCTUnwrap(result)
+      XCTAssertNil(row.candidates[21]?.first)
+      XCTAssertNotEqual(EpisodeEntry(availability: row.availability[0]).primaryAction, .play)
+      coordinator.endCurrentSession()
+    }
+  }
+
+  func testAbsoluteEpisodeRejectsDetailDateMatchingTwoEpisodes() async throws {
+    let (coordinator, _, streams) = mpPlayback(admin: false)
+    defer { coordinator.endCurrentSession() }
+    let queued = try absoluteEpisodeFixture()
+    PlaybackURLProtocol.stub.configure {
+      let key = "/api/v1/tmdb/100/2"
+      $0.tmdbEpisodes[key] = $0.tmdbEpisodes[key]?.replacingOccurrences(of: "2025-05-08", with: "2025-05-03")
+      $0.browse["mp|detail|e1"] = $0.browse["mp|detail|e1"]?.replacingOccurrences(of: "2025-05-01", with: "2025-05-02")
+    }
+    let row = await coordinator.episodePlaybackLookup(for: queued.seasonEpisodes, context: queued.context)
+    XCTAssertEqual(row?.candidates[21]?.first?.match?.recovery, .dated)
+    await run(coordinator, .episode(queued, accepting: .confirmedOnly))
+    XCTAssertNil(coordinator.session)
+    XCTAssertTrue(streams.selected.isEmpty)
+  }
+
+  func testAbsoluteEpisodeRefreshProtectsOnlyKnownFileUntilListReturns() async throws {
+    let (coordinator, _, _) = mpPlayback(admin: false)
+    let queued = try absoluteEpisodeFixture()
+    let initial = await coordinator.episodePlaybackLookup(for: queued.seasonEpisodes, context: queued.context)
+    XCTAssertEqual(initial?.candidates[21]?.first?.id.itemID, "e1")
+    PlaybackURLProtocol.stub.configure { $0.tmdbEpisodes["/api/v1/tmdb/100/2"] = "[]" }
+    let failed = await coordinator.episodePlaybackLookup(for: queued.seasonEpisodes, context: queued.context, forceRefresh: true)
+    XCTAssertNil(failed?.candidates[21]?.first)
+    XCTAssertEqual(failed?.availability[0].allowsTrial, false)
+    XCTAssertEqual(failed?.availability[1].allowsTrial, true)
+    _ = try absoluteEpisodeFixture()
+    let restored = await coordinator.episodePlaybackLookup(for: queued.seasonEpisodes, context: queued.context, forceRefresh: true)
+    XCTAssertEqual(restored?.candidates[21]?.first?.id.itemID, "e1")
+  }
+
+  func testAbsoluteEpisodeDoesNotOverrideGroupOrAmbiguousAirDate() async throws {
+    for hasGroup in [true, false] {
+      PlaybackURLProtocol.stub.reset()
+      let (coordinator, _, _) = mpPlayback(admin: false)
+      let queued = try absoluteEpisodeFixture()
+      PlaybackURLProtocol.stub.configure {
+        if hasGroup {
+          $0.tmdbEpisodes["/api/v1/media/groups/100"] = #"[{"id":"alt","name":"其他顺序","group_count":1,"episode_count":3}]"#
+          $0.tmdbEpisodes["/api/v1/media/group/seasons/alt"] = #"[{"season_number":1,"episode_count":3}]"#
+          $0.tmdbEpisodes["/api/v1/tmdb/100/1?episode_group=alt"] =
+            #"[{"id":11,"season_number":1,"episode_number":1},{"id":12,"season_number":1,"episode_number":2},{"id":22,"season_number":1,"episode_number":3,"air_date":"2025-05-01"}]"#
+        } else {
+          $0.tmdbEpisodes["/api/v1/tmdb/100/2"] =
+            #"[{"id":21,"season_number":2,"episode_number":1,"air_date":"2025-05-01"},{"id":22,"season_number":2,"episode_number":2,"air_date":"2025-05-02"}]"#
+        }
+      }
+      let result = await coordinator.episodePlaybackLookup(for: queued.seasonEpisodes, context: queued.context)
+      let row = try XCTUnwrap(result)
+      XCTAssertNil(row.candidates[21]?.first)
+      XCTAssertEqual(row.candidates[22]?.first?.id.itemID, hasGroup ? "e1" : nil)
+      coordinator.endCurrentSession()
+    }
+  }
+
   /// 本人经 MP 只能看到原生编号，默认目录没有 S04。相同的单集在另一组里按总集号显示。
   private func missingFourthSeason(
     count: Int = 19, dates: Bool = true, titles: [(server: String, group: String)] = []

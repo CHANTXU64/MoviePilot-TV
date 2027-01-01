@@ -76,14 +76,21 @@ final class MoviePilotReads {
   }
 
   func evidence(
-    for season: Int, native: EpisodeGroupRecovery.Native?, manualGroup: String?
+    for season: Int, native: EpisodeGroupRecovery.Native?, manualGroup: String?, absoluteSeason: Int? = nil
   ) -> EpisodeGroupRecovery.Evidence? {
     guard let groupRead, let native else { return nil }
+    var origin = native
+    if let absoluteSeason {
+      let key = EpisodeListKey(episodeGroup: nil, season: absoluteSeason)
+      guard let nativeCatalog, lists[key]?.observation != nil, !native.superseded, !native.fallback else { return nil }
+      origin = .init(list: native.list, catalog: nativeCatalog)
+    }
     return .init(
-      native: native, groups: groupRead,
+      native: origin, groups: groupRead,
       catalogs: catalogs.compactMapValues(\.observation).filter { manualGroup == nil || $0.key == manualGroup },
       lists: lists.compactMapValues(\.observation).filter {
-        $0.key.season == season && $0.key.episodeGroup != nil
+        if $0.key.episodeGroup == nil { return $0.key.season == absoluteSeason }
+        return $0.key.season == season
           && (manualGroup == nil || $0.key.episodeGroup == manualGroup)
       })
   }

@@ -305,10 +305,12 @@ nonisolated enum AirDateCheck: Equatable, Sendable {
   /// 有一边没有日期，或格式认不出。
   case unknown
 
+  static let toleranceDays = 1
+
   /// 两边都以 `yyyy-MM-dd` 开头时才比（服务器的日期带时间，只取日期部分）。
   static func compare(server: String?, moviePilot: String?) -> AirDateCheck {
     guard let serverDay = day(server), let moviePilotDay = day(moviePilot) else { return .unknown }
-    if abs(serverDay.number - moviePilotDay.number) <= 1 { return .matches }
+    if abs(serverDay.number - moviePilotDay.number) <= toleranceDays { return .matches }
     return .differs(server: serverDay.text, moviePilot: moviePilotDay.text)
   }
 
@@ -1874,7 +1876,7 @@ enum EpisodeMatchLoader {
 
   /// 读这些集列表，最多同时读 `concurrentListReads` 份。读失败的记下错误（取消照常抛出），不影响别的。
   /// 被取消时不再派发还没开始的。
-  private static func readLists(
+  static func readLists(
     _ keys: [EpisodeListKey], using seasonList: @escaping @MainActor (EpisodeListKey) async throws -> [TmdbEpisode]
   ) async throws -> [EpisodeListKey: Result<[TmdbEpisode], any Error>] {
     typealias Read = (key: EpisodeListKey, result: Result<[TmdbEpisode], any Error>)
