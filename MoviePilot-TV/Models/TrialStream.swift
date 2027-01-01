@@ -150,7 +150,9 @@ nonisolated struct TrialStream: Sendable {
     request.httpBody = try JSONEncoder().encode(query)
     let (bytes, response) = try await Self.session.bytes(for: request)
     defer { bytes.task.cancel() }
-    guard (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+    let status = (response as? HTTPURLResponse)?.statusCode
+    if status == 401 { throw URLError(.userAuthenticationRequired) }
+    guard status == 200 else { return nil }
     var data = Data()
     for try await byte in bytes {
       guard data.count < 16_384 else { return nil }

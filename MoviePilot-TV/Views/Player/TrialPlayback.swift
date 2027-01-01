@@ -41,19 +41,23 @@ final class TrialPlayback {
   }
   var nextOffset: Int64? { probeWait?.offset ?? player.nextTrialOffset }
 
-  func deferRenewalForTransfer() {
+  func deferRenewalForTransfer(expires: Date) {
     guard !stopped, player.trialRead == nil else { return }
     renewalRetry = .now.advanced(by: .seconds(5))
-    player.deferTrialReaderForTransfer()
+    player.trialTransferExpiry = expires
   }
 
   func useTrialFile(_ read: @escaping ProtectedVideoReader.TrialRead) {
     guard !stopped else { return }
     renewalRetry = nil
+    player.trialTransferExpiry = nil
     player.trialRenewal = nil
     player.trialRead = read
   }
-  private var attemptedOffsets = Set<Int64>()
+
+  private enum GapAttempt { case finished, retryWithNewTicket }
+  private var gapAttempts: [Int64: GapAttempt] = [:]
+  private var gapRenewal: Task<Void, Never>?
   private var stopped = false
   private var running = false
 
@@ -75,6 +79,7 @@ final class TrialPlayback {
     }
     stream = next
     renewalRetry = nil
+    player.trialTransferExpiry = nil
     guard running else { return }
     registeredSecrets += PlaybackEngineLog.register(secretsIn: next.payload, routeKind: .moviePilotProxy)
     player.updateRequestHeaders(["X-Trial-Ticket": next.ticket])
@@ -101,6 +106,7 @@ final class TrialPlayback {
     guard !stopped else { return }
     if failed { state = .failed }
     stopped = true
+    gapRenewal?.cancel()
     player.trialRenewal = nil
     player.stop()
     player.trialRead = nil
@@ -184,7 +190,7 @@ final class TrialPlayback {
         }
         state = .waiting
         if relocation == nil, wait.reason == .pending, player.trialClock != nil,
-          budget.remainingMS > 0, !attemptedOffsets.contains(wait.offset) {
+          budget.remainingMS > 0, gapAttempts[wait.offset] != .finished {
           try await consider(wait, bufferedMS: Int64((clock.buffered * 1000).rounded(.down)))
         } else if lastAdvance.duration(to: .now) >= (player.trialVideoRoute == .loopback ? .seconds(6) : .seconds(20)) {
           // 回环分段请求早于画面停止发出。先退出载入，避开 AVPlayer 对长期未完成分段的恢复。
@@ -202,23 +208,42 @@ final class TrialPlayback {
     let generation = player.generation
     let audio = player.selectedAudioTrackID
     guard player.audioTracks.isEmpty || audio != nil else {
-      attemptedOffsets.insert(wait.offset)
+      gapAttempts[wait.offset] = .finished
       return
     }
-    let target = try? await stream.candidate(offset: wait.offset, bufferedMS: bufferedMS,
-      audio: audio, limitMS: budget.remainingMS)
+    func stillWaiting() -> Bool {
+      !stopped && !paused && player.generation == generation && player.trialWait == wait
+        && player.selectedAudioTrackID == audio && !player.isSeeking && relocation == nil && player.trialRead == nil
+    }
+    let sent = stream.ticket
+    if gapAttempts[wait.offset] == .retryWithNewTicket { gapAttempts[wait.offset] = .finished }
+    let target: Int64?
+    do {
+      target = try await stream.candidate(offset: wait.offset, bufferedMS: bufferedMS,
+        audio: audio, limitMS: budget.remainingMS)
+    } catch let error as URLError where error.code == .userAuthenticationRequired && gapAttempts[wait.offset] == nil {
+      try Task.checkCancellation()
+      guard stillWaiting() else { return }
+      // 续期可能比回环断供的保护时间长。让播放循环继续计时，换票成功后才允许再查一次。
+      gapAttempts[wait.offset] = .finished
+      gapRenewal?.cancel()
+      gapRenewal = Task { [weak self] in
+        guard let self, (try? await replaceTicket(sent)) == true, stillWaiting() else { return }
+        gapAttempts[wait.offset] = .retryWithNewTicket
+      }
+      return
+    } catch {
+      target = nil
+    }
     try Task.checkCancellation()
-    guard !stopped, !paused, player.generation == generation, player.trialWait == wait,
-      player.selectedAudioTrackID == audio, !player.isSeeking, relocation == nil,
-      player.trialRead == nil else { return }
-    // 没有可用落点时，即使停钟前最后一帧刚刚呈现，同一处缺口也只查询一次。
+    guard stillWaiting() else { return }
     guard let target else {
-      attemptedOffsets.insert(wait.offset)
+      gapAttempts[wait.offset] = .finished
       return
     }
     guard let clock = player.trialClock, let anchor = lastPicture,
       Int64((clock.picture * 1000).rounded(.down)) == anchor else { return }
-    attemptedOffsets.insert(wait.offset)
+    gapAttempts[wait.offset] = .finished
     guard budget.allows(from: anchor, to: target) else { return }
     let settings = player.restartSettings
     attempts += 1
@@ -254,7 +279,15 @@ final class TrialPlayback {
     try await waitOutsidePlayer(at: wait.offset, anchor: anchor, settings: settings)
   }
 
-  /// 单字节探测可能恰好遇到提前续期。已换票时直接重读，否则和主读取共用一次续期。
+  /// 缺口查询和单字节探测可能用到刚轮换的旧票。仅当前票受拒时加入主读取的续期。
+  private func replaceTicket(_ sent: String) async throws -> Bool {
+    try Task.checkCancellation()
+    guard !stopped, player.trialRead == nil else { return false }
+    if stream.ticket == sent { await player.trialRenewal?(["X-Trial-Ticket": sent]) }
+    try Task.checkCancellation()
+    return !stopped && player.trialRead == nil && stream.ticket != sent
+  }
+
   func probeDelay(at offset: Int64, minimum: Int64 = 1) async throws -> TimeInterval? {
     let observe: @MainActor @Sendable (ProtectedVideoReader.TrialWait.Reason) -> Void = { [weak self] reason in
       self?.probeWait = .init(reason: reason, offset: offset)
@@ -263,20 +296,21 @@ final class TrialPlayback {
     do {
       return try await TrialStream.retry { timeout in
         guard !stopped, !paused, player.trialRead == nil else { return nil }
+        if let expiry = player.trialTransferExpiry, expiry <= Date() {
+          observe(.gone)
+          return 1
+        }
         let sent = stream.ticket
         do {
           return try await stream.retryDelay(at: offset, minimum: minimum, timeout: timeout, onWait: observe)
         } catch let error as URLError where error.code == .userAuthenticationRequired && !challenged {
-          try Task.checkCancellation()
+          let replaced = try await replaceTicket(sent)
           guard !stopped, player.trialRead == nil else { return nil }
-          if stream.ticket == sent { await player.trialRenewal?(["X-Trial-Ticket": sent]) }
-          try Task.checkCancellation()
-          guard !stopped, player.trialRead == nil else { return nil }
-          if stream.ticket == sent, renewalRetry != nil {
+          if !replaced, renewalRetry != nil {
             observe(.gone)
             return 1
           }
-          guard stream.ticket != sent else { throw error }
+          guard replaced else { throw error }
           challenged = true
           return try await stream.retryDelay(at: offset, minimum: minimum, timeout: timeout, onWait: observe)
         }

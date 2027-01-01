@@ -69,7 +69,7 @@ final class EpisodeTrialService: ObservableObject {
 
   private let streamClient = TrialStreamClient()
   @Published private(set) var streamDetection: TrialStreamClient.Detection = .unknown
-  private var detection: (credential: UUID, task: Task<Void, Never>)?
+  private var detection: (credential: UUID, refreshVersion: Bool, task: Task<Void, Never>)?
   private var detectedCredential: UUID?
   private var detectedDownloaders: [String] = []
   @Published private var streamCandidates: [String: TrialStreamClient.Target] = [:]
@@ -475,7 +475,8 @@ final class EpisodeTrialService: ObservableObject {
   func detectStreaming(refreshVersion: Bool = false) async {
     guard let api, !isTornDown else { return }
     let credential = api.session.credentialID
-    if let detection, detection.credential == credential {
+    // 设置页手动复检还要核实版本、清除不支持记录，不能被普通前台检测吞掉。
+    if let detection, detection.credential == credential, !refreshVersion || detection.refreshVersion {
       await detection.task.value
       return
     }
@@ -513,7 +514,7 @@ final class EpisodeTrialService: ObservableObject {
       }
       for key in visiblePages.keys { updateStreamOffer(key) }
     }
-    detection = (credential, task)
+    detection = (credential, refreshVersion, task)
     await task.value
   }
 

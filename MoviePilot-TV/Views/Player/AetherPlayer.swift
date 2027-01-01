@@ -989,7 +989,11 @@ final class AetherPlayer {
 
   var trialWait: ProtectedVideoReader.TrialWait? { active.videoReader?.trialWait }
   var nextTrialOffset: Int64? { active.videoReader?.nextTrialOffset }
-  func deferTrialReaderForTransfer() { active.videoReader?.deferTrialReaderForTransfer() }
+  @ObservationIgnored var trialTransferExpiry: Date? {
+    didSet {
+      if let trialTransferExpiry { active.videoReader?.deferTrialReaderForTransfer(expires: trialTransferExpiry) }
+    }
+  }
   @ObservationIgnored var trialRead: ProtectedVideoReader.TrialRead? {
     didSet {
       if let trialRead { active.videoReader?.useTrialFile(trialRead) }
@@ -1208,6 +1212,9 @@ final class AetherPlayer {
                 diagnostics: self?.active.diagnostics,
                 refused: self?.videoRenewal(for: loadGeneration))
               if let read = self?.trialRead { self?.active.videoReader?.useTrialFile(read) }
+              else if let expiry = self?.trialTransferExpiry {
+                self?.active.videoReader?.deferTrialReaderForTransfer(expires: expiry)
+              }
               self?.active.videoReader?.observeReconnections { [weak self] reconnecting in
                 guard let self, self.generation == loadGeneration, self.active.videoReader != nil else { return }
                 self.active.readerReconnecting = reconnecting

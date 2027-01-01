@@ -359,10 +359,7 @@ final class TrialTicketSession {
   func bind(_ playback: TrialPlayback) {
     playback.player.trialRenewal = { [weak self, weak playback] sent in
       guard let self, let playback, sent["X-Trial-Ticket"] == self.lease.stream.ticket else { return }
-      if let retry = playback.renewalRetry, retry > .now {
-        playback.player.deferTrialReaderForTransfer()
-        return
-      }
+      if let retry = playback.renewalRetry, retry > .now { return }
       try? await self.refresh(playback)
     }
   }
@@ -371,13 +368,12 @@ final class TrialTicketSession {
     guard !stopped, playback.player.trialRead == nil else { throw CancellationError() }
     if let request {
       try await request.value
-      if playback.renewalRetry != nil { playback.player.deferTrialReaderForTransfer() }
       return
     }
     // 原票过期后不能再续，也不能用它读数据。仅允许用 MP 登录身份核对已整理文件。
     if lease.supportsHandoff, lease.expires <= Date() {
       guard lease.expires.timeIntervalSinceNow > -45 else { throw URLError(.timedOut) }
-      playback.deferRenewalForTransfer()
+      playback.deferRenewalForTransfer(expires: lease.expires)
       return
     }
     let operation = Task { @MainActor in
@@ -388,7 +384,7 @@ final class TrialTicketSession {
         lease = next
       } catch APIError.httpStatus(409, _, _) where lease.supportsHandoff {
         // 整理可能先于下一次 Range。原票仍有效时给整理记录一点落库时间。
-        playback.deferRenewalForTransfer()
+        playback.deferRenewalForTransfer(expires: lease.expires)
       }
     }
     request = operation

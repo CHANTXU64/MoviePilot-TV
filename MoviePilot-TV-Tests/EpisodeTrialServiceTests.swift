@@ -4630,6 +4630,24 @@ final class EpisodeTrialServiceTests: XCTestCase {
     XCTAssertFalse(unknown.fits(episodeMinutes: 100))
   }
 
+  func testTrialManualCheckSupersedesPendingForegroundDetection() async throws {
+    try await withService { api, service, _, _ in
+      api.settingsForTesting?.BACKEND_VERSION = "v3.4.1"
+      backend.hold("GET plugin/TrialStream/capabilities")
+      let foreground = Task { await service.detectStreaming() }
+      try await waitUntil { backend.isHolding }
+      // 在途检测使用的是旧快照。设置页发现本地版本需要重新核实。
+      api.settingsForTesting?.BACKEND_VERSION = "v3.3.5"
+      backend.upgradeTrialServer()
+      let release = Task { @MainActor in self.backend.releaseHold() }
+      await service.detectStreaming(refreshVersion: true)
+      await release.value
+      await foreground.value
+      XCTAssertEqual(service.streamDetection, .available(["fixture-client"]))
+      XCTAssertTrue(api.backendVersion.confirmedSupports("3.4.1"))
+    }
+  }
+
   func testTrialManualCheckReadsAnUpgradedServer() async throws {
     try await withService { _, service, _, _ in
       await service.detectStreaming()

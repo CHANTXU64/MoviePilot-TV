@@ -244,6 +244,96 @@ final class TrialStreamTests: XCTestCase {
     XCTAssertEqual(fixture.requests.count, 3)
   }
 
+  func testExpiredTransferDoesNotProbeOldTicketAndCanResumeWithReplacement() async throws {
+    let fixture = TrialFixture(Data(0...15), missing: 9..<16)
+    let server = try await PlaybackHTTPFixture.start(responseForRequest: fixture.respond)
+    defer { server.cancel() }
+    let current = try source(server, size: 16)
+    let old = try XCTUnwrap(TrialStream(endpoint: current.endpoint, sourceID: current.sourceID,
+      ticket: "old", size: 16, videoStreamIndex: 0))
+    let playback = TrialPlayback(stream: old)
+    defer { playback.stop() }
+    playback.deferRenewalForTransfer(expires: .distantPast)
+    for _ in 0..<2 {
+      let delay = try await playback.probeDelay(at: 4)
+      XCTAssertNotNil(delay)
+      XCTAssertEqual(playback.transferOffset, 4)
+    }
+    XCTAssertTrue(fixture.requests.isEmpty)
+    try playback.renew(current)
+    let delay = try await playback.probeDelay(at: 4)
+    XCTAssertNil(delay)
+    XCTAssertEqual(fixture.requests.count, 1)
+    XCTAssertTrue(fixture.requests[0].lowercased().contains("range: bytes=4-4"))
+  }
+
+  func testSideRefusalDuringTransferPreservesSharedBytes() async throws {
+    let fixture = TrialFixture(Data(0...15), missing: 16..<17)
+    let server = try await PlaybackHTTPFixture.start { request in
+      if fixture.requests.isEmpty { return fixture.respond(request) }
+      return fixture.respond(request.replacingOccurrences(of: "fixture-ticket", with: "refused"))
+    }
+    defer { server.cancel() }
+    let stream = try source(server, size: 16)
+    let reader = try ProtectedVideoReader(url: XCTUnwrap(stream.payload.url), headers: stream.payload.headers,
+      probeDisc: false, sharedByteLimit: 4, trialLength: stream.size)
+    defer { reader.retire() }
+    let received = await Task.detached { Self.readToEnd(reader) }.value
+    XCTAssertEqual(received, fixture.data)
+    let side = try XCTUnwrap(reader.makeIndependentReader() as? ProtectedVideoReader)
+    reader.deferTrialReaderForTransfer(expires: .distantFuture)
+    let refused = await Task.detached { Self.readToEnd(side) }.value
+    XCTAssertTrue(refused.isEmpty)
+    XCTAssertNil(side.failure)
+    let cached = try XCTUnwrap(reader.makeIndependentReader() as? ProtectedVideoReader)
+    XCTAssertEqual(cached.seek(offset: 12, whence: SEEK_SET), 12)
+    let tail = await Task.detached { Self.readToEnd(cached) }.value
+    XCTAssertEqual(tail, Data(12...15))
+    XCTAssertEqual(fixture.requests.count, 2)
+  }
+
+  func testConcurrentTrialReadersStopUsingExpiredTicketAndResumeAtSameByte() async throws {
+    let fixture = TrialFixture(Data(0...15), missing: 16..<17)
+    let server = try await PlaybackHTTPFixture.start(responseForRequest: fixture.respond)
+    defer { server.cancel() }
+    let stream = try source(server, size: 16)
+    let target = OSAllocatedUnfairLock<ProtectedVideoReader?>(initialState: nil)
+    var renewals = 0
+    let reader = try ProtectedVideoReader(url: XCTUnwrap(stream.payload.url), headers: ["X-Trial-Ticket": "old"],
+      probeDisc: false, trialLength: stream.size) { _ in
+        renewals += 1
+        for _ in 0..<100 where fixture.requests.count < 2 { try? await Task.sleep(for: .milliseconds(10)) }
+        try? await Task.sleep(for: .milliseconds(100))
+        target.withLock { $0 }?.deferTrialReaderForTransfer(expires: Date().addingTimeInterval(0.5))
+      }
+    target.withLock { $0 = reader }
+    defer { target.withLock { $0 = nil }; reader.retire() }
+    let side = try XCTUnwrap(reader.makeIndependentReader() as? ProtectedVideoReader)
+    XCTAssertEqual(reader.seek(offset: 3, whence: SEEK_SET), 3)
+    let mainRead = Task.detached { Self.readToEnd(reader) }
+    let sideRead = Task.detached { Self.readToEnd(side) }
+    try await waitForGap(reader)
+    XCTAssertEqual(reader.trialWait?.reason, .gone)
+    XCTAssertEqual(reader.trialWait?.offset, 3)
+    let auxiliaryBytes = await sideRead.value
+    XCTAssertTrue(auxiliaryBytes.isEmpty)
+    XCTAssertNil(side.failure)
+    XCTAssertEqual(renewals, 1)
+    XCTAssertEqual(fixture.requests.count, 2)
+    // 再跨过一次正常重试周期。此时只能用 MP 身份核对整理结果。
+    try await Task.sleep(for: .milliseconds(1300))
+    XCTAssertEqual(fixture.requests.count, 2)
+    XCTAssertEqual(renewals, 1)
+    reader.useTrialFile { offset in
+      XCTAssertEqual(offset, 3)
+      return fixture.data.dropFirst(Int(offset))
+    }
+    let bytes = await mainRead.value
+    XCTAssertEqual(bytes, Data(3...15))
+    XCTAssertNil(reader.failure)
+    XCTAssertEqual(fixture.requests.count, 2)
+  }
+
   func testRetiredProbeRecoversFromTemporary503AtSameOffset() async throws {
     let calls = OSAllocatedUnfairLock(initialState: [String]())
     let fixture = TrialFixture(Data(0...15), missing: 12..<16)
@@ -673,6 +763,40 @@ extension TrialStreamTests {
     let movies = try JSONDecoder().decode([Movie].self, from: manifest)
     XCTAssertEqual(movies.count, 4)
     return try movies.map { ($0, try Data(contentsOf: dir.appendingPathComponent($0.name))) }
+  }
+
+  func testRealPlayerRetriesGapOnceOnTicketRotation() async throws {
+    let (movie, data) = try XCTUnwrap(samples().first { $0.0.name == "head.mp4" })
+    let fixture = TrialFixture(data, missing: movie.offset..<(movie.offset + movie.length), resumeMS: movie.resumeMS)
+    let server = try await PlaybackHTTPFixture.start { request in
+      // 已发出的主读取都正常返回，只有缺口查询在换票后才抵达。
+      fixture.respond(request.hasPrefix("GET ") ? request.replacingOccurrences(of: "old-ticket", with: "fixture-ticket") : request)
+    }
+    defer { server.cancel() }
+    let current = try source(server, size: Int64(data.count))
+    let old = try XCTUnwrap(TrialStream(endpoint: current.endpoint, sourceID: current.sourceID,
+      ticket: "old-ticket", size: current.size, videoStreamIndex: 0))
+    let playback = TrialPlayback(stream: old)
+    var renewals = 0
+    playback.player.trialRenewal = { [weak playback] sent in
+      XCTAssertEqual(sent["X-Trial-Ticket"], "old-ticket")
+      renewals += 1
+      try? playback?.renew(current)
+    }
+    let close = try presentTrial(playback)
+    defer { close() }
+    let deadline = ContinuousClock.now.advanced(by: .seconds(30))
+    while playback.budget.count == 0, playback.state != .failed, ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(100))
+    }
+    let queries = fixture.requests.filter { $0.hasPrefix("POST /trial/gap ") }
+    XCTAssertEqual(queries.count, 2)
+    XCTAssertTrue(queries.first?.lowercased().contains("x-trial-ticket: old-ticket") == true)
+    XCTAssertTrue(queries.last?.lowercased().contains("x-trial-ticket: fixture-ticket") == true)
+    XCTAssertEqual(renewals, 1)
+    XCTAssertEqual(playback.budget.count, 1)
+    XCTAssertEqual(playback.attempts, 1)
+    XCTAssertEqual(playback.state, .playing)
   }
 
   func testRealPlayerSkipsMissingVideoPacketAndKeepsPlaying() async throws {
