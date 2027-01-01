@@ -16,6 +16,7 @@ final class MoviePilotReads {
     private enum Source { case cached, loaded, refreshed }
     private var current: (task: Task<Result<[Row], Error>, Never>, source: Source)?
     private(set) var observation: Observation?
+    private(set) var rows: [Row]?
     var canCheckCoverage: Bool { current?.source == .cached }
     nonisolated deinit {}
 
@@ -26,6 +27,7 @@ final class MoviePilotReads {
     ) async throws -> [Row] {
       func start(_ source: Source, fallback: [Row]?) {
         observation = nil
+        rows = nil
         current = (Task {
           do {
             let rows = try await fetch(source == .refreshed)
@@ -50,6 +52,7 @@ final class MoviePilotReads {
           continue
         }
         if observation == nil { observation = observe(rows) }
+        self.rows = rows
         return rows
       }
       throw CancellationError()
@@ -76,23 +79,38 @@ final class MoviePilotReads {
   }
 
   func evidence(
-    for season: Int, native: EpisodeGroupRecovery.Native?, manualGroup: String?, absoluteSeason: Int? = nil
+    for season: Int, native: EpisodeGroupRecovery.Native?, manualGroup: String?,
+    absoluteSeason: Int? = nil, catalog: [TmdbSeason] = []
   ) -> EpisodeGroupRecovery.Evidence? {
     guard let groupRead, let native else { return nil }
     var origin = native
+    var observed = lists.compactMapValues(\.observation).filter {
+      $0.key.episodeGroup != nil && $0.key.season == season
+        && (manualGroup == nil || $0.key.episodeGroup == manualGroup)
+    }
     if let absoluteSeason {
       let key = EpisodeListKey(episodeGroup: nil, season: absoluteSeason)
-      guard let nativeCatalog, lists[key]?.observation != nil, !native.superseded, !native.fallback else { return nil }
+      guard let api = scope.apiService, let nativeCatalog, let target = lists[key]?.observation,
+        !native.superseded, !native.fallback else { return nil }
+      observed[key] = target
+      // 偏移依赖前面每一季的集数。只核对手头已有的分集表，不为查一集重读整部剧。
+      for row in catalog {
+        guard let prior = row.subscriptionSeason, prior > 0, prior < absoluteSeason else { continue }
+        let priorKey = EpisodeListKey(episodeGroup: nil, season: prior)
+        guard let list = lists[priorKey]?.rows ?? api.cachedTmdbEpisodes(tmdbID: context.tmdbID, season: prior) else {
+          if prior == season { return nil }
+          continue
+        }
+        guard EpisodeGroupRecovery.AbsoluteSeason(list, season: prior, count: row.episode_count) != nil,
+          let path = try? api.tmdbEpisodesEndpoint(tmdbID: context.tmdbID, season: prior, episodeGroup: nil) else { return nil }
+        observed[priorKey] = lists[priorKey]?.observation ?? api.sessionScope.tmdbEpisodesCache.observe(list, for: path)
+      }
       origin = .init(list: native.list, catalog: nativeCatalog)
     }
     return .init(
       native: origin, groups: groupRead,
       catalogs: catalogs.compactMapValues(\.observation).filter { manualGroup == nil || $0.key == manualGroup },
-      lists: lists.compactMapValues(\.observation).filter {
-        if $0.key.episodeGroup == nil { return $0.key.season == absoluteSeason }
-        return $0.key.season == season
-          && (manualGroup == nil || $0.key.episodeGroup == manualGroup)
-      })
+      lists: observed)
   }
 
   init(scope: PlaybackScope, context: EpisodePlaybackContext, forced: Bool, refreshingSeason: Int? = nil) {

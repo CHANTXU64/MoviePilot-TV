@@ -117,8 +117,6 @@ nonisolated struct EpisodeGroupRecovery: Sendable {
     struct IDs: Equatable, Sendable {
       var first = Set<Int>()
       var following = Set<Int>()
-      /// 总集号用默认季表核对，剧集组目录为空时仍可以重建。
-      var absolute = false
 
       func contains(_ id: Int) -> Bool { first.contains(id) || following.contains(id) }
     }
@@ -145,7 +143,6 @@ nonisolated struct EpisodeGroupRecovery: Sendable {
           guard verified.contains(file.copy) else { continue }
           if candidate.match.episode == file.number {
             ids[file, default: IDs()].first.insert(episode)
-            if candidate.match.episodeGroup == nil { ids[file, default: IDs()].absolute = true }
           } else {
             ids[file, default: IDs()].following.insert(episode)
             // 详情补出首集编号后，首集可能已在 confirmed 中。
@@ -503,7 +500,7 @@ nonisolated struct EpisodeGroupRecovery: Sendable {
     return result
   }
 
-  private struct AbsoluteSeason {
+  struct AbsoluteSeason {
     let episodes: [Int: TmdbEpisode]
     private let airDays: [Int?: [TmdbEpisode]]
 
@@ -540,10 +537,12 @@ nonisolated struct EpisodeGroupRecovery: Sendable {
   /// 也可能已按季存放但仍使用从第 1 季起算的连续集号。
   @MainActor
   func addingAbsoluteEpisodes(
-    to index: ServerEpisodeIndex, reads: MoviePilotReads, seeking ids: Set<Int>
+    to index: ServerEpisodeIndex, reads: MoviePilotReads, seeking ids: Set<Int>, targets: [MoviePilotEpisode]
   ) async throws -> ServerEpisodeIndex {
-    let known = index.episodeIDs
-    guard ids.isEmpty || !ids.isSubset(of: known) else { return index }
+    let positions = Set(targets.compactMap { episode in
+      episode.episodeNumber.map { Position(season: episode.seasonNumber, number: $0) }
+    })
+    guard targets.isEmpty || positions.contains(where: { $0.season > 1 }) else { return index }
     let pending = index.recoveryInputs.filter { input in
       let file = input.item
       return (input.restriction == nil || input.restriction == .needsDate) && file.tmdbEpisodeID == nil
@@ -561,9 +560,11 @@ nonisolated struct EpisodeGroupRecovery: Sendable {
       try Task.checkCancellation()
       return index
     }
-    let candidates = Self.absolutePositions(pending, catalog: catalog)
+    let candidates = Self.absolutePositions(pending, catalog: catalog).filter {
+      positions.isEmpty || positions.contains(Position(season: $0.season, number: $0.number))
+    }
     guard !candidates.isEmpty else { return index }
-    let seasons = Set(candidates.flatMap { [$0.input.position.season, $0.season] })
+    let seasons = Set(candidates.map(\.season))
     let keys = seasons.sorted().map { EpisodeListKey(episodeGroup: nil, season: $0) }
     let tables = try await EpisodeMatchLoader.readLists(keys) { try await reads.seasonList($0) }
     var verified: [Int: AbsoluteSeason] = [:]
@@ -574,15 +575,20 @@ nonisolated struct EpisodeGroupRecovery: Sendable {
     }
     var files: [Int: [ServerEpisodeIndex.UncertainFile]] = [:]
     var proofs: [String: Evidence] = [:]
+    var evidence: [Int: [Int: Evidence]] = [:]
     for candidate in candidates {
       let source = candidate.input.position
       let file = candidate.input.item
-      guard let original = verified[source.season], original.episodes[source.number] == nil,
+      guard let count = catalog.first(where: { $0.season_number == source.season })?.episode_count, source.number > count,
         let target = verified[candidate.season], let episode = target.episodes[candidate.number],
-        let id = episode.id, !known.contains(id), let dates = target.dates(for: episode, matching: file),
-        var proof = reads.evidence(for: source.season, native: index.nativeEvidence[source.season],
-          manualGroup: nil, absoluteSeason: candidate.season), proof.verified
+        let id = episode.id, ids.contains(id), let dates = target.dates(for: episode, matching: file)
       else { continue }
+      if evidence[source.season]?[candidate.season] == nil {
+        evidence[source.season, default: [:]][candidate.season] = reads.evidence(
+          for: source.season, native: index.nativeEvidence[source.season], manualGroup: nil,
+          absoluteSeason: candidate.season, catalog: catalog)
+      }
+      guard var proof = evidence[source.season]?[candidate.season], proof.verified else { continue }
       proof.dates = dates
       proofs[file.id] = proof
       let match = UncertainEpisodeMatch(
