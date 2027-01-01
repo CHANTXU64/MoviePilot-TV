@@ -206,9 +206,9 @@ struct EmbyClient {
   }
 
   /// 404 或返回了其他条目时，所请求的条目不可用。播放和进度写回都不能借用其他条目的数据。
-  func item(id: String, userID: String, timeout: TimeInterval? = nil, forProgress: Bool = false) async throws -> EmbyItem? {
+  func item(id: String, userID: String, timeout: TimeInterval? = nil) async throws -> EmbyItem? {
     do {
-      let data = try await send(url(["Users", userID, "Items", id]), timeout: lookupTimeout(timeout), forProgress: forProgress)
+      let data = try await send(url(["Users", userID, "Items", id]), timeout: lookupTimeout(timeout))
       let item = try await Self.decode(EmbyItem.self, from: data)
       return item.id == id ? item : nil
     } catch EmbyClientError.http(404) {

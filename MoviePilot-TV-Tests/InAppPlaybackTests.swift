@@ -8715,21 +8715,31 @@ final class PlaybackCoordinatorTests: XCTestCase {
 
   func testExitRetriesUnsentEmbyProgressWithFreshDataWithoutRepeatingStopped() async throws {
     let path = "/Users/u-admin/Items/e1"
-    for failure in [path, path + "/UserData"] {
-      PlaybackURLProtocol.stub.reset()
-      PlaybackURLProtocol.stub.configure {
-        $0.items["\(Self.lan)|e1"] = #"{"Id":"e1","Type":"Episode","UserData":{"IsFavorite":true}}"#
-        $0.transportFailures[failure] = [.cannotConnectToHost]
-      }
-      await stubEmbyConnection.finish(stoppedItem())
-      let requests = PlaybackURLProtocol.stub.requests()
-      XCTAssertEqual(requests.filter { $0.url.path == "/Sessions/Playing/Stopped" }.count, 1)
-      XCTAssertEqual(requests.filter { $0.url.path == path }.count, 2)
-      XCTAssertEqual(requests.last?.url.path, path + "/UserData")
-      let body = try lastPlaybackRequestBody(path: path + "/UserData")
-      XCTAssertEqual(body["IsFavorite"] as? Bool, true)
-      XCTAssertEqual(body["PlaybackPositionTicks"] as? Int, 600_000_000)
+    PlaybackURLProtocol.stub.configure {
+      $0.items["\(Self.lan)|e1"] = #"{"Id":"e1","Type":"Episode","UserData":{"IsFavorite":true}}"#
+      $0.transportFailures[path + "/UserData"] = [.cannotConnectToHost]
     }
+    await stubEmbyConnection.finish(stoppedItem())
+    let requests = PlaybackURLProtocol.stub.requests()
+    XCTAssertEqual(requests.filter { $0.url.path == "/Sessions/Playing/Stopped" }.count, 1)
+    XCTAssertEqual(requests.filter { $0.url.path == path }.count, 2)
+    XCTAssertEqual(requests.last?.url.path, path + "/UserData")
+    let body = try lastPlaybackRequestBody(path: path + "/UserData")
+    XCTAssertEqual(body["IsFavorite"] as? Bool, true)
+    XCTAssertEqual(body["PlaybackPositionTicks"] as? Int, 600_000_000)
+  }
+
+  func testExitNeverReplacesSameSecondProgressWithoutInitialEmbySnapshot() async throws {
+    let path = "/Users/u-admin/Items/e1"
+    PlaybackURLProtocol.stub.configure {
+      $0.items["\(Self.lan)|e1"] =
+        #"{"Id":"e1","Type":"Episode","UserData":{"LastPlayedDate":"1970-01-01T00:00:00Z","PlaybackPositionTicks":800000000}}"#
+      $0.transportFailures[path] = [.cannotFindHost]
+    }
+    await stubEmbyConnection.finish(stoppedItem(completed: true))
+    let requests = PlaybackURLProtocol.stub.requests()
+    XCTAssertEqual(requests.filter { $0.url.path == path }.count, 1)
+    XCTAssertFalse(requests.contains { $0.url.path == path + "/UserData" })
   }
 
   func testExitRetryComparesEmbyProgressEvenWhenLastPlayedDateDoesNotChange() async throws {
@@ -8757,14 +8767,31 @@ final class PlaybackCoordinatorTests: XCTestCase {
   }
 
   func testEmbyRetryKeepsManualMarkWaitingOnThePlaybackDestination() async throws {
+    try await checkEmbyManualMarkDuringRetry(switchEpisode: false)
+  }
+
+  func testEmbyRetryAfterEpisodeSwitchKeepsManualMarkWaiting() async throws {
+    try await checkEmbyManualMarkDuringRetry(switchEpisode: true)
+  }
+
+  private func checkEmbyManualMarkDuringRetry(switchEpisode: Bool) async throws {
     let coordinator = makeCoordinator(makeService())
     let session = try await startEpisodeSessionWithUserData(coordinator)
     let catalog = try await coordinator.playbackServerCatalog()
     let destination = try XCTUnwrap(catalog.server(named: "emby")?.destination)
+    if switchEpisode {
+      PlaybackURLProtocol.stub.configure {
+        $0.items["\(Self.lan)|e2"] =
+          #"{"Id":"e2","Type":"Episode","SeriesId":"s1","ParentIndexNumber":1,"IndexNumber":2,"UserData":{"PlayCount":1}}"#
+      }
+      coordinator.switchItem(to: "e2", in: session)
+      await coordinator.switchTaskForTesting?.value
+      XCTAssertEqual(session.item.id, "e2")
+    }
     session.itemDidLoadForTesting()
     session.handleCurrent(.positionConfirmed(60, isPlaying: true))
     await coordinator.reporterForTesting.waitForQueued()
-    let path = "/Users/u-admin/Items/e1"
+    let path = "/Users/u-admin/Items/\(session.item.id)"
     PlaybackURLProtocol.stub.configure { $0.transportFailures[path + "/UserData"] = [.cannotConnectToHost] }
     coordinator.endSession(session)
     try await waitUntil { PlaybackURLProtocol.stub.requests().contains { $0.url.path == path + "/UserData" } }
@@ -52507,12 +52534,12 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(bindingRequests.count, 2)
   }
 
-  func testMPExitRetriesOnlyUnsentStopOnceWithSameSequenceAndSession() async throws {
+  func testMPLocalExitRetriesOnlyUnsentStopOnceWithSameSequenceAndSession() async throws {
     for code: URLError.Code in [.cannotConnectToHost, .notConnectedToInternet, .timedOut, .networkConnectionLost] {
       PlaybackURLProtocol.stub.reset()
-      let (coordinator, _, session) = try await mpProgressSession()
+      let (coordinator, _, session) = try await mpLocalSession()
       session.itemDidLoadForTesting()
-      session.handleCurrent(.positionConfirmed(7000, isPlaying: true))
+      session.handleCurrent(.positionConfirmed(980, isPlaying: true))
       await coordinator.reporterForTesting.waitForQueued()
       PlaybackURLProtocol.stub.configure {
         $0.transportFailures["/api/v1/mediaserver/progress"] = code == .notConnectedToInternet ? [code, code] : [code]
@@ -52522,13 +52549,24 @@ extension PlaybackCoordinatorTests {
       let retried = code == .cannotConnectToHost || code == .notConnectedToInternet
       XCTAssertEqual(mpEventNames, retried ? ["Start", "Stop", "Stop"] : ["Start", "Stop"])
       XCTAssertEqual(mpEvents.compactMap { $0["seq"] as? Int }, retried ? [1, 2, 2] : [1, 2])
-      XCTAssertEqual(Set(mpEvents.compactMap { $0["play_session_id"] as? String }), ["p42"])
-      XCTAssertEqual(mpWrites.filter { $0.url.lastPathComponent == "played" }.count, code == .cannotConnectToHost ? 1 : 0)
+      XCTAssertEqual(Set(mpEvents.compactMap { $0["play_session_id"] as? String }), ["local-session"])
+      XCTAssertFalse(mpWrites.contains { $0.url.lastPathComponent == "played" })
     }
   }
 
   func testMPExternalUserDataDoesNotOverwriteAnotherDevicesProgressOnRetry() async throws {
-    let (coordinator, _, session) = try await mpProgressSession(mode: "userdata", type: "emby")
+    try await checkUnsentExternalStop(mode: "userdata", type: "emby")
+  }
+
+  func testMPExternalSessionDoesNotRepeatStopOrReverseManualMark() async throws {
+    for type in ["jellyfin", "emby", "plex"] {
+      PlaybackURLProtocol.stub.reset()
+      try await checkUnsentExternalStop(mode: "session", type: type)
+    }
+  }
+
+  private func checkUnsentExternalStop(mode: String, type: String) async throws {
+    let (coordinator, _, session) = try await mpProgressSession(mode: mode, type: type)
     session.itemDidLoadForTesting()
     session.handleCurrent(.positionConfirmed(7000, isPlaying: true))
     await coordinator.reporterForTesting.waitForQueued()

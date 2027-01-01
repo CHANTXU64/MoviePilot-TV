@@ -151,7 +151,6 @@ final class PlaybackSession: Identifiable {
     }
     if let entry = prepared.libraryEpisode {
       next.queueContext = .library(entry)
-      next.playbackDestination = prepared.playbackDestination
     } else if next.episode == nil { next.setEpisodeContext(prepared.episode) }
     next.discExpectation = prepared.discExpectation
     if next.linkedDisc == nil { next.linkedDisc = prepared.discForReturn }
@@ -541,6 +540,10 @@ final class PlaybackSession: Identifiable {
     if isItemLoaded, player?.firstFrameAt != nil { mainProgress.didShowFrame() }
     let ended = endCurrentItem(replacingWith: next, skippingCredits: skippingCredits) ?? interruption?.update
     var next = next
+    // 目录目标属于连接。换集、换版和切段后的停止上报仍需与该目标上的手动标记串行。
+    if next.playbackDestination == nil, next.connection.cacheIdentity == connection.cacheIdentity {
+      next.playbackDestination = prepared.playbackDestination
+    }
     if case .item = operation {
       // 同一个文件可能覆盖多集，用户选中了另一集时以新的判断为准。
       cancelEpisodeContextLoad()
