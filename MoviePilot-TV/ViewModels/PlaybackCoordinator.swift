@@ -677,11 +677,12 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     pool.activeConnection = { [weak self] in self?.session?.playback.connection }
     pool.reporter = reporter
     pool.onAccessChange = { [weak self] in
+      self?.invalidateLibraryReads()
       self?.prewarm.invalidate()
       self?.episodeResolver.invalidateEpisodeIndexes()
     }
     prewarmCancellables = [
-      watchStateUpdates.sink { [weak prewarmStore] _ in prewarmStore?.invalidate() },
+      watchStateUpdates.sink { [weak prewarmStore] in prewarmStore?.invalidate(for: $0) },
       episodeResolver.episodeIndexRefreshes.merge(with: episodeResolver.continuationInvalidations.map(\.series))
         .sink { [weak prewarmStore] _ in prewarmStore?.invalidate() },
     ]
@@ -985,7 +986,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   var selectedServerCatalog: PlaybackServerCatalog? { serverPool.selectedCatalog }
 
   func queueDirectory(_ series: LibrarySeries, refresh: Bool) async throws -> LibraryEpisodeDirectory {
-    try await withPlaybackAccess { try await libraryDirectory(series, refresh: refresh) }
+    try await withPlaybackAccess { try await libraryDirectory(series, refresh: refresh, forDisplay: false) }
   }
 
   func libraryVideoProgress(_ video: LibraryVideo) async throws -> PlaybackWatchState {
@@ -1015,7 +1016,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     try await withPlaybackAccess {
       guard let server = libraryServer(entry.series.server) else { throw PlaybackError.notFound }
       return try await serverPool.withNamedConnection(to: server) { connection in
-        let item = try await entry.verified(on: connection)
+        let item = try await entry.verified(on: connection, scope: self.scope)
         return try await PlaybackPreparation.fileDetails(of: item, on: connection, scope: self.scope,
           workTMDBID: nil, originalLanguage: nil)
       }
@@ -1031,7 +1032,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// 整剧目录只沿用这个目标。播放关闭时也允许读取本人可浏览的季集。
   func libraryDirectory(
     _ series: LibrarySeries, preferredSeason: Int? = nil, anchor: LibraryEpisodeDirectory.Season? = nil,
-    refresh: Bool = false,
+    refresh: Bool = false, forDisplay: Bool = true,
     preview: (@MainActor (LibraryEpisodeDirectory) -> Void)? = nil
   ) async throws -> LibraryEpisodeDirectory {
     guard let server = libraryServer(series.server), let api = apiService, api.playbackAvailability.canReadMediaRows,
@@ -1047,13 +1048,20 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       listing = try await serverPool.withNamedConnection(to: server) { connection in
         var result: ServerEpisodeRead
         if let proxy = connection as? MoviePilotServerConnection {
-          result = try await proxy.client.episodes(seriesID: series.id, refresh: refresh, preferredSeason: preferredSeason,
+          result = try await proxy.client.episodes(seriesID: series.id, refresh: refresh, directory: forDisplay, preferredSeason: preferredSeason,
             preview: preview == nil ? nil : publish)
           result.items = try await proxy.client.combining(result.items, forceRefresh: refresh) { _, followers in
             !followers.isEmpty
           }
-        } else {
+        } else if !forDisplay {
           result = try await connection.episodes(seriesID: series.id)
+        } else {
+          result = try await self.scope.items.directDirectories.value(
+            for: .init(server: server, itemID: series.id), forceRefresh: refresh,
+            validate: { try connection.validateForReading() }
+          ) {
+            try await connection.episodes(seriesID: series.id)
+          }
         }
         result.items = try await progress.includingParts(result.items, on: connection,
           forceRefresh: refresh, checkingContinuation: true) { files in
@@ -1068,7 +1076,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       let client = MoviePilotMediaClient(server: server, scope: scope) { [weak self] in
         guard self?.libraryServer(series.server)?.identity == server.identity else { throw CancellationError() }
       }
-      listing = try await client.episodes(seriesID: series.id, refresh: refresh, browseOnly: true,
+      listing = try await client.episodes(seriesID: series.id, refresh: refresh, browseOnly: true, directory: forDisplay,
         preferredSeason: preferredSeason, preview: preview == nil ? nil : publish)
     }
     try scope.check()
@@ -1080,26 +1088,57 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     libraryServer(movie.server)
   }
 
-  /// 通过 MP 读展示资料，和中转播放共用当前账号的详情缓存。直连的进度另从实际播放连接读取。
+  var displayDetails: PlaybackItemCache.DisplayCache { scope.items.display }
+
+  func invalidateLibraryReads() {
+    displayDetails.invalidateAll()
+    scope.items.works.invalidateAll()
+    scope.items.trailers.invalidateAll()
+    scope.items.invalidateDirectories()
+  }
+
+  /// 电影和整剧与收藏共享纯展示信息。季、集和未知类型仍需用当前详情核对所属剧和文件。
   func libraryMovieDetail(_ movie: LibraryMovie, itemID: String? = nil, refresh: Bool = false) async throws -> MoviePilotMediaItem {
     guard let api = scope.apiService, let server = libraryMovieServer(movie),
       api.canBrowseLibrary(on: movie.server), let id = itemID ?? movie.itemID else { throw PlaybackError.notFound }
-    let detail: MoviePilotMediaItem?
-    if api.backendVersion.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) {
-      let client = MoviePilotMediaClient(server: server, scope: scope) { [weak self] in
-        guard let self, self.libraryMovieServer(movie)?.identity == server.identity,
-          self.scope.apiService?.canBrowseLibrary(on: movie.server) == true else { throw CancellationError() }
-      }
-      detail = try await client.detail(id, forceRefresh: refresh)
-    } else {
-      detail = try await api.fetchLibraryMovie(on: movie.server, itemID: id, refresh: refresh).normalized(for: server)
+    @MainActor func validate() throws {
+      try scope.check()
+      guard libraryMovieServer(movie)?.identity == server.identity, api.canBrowseLibrary(on: movie.server)
+      else { throw CancellationError() }
     }
-    try scope.check()
-    guard let detail, detail.belongs(to: server), detail.item_id == id,
-      movie.isSeries ? ["episode", "series", "season"].contains(detail.item_type.lowercased())
-        : detail.item()?.kind == (movie.isVideo ? .video : .movie),
-      libraryMovieServer(movie)?.identity == server.identity else { throw PlaybackError.notFound }
-    return detail
+    @MainActor func matches(_ item: MoviePilotMediaItem) -> Bool {
+      guard item.belongs(to: server), item.item_id == id else { return false }
+      return movie.isSeries ? ["episode", "series", "season"].contains(item.item_type.lowercased())
+        : item.item()?.kind == (movie.isVideo ? .video : .movie)
+    }
+    let load: @MainActor @Sendable () async throws -> MoviePilotMediaItem = { [self] in
+      try validate()
+      let detail: MoviePilotMediaItem?
+      if api.backendVersion.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) {
+        let client = MoviePilotMediaClient(server: server, scope: scope) { [weak self] in
+          guard let self, self.libraryMovieServer(movie)?.identity == server.identity,
+            self.scope.apiService?.canBrowseLibrary(on: movie.server) == true else { throw CancellationError() }
+        }
+        detail = try await client.detail(id, forceRefresh: refresh)
+      } else {
+        detail = try await api.fetchLibraryMovie(on: movie.server, itemID: id, refresh: refresh).normalized(for: server)
+      }
+      try validate()
+      guard let detail, matches(detail) else { throw PlaybackError.notFound }
+      return detail
+    }
+    guard !movie.isSeries || itemID != nil || movie.card.playbackKind == .series,
+      let target = FavoriteTarget(server: server.name, itemID: id)?.bound(to: server)
+    else { return try await load() }
+    let key = PlaybackItemCache.DisplayKey(server: server.identity, target: target)
+    if refresh { displayDetails.removeCachedValue(forKey: key) }
+    let result = try await displayDetails.value(for: key, forceRefresh: refresh,
+      acceptsCachedValue: matches, validate: validate
+    ) {
+      try await load().presentationOnly()
+    }
+    guard matches(result) else { throw PlaybackError.notFound }
+    return result
   }
 
   /// 收藏自己读详情，合并文件的范围和播放共用一份。
@@ -1171,6 +1210,10 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   var favoriteServers: [MediaLibraryServer] {
     scope.catalog?.browsableServers ?? []
+  }
+
+  var changedLibraryEpisodes: AnyPublisher<LibraryQueuedEpisode, Never> {
+    scope.changedLibraryEpisodes.eraseToAnyPublisher()
   }
 
   var libraryCatalogChanges: AnyPublisher<Void, Never> { scope.catalogChanges.eraseToAnyPublisher() }
@@ -1480,8 +1523,16 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   }
 
   private func publishWatchStateChanges(_ changes: [WatchStateChange]) {
-    scope.items.invalidateParts()
-    episodeResolver.invalidateEpisodeIndexes()
+    let destinations = changes.compactMap { change in
+      change.serverName.flatMap { serverPool.currentServer(named: $0)?.destination }
+    }
+    if !destinations.isEmpty, destinations.count == changes.count {
+      scope.items.invalidateWatchState(on: Set(destinations))
+    } else {
+      scope.items.invalidateDirectories()
+      scope.items.invalidateParts()
+    }
+    episodeResolver.invalidateEpisodeIndexes(for: changes)
     changes.forEach(watchStateUpdates.send)
   }
 
@@ -1496,7 +1547,10 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   func refreshWatchStateAfterReturningToForeground() {
     if isInBackground { serverPool.returnedToForeground() }
     isInBackground = false
-    if returnsFromBackground { invalidateItemDetails() }
+    if returnsFromBackground {
+      scope.items.invalidateDirectories()
+      invalidateItemDetails()
+    }
     guard returnsFromBackground, session == nil else { return }
     returnsFromBackground = false
     guard scope.canContinue else { return }
@@ -1658,14 +1712,20 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       if let mp = connection as? MoviePilotServerConnection {
         guard self.apiService?.canRequestSuperUserEndpoints == true,
           let item = try await self.libraryItems(lookup, catalog: catalog, on: mp).items.first else { return nil }
-        var match: ServerTrailerAdapter.Match?
+        let copy = LibraryTrailer.Copy(item, expected: expected)
+        var match: PlaybackItemCache.TrailerHint?
         if let adapter = try self.serverPool.trailerAdapter(for: mp.client) {
+          let key = PlaybackItemCache.TrailerKey(item: .init(server: server, itemID: copy.id),
+            connection: mp.cacheIdentity, expected: expected, strict: copy.strict, remoteOnly: local != nil)
           let result = try await self.serverPool.recovering {
-            try await adapter.lookup(item: item, expected: expected, remoteOnly: local != nil)
+            try await self.scope.items.trailers.value(for: key, validate: { try mp.validateForReading() }) {
+              guard let found = try await adapter.lookup(item: item, expected: expected, remoteOnly: local != nil)
+              else { return nil }
+              return .init(file: found.file, video: found.video, tmdbID: copy.tmdbID, strict: copy.strict)
+            }
           }
           match = try? result.get()
         }
-        let copy = LibraryTrailer.Copy(item, expected: expected)
         guard match?.file != nil || match?.video != nil || copy.tmdbID != nil else { return nil }
         return LibraryTrailer(
           server: server, itemID: copy.id, expected: expected, strict: copy.strict,
@@ -1681,15 +1741,21 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       }
       var remote: LibraryTrailer?
       for (offset, item) in copies.enumerated() {
+        let key = PlaybackItemCache.TrailerKey(item: .init(server: server, itemID: item.id),
+          connection: emby.cacheIdentity, expected: expected, strict: item.strict, remoteOnly: false)
         let result = try await self.serverPool.recovering {
-          try await emby.trailerInfo(for: item.id, expected: expected, strict: item.strict)
+          try await self.scope.items.trailers.value(for: key, validate: { try emby.validateForReading() }) {
+            guard let detail = try await emby.trailerInfo(for: item.id, expected: expected, strict: item.strict)
+            else { return nil }
+            let verified = LibraryTrailer.Copy(detail.serverItem(), expected: expected)
+            return .init(file: (detail.localTrailerCount ?? 0) > 0 ? .emby : nil,
+              video: detail.remoteTrailer, tmdbID: verified.tmdbID, strict: verified.strict)
+          }
         }
-        guard case .success(let detail?) = result else { continue }
-        let verified = LibraryTrailer.Copy(detail.serverItem(), expected: expected)
+        guard case .success(let hint?) = result else { continue }
         var entry = LibraryTrailer(
-          server: server, itemID: item.id, expected: expected, strict: verified.strict,
-          file: local == nil && (detail.localTrailerCount ?? 0) > 0 ? .emby : nil,
-          video: detail.remoteTrailer, tmdbID: verified.tmdbID ?? item.tmdbID)
+          server: server, itemID: item.id, expected: expected, strict: hint.strict,
+          file: local == nil ? hint.file : nil, video: hint.video, tmdbID: hint.tmdbID ?? item.tmdbID)
         if entry.hasLocal {
           entry.video = entry.video ?? remote?.video
           entry.tmdbID = entry.tmdbID ?? remote?.tmdbID
@@ -2340,10 +2406,50 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     return Dictionary(items.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
   }
 
+  /// 只供识别用。按文件号查到单集时不缓存文件关系，下次仍核对所属剧，再复用整剧身份。
+  private func displayWork(
+    _ id: String, server: PlaybackServer, connection: any MediaServerConnection,
+    batch: Bool = false, refresh: Bool
+  ) async throws -> ServerMediaItem? {
+    // 卡片持有的是加载列表时的连接。个人直连就绪后，仍属同一目标才按当前连接读写缓存。
+    guard let server = serverPool.currentServer(named: server.name, destination: server.destination)
+    else { throw CancellationError() }
+    let key = PlaybackItemCache.WorkKey(item: .init(server: server, itemID: id),
+      connection: connection.cacheIdentity, batch: batch)
+    let works = scope.items.works
+    if refresh { works.invalidate { $0.item == key.item } }
+    return try await works.value(for: key, validate: {
+      try scope.check()
+      try connection.validateForReading()
+      guard serverPool.currentServer(named: server.name, destination: server.destination)?.identity == server.identity
+      else { throw CancellationError() }
+    }) {
+      let item: ServerMediaItem?
+      if refresh, let mp = connection as? MoviePilotServerConnection {
+        item = try await mp.client.detail(id, timeout: MediaServerHTTP.quickTimeout, forceRefresh: true)?.item()
+      } else if batch {
+        item = try await connection.items(ids: [id]).first { $0.id == id }
+      } else {
+        item = try await connection.item(id: id, timeout: MediaServerHTTP.quickTimeout)
+      }
+      guard let item, item.id == key.item.itemID else { return nil }
+      var summary = ServerMediaItem(id: item.id, kind: item.kind, name: item.name,
+        hasFile: false, externalIDs: item.externalIDs, seriesID: item.seriesID)
+      summary.addedAt = item.addedAt
+      return summary
+    }
+  }
+
   /// 仅聚焦停留和用户操作允许单条读取，列表里即使只有一张卡也不逐条请求详情。
-  func libraryCardItem(server: PlaybackServer, itemID: String) async -> ServerMediaItem? {
+  func libraryCardItem(
+    server: PlaybackServer, itemID: String, identityOnly: Bool = false, refresh: Bool = false
+  ) async -> ServerMediaItem? {
     try? await withPlaybackAccess {
       try await serverPool.withNamedConnection(to: server) { connection in
+        if identityOnly {
+          return try await self.displayWork(itemID, server: server, connection: connection,
+            batch: connection.capabilities.contains(.batchItemLookup), refresh: refresh)
+        }
         let item: ServerMediaItem?
         if connection.capabilities.contains(.batchItemLookup) {
           item = try await connection.items(ids: [itemID]).first { $0.id == itemID }
@@ -2370,7 +2476,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// 详情和搜索在关闭应用内播放时仍可用，不能依赖播放预载。
   func lookupServerWork(
     serverName: String, itemID: String, destination: PlaybackServer.Destination?,
-    focusedItem: ServerMediaItem? = nil
+    focusedItem: ServerMediaItem? = nil, refresh: Bool = false
   ) async -> (identity: MediaInfo?, title: String?, type: String, itemID: String)? {
     guard scope.canContinue,
       let catalog = try? await serverPool.catalog(),
@@ -2382,11 +2488,14 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       let work = try? await self.serverPool.withNamedConnection(to: server) { connection -> ServerMediaItem? in
         let item: ServerMediaItem?
         if let focusedItem { item = focusedItem }
-        else { item = try await connection.item(id: itemID, timeout: MediaServerHTTP.quickTimeout) }
+        else { item = try await self.displayWork(itemID, server: server, connection: connection, refresh: refresh) }
         guard let item, item.id == server.playbackItemID(itemID) else { return nil }
         switch item.kind {
         case .episode:
-          return await PlaybackMetadataLookup.seriesItem(for: item, on: connection, scope: self.scope)
+          guard let parent = item.seriesID,
+            let series = try await self.displayWork(parent, server: server, connection: connection, refresh: refresh),
+            series.kind == .series, series.id == parent else { return nil }
+          return series
         case .movie, .series: return item
         case .video, .other: return nil
         }

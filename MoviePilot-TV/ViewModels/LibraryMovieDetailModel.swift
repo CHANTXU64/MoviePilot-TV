@@ -48,6 +48,13 @@ final class LibraryMovieDetailModel: ObservableObject {
     self.movie = movie
     coordinator = api.sessionScope.playbackCoordinator
     similar.objectWillChange.sink { [weak self] in self?.objectWillChange.send() }.store(in: &observations)
+    coordinator.changedLibraryEpisodes.sink { [weak self] entry in
+      guard let self, directory?.series == entry.series, directory?.file(entry.id) != nil else { return }
+      directory = nil
+      directoryError = "分集已变化，请重新读取媒体库详情"
+      // 复用详情页的刷新任务。当前页立即重读，被覆盖的页面在重新激活时重读。
+      progressRevision += 1
+    }.store(in: &observations)
     coordinator.watchStateChanging.sink { [weak self] change in
       guard let self, automaticallySelectsEpisode, concerns(change) else { return }
       pendingProgressChange = change
@@ -97,8 +104,37 @@ final class LibraryMovieDetailModel: ObservableObject {
 
   func openTMDB(using handler: MediaActionHandler, source: MediaActionSource?) async -> MediaInfo? {
     guard isCurrent, api.requireDetailAccess() else { return nil }
-    return await handler.getTMDBJumpTarget(
-      for: presentation, useSharedMapping: false, refreshRecognition: true, source: source)
+    let media = presentation
+    let session = api.sessionSnapshot()
+    let history = api.sessionScope.libraryRecognition
+    // 只有同一目标、同一条目、完全相同的识别输入才与卡片共享历史。文件编号不能替代整剧编号。
+    let input = headerCard.map { LibraryRecognitionInput($0) }
+    var key: String?
+    var match: Int?
+    if serverTMDBID == nil, !movie.isVideo, standalone == nil, let input, !input.id.isEmpty,
+      input.title == media.title, input.year == media.year, input.type == media.type,
+      let namespace = coordinator.recognitionNamespace(for: movie.server) {
+      let candidate = input.key(namespace)
+      key = candidate
+      if let id = history.match(candidate, account: api.accountData), !history.shouldCheck(candidate) {
+        let rejected = await api.rejectedRecognitionTargets(for: input.origin)
+        guard !Task.isCancelled, api.isSessionUnchanged(from: session), isCurrent,
+          serverTMDBID == nil, api.accessPolicy.canViewDetails else { return nil }
+        if rejected.contains(where: { $0.id == id && $0.type == MediaTitleMatching.mediaKind(input.type) }) {
+          history.forgetMatch(candidate, account: api.accountData)
+        } else if history.match(candidate, account: api.accountData) == id {
+          match = id
+        }
+      }
+    }
+    let result = await handler.getTMDBJumpTarget(
+      for: media, targetTmdbId: match, useSharedMapping: false, retryRecognitionMiss: true, source: source)
+    guard !Task.isCancelled, api.isSessionUnchanged(from: session), isCurrent,
+      serverTMDBID == media.tmdb_id, title == media.title, year == media.year else { return nil }
+    if match == nil, let key, let id = result?.tmdb_id {
+      history.record(id, key: key, account: api.accountData)
+    }
+    return result
   }
 
   var loadingEpisodes: Bool {

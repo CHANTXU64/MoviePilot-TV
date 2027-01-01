@@ -148,7 +148,7 @@ final class SubtitleDownloadViewModel: ObservableObject, Identifiable {
     directoryError = nil
     defer { isLoadingDirectories = false }
     do {
-      let directories = try await apiService.fetchDownloadDirectories()
+      let directories = try await apiService.fetchDownloadDirectoriesOptions()
       guard state != .closed, isSessionValid, !Task.isCancelled else { return }
       self.directories = directories
       directoryError = nil

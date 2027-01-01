@@ -134,7 +134,7 @@ private struct RecommendRootContent: View {
     .task(id: isSelected) {
       viewModel.setPageActive(isSelected)
       guard isSelected else { return }
-      await viewModel.refreshSources()
+      await viewModel.refreshSources(forceRefresh: false)
     }
   }
 }

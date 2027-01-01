@@ -121,6 +121,15 @@ final class PlaybackScope {
   let strmReachability = STRMReachability()
   let removedDestinations = PassthroughSubject<[MediaLibraryServer], Never>()
   let catalogChanges = PassthroughSubject<Void, Never>()
+  let changedLibraryEpisodes = PassthroughSubject<LibraryQueuedEpisode, Never>()
+
+  func libraryEpisodeChanged(_ entry: LibraryQueuedEpisode) {
+    guard canContinue, let server = catalog?.server(named: entry.series.server.name),
+      server.destination == entry.series.server.destination else { return }
+    items.invalidateEpisode(entry.id, seriesID: entry.series.id, on: server)
+    changedLibraryEpisodes.send(entry)
+  }
+
   fileprivate(set) var catalog: PlaybackServerCatalog? {
     didSet {
       if oldValue != catalog { catalogChanges.send() }
@@ -290,7 +299,8 @@ final class PlaybackScope {
     self.now = now
     // 展示名和原名独立刷新。浏览时可沿用上次命中，播放仍须重新验盘。
     discHints = CoalescingCache(ttl: 300, capacity: 96, renewsTTLOnAccess: false,
-      retainsExpiredValues: true, cancelsAbandonedLoads: true, now: now)
+      retainsExpiredValues: true, cancelsAbandonedLoads: true,
+      ttlForValue: { !$0.partial && !$0.records.isEmpty ? 3600 : 300 }, now: now)
     discRecords = CoalescingCache(ttl: 60, capacity: 16, renewsTTLOnAccess: false,
       cancelsAbandonedLoads: true, ttlForValue: { $0.partial ? nil : 60 }, now: now)
     discInventories = CoalescingCache(ttl: 60, capacity: 24, renewsTTLOnAccess: false, retainsExpiredValues: true,

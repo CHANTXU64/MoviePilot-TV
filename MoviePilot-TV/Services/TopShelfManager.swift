@@ -226,7 +226,7 @@ final class TopShelfManager: ObservableObject {
     guard !Task.isCancelled, !isSynchronizationDeferred, apiService.session.canMaintainAccount else { return }
     guard updateBackendAvailability() else { return }
     let fetchRecommendations = self.fetchRecommendations ?? { [apiService] path in
-        try await apiService.fetchRecommend(path: path, page: 1)
+        try await apiService.fetchRecommend(path: path, page: 1, forceRefresh: true)
       }
     let fetchSubscriptionShares = self.fetchSubscriptionShares ?? { [apiService] path in
       try await apiService.fetchSubscriptionShares(path: path, page: 1).map { share in
@@ -632,7 +632,7 @@ final class TopShelfManager: ObservableObject {
 
   private func refreshSources(using apiService: APIService) async -> Bool {
     let fetchSources = self.fetchSources ?? { [apiService] in
-        try await apiService.fetchRecommendSources()
+        try await apiService.fetchRecommendSources(forceRefresh: true)
       }
     if selection?.exploration != nil { return !Task.isCancelled }
     let snapshot = apiService.sessionSnapshot()

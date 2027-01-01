@@ -198,6 +198,29 @@ final class CoalescingCacheTests: XCTestCase {
     XCTAssertEqual(cache.cachedValue(for: "series"), queue)
   }
 
+  func testLightweightRequestOnlyRetainsResponseWhenJoinedByDetail() async throws {
+    let cache = CoalescingCache<String, String>(ttl: 60, capacity: 2)
+    let gate = LoadGate()
+    let first = Task {
+      try await cache.value(for: "key", retainResult: false, validate: {}) {
+        await gate.wait()
+        return "shared"
+      }
+    }
+    await gate.waitForArrival()
+    let joined = Task {
+      try await cache.value(for: "key", validate: {}, load: { "duplicate" })
+    }
+    await Task.yield()
+    gate.open()
+    let result = try await joined.value
+    _ = try await first.value
+    XCTAssertEqual(result, "shared")
+    XCTAssertEqual(cache.cachedValue(for: "key"), "shared")
+    _ = try await cache.value(for: "light", retainResult: false, validate: {}, load: { "one-off" })
+    XCTAssertNil(cache.cachedValue(for: "light"))
+  }
+
   func testConcurrentReadsShareOneInFlightLoad() async throws {
     let cache = CoalescingCache<String, String>(ttl: 60, capacity: 10)
     let gate = LoadGate()

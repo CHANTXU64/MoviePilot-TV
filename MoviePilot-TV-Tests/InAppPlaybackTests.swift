@@ -21949,6 +21949,9 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(matched?.tmdb_id, 444)
     XCTAssertEqual(titleSearchCount(), 2, "主动按 TMDB 可以重试上一次未命中的识别")
     XCTAssertNil(matched?.libraryMovie)
+    let repeated = await model.openTMDB(using: handler, source: nil)
+    XCTAssertEqual(repeated?.tmdb_id, 444)
+    XCTAssertEqual(titleSearchCount(), 2, "再次打开复用成功结果")
     PlaybackPreferences.setInAppPlaybackEnabled(false)
     XCTAssertEqual(home.continueWatchingAction(for: guessed, server: "a"), .detail)
     XCTAssertNil(model.playbackTarget)
@@ -21985,6 +21988,11 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(model.crew.first?.job, "导演")
     XCTAssertTrue(model.facts.contains("科幻"))
     XCTAssertTrue(model.fileSummary.first?.contains("H264") == true)
+    api.sessionScope.playbackCoordinator.invalidateItemDetails()
+    let reopened = LibraryMovieDetailModel(api: api, movie: entry)
+    await reopened.load()
+    XCTAssertEqual(reopened.fileSummary, model.fileSummary)
+    XCTAssertEqual(reopened.cast.first?.character, "主角")
     XCTAssertNotNil(model.background(allowsRequests: true).backdrop.url)
     XCTAssertEqual(model.similarSource?.tmdb_id, 222)
     await model.similar.refresh()
@@ -27097,6 +27105,13 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(info.tmdb_id, 777)
     XCTAssertEqual(info.type, "电影")
     XCTAssertEqual(info.title, "某片")
+    let count = PlaybackURLProtocol.stub.requests().filter { $0.url.lastPathComponent == "m1" }.count
+    let reopened = await coordinator.resumeItemIdentity(serverName: "emby", itemID: "m1")
+    XCTAssertEqual(reopened?.tmdb_id, 777)
+    XCTAssertEqual(PlaybackURLProtocol.stub.requests().filter { $0.url.lastPathComponent == "m1" }.count, count)
+    PlaybackURLProtocol.stub.configure { $0.items["\(Self.lan)|m1"] = Self.movie(id: "m1", tmdb: "888") }
+    let updated = await coordinator.lookupServerWork(serverName: "emby", itemID: "m1", destination: nil, refresh: true)
+    XCTAssertEqual(updated?.identity?.tmdb_id, 888)
   }
 
   /// 应用内播放不可用（后端太旧）时也要能认出身份：详情入口正是这种时候才走的，
@@ -36829,6 +36844,81 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(streams.selected, ["mp|42|v42"])
     XCTAssertEqual(mpReads.map(mpQuery), [["server": "mp", "itemid": "42"]], "起播复用刚查过的详情")
     assertNoAdministrativePlaybackRequests()
+  }
+
+  func testLibraryEpisodeReplacementInvalidatesSameCountDirectoryAndRefreshesOpenDetail() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let (coordinator, api, streams) = mpPlayback()
+    _ = try await mpConnection(coordinator)
+    let server = try XCTUnwrap(coordinator.favoriteCatalog?.server(named: "mp"))
+    let origin = MediaLibraryServer(name: "mp", destination: server.destination)
+    let card = MediaServerPlayItem(id: "s1", title: "片段", type: "电视剧", server_type: .jellyfin,
+      item_id: FlexibleString("s1"), item_type: "Series")
+    let movie = LibraryMovie(server: origin, itemID: "s1", card: card, library: nil)
+    let model = LibraryMovieDetailModel(api: api, movie: movie)
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|s1"] = Self.mpSeries
+      $0.browse["mp|seasons|s1"] = "[\(Self.mpSeason)]"
+      $0.browse["mp|season-episodes|s1|season1"] = "[\(Self.mpEpisode)]"
+    }
+    await model.load(revision: 0)
+    let directory = try XCTUnwrap(model.directory)
+    let entry = LibraryQueuedEpisode(directory: directory, id: "e1")
+    XCTAssertEqual(model.playbackTarget?.itemID, "e1")
+    PlaybackURLProtocol.stub.configure { $0.browseStatus["mp|detail|e1"] = 502 }
+    do {
+      _ = try await coordinator.libraryEpisodeOptions(entry)
+      XCTFail("临时故障不能继续选版")
+    } catch PlaybackError.episodeUnavailable {
+      XCTFail("临时故障不能当成文件消失")
+    } catch {}
+    XCTAssertEqual(model.progressRevision, 0)
+    XCTAssertEqual(model.playbackTarget?.itemID, "e1")
+    PlaybackURLProtocol.stub.configure {
+      $0.browseStatus["mp|detail|e1"] = 404
+      $0.browse["mp|season-episodes|s1|season1"] = "[\(Self.mpEpisode.replacingOccurrences(of: "e1", with: "e1b"))]"
+    }
+    do {
+      _ = try await coordinator.libraryEpisodeOptions(entry)
+      XCTFail("已消失的文件不能继续选版")
+    } catch PlaybackError.episodeUnavailable {}
+    XCTAssertNil(model.playbackTarget)
+    XCTAssertNotNil(model.problem)
+    XCTAssertEqual(model.progressRevision, 1)
+    let reopened = LibraryMovieDetailModel(api: api, movie: movie)
+    await reopened.load(revision: 0)
+    XCTAssertEqual(reopened.playbackTarget?.itemID, "e1b", "重新进页不能再命中失效清单")
+    await model.load(revision: model.progressRevision)
+    XCTAssertEqual(model.playbackTarget?.itemID, "e1b")
+    XCTAssertNil(model.problem)
+    XCTAssertTrue(streams.selected.isEmpty, "重新加载不等于同意播放替换后的文件")
+  }
+
+  func testLibraryDirectoryReusesCompleteSeasonsButRefreshesMembershipAndProgress() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let (coordinator, api, _) = mpPlayback()
+    let home = HomeViewModel(apiService: api)
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|seasons|s1"] = "[\(Self.mpSeason)]"
+      $0.browse["mp|season-episodes|s1|season1"] = "[\(Self.mpEpisode)]"
+    }
+    await home.refreshData(includeContinueWatching: false)
+    let folder = try movieFolder(home, server: "mp")
+    let series = LibrarySeries(server: folder.server, id: "s1")
+    func reads(_ name: String) -> Int { mpReads.filter { $0.url.path.hasSuffix("/" + name) }.count }
+    for _ in 0..<2 {
+      let result = try await coordinator.libraryDirectory(series)
+      XCTAssertEqual(result.rows.map(\.id), ["e1"])
+    }
+    XCTAssertEqual(reads("seasons"), 2)
+    XCTAssertEqual(reads("season-episodes"), 1)
+    _ = try await coordinator.libraryDirectory(series, refresh: true)
+    XCTAssertEqual(reads("season-episodes"), 2)
+    coordinator.refreshWatchMark(.unknown)
+    _ = try await coordinator.libraryDirectory(series)
+    XCTAssertEqual(reads("season-episodes"), 3)
+    _ = try await coordinator.queueDirectory(series, refresh: false)
+    XCTAssertEqual(reads("season-episodes"), 4, "创建播放队列不使用浏览快照")
   }
 
   func testLibrarySeriesEpisodeAndSeasonAnchorToParentWithoutRecognition() async throws {

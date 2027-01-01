@@ -3551,9 +3551,13 @@ class MediaDetailViewModel: ObservableObject {
   /// 不能只给一句通用失败提示；其余错误保持通用提示。
   @Published private(set) var unsubscribeFailureMessage: String?
 
+  private var subscriptionHandoffStart: ContinuousClock.Instant?
+  nonisolated static let subscriptionRefreshSeconds = 60
+
   /// 预加载任务引用（由 View 注入，共享识别结果和订阅状态）
   var preloadTask: MediaPreloadTask? {
     didSet {
+      if oldValue !== preloadTask { subscriptionHandoffStart = nil }
       // 首次查到未订阅由详情本身查库。轮询、通知、手动取消都可能结束已有订阅。
       subscriptionObservation = preloadTask?.$isSubscribed
         .compactMap { $0 }.removeDuplicates().dropFirst()
@@ -3810,6 +3814,16 @@ class MediaDetailViewModel: ObservableObject {
       return true
     }
 
+    // 完整详情和分季可能先后就绪。两者共用本次交接边界，最多回看一个页面刷新周期。
+    let verifiedSince: ContinuousClock.Instant?
+    if forceRefresh {
+      verifiedSince = nil
+    } else {
+      let start = subscriptionHandoffStart ?? preloadTask?.takeSubscriptionHandoff() ?? .now
+      subscriptionHandoffStart = start
+      verifiedSince = max(start, .now - .seconds(Self.subscriptionRefreshSeconds))
+    }
+
     // 使用 TaskGroup 或并发 Task 同时刷新全局和分季订阅
     var resultCount = 0
     var didRefreshAll = true
@@ -3820,12 +3834,13 @@ class MediaDetailViewModel: ObservableObject {
         let preloadTask = self.preloadTask
         group.addTask {
           if let preloadTask {
-            return await preloadTask.refreshDirectSubscription(for: detail, forceRefresh: forceRefresh)
+            return await preloadTask.refreshDirectSubscription(
+              for: detail, forceRefresh: forceRefresh, verifiedSince: verifiedSince)
           }
           do {
             _ = try await self.apiService.checkSubscription(
               media: detail,
-              forceRefresh: forceRefresh
+              forceRefresh: forceRefresh, verifiedSince: verifiedSince
             )
             return true
           } catch {
@@ -3838,7 +3853,7 @@ class MediaDetailViewModel: ObservableObject {
       // 刷新分季订阅状态
       if let seasonVM = preloadTask?.seasonViewModel {
         group.addTask {
-          await seasonVM.checkSubscriptionStatus(forceRefresh: true)
+          await seasonVM.checkSubscriptionStatus(forceRefresh: forceRefresh, verifiedSince: verifiedSince)
         }
       }
 

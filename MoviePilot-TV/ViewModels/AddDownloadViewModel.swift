@@ -203,8 +203,8 @@ class AddDownloadViewModel: ObservableObject {
     defer { isLoading = false }
 
     do {
-      async let downloadersTask = apiService.fetchDownloadClients()
-      async let directoriesTask = apiService.fetchDownloadDirectories()
+      async let downloadersTask = apiService.fetchDownloadClientsOptions()
+      async let directoriesTask = apiService.fetchDownloadDirectoriesOptions()
       let (fetchedDownloaders, fetchedDirectories) = try await (
         downloadersTask, directoriesTask
       )

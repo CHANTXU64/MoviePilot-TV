@@ -240,7 +240,7 @@ class TransferHistoryViewModel: ObservableObject {
       return
     }
     do {
-      let storages = try await apiService.fetchStorages()
+      let storages = try await apiService.fetchStoragesOptions()
       guard !Task.isCancelled, generation == queryGeneration, apiService.accessPolicy.canViewHistory else { return }
       storageDict = Self.storageNames(storages)
     } catch is CancellationError {

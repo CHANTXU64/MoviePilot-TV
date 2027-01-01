@@ -361,9 +361,9 @@ class SubscribeSheetViewModel: ObservableObject {
     // 2. 加载配置选项
     do {
       if !isNewSubscription, try !canEditSubscription(original) { return false }
-      async let sitesTask = apiService.fetchSites()
-      async let downloadersTask = apiService.fetchDownloadClients()
-      async let directoriesTask = apiService.fetchDownloadDirectories()
+      async let sitesTask = apiService.fetchSitesOptions()
+      async let downloadersTask = apiService.fetchDownloadClientsOptions()
+      async let directoriesTask = apiService.fetchDownloadDirectoriesOptions()
 
       let (s, d, dir) = try await (sitesTask, downloadersTask, directoriesTask)
       try apiService.validateSessionSnapshot(sessionSnapshot)
@@ -422,7 +422,7 @@ class SubscribeSheetViewModel: ObservableObject {
       defer { if !Task.isCancelled { self?.filterGroupTask = nil } }
       do {
         try apiService.validateSessionSnapshot(snapshot)
-        let groups = try await apiService.fetchFilterRuleGroups()
+        let groups = try await apiService.fetchFilterRuleGroupsOptions()
         try apiService.validateSessionSnapshot(snapshot)
         guard let self else { return }
         guard canPublishLoadResult(from: snapshot), !shouldRollbackCreatedSubscription,

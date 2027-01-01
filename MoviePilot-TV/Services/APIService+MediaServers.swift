@@ -325,9 +325,16 @@ extension APIService {
   /// - 对应前端: 同 `browseMediaServer`（`mediaserver/filters`）
   /// - 备注: v3.2.10 起才有；后端读不到媒体服务器时也回空列表。
   func fetchMediaServerFilters(server: MediaLibraryServer, libraryID: String) async throws -> MediaServerFilterOptions {
-    let data = try await libraryData(
-      on: server, path: "/mediaserver/filters", params: ["server": server.name, "library_id": libraryID])
-    return try await decodeOrUnwrap(MediaServerFilterOptions.self, from: data)
+    guard canBrowseLibrary(on: server) else { throw CancellationError() }
+    let result = try await sessionCachedValue(
+      sessionScope.reads.filters, key: .init(server: server, libraryID: libraryID)
+    ) {
+      let data = try await self.libraryData(
+        on: server, path: "/mediaserver/filters", params: ["server": server.name, "library_id": libraryID])
+      return try await self.decodeOrUnwrap(MediaServerFilterOptions.self, from: data)
+    }
+    guard canBrowseLibrary(on: server) else { throw CancellationError() }
+    return result
   }
 
   /// 查询媒体是否已入库，返回媒体服务器中的条目（MoviePilot 媒体库同步表），未入库为 nil。
@@ -339,6 +346,16 @@ extension APIService {
   ///   v3.2.6 起 `data.item.server` 是条目所属服务器的配置名称，与 ID 取自同一条记录；更早的版本或旧缓存没有这个键，
   ///   这时配置多台服务器需要调用方逐台确认归属。服务器名称只是候选，不代替逐台查找。
   func fetchMediaServerItemRef(media: MediaInfo, sourceSeason: Int? = nil) async throws -> MediaServerItemRef? {
+    let spec = backendEndpoints.mediaServerExistsEndpoint(identity: media.identity, media: media)
+    var params = spec.params
+    if let sourceSeason { params["season"] = String(sourceSeason) }
+    let endpoint = try buildEndpoint(path: spec.path, params: params)
+    return try await sessionCachedValue(sessionScope.reads.existence, key: endpoint) {
+      try await self.readMediaServerItemRef(media: media, sourceSeason: sourceSeason)
+    }
+  }
+
+  private func readMediaServerItemRef(media: MediaInfo, sourceSeason: Int?) async throws -> MediaServerItemRef? {
     struct MediaServerExistsData: Decodable {
       let item: [String: String]?
     }

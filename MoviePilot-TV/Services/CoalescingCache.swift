@@ -36,6 +36,8 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
     weak var pendingInterest: PendingInterest?
     let group: UUID?
     var mayStore = true
+    // 补图也能参与详情读取。只要有详情消费者加入，就保留完整响应。
+    var retainsResult = false
     let generation: UInt64
     /// 同 key 在本次之后发起的下一个加载。
     var successor: Flight?
@@ -97,6 +99,7 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
   }
 
   private struct Entry {
+    let receivedAt = ContinuousClock.now
     let value: Value
     let generation: UInt64
     /// 强刷期间和失败后仍可展示旧值，但不能把它当作最近一次核对成功的结果。
@@ -153,6 +156,7 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
     flightGroup: UUID? = nil,
     acceptsCachedValue: (Value) -> Bool = { _ in true },
     checkJoinedValue: Bool = false,
+    retainResult: Bool = true,
     validate: () throws -> Void,
     onInvalidatedFailure: (Error) -> Void = { _ in },
     shouldStore: @escaping @MainActor () -> Bool = { true },
@@ -179,6 +183,7 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
       } else {
         flight = startFlight(for: identifier, refreshing: startsNewLoad, shouldStore: shouldStore, load: load)
       }
+      if retainResult { flight.retainsResult = true }
       firstLookup = false
 
       var result = try await flight.completion.wait()
@@ -305,6 +310,12 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
     return entry.value
   }
 
+  /// 首屏交接只接收本轮实际加载完成的结果。普通命中、续期和强刷失败都不算重新核实。
+  func wasVerified(for key: Key, since start: ContinuousClock.Instant) -> Bool {
+    guard let entry = entries[key], !entry.isRefreshFallback else { return false }
+    return entry.receivedAt >= start
+  }
+
   func isRefreshFallback(for key: Key) -> Bool {
     entries[key]?.isRefreshFallback == true
   }
@@ -345,7 +356,7 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
   private func finish(key: FlightKey, flight: Flight, result: Result<Value, Error>, shouldStore: () -> Bool) {
     // 调用方可能都已取消退出，完成时同样检查是否可以释放链尾。
     defer { releaseLatestIfSettled(for: key) }
-    guard flight.mayStore, !flight.isAbandoned, flight.successor == nil, flight.generation == generation,
+    guard flight.retainsResult, flight.mayStore, !flight.isAbandoned, flight.successor == nil, flight.generation == generation,
       case .success(let value) = result
     else { return }
     // 读取仍然有效，但分区已变时，只交给本轮调用者，不能留给后来切回原分区的请求。
@@ -375,6 +386,12 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
     guard activeCallers[key] == nil, latest(for: key)?.isFinished == true else { return }
     latestFlights[key.item]?.removeAll { $0.group == key.group }
     if latestFlights[key.item]?.isEmpty == true { latestFlights.removeValue(forKey: key.item) }
+  }
+
+  /// 用已核实的上游结果更新派生缓存，等候旧读取的调用方改读新值。
+  func replace(_ value: Value, for key: Key) {
+    invalidate(key)
+    _ = store(value, for: key)
   }
 
   private func store(_ value: Value, for key: Key) -> Bool {

@@ -29,7 +29,17 @@ class StatusViewModel: ObservableObject {
     hasCompletedInitialLoad ? "未获取" : "正在获取…"
   }
 
-  func refreshAllData() async {
+  // 页面可以保留上次完整快照。强刷期间或失败后，轮询只认重新核实的值。
+  private func readMetric<Value: Sendable>(
+    _ cache: CoalescingCache<String, Value>, key: String, isPolling: Bool,
+    load: @escaping @MainActor () async throws -> Value
+  ) async throws -> Value {
+    try await apiService.sessionCachedValue(
+      cache, key: key, forceRefresh: !isPolling,
+      acceptsCachedValue: { _ in !cache.isRefreshFallback(for: key) }, load: load)
+  }
+
+  func refreshAllData(isPolling: Bool = false) async {
     guard apiService.canRequestSuperUserEndpoints else {
       statistic = nil
       storage = nil
@@ -42,8 +52,13 @@ class StatusViewModel: ObservableObject {
     let sessionSnapshot = apiService.sessionSnapshot()
     // 刷新统计信息
     do {
-      async let stat = apiService.fetchStatistic()
-      async let stor = apiService.fetchStorage()
+      let reads = apiService.sessionScope.reads
+      async let stat = readMetric(reads.statistics, key: "counts", isPolling: isPolling) {
+        try await self.apiService.fetchStatistic()
+      }
+      async let stor = readMetric(reads.space, key: "space", isPolling: isPolling) {
+        try await self.apiService.fetchStorage()
+      }
       async let down = apiService.fetchDownloaderInfo()
 
       let values = try await (stat, stor, down)

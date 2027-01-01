@@ -12,6 +12,8 @@ nonisolated struct MediaIdentity: Hashable {
 nonisolated enum MediaIdentifier {
   private static let builtInSources = ["themoviedb", "douban", "bangumi", "anilist"]
 
+  static func isBuiltIn(_ source: String) -> Bool { builtInSources.contains(source) }
+
   static func normalizeSource(_ source: String?) -> String? {
     guard let source = normalizedString(source)?.lowercased() else { return nil }
     return source == "tmdb" ? "themoviedb" : source

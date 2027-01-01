@@ -3913,6 +3913,9 @@ final class EpisodeTrialServiceTests: XCTestCase {
       let added = await service.addFilterRules()
       XCTAssertEqual(added, .ready)
       XCTAssertTrue(service.hasSeenFilterGroup)
+      let first = EpisodeTrialRuleViewModel(service: service, apiService: api)
+      await first.load()
+      XCTAssertEqual(first.trialGroupStatus, .present)
       backend.removeRuleGroup(name: EpisodeTrialFilterProvisioning.groupName)
       let writes = backend.ruleWriteAttemptCount
 
@@ -3932,6 +3935,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
       let editor = EpisodeTrialRuleViewModel(service: service, apiService: api)
       await editor.load()
       XCTAssertEqual(editor.trialGroupStatus, .missing(wasDeleted: true), "设置页说明是被删了")
+      XCTAssertTrue(service.needsFilterGroupDeletedNotice(for: request.key), "旧的选项不能清掉删除提示")
       await editor.addTrialGroup()
       XCTAssertEqual(editor.trialGroupStatus, .present)
       XCTAssertNil(editor.addTrialGroupError)

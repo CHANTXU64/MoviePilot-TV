@@ -33,6 +33,154 @@ final class MediaCacheTests: XCTestCase {
     stub.set(path, Data(json.utf8), statusCode: statusCode)
   }
 
+  func testReorganizeRereadsDirectoryAndStopsWhenDefaultOrStorageChanges() async throws {
+    let user = Token(access_token: "cache-token", token_type: "bearer", super_user: FlexibleBool(true),
+      permissions: nil, user_id: 601, user_name: "cache-user", avatar: nil)
+    service.replaceSessionForTesting(
+      baseURL: "http://media-cache-tests.local", token: user.access_token, currentUser: user)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.7")
+    let directories = "/api/v1/storage/directories"
+    let storages = "/api/v1/system/setting/public/Storages"
+    func update(_ action: String, _ instance: String) {
+      stubResponse(directories,
+        #"[{"library_path":"/media","library_storage":"nas","transfer_type":"\#(action)"}]"#)
+      stubResponse(storages, #"{"value":[{"name":"盘","id":"\#(instance)","type":"nas"}]}"#)
+    }
+    func editor() async -> ReorganizeViewModel {
+      let model = ReorganizeViewModel(logIds: [10], fileItem: nil, apiService: service)
+      await model.loadConfig()
+      XCTAssertNil(model.loadErrorMessage)
+      model.selectTargetPath("/media")
+      return model
+    }
+    update("move", "one")
+    let first = await editor()
+    XCTAssertEqual(first.form.transfer_type, "move")
+    update("copy", "one")
+    let submitted = await first.submit(background: true)
+    XCTAssertFalse(submitted)
+    XCTAssertTrue(first.errorMessage?.contains("已变化") == true)
+    let second = await editor()
+    XCTAssertEqual(second.form.transfer_type, "copy")
+    XCTAssertEqual(second.form.target_storage, "one")
+    update("copy", "two")
+    let moved = await second.submit(background: true)
+    XCTAssertFalse(moved)
+    XCTAssertTrue(second.errorMessage?.contains("已变化") == true)
+    let third = await editor()
+    XCTAssertEqual(third.form.target_storage, "two")
+    XCTAssertEqual(stub.requestCount("/api/v1/transfer/manual"), 0)
+    stubResponse("/api/v1/transfer/manual", #"{"success":true,"data":{"items":[{"state":"accepted"}]}}"#)
+    let accepted = await third.submit(background: true)
+    XCTAssertTrue(accepted, third.errorMessage ?? "")
+    XCTAssertEqual(stub.requestCount("/api/v1/transfer/manual"), 1)
+    XCTAssertEqual(stub.requestCount(directories), 6)
+    XCTAssertEqual(stub.requestCount(storages), 6)
+
+    // 即使目录仍写着实例 ID，存储配置里删掉了该实例也不能按原字符串继续提交。
+    stubResponse(directories, #"[{"library_path":"/media","library_storage":"two","transfer_type":"copy"}]"#)
+    let removed = await editor()
+    XCTAssertEqual(removed.form.target_storage, "two")
+    stubResponse(storages, #"{"value":[]}"#)
+    let stale = await removed.submit(background: true)
+    XCTAssertFalse(stale)
+    XCTAssertTrue(removed.errorMessage?.contains("已变化") == true)
+    XCTAssertEqual(stub.requestCount("/api/v1/transfer/manual"), 1)
+  }
+
+  func testFirstPageUsesSourceAndPageAndRetriesEmptyResponses() async throws {
+    let tmdb = "/api/v1/tmdb/person/credits/30"
+    let douban = "/api/v1/douban/person/credits/30"
+    stubResponse(tmdb, "[]")
+    _ = try await service.fetchPersonCredits(personId: "30", source: "themoviedb")
+    for path in [tmdb, douban] { stubResponse(path, #"[{"title":"作品","tmdb_id":15}]"#) }
+    for _ in 0..<2 {
+      _ = try await service.fetchPersonCredits(personId: "30", source: "themoviedb")
+      _ = try await service.fetchPersonCredits(personId: "30", source: "douban")
+      _ = try await service.fetchPersonCredits(personId: "30", source: "douban", page: 2)
+    }
+    XCTAssertEqual(stub.requestCount(tmdb), 2)
+    XCTAssertEqual(stub.requestCount(douban), 3)
+  }
+
+  func testPeopleCollectionsRecommendationsAndFormOptionsAreShared() async throws {
+    let person = "/api/v1/tmdb/person/30"
+    let collection = "/api/v1/tmdb/collection/20"
+    let related = "/api/v1/bangumi/recommend/15"
+    let directories = "/api/v1/download/paths"
+    stubResponse(person, #"{"name":"演员","id":30}"#)
+    stubResponse(collection, #"[{"title":"作品"}]"#)
+    stubResponse(related, #"[{"title":"推荐"}]"#)
+    stubResponse(directories, #"[{"name":"默认"}]"#)
+    for _ in 0..<2 {
+      _ = try await service.fetchPersonDetail(personId: "30", source: "themoviedb")
+      _ = try await service.fetchCollection(collectionId: 20, page: 1, title: "合集")
+      _ = try await service.fetchSourceRecommendations(source: "bangumi", mediaID: "15")
+      _ = try await service.fetchDownloadDirectoriesOptions()
+    }
+    for path in [person, collection, related, directories] {
+      XCTAssertEqual(stub.requestCount(path), 1, path)
+    }
+    _ = try await service.fetchDownloadDirectories()
+    XCTAssertEqual(stub.requestCount(directories), 2)
+  }
+
+  func testSeasonIdentityIgnoresTitleHintsButSeparatesSeasonZero() async throws {
+    let path = "/api/v1/media/seasons"
+    stubResponse(path, #"[{"season_number":1}]"#)
+    for title in ["全名", "别名"] {
+      let media = MediaInfo(tmdb_id: 110, title: title, type: "电视剧", year: title == "全名" ? "2024" : nil)
+      _ = try await service.getMediaSeasons(media: media)
+    }
+    XCTAssertEqual(stub.requestCount(path), 1)
+    let special = MediaInfo(tmdb_id: 110, type: "电视剧", season: 0)
+    _ = try await service.getMediaSeasons(media: special)
+    XCTAssertEqual(stub.requestCount(path), 2)
+  }
+
+  func testArtworkMissDoesNotBlockRepairAndFullDetailUpdatesPaths() async throws {
+    let path = "/api/v1/media/218"
+    stubResponse(path, "{}")
+    let missing = try await service.cachedTmdbPosterPath(tmdbID: 218, type: "电影")
+    XCTAssertNil(missing)
+    stubResponse(path, #"{"tmdb_id":218,"title":"电影","poster_path":"/a.jpg"}"#)
+    let first = try await service.cachedTmdbPosterPath(tmdbID: 218, type: "电影")
+    XCTAssertEqual(first, "/a.jpg")
+    stubResponse(path, #"{"tmdb_id":218,"title":"电影","poster_path":"/b.jpg"}"#)
+    _ = try await service.fetchMediaDetail(media: .init(tmdb_id: 218, type: "电影"))
+    let latest = try await service.cachedTmdbPosterPath(tmdbID: 218, type: "电影")
+    XCTAssertEqual(latest, "/b.jpg")
+    XCTAssertEqual(stub.requestCount(path), 3)
+  }
+
+  func testArtworkCanRecoverWhileTheFullDetailStillHasNoImage() async throws {
+    let media = MediaInfo(tmdb_id: 219, type: "电影")
+    let path = "/api/v1/media/219"
+    stubResponse(path, #"{"tmdb_id":219,"title":"电影"}"#)
+    _ = try await service.fetchMediaDetail(media: media, forceRefresh: true)
+    let empty = try await service.cachedTmdbPosterPath(tmdbID: 219, type: "电影")
+    XCTAssertNil(empty)
+    XCTAssertEqual(stub.requestCount(path), 1)
+    service.sessionScope.tmdbArtworkCache.invalidateAll()
+    stubResponse(path, #"{"tmdb_id":219,"title":"电影","poster_path":"/added.jpg"}"#)
+    let repaired = try await service.cachedTmdbPosterPath(tmdbID: 219, type: "电影")
+    XCTAssertEqual(repaired, "/added.jpg")
+    XCTAssertEqual(stub.requestCount(path), 2)
+  }
+
+  func testDoubanCapacityEvictsOneShortLivedMiss() async {
+    let cache = DoubanDirectCache(capacity: 2)
+    await cache.store(.found("11"), for: "a")
+    await cache.store(.missing, for: "b")
+    await cache.store(.found("33"), for: "c")
+    let removed = await cache.entry(for: "b")
+    let kept = await cache.entry(for: "a")
+    let added = await cache.entry(for: "c")
+    XCTAssertNil(removed)
+    XCTAssertNotNil(kept)
+    XCTAssertNotNil(added)
+  }
+
   func testEmptyEpisodeListRefreshDoesNotReplaceCachedList() async throws {
     stubResponse(
       "/api/v1/tmdb/110/1",

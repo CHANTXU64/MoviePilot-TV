@@ -531,6 +531,7 @@ class APIService: ObservableObject {
       supportsLocalMediaServer = supportsLocal
       // 同号发行版互换不会产生版本通知。先让旧目录和目标失效，再让已打开的页面重读。
       mediaServerConfigCache.invalidateAll()
+      activeSessionScope?.reads.invalidateAll()
       activeSessionScope?.playbackServerReads.invalidateAll()
       activeSessionScope?.invalidateCardStatuses()
       if !supportsLocalMediaServer { activeSessionScope?.retireLocalMediaServer() }
@@ -583,6 +584,7 @@ class APIService: ObservableObject {
     key: Key,
     forceRefresh: Bool = false,
     acceptsCachedValue: (Value) -> Bool = { _ in true },
+    retainResult: Bool = true,
     onInvalidatedFailure: (Error) -> Void = { _ in },
     load: @escaping @MainActor () async throws -> Value
   ) async throws -> Value {
@@ -591,6 +593,7 @@ class APIService: ObservableObject {
       for: key,
       forceRefresh: forceRefresh,
       acceptsCachedValue: acceptsCachedValue,
+      retainResult: retainResult,
       validate: { try validateSessionSnapshot(snapshot) },
       onInvalidatedFailure: onInvalidatedFailure
     ) { [weak self] in
@@ -600,14 +603,16 @@ class APIService: ObservableObject {
   }
 
   /// 仅用于换票时会作废在途加载的缓存。发送前等待换票导致的重建仍是首次读取。
-  private func credentialBoundValue<Value: Sendable>(
-    _ cache: CoalescingCache<String, Value>, key: String, forceRefresh: Bool = false,
+  private func credentialBoundValue<Key: Hashable & Sendable, Value: Sendable>(
+    _ cache: CoalescingCache<Key, Value>, key: Key, forceRefresh: Bool = false,
+    verifiedSince: ContinuousClock.Instant? = nil,
     load: @escaping @MainActor (MPCachedRead) async throws -> Value
   ) async throws -> Value {
     var attempt = MPCachedRead.initial
     do {
       return try await sessionCachedValue(
         cache, key: key, forceRefresh: forceRefresh,
+        acceptsCachedValue: { _ in verifiedSince.map { cache.wasVerified(for: key, since: $0) } ?? true },
         onInvalidatedFailure: { if $0 is RebuildAfterAuthentication { attempt = .replay } }
       ) { try await load(attempt) }
     } catch is RebuildAfterAuthentication {
@@ -1466,7 +1471,7 @@ class APIService: ObservableObject {
   /// - 对应前端: MoviePilot-Frontend/src/views/dashboard/AnalyticsMediaStatistic.vue
   /// - 应用场景: 首页仪表盘展示各类媒体的数量统计。
   func fetchStatistic() async throws -> Statistic {
-    let data = try await bearerRequest(endpoint: "/dashboard/statistic")
+    let data = try await bearerRequest(endpoint: "/dashboard/statistic", semantics: .freshRead)
     return try await decodeOrUnwrap(Statistic.self, from: data)
   }
 
@@ -1474,7 +1479,7 @@ class APIService: ObservableObject {
   /// - 对应前端: MoviePilot-Frontend/src/views/dashboard/AnalyticsStorage.vue
   /// - 应用场景: 首页仪表盘展示磁盘/网盘的存储使用情况。
   func fetchStorage() async throws -> Storage {
-    let data = try await bearerRequest(endpoint: "/dashboard/storage")
+    let data = try await bearerRequest(endpoint: "/dashboard/storage", semantics: .freshRead)
     return try await decodeOrUnwrap(Storage.self, from: data)
   }
 
@@ -1895,7 +1900,8 @@ class APIService: ObservableObject {
     originalTitle: String? = nil,
     season: Int? = nil,
     origin: MediaRecognitionOrigin? = nil,
-    refreshRecognition: Bool = false
+    refreshRecognition: Bool = false,
+    retryMiss: Bool = false
   ) async throws -> Int? {
     // 空白的年份、类型和“没给”是一个意思：识别对 nil 不设限，对空串却会拒掉所有带年份的候选。
     // 先统一成 nil，缓存键和实际识别用同一份输入，nil 与空串不会共用一条错误的结论。
@@ -1916,7 +1922,8 @@ class APIService: ObservableObject {
     .joined(separator: "|")
     // 手动重查和到期复查跳过已完成的结果，仍与同名的在途识别共用请求。
     let recognized = try await sessionCachedValue(
-      sessionScope.libraryRecognitionCache, key: key, acceptsCachedValue: { _ in !refreshRecognition }
+      sessionScope.libraryRecognitionCache, key: key,
+      acceptsCachedValue: { !refreshRecognition && (!retryMiss || $0 != nil) }
     ) {
       try await self.recognizeTmdbId(
         title: title, year: year, type: type, originalTitle: originalTitle, season: season,
@@ -1937,7 +1944,7 @@ class APIService: ObservableObject {
     }
     return try await cachedRecognizedTmdbId(
       title: title, year: year, type: type, originalTitle: originalTitle, season: season, origin: origin,
-      refreshRecognition: refreshRecognition)
+      refreshRecognition: refreshRecognition, retryMiss: retryMiss)
   }
 
   /// 反向缓存里这个来源已经排除的 TMDB 条目；没有来源时为空。不给服务器键时按当前会话的服务器。
@@ -1960,7 +1967,7 @@ class APIService: ObservableObject {
       userInfo: [NameRecognitionCheck.notificationUserInfoKey: check])
   }
 
-  /// TMDB 条目的海报路径（读 MoviePilot 详情），在会话里记住（`tmdbArtworkCache`），没有海报也记住。
+  /// TMDB 条目的海报路径（读 MoviePilot 详情），只保留可用的图片路径，不把空壳详情当成长效缺图。
   func cachedTmdbPosterPath(tmdbID: Int, type: String?) async throws -> String? {
     try await cachedTmdbArtwork(tmdbID: tmdbID, type: type).posterPath
   }
@@ -1975,7 +1982,7 @@ class APIService: ObservableObject {
       let media = MediaInfo(tmdb_id: tmdbID, source: "themoviedb", media_id: String(tmdbID), type: type)
       // 只要两个图片路径：详情页读过的详情直接用，没有时请求但整份详情不留在详情缓存里。
       let detail = try await self.fetchMediaDetail(media: media, storesInDetailCache: false)
-      return TmdbArtwork(posterPath: detail.poster_path, backdropPath: detail.backdrop_path)
+      return TmdbArtwork(detail, id: tmdbID)
     }
   }
 
@@ -2295,25 +2302,49 @@ class APIService: ObservableObject {
   ///   1. 推荐页面 (RecommendViewModel)：加载流行、热门、榜单等货架。
   ///   2. 发现页面 (ExploreViewModel)：按数据源分类加载列表。
   ///   3. 详情页面逻辑支撑：作为 fetchMediaRecommendations 和 fetchMediaSimilar 的底层实现，详情页不能直接调用。
-  func fetchRecommend(path: String, page: Int = 1) async throws -> [MediaInfo] {
+  func fetchRecommend(path: String, page: Int = 1, forceRefresh: Bool = false) async throws -> [MediaInfo] {
     let endpoint = try relativeBackendEndpoint(path: path, params: ["page": String(page)])
-    let data = try await bearerRequest {
-      guard self.accessPolicy.canReadRecommendation(path: endpoint) else { throw CancellationError() }
-      return endpoint
+    guard accessPolicy.canReadRecommendation(path: endpoint) else { throw CancellationError() }
+    let load: @MainActor @Sendable () async throws -> [MediaInfo] = {
+      let data = try await self.bearerRequest {
+        guard self.accessPolicy.canReadRecommendation(path: endpoint) else { throw CancellationError() }
+        return endpoint
+      }
+      return try await self.decodeOrUnwrap([MediaInfo].self, from: data)
     }
-    let items = try await decodeOrUnwrap([MediaInfo].self, from: data)
+    // 自定义、随机和实时来源保留原读取方式。用实际请求路径区分来源、类型、筛选和分页。
+    let related = ["/tmdb/recommend/", "/tmdb/similar/", "/douban/recommend/", "/bangumi/recommend/", "/anilist/recommend/"]
+    let items: [MediaInfo]
+    if page == 1, related.contains(where: { endpoint.hasPrefix($0) }) {
+      items = try await sessionCachedValue(sessionScope.reads.related, key: endpoint, forceRefresh: forceRefresh, load: load)
+    } else if page == 1, RecommendViewModel.allShelves.contains(where: { $0.id == path }) {
+      items = try await sessionCachedValue(sessionScope.reads.shelves, key: endpoint, forceRefresh: forceRefresh, load: load)
+    } else {
+      items = try await load()
+    }
     guard accessPolicy.canReadRecommendation(path: endpoint) else { throw CancellationError() }
     return items
   }
 
-  func fetchDiscoverSources() async throws -> [DiscoverSourceDescriptor] {
-    let data = try await bearerRequest(endpoint: "/discover/source")
-    return try await decodeOrUnwrap([DiscoverSourceDescriptor].self, from: data)
+  private func readPage<T: Decodable & Sendable>(
+    _ cache: CoalescingCache<String, T>, endpoint: String, first: Bool = true,
+    forceRefresh: Bool = false, preserveRecoveryFailure: Bool = false
+  ) async throws -> T {
+    let load: @MainActor @Sendable () async throws -> T = {
+      let data = try await self.bearerRequest(preserveRecoveryFailure: preserveRecoveryFailure) { endpoint }
+      return try await self.decodeOrUnwrap(T.self, from: data)
+    }
+    guard first else { return try await load() }
+    if forceRefresh { cache.removeCachedValue(forKey: endpoint) }
+    return try await sessionCachedValue(cache, key: endpoint, forceRefresh: forceRefresh, load: load)
   }
 
-  func fetchRecommendSources() async throws -> [RecommendSourceDescriptor] {
-    let data = try await bearerRequest(endpoint: "/recommend/source")
-    return try await decodeOrUnwrap([RecommendSourceDescriptor].self, from: data)
+  func fetchDiscoverSources(forceRefresh: Bool = false) async throws -> [DiscoverSourceDescriptor] {
+    try await readPage(sessionScope.reads.discovery, endpoint: "/discover/source", forceRefresh: forceRefresh)
+  }
+
+  func fetchRecommendSources(forceRefresh: Bool = false) async throws -> [RecommendSourceDescriptor] {
+    try await readPage(sessionScope.reads.recommendations, endpoint: "/recommend/source", forceRefresh: forceRefresh)
   }
 
   /// 获取订阅分享列表
@@ -2457,8 +2488,7 @@ class APIService: ObservableObject {
         "page": String(page),
         "title": title,
       ])
-    let data = try await bearerRequest(preserveRecoveryFailure: true) { endpoint }
-    return try await decodeOrUnwrap([MediaInfo].self, from: data)
+    return try await readPage(sessionScope.reads.works, endpoint: endpoint, first: page == 1, preserveRecoveryFailure: true)
   }
 
   /// 获取下载客户端列表
@@ -2467,6 +2497,12 @@ class APIService: ObservableObject {
   func fetchDownloadClients() async throws -> [DownloaderConf] {
     let data = try await bearerRequest(endpoint: "/download/clients")
     return try await decodeOrUnwrap([DownloaderConf].self, from: data)
+  }
+
+  func fetchDownloadClientsOptions() async throws -> [DownloaderConf] {
+    return try await sessionCachedValue(sessionScope.reads.clients, key: "clients") {
+      try await self.fetchDownloadClients()
+    }
   }
 
   func cachedEpisodeTrialDownloadClients(allowExpired: Bool = false) -> [DownloaderConf]? {
@@ -2726,22 +2762,31 @@ class APIService: ObservableObject {
       semantics: .mutation(method: "POST"),
       body: body
     )
+    let result: TransferSubmissionResult
     if version.confirmed != nil, MoviePilotV2Support.isLegacy(backendVersion: version) {
       // v2 正式提交只回顶层状态，Response.data 默认是空对象。预览明细不能当作提交回执。
       let response = try JSONDecoder().decode(ApiResponse<[String: JSONValue]>.self, from: data)
       guard let success = response.success, response.data?.isEmpty != false else {
         throw APIError.invalidResponse("无法核实整理提交结果")
       }
-      return TransferSubmissionResult(success: success, message: response.localizedMessage, items: [])
+      result = TransferSubmissionResult(success: success, message: response.localizedMessage, items: [])
+    } else {
+      let response = try JSONDecoder().decode(ApiResponse<ManualTransferSubmission>.self, from: data)
+      guard let success = response.success else { throw APIError.invalidResponse("缺少整理提交状态") }
+      if success, form.reorganize == true, version.confirmedSupports("v3.0.0"),
+        response.data?.items.isEmpty != false {
+        throw APIError.invalidResponse("缺少逐文件整理结果")
+      }
+      result = TransferSubmissionResult(success: success, message: response.localizedMessage,
+        items: response.data?.items ?? [])
     }
-    let response = try JSONDecoder().decode(ApiResponse<ManualTransferSubmission>.self, from: data)
-    guard let success = response.success else { throw APIError.invalidResponse("缺少整理提交状态") }
-    if success, form.reorganize == true, version.confirmedSupports("v3.0.0"),
-      response.data?.items.isEmpty != false {
-      throw APIError.invalidResponse("缺少逐文件整理结果")
+    // 部分入队也要刷新。按历史重整时，后端可能已在入队前清理旧目标。
+    if result.accepted || form.logid > 0 {
+      activeSessionScope?.reads.statistics.invalidateAll()
+      activeSessionScope?.reads.space.invalidateAll()
+      activeSessionScope?.playbackCoordinator.invalidateLibraryReads()
     }
-    return TransferSubmissionResult(success: success, message: response.localizedMessage,
-      items: response.data?.items ?? [])
+    return result
   }
 
   func previewManualTransfer(form: ReorganizeForm) async throws -> ManualTransferPreviewData {
@@ -2776,9 +2821,15 @@ class APIService: ObservableObject {
     struct ConfigValue: Decodable {
       let value: [StorageConf]
     }
-    let data = try await bearerRequest(endpoint: "/system/setting/public/Storages")
+    let data = try await bearerRequest(endpoint: "/system/setting/public/Storages", semantics: .freshRead)
     let config = try await decodeOrUnwrap(ConfigValue.self, from: data)
     return config.value
+  }
+
+  func fetchStoragesOptions() async throws -> [StorageConf] {
+    return try await sessionCachedValue(sessionScope.reads.storages, key: "storages") {
+      try await self.fetchStorages()
+    }
   }
 
   // MARK: - 资源搜索
@@ -3191,6 +3242,12 @@ class APIService: ObservableObject {
     return try await decodeOrUnwrap([DownloadDirectory].self, from: data)
   }
 
+  func fetchDownloadDirectoriesOptions() async throws -> [DownloadDirectory] {
+    return try await sessionCachedValue(sessionScope.reads.downloads, key: "downloads") {
+      try await self.fetchDownloadDirectories()
+    }
+  }
+
   /// 服务端按签名链接自行下载字幕到媒体下载目录，不创建下载器任务。
   /// 自动目录传 JSON null；空 body 或 success 不为 true 都不是成功。返回服务端写下的文件路径（旧版没有这个字段时为空）。
   @discardableResult
@@ -3452,13 +3509,15 @@ class APIService: ObservableObject {
     media: MediaInfo, forceRefresh: Bool = false, storesInDetailCache: Bool = true
   ) async throws -> MediaInfo {
     guard let identity = media.identity else { throw APIError.invalidURL }
-    let key = SessionScope.DetailQuery(identity: identity, type: media.type)
-    let cache = sessionScope.mediaDetailCache
-    guard storesInDetailCache else {
-      if !forceRefresh, let cached = cache.cachedValue(for: key) { return cached }
-      return try await loadDetail(key, title: media.title, year: media.year)
-    }
-    return try await sessionCachedValue(cache, key: key, forceRefresh: forceRefresh) { [weak self] in
+    let fallback = backendEndpoints.includesDetailTitleFallback && !MediaIdentifier.isBuiltIn(identity.source)
+    let key = SessionScope.DetailQuery(identity: identity, type: media.type,
+      fallbackTitle: fallback ? media.title : nil, fallbackYear: fallback ? media.year : nil)
+    let scope = sessionScope
+    let cache = scope.mediaDetailCache
+    let result = try await sessionCachedValue(cache, key: key, forceRefresh: forceRefresh,
+      // 补图的空结果单独计时。到期后不能再从 12 小时的无图详情里取到同一个空结果。
+      acceptsCachedValue: { storesInDetailCache || $0.poster_path?.nilIfBlank != nil || $0.backdrop_path?.nilIfBlank != nil },
+      retainResult: storesInDetailCache) { [weak self] in
       guard let self else { throw CancellationError() }
       let foregroundOwner: @MainActor @Sendable () -> Bool = { [weak self] in
         self?.activeSessionScope?.mediaPreloader.hasForegroundRead(for: key) == true
@@ -3467,6 +3526,18 @@ class APIService: ObservableObject {
         try await self.loadDetail(key, title: media.title, year: media.year)
       }
     }
+    if storesInDetailCache, result.hasDisplayableDetail, !cache.isRefreshFallback(for: key),
+      identity.source == "themoviedb", let id = Int(identity.mediaId), id > 0,
+      result.tmdb_id == nil || result.tmdb_id == id {
+      let artwork = TmdbArtwork(result, id: id)
+      if artwork.hasImage || (forceRefresh && artwork.confirmedEmpty) {
+        let artworkKey = "\(media.type ?? "")|\(id)"
+        if scope.tmdbArtworkCache.cachedValue(for: artworkKey) != artwork {
+          scope.tmdbArtworkCache.replace(artwork, for: artworkKey)
+        }
+      }
+    }
+    return result
   }
 
   private func loadDetail(_ key: SessionScope.DetailQuery, title: String?, year: String?) async throws -> MediaInfo {
@@ -3489,8 +3560,7 @@ class APIService: ObservableObject {
   func fetchPersonDetail(personId: String, source: String?) async throws -> Person {
     let sourcePath = try personSourcePath(source)
     let endpoint = "/\(sourcePath)/person/\(personId)"
-    let data = try await bearerRequest(endpoint: endpoint)
-    return try await decodeOrUnwrap(Person.self, from: data)
+    return try await readPage(sessionScope.reads.people, endpoint: endpoint)
   }
 
   /// 获取人物参演作品
@@ -3505,8 +3575,7 @@ class APIService: ObservableObject {
     let endpoint = try buildEndpoint(
       path: "/\(sourcePath)/person/credits/\(personId)",
       params: ["page": String(page)])
-    let data = try await bearerRequest(endpoint: endpoint)
-    return try await decodeOrUnwrap([MediaInfo].self, from: data)
+    return try await readPage(sessionScope.reads.works, endpoint: endpoint, first: page == 1)
   }
 
   private func personSourcePath(_ source: String?) throws -> String {
@@ -3542,8 +3611,7 @@ class APIService: ObservableObject {
     }
 
     let endpoint = try buildEndpoint(path: "/\(path)", params: ["page": String(page)])
-    let data = try await bearerRequest(endpoint: endpoint)
-    return try await decodeOrUnwrap([Person].self, from: data)
+    return try await readPage(sessionScope.reads.actors, endpoint: endpoint, first: page == 1)
   }
 
   /// 获取豆瓣短评
@@ -3564,8 +3632,7 @@ class APIService: ObservableObject {
       start: start,
       count: count
     )
-    let data = try await bearerRequest(endpoint: endpoint)
-    return try await decodeOrUnwrap(DoubanCommentPage.self, from: data)
+    return try await readPage(sessionScope.reads.comments, endpoint: endpoint, first: start == 0)
   }
 
   /// 获取豆瓣影评
@@ -3585,8 +3652,7 @@ class APIService: ObservableObject {
       start: start,
       count: count
     )
-    let data = try await bearerRequest(endpoint: endpoint)
-    return try await decodeOrUnwrap(DoubanReviewPage.self, from: data)
+    return try await readPage(sessionScope.reads.reviews, endpoint: endpoint, first: start == 0)
   }
 
   /// 短评/影评共用的分页端点：`/douban/{kind}/{doubanid}/{type_name}?start=&count=`。
@@ -3618,6 +3684,12 @@ class APIService: ObservableObject {
   func fetchSites() async throws -> [Site] {
     let data = try await bearerRequest(endpoint: "/site/rss")
     return try await decodeOrUnwrap([Site].self, from: data)
+  }
+
+  func fetchSitesOptions() async throws -> [Site] {
+    return try await sessionCachedValue(sessionScope.reads.sites, key: "sites") {
+      try await self.fetchSites()
+    }
   }
 
   /// 不传分页参数。v3.3.5 起 /site/ 也可能只包含供搜索使用的启用站点。
@@ -3713,7 +3785,7 @@ class APIService: ObservableObject {
     // 认证恢复后的重发会重新执行 endpoint 闭包，按最后一次实际发出的接口解码；
     // 不在请求返回后重新读版本，避免重登期间版本变化时把一种回包交给另一种结构解。
     var endpoint: Endpoint?
-    let data = try await bearerRequest {
+    let data = try await bearerRequest(semantics: .freshRead) {
       if BackendVersionGate.isAvailableForReading(since: "v3.0.0", version: backendVersion) {
         endpoint = .structured
         return try buildEndpoint(path: "/storage/directories", params: ["directory_type": "library"])
@@ -3752,7 +3824,7 @@ class APIService: ObservableObject {
 
   private func fetchUserRules(_ endpoint: String) async throws -> Data {
     guard accessPolicy.canReadRules else { throw APIError.requestRejected("没有权限") }
-    return try await bearerRequest {
+    return try await bearerRequest(semantics: .freshRead) {
       guard accessPolicy.canReadRules else { throw CancellationError() }
       return endpoint
     }
@@ -3772,10 +3844,22 @@ class APIService: ObservableObject {
     struct ConfigValue: Decodable {
       let value: [FilterRuleGroup]?
     }
-    let data = try await bearerRequest(endpoint: "/system/setting/UserFilterRuleGroups")
+    let data = try await bearerRequest(endpoint: "/system/setting/UserFilterRuleGroups", semantics: .freshRead)
     let config = try await decodeOrUnwrap(ConfigValue.self, from: data)
     // 从未配置过规则组的后端返回 null；不能当成解码失败，否则设置页和试看补齐都跑不起来。
     return config.value ?? []
+  }
+
+  func fetchFilterRuleGroupsOptions(forceRefresh: Bool = false) async throws -> [FilterRuleGroup] {
+    guard accessPolicy.canReadRules else { throw CancellationError() }
+    let cache = sessionScope.reads.groups
+    // 试看设置会依据组是否存在更新提醒。最新结果即使为空，也不能再让普通表单读到旧组。
+    if forceRefresh { cache.removeCachedValue(forKey: "groups") }
+    let values = try await sessionCachedValue(cache, key: "groups", forceRefresh: forceRefresh) {
+      try await self.fetchFilterRuleGroups()
+    }
+    guard accessPolicy.canReadRules else { throw CancellationError() }
+    return values
   }
 
   /// 获取全局「订阅规则组」（仅超管）：订阅自己没有规则组时，MoviePilot 用它筛选。
@@ -3819,6 +3903,7 @@ class APIService: ObservableObject {
     let body = try JSONEncoder().encode(group)
     let data = try await bearerRequest(endpoint: "/rule/groups", semantics: .mutation(method: "POST"), body: body)
     try validateRuleMutation(data, fallback: "MoviePilot 拒绝新增过滤规则组")
+    activeSessionScope?.reads.groups.invalidateAll()
   }
 
   /// 规则写接口统一返回 `{success, message}`；失败时不抛网络错误，而是 success=false。
@@ -3856,7 +3941,7 @@ class APIService: ObservableObject {
 
   func getMediaSeasons(query key: SessionScope.SeasonQuery, forceRefresh: Bool = false) async throws -> [TmdbSeason] {
     return try await sessionCachedValue(
-      sessionScope.mediaSeasonsCache, key: key, forceRefresh: forceRefresh,
+      sessionScope.mediaSeasonsCache, key: key.cacheKey, forceRefresh: forceRefresh,
       acceptsCachedValue: { !$0.isEmpty }
     ) { [weak self] in
       guard let self else { throw CancellationError() }
@@ -3936,8 +4021,17 @@ class APIService: ObservableObject {
   /// 批量检查媒体服务器中已入库的季、集状态
   /// - 对应前端: MoviePilot-Frontend/src/components/dialog/SubscribeSeasonDialog.vue
   /// - 应用场景: 在前端的 **分季订阅弹窗** 中，实时标记哪些季“已入库”、“部分缺失”或“完全缺失”。
-  func checkSeasonsNotExists(mediaInfo: MediaInfo) async throws -> [NotExistMediaInfo] {
-    let body = try JSONEncoder().encode(mediaInfo)
+  func checkSeasonsNotExists(mediaInfo: MediaInfo, forDisplay: Bool = false) async throws -> [NotExistMediaInfo] {
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys]
+    let body = try encoder.encode(mediaInfo)
+    guard forDisplay else { return try await readMissingSeasons(body) }
+    return try await sessionCachedValue(sessionScope.reads.missing, key: body) {
+      try await self.readMissingSeasons(body)
+    }
+  }
+
+  private func readMissingSeasons(_ body: Data) async throws -> [NotExistMediaInfo] {
     let data = try await bearerRequest(
       endpoint: "/mediaserver/notexists",
       semantics: .queryPost,
@@ -4317,7 +4411,7 @@ class APIService: ObservableObject {
     let usesVideoMetadataFallback = !requireExactMovieIdentity && includeVideoMetadataFallback
       && (media.type == "电影" || media.type == "电视剧")
     var origin = subscriptionOrigin
-    let data = try await bearerRequest(semantics: requireExactMovieIdentity ? .freshRead : .read, cachedRead: cachedRead) {
+    let data = try await bearerRequest(semantics: .freshRead, cachedRead: cachedRead) {
       origin = subscriptionOrigin
       return try endpointForMediaIdentity(
         pathPrefix: "/subscribe/media",
@@ -4395,17 +4489,18 @@ class APIService: ObservableObject {
     media: MediaInfo,
     season: Int? = nil,
     forceRefresh: Bool = false,
-    requireExactMovieIdentity: Bool = false
+    requireExactMovieIdentity: Bool = false,
+    verifiedSince: ContinuousClock.Instant? = nil
   ) async throws -> Bool {
-    guard let mediaId = media.apiMediaId else {
-      // 遵循 Vue 逻辑，如果无法生成 mediaId，则不发起请求，返回 false
-      return false
-    }
-    let key = "\(requireExactMovieIdentity):\(media.type ?? ""):\(mediaId):\(season.map(String.init) ?? "")"
+    guard let identity = media.identity else { return false }
+    let key = SessionScope.SubscriptionQuery(
+      identity: identity, type: media.type, season: season, exact: requireExactMovieIdentity,
+      title: requireExactMovieIdentity ? nil : media.title,
+      year: !requireExactMovieIdentity && (media.type == "电影" || media.type == "电视剧") ? media.year : nil)
     return try await credentialBoundValue(
       sessionScope.subscriptionStatusCache,
       key: key,
-      forceRefresh: forceRefresh
+      forceRefresh: forceRefresh, verifiedSince: verifiedSince
     ) { [weak self] attempt in
       guard let self else { throw CancellationError() }
       return try await self.fetchSubscriptionLookup(
@@ -4417,14 +4512,16 @@ class APIService: ObservableObject {
   /// 拉取当前用户的所有订阅列表
   /// - 对应前端: `MoviePilot-Frontend/src/views/subscribe/SubscribeListView.vue`, `MoviePilot-Frontend/src/views/subscribe/FullCalendarView.swift`
   /// - 应用场景: 1. **订阅列表页面** (`SubscribeListView`) 的核心数据源。 2. **日历视图** (`FullCalendarView`) 的数据源。 (注: 全局搜索栏不直接调用此API)
-  func fetchSubscriptions(forceRefresh: Bool = false) async throws -> [Subscribe] {
+  func fetchSubscriptions(
+    forceRefresh: Bool = false, verifiedSince: ContinuousClock.Instant? = nil
+  ) async throws -> [Subscribe] {
     return try await credentialBoundValue(
       subscriptionSnapshotCache,
       key: "subscriptions",
-      forceRefresh: forceRefresh
+      forceRefresh: forceRefresh, verifiedSince: verifiedSince
     ) { [weak self] attempt in
       guard let self else { throw CancellationError() }
-      let data = try await self.bearerRequest(semantics: forceRefresh ? .freshRead : .read, cachedRead: attempt) {
+      let data = try await self.bearerRequest(semantics: .freshRead, cachedRead: attempt) {
         "/subscribe/"
       }
       return try await self.decodeListResponse([Subscribe].self, from: data)

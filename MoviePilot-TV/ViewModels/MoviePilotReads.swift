@@ -181,7 +181,7 @@ final class MoviePilotReads {
         let media = Self.series(context)
         if nativeCatalog == nil, let identity = media.identity {
           let query = SessionScope.SeasonQuery(identity: identity, title: media.title, year: media.year, season: nil)
-          nativeCatalog = api.sessionScope.mediaSeasonsCache.observe(value, for: query)
+          nativeCatalog = api.sessionScope.mediaSeasonsCache.observe(value, for: query.cacheKey)
         }
         return nil
       })

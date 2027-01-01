@@ -55,10 +55,10 @@ final class EpisodeTrialRuleViewModel: ObservableObject {
     loadErrorMessage = nil
     let session = apiService.sessionSnapshot()
     do {
-      async let sites = apiService.fetchSites()
-      async let downloaders = apiService.fetchDownloadClients()
-      async let directories = apiService.fetchDownloadDirectories()
-      async let filterGroups = apiService.fetchFilterRuleGroups()
+      async let sites = apiService.fetchSitesOptions()
+      async let downloaders = apiService.fetchDownloadClientsOptions()
+      async let directories = apiService.fetchDownloadDirectoriesOptions()
+      async let filterGroups = apiService.fetchFilterRuleGroupsOptions(forceRefresh: true)
       let loaded = try await (sites, downloaders, directories, filterGroups)
       guard apiService.isSessionUnchanged(from: session) else { return }
       options = SubscribeRuleOptions(

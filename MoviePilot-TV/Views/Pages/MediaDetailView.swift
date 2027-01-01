@@ -658,7 +658,7 @@ struct MediaDetailView: View {
       isContentReady = true
       guard !hasRefreshedSubscriptionAfterFullDetail else { return }
       Task { @MainActor in
-        hasRefreshedSubscriptionAfterFullDetail = await viewModel.refreshSubscriptionStatus()
+        hasRefreshedSubscriptionAfterFullDetail = await viewModel.refreshSubscriptionStatus(forceRefresh: false)
       }
     }
     // 首行就绪后只揭示一次，随后权限变化不让页面退回加载态。
@@ -673,7 +673,7 @@ struct MediaDetailView: View {
         && viewModel.detail.type == "电视剧"
       {
         Task { @MainActor in
-          let didRefresh = await viewModel.refreshSubscriptionStatus()
+          let didRefresh = await viewModel.refreshSubscriptionStatus(forceRefresh: false)
           hasRefreshedSubscriptionAfterFullDetail =
             didRefresh || hasRefreshedSubscriptionAfterFullDetail
         }
@@ -944,10 +944,10 @@ struct MediaDetailView: View {
       return true
     }
 
-    return await viewModel.refreshSubscriptionStatus()
+    return await viewModel.refreshSubscriptionStatus(forceRefresh: false)
   }
 
-  static let activeSubscriptionRefreshIntervalNanoseconds: UInt64 = 60 * 1_000_000_000
+  static let activeSubscriptionRefreshIntervalNanoseconds = UInt64(MediaDetailViewModel.subscriptionRefreshSeconds) * 1_000_000_000
 
   @MainActor
   static func runActiveSubscriptionRefreshLoop(

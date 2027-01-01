@@ -52,7 +52,7 @@ final class LibraryRecognitionHistory {
     /// 满 30 天后仍允许一次真正的查询。只有那次查询明确未匹配，才停止自动识别。
     func shouldCheck(at now: Date) -> Bool {
       guard let checkedAt, checkedAt <= now else { return true }
-      if tmdbID != nil { return false }
+      if tmdbID != nil { return now.timeIntervalSince(checkedAt) >= 7 * 86400 }
       let day: TimeInterval = 86400
       let age = now.timeIntervalSince(addedAt)
       if age >= Self.cutoff { return checkedAt.timeIntervalSince(addedAt) < Self.cutoff }
@@ -94,7 +94,9 @@ final class LibraryRecognitionHistory {
   /// 只读历史。没有服务器添加时间时，从第一次明确得到识别结果起算。
   func match(_ key: String, account: AccountDataScope) -> Int? {
     load(account)
-    return entries[key]?.tmdbID
+    guard let entry = entries[key], let checked = entry.checkedAt,
+      (0..<Entry.cutoff).contains(now().timeIntervalSince(checked)) else { return nil }
+    return entry.tmdbID
   }
 
   private func candidate(_ key: String, addedAt: Date?, now: Date) -> Entry {

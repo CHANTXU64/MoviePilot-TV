@@ -1111,7 +1111,7 @@ nonisolated enum LibraryItemLink: Equatable, Sendable {
 
 /// 详情页条目在服务器上应有的样子：条目类型，以及详情里已知的外部编号（TMDB、IMDb、TVDB、豆瓣、Bangumi）。
 /// 详情页只拿到 MoviePilot 入库表里的条目 ID，它可能来自别的服务器，不同服务器的数字 ID 还会撞号。
-nonisolated struct LibraryItemExpectation: Equatable, Sendable {
+nonisolated struct LibraryItemExpectation: Hashable, Sendable {
   /// 条目类型（电影 / 剧集）；MoviePilot 媒体类型无法对应时为 nil，不比类型。
   let kind: ServerMediaItem.Kind?
   /// 来源（小写，`themoviedb` 记作 `tmdb`）→ 编号；0、负数等无效编号不收（见 `ExternalMediaID.valid`）。

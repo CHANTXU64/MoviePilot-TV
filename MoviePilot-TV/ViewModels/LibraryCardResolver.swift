@@ -148,7 +148,8 @@ final class LibraryCardResolver: ObservableObject {
       file = nil
     }
     guard let work = await api.sessionScope.playbackCoordinator.lookupServerWork(
-      serverName: server.name, itemID: itemID, destination: server.destination, focusedItem: file) else { return nil }
+      serverName: server.name, itemID: itemID, destination: server.destination, focusedItem: file,
+      refresh: trigger.refreshesServerItem) else { return nil }
     let seriesTitle = work.type == "电视剧" ? work.title : nil
     guard let info = work.identity, let id = MediaIdentifier.validNumericIdentifier(info.tmdb_id) else {
       return Result(link: .libraryOnly, isConfirmedByItem: false, seriesTitle: seriesTitle)
@@ -203,7 +204,8 @@ final class LibraryCardResolver: ObservableObject {
         input = LibraryRecognitionInput(item, seriesTitle: title)
       }
     } else if let itemID, batchItems[key] == nil || trigger.refreshesServerItem {
-      let raw = await coordinator.libraryCardItem(server: server, itemID: itemID)
+      let raw = await coordinator.libraryCardItem(server: server, itemID: itemID,
+        identityOnly: true, refresh: trigger.refreshesServerItem)
       try validate()
       if let result = confirmed() { return result }
       if let raw, let link = LibraryItemLink(item: raw) {
@@ -232,14 +234,15 @@ final class LibraryCardResolver: ObservableObject {
     let shouldSearch: Bool
     switch trigger {
     case .manual: shouldSearch = true
-    case .detail: shouldSearch = match == nil
+    case .detail: shouldSearch = match == nil || history.shouldCheck(historyKey, addedAt: addedAt)
     case .focus, .press: shouldSearch = canAutoRecognize(in: library) && history.shouldCheck(historyKey, addedAt: addedAt)
     }
     if shouldSearch {
       do {
         match = try await api.cachedRecognizedTmdbId(
           title: input.title, year: input.year, type: input.type, origin: input.origin,
-          refreshRecognition: trigger.isExplicit || history.needsFreshResult(historyKey, addedAt: addedAt))
+          refreshRecognition: trigger.refreshesServerItem || history.needsFreshResult(historyKey, addedAt: addedAt),
+          retryMiss: trigger.isExplicit)
       } catch is CancellationError {
         throw CancellationError()
       } catch {
