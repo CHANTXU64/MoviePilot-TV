@@ -30905,6 +30905,7 @@ private final class PlaybackStub: @unchecked Sendable {
     var rejectedKeyGate: DispatchSemaphore?
     var certificateGate: DispatchSemaphore?
     var itemGate: DispatchSemaphore?
+    var itemGates: [String: DispatchSemaphore] = [:]
     var batchItemsGate: DispatchSemaphore?
     var refreshGate: DispatchSemaphore?
     var refreshStatus = 204
@@ -31254,7 +31255,7 @@ private final class PlaybackURLProtocol: URLProtocol {
       if let status = scenario.itemStatus["\(host)|\(itemID)"] {
         respond(status, "{}")
       } else if let item = scenario.items["\(host)|\(itemID)"] {
-        respond(200, item, after: scenario.itemGate)
+        respond(200, item, after: scenario.itemGates["\(host)|\(itemID)"] ?? scenario.itemGate)
       } else {
         respond(404, "")
       }
@@ -45615,6 +45616,92 @@ extension PlaybackCoordinatorTests {
         coordinator.endCurrentSession()
       }
     }
+  }
+
+  private func absoluteEpisodeOnTwoServers() throws -> QueuedEpisode {
+    configureLibraryWithoutEpisodeIDs()
+    let fixture = try absoluteEpisodeFixture()
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = "[\(Self.embyServer(name: "emby", host: Self.lan)),\(Self.embyServer(name: "other", host: Self.wan))]"
+      for (host, id) in [(Self.lan, "first"), (Self.wan, "second")] {
+        let file = #"{"Id":"\#(id)","Type":"Episode","SeriesId":"s1","ParentIndexNumber":1,"IndexNumber":3,"PremiereDate":"2025-05-01"}"#
+        $0.providerSearch["\(host)|tmdb.100"] = Self.series()
+        $0.episodes["\(host)|s1"] = Self.embyEpisodes(file)
+        $0.items["\(host)|s1"] = Self.series()
+        $0.items["\(host)|\(id)"] = file
+      }
+    }
+    return QueuedEpisode(context: context(group: nil), episode: fixture.episode, seasonEpisodes: fixture.seasonEpisodes)
+  }
+
+  func testAbsoluteEpisodeOffersBothServersAndStartsRememberedCopy() async throws {
+    let queued = try absoluteEpisodeOnTwoServers()
+    let api = makeService()
+    let coordinator = makeCoordinator(api)
+    defer {
+      coordinator.endCurrentSession()
+      api.accountData.save([EpisodeFileMemory.Record](), for: .episodeFileMemory)
+    }
+    let row = await coordinator.episodePlaybackLookup(for: [queued.episode], context: queued.context)
+    XCTAssertEqual(row?.candidates[21]?.map(\.item.id), ["first", "second"])
+    let selected = try XCTUnwrap(row?.candidates[21]?.first { $0.item.id == "second" })
+    try await coordinator.setRemembered(selected, context: queued.context, episode: queued.episode, remember: true)
+    let updated = await coordinator.episodePlaybackLookup(for: [queued.episode], context: queued.context)
+    XCTAssertEqual(updated?.candidates[21]?.first?.item.id, "second")
+    XCTAssertTrue(updated?.candidates[21]?.first?.remembered == true)
+    await run(coordinator, .episode(queued, accepting: .confirmedOnly))
+    XCTAssertEqual(coordinator.session?.item.id, "second")
+    XCTAssertEqual(coordinator.session?.connection.serverName, "other")
+  }
+
+  func testAbsoluteEpisodeTriesSecondServerWhenFirstCannotPlay() async throws {
+    let queued = try absoluteEpisodeOnTwoServers()
+    let coordinator = makeCoordinator(makeService())
+    defer { coordinator.endCurrentSession() }
+    PlaybackURLProtocol.stub.configure { $0.playbackInfoByItem["\(Self.lan)|first"] = #"{"MediaSources":[]}"# }
+    await run(coordinator, .episode(queued, accepting: .confirmedOnly))
+    XCTAssertEqual(coordinator.session?.item.id, "second")
+    XCTAssertTrue(PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/first/PlaybackInfo") })
+  }
+
+  func testAbsoluteEpisodeRecomputesWithNewCatalogDuringVerification() async throws {
+    let queued = try absoluteEpisodeOnTwoServers()
+    let coordinator = makeCoordinator(makeService())
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    let stub = PlaybackURLProtocol.stub
+    stub.configure { $0.itemGates["\(Self.wan)|second"] = gate }
+    let lookup = Task { await coordinator.episodePlaybackLookup(for: [queued.episode], context: queued.context) }
+    try await waitUntil { stub.requests().contains { $0.url.path.hasSuffix("/Items/second") } }
+    stub.configure {
+      $0.mediaServers = "[\(Self.embyServer(name: "emby", host: Self.lan)),\(Self.embyServer(name: "new", host: Self.wan))]"
+      $0.episodes["\(Self.wan)|s1"] = Self.embyEpisodes(Self.embyEpisode("replacement", season: 2, episode: 1, tmdb: 21))
+    }
+    let catalog = try await coordinator.playbackServerCatalog(forceRefresh: true)
+    XCTAssertNil(catalog.playableServer(named: "other"))
+    XCTAssertNotNil(catalog.playableServer(named: "new"))
+    gate.signal()
+    let result = await lookup.value
+    XCTAssertEqual(result?.availability.first, .playable(server: "new"))
+    XCTAssertEqual(result?.candidates[21]?.map(\.item.id), ["replacement"])
+  }
+
+  func testAbsoluteEpisodePanelKeepsVerifiedServerWhenOtherTimesOut() async throws {
+    let queued = try absoluteEpisodeOnTwoServers()
+    let coordinator = makeCoordinator(makeService())
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure { $0.itemGates["\(Self.wan)|second"] = gate }
+    let panel = PlaybackPanelRead(timeout: .milliseconds(800))
+    var early: [String]?
+    let row = await coordinator.episodePlaybackLookup(
+      for: [queued.episode], context: queued.context, forceRefresh: true, panel: panel
+    ) { update in
+      if panel.remaining > .zero, let files = update.candidates[21], !files.isEmpty { early = files.map(\.item.id) }
+    }
+    XCTAssertTrue(PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/Items/second") })
+    XCTAssertEqual(early, ["first"])
+    XCTAssertEqual(row?.candidates[21]?.map(\.item.id), ["first"])
   }
 
   func testAbsoluteEpisodeCannotReplaceOtherServersNativeFileOrResume() async throws {

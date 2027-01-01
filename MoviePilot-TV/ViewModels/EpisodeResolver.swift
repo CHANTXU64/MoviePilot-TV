@@ -1820,7 +1820,7 @@ final class EpisodeResolver {
         do {
           return .success(try await self.recoverMissing(
             in: native, ids: ids, context: context, catalog: catalog, round: round, reads: reads, episodes: episodes,
-            beforeSupplement: { completed = $0 }
+            onVerified: { completed = $0 }
           ) { update in
             try self.scope.check()
             visible = update
@@ -1844,7 +1844,7 @@ final class EpisodeResolver {
   private func recoverMissing(
     in original: [ServerEpisodeLookup], ids: Set<Int>, context: EpisodePlaybackContext,
     catalog: PlaybackServerCatalog, round: RefreshRound, reads: MoviePilotReads? = nil,
-    episodes: [MoviePilotEpisode] = [], beforeSupplement: ([ServerEpisodeLookup]) -> Void = { _ in },
+    episodes: [MoviePilotEpisode] = [], onVerified: ([ServerEpisodeLookup]) -> Void = { _ in },
     onPartial: @MainActor ([ServerEpisodeLookup]) async throws -> Void = { _ in }
   ) async throws -> [ServerEpisodeLookup] {
     var lookups = original
@@ -1884,16 +1884,29 @@ final class EpisodeResolver {
     guard !missing.isEmpty, !directories.isEmpty, !episodes.isEmpty else { return lookups }
     let targets = episodes.filter { $0.tmdbEpisodeID.map(missing.contains) == true }
     guard context.episodeGroup != nil || targets.contains(where: { $0.seasonNumber > 1 }) else { return lookups }
-    beforeSupplement(lookups)
-    // 面板读取文件详情与清单共用截止时间。先交付已可播的文件，让选轨和播放直接继续。
+    onVerified(lookups)
     if missing.count < ids.count { try await onPartial(lookups) }
-    for position in pending where !missing.isEmpty {
-      guard let directory = directories[position], case .loaded(let index) = lookups[position] else { continue }
-      let supplemented = try await supplementAbsolute(
-        index, directory: directory, reads: reads, ids: missing, episodes: targets, context: context,
-        panel: round.panel, remembering: true)
-      lookups[position] = .loaded(supplemented)
-      missing.subtract(supplemented.episodeIDs)
+    // 缺集由全服原生和剧集组结果一次确定。各服共用时限，按原位置回填，不按响应先后选片。
+    let panel = round.panel
+    try await withThrowingTaskGroup(of: (Int, ServerEpisodeIndex).self) { group in
+      for position in pending {
+        guard let directory = directories[position], case .loaded(let index) = lookups[position] else { continue }
+        group.addTask { [missing] in
+          let extra = try await self.supplementAbsolute(
+            index, directory: directory, reads: reads, ids: missing, episodes: targets, context: context,
+            panel: panel, remembering: true)
+          return (position, extra)
+        }
+      }
+      for try await (position, extra) in group {
+        try scope.check()
+        guard !missing.isDisjoint(with: extra.episodeIDs) else { continue }
+        lookups[position] = .loaded(extra)
+        if panel != nil {
+          onVerified(lookups)
+          if !group.isEmpty { try await onPartial(lookups) }
+        }
+      }
     }
     return lookups
   }
@@ -1909,13 +1922,14 @@ final class EpisodeResolver {
     let limit = min(panel?.remaining ?? PlaybackMetadataLookup.timeout, reads.absoluteTimeRemaining)
     guard limit > .zero else { return index }
     let positions = context.episodeGroup == nil ? episodes.filter { $0.tmdbEpisodeID.map(ids.contains) == true } : []
-    let result: ServerEpisodeIndex? = await PlaybackMetadataLookup.withinTimeout(limit) {
-      guard let proposal = try? await directory.addingAbsoluteEpisodes(
-        to: index, reads: reads.absoluteLookup(), seeking: ids, targets: positions) else { return nil }
+    @MainActor @Sendable
+    func verifiedIndex() async throws -> ServerEpisodeIndex {
+      let proposal = try await directory.addingAbsoluteEpisodes(
+        to: index, reads: reads.absoluteLookup(), seeking: ids, targets: positions)
       let added = ids.intersection(proposal.episodeIDs).subtracting(index.episodeIDs)
       guard !added.isEmpty else { return index }
       let files = added.sorted().flatMap { proposal.candidates(for: $0, series: context.tmdbID, on: server) }
-      return try? await self.serverPool.withConnection(to: server, panel: panel) { connection in
+      return try await self.serverPool.withConnection(to: server, panel: panel) { connection in
         let checks = try await EpisodeMatchLoader.readBatch(Array(files.indices)) { offset in
           _ = try await self.verifiedFile(files[offset], in: proposal, on: connection)
         }
@@ -1923,6 +1937,7 @@ final class EpisodeResolver {
         try self.serverPool.checkDestination(server.destination)
         var verified: [Int: [ServerEpisodeIndex.UncertainFile]] = [:]
         for (offset, candidate) in files.enumerated() {
+          if case .failure(let error)? = checks[offset] { try PlaybackServerPool.rethrowIfInterrupted(error) }
           guard case .success? = checks[offset], let match = candidate.match,
             proposal.recoveryEvidence[candidate.item.id]?.verified == true else { continue }
           verified[candidate.episode, default: []].append(.init(item: candidate.item, match: match))
@@ -1935,8 +1950,16 @@ final class EpisodeResolver {
         return try await self.applyingMemory(to: result, for: Set(verified.keys), context: context, on: connection)
       }
     }
+    let result: Result<ServerEpisodeIndex, Error>? = await PlaybackMetadataLookup.withinTimeout(limit) {
+      do { return .success(try await verifiedIndex()) }
+      catch { return .failure(error) }
+    }
     try scope.check()
-    return result ?? index
+    do { return try result?.get() ?? index }
+    catch {
+      try PlaybackServerPool.rethrowIfInterrupted(error)
+      return index
+    }
   }
 
   /// 指定的文件或队列目标先查本服，其他季的遗漏不阻塞已经命中的集。
@@ -3031,9 +3054,11 @@ final class EpisodeResolver {
           verified[server.name] = index
           if index.episodeIDs.contains(tmdbEpisodeID) { recovered.append(server) }
         }
+        let remembered = EpisodeAvailability.rememberedFile(tmdbEpisodeID, lookups: results)?.server
         servers = recovered.sorted { lhs, rhs in
           func rank(_ server: PlaybackServer) -> Int {
-            verified[server.name]?.uncertainEpisodes(tmdbEpisodeID: tmdbEpisodeID).first?.match.credibilityRank ?? .max
+            if server.name == remembered { return .min }
+            return verified[server.name]?.uncertainEpisodes(tmdbEpisodeID: tmdbEpisodeID).first?.match.credibilityRank ?? .max
           }
           return rank(lhs) < rank(rhs)
         }
