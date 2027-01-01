@@ -2269,10 +2269,7 @@ final class AetherPlayer {
         time, status: player.status, hasFirstFrame: player.active.hasFirstFrame,
         isSeeking: player.active.isSeeking, isBuffering: engine.isBuffering)
     }
-    receive(engine.clock.$sourceTime) { player, time in
-      player.latestSourceTime = time
-      player.subtitles.update(time: time)
-    }
+    receive(engine.clock.$sourceTime) { $0.sourceTimeDidChange($1) }
     receive(signals.subtitleCues) { player, cues in
       player.latestSubtitleCues = cues
       if !cues.isEmpty { player.hasOverlaySubtitleDelivery = true }
@@ -2382,6 +2379,13 @@ final class AetherPlayer {
   func audioDeliveryDidChange(_ delivery: AudioDelivery) {
     let dropped = delivery == .droppedNoPipeline
     if presentation.hasDroppedAudio != dropped { presentation.hasDroppedAudio = dropped }
+  }
+
+  /// 跳转时画面可能仍停在上一帧，字幕跟随引擎的片源时钟。
+  func sourceTimeDidChange(_ time: Double) {
+    latestSourceTime = time
+    subtitles.update(time: time)
+    trailerCaptions?.update(time: time)
   }
 
   /// 跳转目标照常给进度条。引擎可能先发布 deferred 目标再发「开始」，观看记录从请求发出时就开始等。

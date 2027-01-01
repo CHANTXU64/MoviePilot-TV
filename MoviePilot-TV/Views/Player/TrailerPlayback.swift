@@ -107,6 +107,10 @@ final class TrailerCaptions {
   @ObservationIgnored private var suppressed: AVPlayerItemLegibleOutput?
   @ObservationIgnored private var rendersNative = false
 
+  func update(time: Double) {
+    if time.isFinite, !usesNative { presentation.update(time: time) }
+  }
+
   func setDelay(_ seconds: Double) {
     presentation.delay = seconds
   }
@@ -147,9 +151,6 @@ final class TrailerCaptions {
     let scope = session.scope
     observations = [
       player.bindTrailerCaptions(self),
-      player.observePosition { [weak self] time in
-        if time.isFinite { self?.presentation.update(time: time) }
-      },
       player.observe { [weak self, weak player] event, _ in
         guard let self, let player else { return }
         switch event {
