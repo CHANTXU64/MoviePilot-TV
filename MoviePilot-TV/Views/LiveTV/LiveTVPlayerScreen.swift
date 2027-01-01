@@ -211,7 +211,7 @@ private struct LiveTVFailureView: View {
 
   var body: some View {
     VStack(spacing: 28) {
-      Image(systemName: AppSymbol.playbackError).font(.system(size: 64)).foregroundStyle(.secondary)
+      Image(systemName: AppSymbol.warning).font(.system(size: 64)).foregroundStyle(.secondary)
       Text(model.channel.name).font(.title3.weight(.semibold))
       Text(message).font(.callout).foregroundStyle(.secondary).multilineTextAlignment(.center)
       HStack(spacing: 28) {

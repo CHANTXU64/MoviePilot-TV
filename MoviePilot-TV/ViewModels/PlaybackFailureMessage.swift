@@ -135,7 +135,7 @@ nonisolated enum PlaybackFailureMessage {
       .demuxedAudioLiveUnsupported?, .audioSessionFailed?, .storageExhausted?:
       return message(for: failure)
     default:
-      return failure.kind == initializationKind ? playerInitializationFailed : liveStreamFailed
+      return liveStreamFailed
     }
   }
 

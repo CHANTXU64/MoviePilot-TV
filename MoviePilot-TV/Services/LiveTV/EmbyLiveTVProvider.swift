@@ -305,16 +305,8 @@ struct EmbyLiveTVRecorder: LiveTVRecorder {
         throw LiveTVSourceError.server("当前 Emby 用户没有观看直播的权限")
       }
       guard let item = try await connection.item(id: recording.id, timeout: nil) else { throw LiveTVSourceError.notFound }
-      return LiveTVFile(connection: connection, item: item.kind == .other ? Self.video(item) : item)
+      return LiveTVFile(connection: connection, item: item)
     }
-  }
-
-  /// 节目单没写明是电影还是剧集的录像，在 Emby 里是没有分类的普通视频，当作一部单独的影片播放。
-  private static func video(_ item: ServerMediaItem) -> ServerMediaItem {
-    ServerMediaItem(
-      id: item.id, kind: .movie, name: item.name, runtimeSeconds: item.runtimeSeconds,
-      resumePositionSeconds: item.resumePositionSeconds, played: item.played, lastPlayedAt: item.lastPlayedAt,
-      overview: item.overview, posterURL: item.posterURL, thumbnailURL: item.thumbnailURL)
   }
 
   func cancel(_ recording: LiveTVRecording) async throws {

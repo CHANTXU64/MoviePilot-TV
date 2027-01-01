@@ -347,7 +347,7 @@ final class LiveTVProviderTests: XCTestCase {
     // 没有分类的录像在 Emby 里是普通视频，也要能播，并接着上次的位置。
     reply("GET /proxy/Users/u1/Items/r1", #"{"Id":"r1","Name":"录好的","Type":"Video","UserData":{"PlaybackPositionTicks":600000000}}"#)
     let file = try await recorder.open(recordings[3])
-    XCTAssertEqual(file.item.kind, .movie)
+    XCTAssertEqual(file.item.kind, .video)
     XCTAssertEqual(file.item.name, "录好的")
     XCTAssertEqual(file.item.resumePositionSeconds, 60)
 
@@ -529,6 +529,32 @@ final class LiveTVProviderTests: XCTestCase {
     XCTAssertTrue(LiveTVServerStub.calls(to: "DELETE /api/channels/recordings/3/").isEmpty)
     try await recorder.cancel(recordings[1])
     XCTAssertEqual(LiveTVServerStub.calls(to: "DELETE /api/channels/recordings/6/").count, 1)
+  }
+
+  /// 没有分类的录像经真正的播放入口起播，并接着上次的位置。
+  func testUncategorizedEmbyRecordingPlays() async throws {
+    service.baseURLForTesting = "https://live-tests.local"
+    service.tokenForTesting = "token"
+    service.currentUserForTesting = Token(
+      access_token: "token", token_type: "bearer", super_user: FlexibleBool(true), permissions: nil, user_id: 1,
+      user_name: "user1", avatar: nil)
+    let source = #"{"Id":"s1","Container":"ts","Protocol":"File","Path":"/rec/r1.ts","RunTimeTicks":18000000000,"SupportsDirectPlay":true,"SupportsDirectStream":true,"MediaStreams":[{"Index":0,"Type":"Video","Codec":"h264"}]}"#
+    reply("GET /proxy/LiveTv/Recordings", #"{"Items":[{"Name":"录好的","Id":"r1"}]}"#)
+    reply("GET /proxy/LiveTv/Timers", #"{"Items":[]}"#)
+    reply(
+      "GET /proxy/Users/u1/Items/r1",
+      #"{"Id":"r1","Name":"录好的","Type":"Video","RunTimeTicks":18000000000,"UserData":{"PlaybackPositionTicks":6000000000},"MediaSources":[\#(source)]}"#)
+    reply("POST /proxy/Items/r1/PlaybackInfo", #"{"PlaySessionId":"p1","MediaSources":[\#(source)]}"#)
+    let recorder = try XCTUnwrap(emby.recorder)
+    let recording = try await recorder.recordings()[0]
+    let coordinator = service.sessionScope.playbackCoordinator
+    coordinator.play(liveTVFile: recording.id) { try await recorder.open(recording) }
+    for _ in 0..<400 where coordinator.session == nil { try await Task.sleep(for: .milliseconds(5)) }
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertEqual(session.item.id, "r1")
+    XCTAssertEqual(session.item.resumePositionSeconds, 600)
+    coordinator.endSession(session)
+    await coordinator.reporterForTesting.waitForQueued()
   }
 
   /// 经真正的播放入口看一段再退出，下次从那里接着放；换账号、换服务器互不影响。

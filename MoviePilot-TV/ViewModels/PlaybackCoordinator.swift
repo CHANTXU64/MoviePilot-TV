@@ -1423,8 +1423,11 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
         let read = reporter.progressRead
         do {
           let file = try await open()
-          return try await PlaybackPreparation.prepare(file.item, on: file.connection, read: read)
-            .prepareStream(using: read)
+          // 节目单没写明是电影还是剧集的录像，在服务器里是没有分类的独立视频。
+          let plan = file.item.kind == .video
+            ? try await LibraryVideo.plan(for: file.item, on: file.connection, scope: read.scope, preferredSourceID: nil)
+            : try await PlaybackPreparation.prepare(file.item, on: file.connection, read: read)
+          return try await plan.prepareStream(using: read)
         } catch let error as LiveTVSourceError {
           throw PlaybackError.server(error.message)
         }
@@ -1455,12 +1458,13 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     presentation = Presentation()
     presentation?.log("接受播放请求")
     resolve(media: media, prewarmRequest: prewarmRequest, requested: requested, discRequest: discRequest,
-      localDisc: localDisc, deciding: decide)
+      localDisc: localDisc, preparing: prepareFile, deciding: decide)
   }
 
   private func resolve(
     media: MediaInfo?, prewarmRequest: PlaybackPrewarmRequest?, requested: ContinuousClock.Instant,
     discRequest: DiscRequest?, localDisc: LocalWatchPositions.Context?,
+    preparing prepareFile: (@MainActor () async throws -> PreparedPlayback)? = nil,
     deciding decide: @escaping @MainActor () async throws -> PlaybackTarget?
   ) {
     // 等待媒体服务器时，同账号换票仍能沿用准备结果。换账号或权限变化后作用域失效，旧结果不能接管播放器。

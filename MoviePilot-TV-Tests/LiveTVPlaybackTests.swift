@@ -13,6 +13,8 @@ private final class FakeLivePlayback: LiveTVPlayback {
   var isPlayingWithoutPicture = false
   private(set) var loads: [String] = []
   private(set) var audioLoads: [Int?] = []
+  var switchesAudioInPlace = false
+  private(set) var audioSwitches: [Int] = []
   private(set) var isStopped = false
   private(set) var isPaused = false
   private(set) var seeks: [Int] = []
@@ -22,6 +24,10 @@ private final class FakeLivePlayback: LiveTVPlayback {
     loads.append(lease.url.lastPathComponent)
     audioLoads.append(audioTrackID)
     isStopped = false
+  }
+  func switchAudio(to id: Int) -> Bool {
+    if switchesAudioInPlace { audioSwitches.append(id) }
+    return switchesAudioInPlace
   }
   func play() { isPaused = false; onEvent?(.paused(false)) }
   func pause() { isPaused = true; onEvent?(.paused(true)) }
@@ -561,8 +567,6 @@ final class LiveTVPlaybackTests: XCTestCase {
     XCTAssertEqual(message("sourceRefused", code: 403), "直播源拒绝播放这个频道")
     XCTAssertEqual(message("sourceOpenFailed"), PlaybackFailureMessage.liveSourceUnavailable)
     XCTAssertEqual(message("还没见过的类别"), PlaybackFailureMessage.liveStreamFailed)
-    XCTAssertEqual(
-      message(PlaybackFailureMessage.initializationKind), PlaybackFailureMessage.playerInitializationFailed)
   }
 
   func testTriesEveryStreamThenExplains() async throws {
@@ -816,6 +820,21 @@ final class LiveTVPlaybackTests: XCTestCase {
     player.model.selectStream(1)
     await wait("换线路") { player.playback.loads.count == 5 }
     XCTAssertEqual(player.playback.audioLoads.last, .some(nil))
+    player.model.close()
+  }
+
+  func testAudioSwitchedInPlaceKeepsConnection() async throws {
+    let player = try await player(channel: 1)
+    player.playback.switchesAudioInPlace = true
+    player.playback.onEvent?(.ready)
+    player.playback.onEvent?(
+      .audioTracks([LiveTVAudioTrack(id: 1, title: "一"), LiveTVAudioTrack(id: 2, title: "二")], selected: 1))
+    player.model.selectAudio(2)
+    XCTAssertEqual(player.playback.audioSwitches, [2])
+    XCTAssertEqual(player.model.phase, .playing)
+    player.playback.onEvent?(.stopped(nil))
+    await wait("断线重连") { player.playback.loads.count == 2 }
+    XCTAssertEqual(player.playback.audioLoads, [nil, 2], "重连后还是选过的音轨")
     player.model.close()
   }
 }

@@ -161,8 +161,9 @@ final class LiveTVPlayerModel: Identifiable {
 
   func selectAudio(_ id: Int) {
     guard id != selectedAudioID else { return }
-    // 直播读过的数据不能回头再读，换音轨要重新连接。
     chosenAudioID = id
+    // 有些频道播放器手里留着每条音轨，直接换。其余的读过不能回头再读，要重新连接。
+    if phase == .playing, playback.switchAudio(to: id) { return }
     open(streamAt: streamIndex)
   }
 

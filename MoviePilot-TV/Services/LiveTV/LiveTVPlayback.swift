@@ -34,6 +34,8 @@ protocol LiveTVPlayback: AnyObject {
   /// 停掉正在播的画面和声音，等下一次 `load`。
   func clear()
   func load(_ lease: LiveTVLease, audioTrackID: Int?)
+  /// 不重新连接就换音轨，位置和能倒回的范围都不变。返回 false 时要重新载入才能换。
+  func switchAudio(to id: Int) -> Bool
   func play()
   func pause()
   /// 跳到比直播晚这么多秒的地方，0 是回到直播。
@@ -47,7 +49,7 @@ final class LiveTVEnginePlayback: LiveTVPlayback {
   nonisolated deinit {}
 
   var onEvent: ((LiveTVPlaybackEvent) -> Void)?
-  let engine: AetherEngine?
+  let engine = AetherEngine()
 
   private var subscriptions: Set<AnyCancellable> = []
   private var loadTask: Task<Void, Never>?
@@ -58,13 +60,6 @@ final class LiveTVEnginePlayback: LiveTVPlayback {
   private var timeshift: LiveTVTimeshift?
 
   init() {
-    do {
-      engine = try AetherEngine()
-    } catch {
-      Logger.error("[直播] 播放器初始化失败: \(error)")
-      engine = nil
-    }
-    guard let engine else { return }
     // 和点播播放器一样：停止时交还音频会话，起播前由引擎激活。
     engine.deactivatesAudioSessionOnStop = true
     engine.nativeAudioSessionActivationEnabled = true
@@ -99,7 +94,6 @@ final class LiveTVEnginePlayback: LiveTVPlayback {
   private func post(_ event: LiveTVPlaybackEvent) { onEvent?(event) }
 
   private func stateDidChange() {
-    guard let engine else { return }
     switch engine.state {
     case .playing, .paused, .seeking:
       if engine.state != .seeking { post(.paused(engine.state == .paused)) }
@@ -114,7 +108,6 @@ final class LiveTVEnginePlayback: LiveTVPlayback {
   }
 
   private func audioTracksDidChange() {
-    guard let engine else { return }
     let tracks = engine.audioTracks.enumerated().map { index, track in
       let language = track.language.flatMap { $0 == "und" ? nil : Locale(identifier: "zh_CN").localizedString(forIdentifier: $0) }
       return LiveTVAudioTrack(id: track.id, title: language.map { "\(index + 1)：\($0)" } ?? "音轨 \(index + 1)")
@@ -124,7 +117,7 @@ final class LiveTVEnginePlayback: LiveTVPlayback {
 
   /// 引擎一秒更新好几次，整秒变了才通知。
   private func timeshiftDidChange() {
-    guard let clock = engine?.clock else { return }
+    let clock = engine.clock
     let next = clock.seekableLiveRange.map {
       LiveTVTimeshift(
         behind: clock.isAtLiveEdge ? 0 : clock.behindLiveSeconds.rounded(),
@@ -142,7 +135,7 @@ final class LiveTVEnginePlayback: LiveTVPlayback {
   }
 
   var isPlayingWithoutPicture: Bool {
-    guard let engine, isHandedToEngine else { return false }
+    guard isHandedToEngine else { return false }
     return engine.state == .playing && !engine.hasFirstFrameReadyForDisplay && !engine.isAwaitingDisplaySwitch
       && !engine.audioTracks.isEmpty && engine.sourceVideoWidth == 0
   }
@@ -153,26 +146,21 @@ final class LiveTVEnginePlayback: LiveTVPlayback {
     timeshift = nil
     loadTask?.cancel()
     // 新频道接上之前引擎还留着旧的，不先暂停会一直有声音。
-    engine?.pause()
-    engine?.prepareForItemReplacement()
+    engine.pause()
+    engine.prepareForItemReplacement()
   }
 
   func load(_ lease: LiveTVLease, audioTrackID: Int?) {
     clear()
-    guard let engine else {
-      let failure = PlaybackFailure(
-        kind: PlaybackFailureMessage.initializationKind, message: "AetherEngine init failed")
-      DispatchQueue.main.async { self.post(.stopped(failure)) }
-      return
-    }
     // 一些频道提供的是完整的 MP4 文件，索引可能在文件尾，必须允许播放器做 Range 定位。
     let isLive = lease.url.pathExtension.lowercased() != "mp4"
-    let options = LoadOptions(
+    var options = LoadOptions(
       httpHeaders: lease.headers,
       matchContentEnabled: DisplayModeGate.matchContentEnabled,
       audioBridgeMode: PlaybackPreferences.losslessSurroundAudio ? .lossless : .surroundCompat,
       isLive: isLive,
       dvrWindowSeconds: isLive ? LiveTVRail.window : 0)
+    options.nativeVideoFrameRecovery = PlaybackTuning.read().nativeVideoFrameRecovery
     let generation = generation
     loadTask = Task {
       guard !Task.isCancelled else { return }
@@ -188,11 +176,17 @@ final class LiveTVEnginePlayback: LiveTVPlayback {
     }
   }
 
-  func play() { engine?.play() }
-  func pause() { engine?.pause() }
+  func switchAudio(to id: Int) -> Bool {
+    guard isHandedToEngine, engine.switchesAudioInPlace else { return false }
+    engine.selectAudioTrack(index: id)
+    return true
+  }
+
+  func play() { engine.play() }
+  func pause() { engine.pause() }
 
   func seek(behindLive seconds: TimeInterval) async {
-    guard let engine, let range = engine.clock.seekableLiveRange else { return }
+    guard let range = engine.clock.seekableLiveRange else { return }
     if seconds < 2 {
       await engine.seekToLiveEdge()
     } else {
@@ -206,6 +200,6 @@ final class LiveTVEnginePlayback: LiveTVPlayback {
     isHandedToEngine = false
     loadTask?.cancel()
     loadTask = nil
-    engine?.stop()
+    engine.stop()
   }
 }
