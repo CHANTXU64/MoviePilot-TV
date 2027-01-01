@@ -174,6 +174,11 @@ nonisolated struct MediaFavoriteCursor: Equatable, Sendable {
 
   func page(for server: String?, count: Int) -> Int { consumed[server, default: 0] / count + 1 }
 
+  /// 手动选择时，连空页也会记下已经查询的来源。
+  func covers(_ servers: [MediaLibraryServer]) -> Bool {
+    servers.allSatisfy { consumed[$0.name] != nil }
+  }
+
   func pagesRead(count: Int) -> Int {
     max(1, ((consumed.values.max() ?? 0) + count - 1) / count)
   }

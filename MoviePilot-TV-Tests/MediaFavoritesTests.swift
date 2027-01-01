@@ -1382,6 +1382,50 @@ final class MediaFavoritesTests: XCTestCase {
     XCTAssertTrue(model.paginator.isRetired)
   }
 
+  func testFavoritesIncludeRecoveredServerWhenAnotherWasAlwaysAvailable() async throws {
+    let api = makeService()
+    defer { _ = api.accountData.setMediaServerSelection(nil) }
+    backend.serverNames = ["A"]
+    backend.favorites = ["A-1", "B-2", "C-3"]
+    XCTAssertTrue(api.accountData.setMediaServerSelection(["A", "B"]))
+    let model = try await makeModel(api)
+    model.setPageActive(true)
+    await model.waitForRefreshForTesting()
+    XCTAssertEqual(model.paginator.items.map(\.target.itemID), ["A-1"])
+    XCTAssertFalse(model.paginator.hasMore)
+    let coordinator = api.sessionScope.playbackCoordinator
+    backend.serverNames = ["A", "C"]
+    _ = try await coordinator.playbackServerCatalog(forceRefresh: true, waitForConnections: false)
+    await model.waitForRefreshForTesting()
+    XCTAssertEqual(backend.requests("/favorites").count, 1)
+    backend.serverNames = ["A", "B", "C"]
+    _ = try await coordinator.playbackServerCatalog(forceRefresh: true, waitForConnections: false)
+    await model.waitForRefreshForTesting()
+    XCTAssertEqual(model.paginator.items.map(\.target.itemID), ["A-1", "B-2"])
+    _ = try await coordinator.playbackServerCatalog(forceRefresh: true, waitForConnections: false)
+    await model.waitForRefreshForTesting()
+    XCTAssertEqual(backend.requests("/favorites").compactMap { $0.query["server"] }.sorted(), ["A", "A", "B"])
+  }
+
+  func testServerRecoveryDuringFirstFavoritesRequestDoesNotEndPaginationEarly() async throws {
+    let api = makeService()
+    defer { _ = api.accountData.setMediaServerSelection(nil) }
+    backend.serverNames = ["A"]
+    backend.favorites = ["A-1", "B-2"]
+    XCTAssertTrue(api.accountData.setMediaServerSelection(["A", "B"]))
+    let model = try await makeModel(api)
+    let gate = backend.holdNext("/favorites")
+    defer { gate.signal() }
+    model.loadInitialData()
+    try await waitUntil { self.backend.requests("/favorites").count == 1 }
+    backend.serverNames = ["A", "B"]
+    _ = try await api.sessionScope.playbackCoordinator.playbackServerCatalog(forceRefresh: true, waitForConnections: false)
+    gate.signal()
+    await model.waitForRefreshForTesting()
+    XCTAssertEqual(model.paginator.items.map(\.target.itemID), ["A-1", "B-2"])
+    XCTAssertFalse(model.paginator.hasMore)
+  }
+
   func testSelectedServerCanReturnWhileFavoritesStayOpen() async throws {
     let api = makeService()
     defer { _ = api.accountData.setMediaServerSelection(nil) }

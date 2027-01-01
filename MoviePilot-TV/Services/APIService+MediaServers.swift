@@ -126,7 +126,7 @@ extension APIService {
   func playbackServers(forceRefresh: Bool = false, requireComplete: Bool = false) async throws -> [MediaServerConf] {
     guard playbackAvailability.canReadMediaRows else { return [] }
     if requireComplete, needsMediaServerEdition {
-      // 冷启动只有缓存版本时还不能把「未确认」当作 Lite，重试时也要重新核实。
+      // 未核实的旧版本也可能已经升级，不能按不完整的名单保存显式选择。
       _ = try await fetchSettings()
       guard !needsMediaServerEdition else { throw APIError.requestRejected("未能确认 MoviePilot 发行版，请重试") }
       guard playbackAvailability.canReadMediaRows else { return [] }
@@ -159,7 +159,8 @@ extension APIService {
   }
 
   private var needsMediaServerEdition: Bool {
-    loadedSettings == nil && backendVersion.supportsReading(Self.localMediaServerMinimumVersion)
+    backendVersion.confirmed == nil
+      || (loadedSettings == nil && backendVersion.confirmedSupports(Self.localMediaServerMinimumVersion))
   }
 
   private func localLibraryClients(forceRefresh: Bool) async throws -> (servers: [MediaServerConf], error: (any Error)?) {

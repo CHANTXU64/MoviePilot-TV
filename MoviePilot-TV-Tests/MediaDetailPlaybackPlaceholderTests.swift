@@ -1749,10 +1749,49 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
         XCTAssertNotEqual(owner.destination, original.server(named: "Emby")?.destination)
         XCTAssertEqual(model.favoriteTarget?.destination, owner.destination)
         XCTAssertEqual(model.favoriteTarget?.serverType, .emby)
+        XCTAssertFalse(model.libraryCardNeedsReopen)
         XCTAssertNotNil(service.sessionScope.watchMarks.bound(model.watchMarkTarget))
         model.cancelForPop()
       }
     }
+  }
+
+  func testRestoredLibraryCardRequiresReopeningBeforeFavoritingTheSameID() async throws {
+    UserDefaults.standard.set(false, forKey: PlaybackPreferences.inAppPlaybackKey)
+    let service = makeService(version: "v3.4.0")
+    defer { _ = service.accountData.setMediaServerSelection(nil) }
+    DetailPlaceholderURLProtocol.stub.configure {
+      $0.mediaServers = Self.embyServerJSON
+      $0.clients = "[]"
+      $0.existsResponse = Self.existsJSON(itemID: "e1", server: "Emby")
+    }
+    let coordinator = service.sessionScope.playbackCoordinator
+    _ = try await coordinator.playbackServerCatalog(waitForConnections: false)
+    let detail = movie(title: "原卡片")
+    let card = embySnapshot(confirmedByNavigation: true)
+    let model = makeViewModel(detail: detail, apiService: service, libraryJumpSnapshot: card)
+    model.applyFullDetail(detail)
+    await model.waitForMediaServerCheckForTesting()
+    let original = try XCTUnwrap(model.favoriteTarget?.destination)
+    XCTAssertFalse(model.libraryCardNeedsReopen)
+    model.setLibraryPageActive(false)
+    XCTAssertTrue(service.accountData.setMediaServerSelection([]))
+    XCTAssertNil(model.favoriteTarget)
+    XCTAssertFalse(model.libraryCardNeedsReopen)
+    XCTAssertTrue(service.accountData.setMediaServerSelection(nil))
+    await settle()
+    model.setLibraryPageActive(true)
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertTrue(model.libraryCardNeedsReopen)
+    XCTAssertNil(model.favoriteTarget)
+    XCTAssertNil(model.libraryAppURL)
+    let reopened = makeViewModel(detail: detail, apiService: service, libraryJumpSnapshot: card)
+    let current = try XCTUnwrap(reopened.favoriteTarget?.destination)
+    XCTAssertNotEqual(current, original)
+    XCTAssertEqual(current, coordinator.favoriteCatalog?.server(named: "Emby")?.destination)
+    XCTAssertFalse(reopened.libraryCardNeedsReopen)
+    model.cancelForPop()
+    reopened.cancelForPop()
   }
 
   func testHiddenDetailRechecksOnlyFinalServerSelectionOnReturn() async throws {

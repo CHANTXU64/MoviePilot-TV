@@ -3572,6 +3572,15 @@ class MediaDetailViewModel: ObservableObject {
 
   private var cardDestination: PlaybackServer.Destination?
 
+  /// 重新启用后即使服务器同名、条目同号，也不能把原卡片的收藏写到新目标。
+  var libraryCardNeedsReopen: Bool {
+    guard !isPopped, apiService.canUseFavorites, let cardDestination,
+      let name = libraryJumpSnapshot?.server ?? routeMedia.libraryCardServer,
+      apiService.usesMediaServer(name) else { return false }
+    let coordinator = apiService.sessionScope.playbackCoordinator
+    return coordinator.favoriteCatalog != nil && !coordinator.isCurrentDestination(cardDestination)
+  }
+
   /// 仅替换查库中被明确否定的编号。播放首选、续播点和服务器响应顺序不决定收藏归属。
   private func acceptFavoriteReplacement(_ item: MediaServerItemRef?) {
     guard needsFavoriteLookup, routeMedia.libraryCardServer == nil else { return }

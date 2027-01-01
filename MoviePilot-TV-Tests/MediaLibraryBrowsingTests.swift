@@ -2065,11 +2065,14 @@ final class MediaLibraryBrowsingTests: XCTestCase {
   func testSelectionRequiresRealEditionWhenOnlyCachedVersionIsAvailable() async throws {
     let api = makeService()
     defer { _ = api.accountData.setMediaServerSelection(nil) }
-    for admin in [true, false] {
+    let cases: [(Bool, String?)] = [
+      (true, nil), (true, "v3.3.9"), (true, "v3.4.0"), (false, "v3.3.9"), (false, "v3.4.0")
+    ]
+    for (admin, cached) in cases {
       if !admin { _ = memberService() }
       api.settingsForTesting = nil
       var pending = api.session
-      pending.backendVersion = BackendVersion("v3.4.0").pending
+      pending.backendVersion = BackendVersion(cached).pending
       api.configureFixture(pending, cookies: [])
       XCTAssertNil(api.loadedSettings)
       XCTAssertTrue(api.playbackAvailability.canReadMediaRows)

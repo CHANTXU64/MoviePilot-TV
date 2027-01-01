@@ -79,6 +79,7 @@ struct MediaDetailView: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.openURL) private var openURL
   @State private var showContentPage = false
+  @State private var didShowLibraryCardNotice = false
   @State private var seasonRowHeight: CGFloat?
   @State private var requestsSeasonFocus = false
   #if TESTING
@@ -518,6 +519,11 @@ struct MediaDetailView: View {
       }
     }
     .onChange(of: libraryPageActive) { _, active in viewModel.setLibraryPageActive(active) }
+    .onChange(of: libraryPageActive && scenePhase == .active && viewModel.libraryCardNeedsReopen, initial: true) { _, needed in
+      guard needed, !didShowLibraryCardNotice else { return }
+      didShowLibraryCardNotice = true
+      notificationManager.show(message: "原媒体库连接已失效。如需收藏，请返回媒体库重新打开此条目。", type: .info)
+    }
     .onDisappear {
       viewModel.setLibraryPageActive(false)
       cancelHeaderSubscriptionActions()

@@ -44,6 +44,11 @@ final class MediaFavoritesViewModel: ObservableObject {
       seenIDs.removeAll()
     }
 
+    // 正在请求时目录可能新增来源，回包时再核对，避免把缺少新来源的一页当作末页。
+    func missedSource(in batch: MediaFavoritePage, api: APIService) -> Bool {
+      selection != nil && !batch.next.covers(api.sessionScope.playbackCoordinator.favoriteServers)
+    }
+
     func remove(_ target: FavoriteTarget) {
       cursor.remove(from: selection == nil ? nil : target.server)
       removals += 1
@@ -69,7 +74,7 @@ final class MediaFavoritesViewModel: ObservableObject {
           // 删除已显示的条目可能让下一张卡移到上一页。无法确定服务端在删除前还是删除后取数，
           // 位置变化或回包与较新的收藏状态冲突时，都从当前已消费的位置重新取。
           let favorites = apiService.sessionScope.favorites
-          if position.removals != removals || batch.items.contains(where: {
+          if position.removals != removals || position.missedSource(in: batch, api: apiService) || batch.items.contains(where: {
             favorites.conflictsWithList($0.target, listed: true, requestedAt: batch.requestedAt)
           }) {
             next = position.cursor
@@ -117,14 +122,14 @@ final class MediaFavoritesViewModel: ObservableObject {
     coordinator.watchStateUpdates
       .sink { [weak self] _ in self?.refresh() }
       .store(in: &cancellables)
-    // 所选服务器重新上线时，选择本身没有变化，目录也不会发出移除事件。
+    // 部分服务器恢复时列表始终非空。只处理新增来源，移除和选择变更走下面的通知。
+    var previousServers = Set(coordinator.favoriteServers)
     coordinator.libraryCatalogChanges
-      .map { [weak coordinator] in coordinator?.favoriteServers.isEmpty == false }
-      .prepend(!coordinator.favoriteServers.isEmpty)
-      .removeDuplicates()
-      .dropFirst()
-      .sink { [weak self] available in
-        guard let self, available, self.pageActive, self.position.selection != nil,
+      .sink { [weak self, weak coordinator] in
+        guard let self, let coordinator else { return }
+        let current = Set(coordinator.favoriteServers)
+        defer { previousServers = current }
+        guard !current.isSubset(of: previousServers), self.pageActive, self.position.selection != nil,
           self.position.selection == self.apiService.accountData.selectedMediaServers,
           !self.paginator.isFirstLoading, self.refreshTask == nil else { return }
         self.refresh()
@@ -232,7 +237,8 @@ final class MediaFavoritesViewModel: ObservableObject {
         page += 1
         let batch = try await apiService.fetchFavorites(cursor: next, count: position.pageSize)
         guard !Task.isCancelled, !paginator.isRetired, paginator.listIdentity == list else { return }
-        guard position.removals == removals, original == position.cursor else {
+        guard position.removals == removals, original == position.cursor,
+          !position.missedSource(in: batch, api: apiService) else {
           needsRefresh = true
           return
         }
