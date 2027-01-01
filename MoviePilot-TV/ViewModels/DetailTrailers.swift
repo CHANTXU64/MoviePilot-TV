@@ -27,11 +27,15 @@ struct LibraryTrailer: Equatable {
 
 struct TrailerRequest: Equatable {
   let title: TrailerTitle?
+  let mediaTitle: String?
+  let overview: String?
   private let kind: TrailerTitle.Kind
   let target: PlaybackTarget?
   let season: Int?
 
   init?(media: MediaInfo, season: Int?, target: PlaybackTarget?) {
+    overview = media.overview?.nilIfBlank
+    mediaTitle = media.title?.nilIfBlank ?? media.original_title?.nilIfBlank ?? media.original_name?.nilIfBlank
     let expected = LibraryItemExpectation(media: media)
     guard expected.kind == .movie || expected.kind == .series else { return nil }
     self.season = expected.kind == .series ? season : nil
@@ -102,7 +106,7 @@ struct TrailerRequest: Equatable {
   }
 }
 
-/// 预告片不创建正片 PlaybackSession，不读取续播点、选轨记忆，也不向媒体库上报。
+/// 预告片用独立的花絮会话，不读取续播点、选轨记忆，也不向媒体库上报。
 struct TrailerPlan: Identifiable {
   let id = UUID()
   var request: TrailerRequest
@@ -155,6 +159,29 @@ struct TrailerPlan: Identifiable {
     case finished, cancelled, failedToStart, interrupted
   }
 
+  enum Origin {
+    case local(PlaybackServer.Destination?)
+    #if MPTV_YOUTUBE_IN_APP
+    case youtube(YouTubeTrailerResolver.Stream)
+    #endif
+
+    var destination: PlaybackServer.Destination? {
+      switch self {
+      case .local(let destination): destination
+      #if MPTV_YOUTUBE_IN_APP
+      case .youtube: nil
+      #endif
+      }
+    }
+
+    var duration: Double? {
+      #if MPTV_YOUTUBE_IN_APP
+      if case .youtube(let stream) = self { return stream.duration }
+      #endif
+      return nil
+    }
+  }
+
   enum Result: Equatable {
     case finished, cancelled, unavailable, interrupted
     case youtube(URL, inAppFailed: Bool = false)
@@ -170,12 +197,12 @@ struct TrailerPlan: Identifiable {
   @MainActor
   func play(
     using api: APIService,
-    playFile: (PlaybackRoute, PlaybackServer.Destination?) async -> FileResult
+    playFile: (PlaybackRoute, Origin) async -> FileResult
   ) async -> Result {
     func active() -> Bool { !Task.isCancelled && canPlay(using: api) }
-    func attempt(_ route: PlaybackRoute, destination: PlaybackServer.Destination?) async -> Result? {
+    func attempt(_ route: PlaybackRoute, origin: Origin) async -> Result? {
       guard active() else { return .cancelled }
-      let result = await playFile(route, destination)
+      let result = await playFile(route, origin)
       guard active() else { return .cancelled }
       switch result {
       case .finished: return .finished
@@ -192,7 +219,7 @@ struct TrailerPlan: Identifiable {
     case .local(let isExtra, let fallback, let load):
       if let (routes, destination) = await load() {
         for route in routes {
-          if let result = await attempt(route, destination: destination) { return result }
+          if let result = await attempt(route, origin: .local(destination)) { return result }
         }
       }
       guard active() else { return .cancelled }
@@ -204,9 +231,9 @@ struct TrailerPlan: Identifiable {
     }
     #if MPTV_YOUTUBE_IN_APP
     if let resolver = activeYouTubeResolver {
-      if let url = await resolver.resolve(video) {
-        let route = PlaybackRoute(payload: .init(media: .url(url)))
-        if let result = await attempt(route, destination: nil) { return result }
+      if let stream = await resolver.resolve(video) {
+        let route = PlaybackRoute(payload: .init(media: .url(stream.url)))
+        if let result = await attempt(route, origin: .youtube(stream)) { return result }
       }
       guard active() else { return .cancelled }
       Logger.info("[Trailer] 应用内未能起播，尝试打开 YouTube")

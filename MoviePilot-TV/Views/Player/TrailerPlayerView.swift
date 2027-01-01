@@ -4,45 +4,37 @@ import SwiftUI
 struct TrailerPlayerView: View {
   let api: APIService
   let plan: TrailerPlan
+  #if TESTING
   var makePlayer: @MainActor () -> AetherPlayer = { AetherPlayer() }
+  #endif
   let finish: (TrailerPlan.Result) -> Void
   @Environment(\.scenePhase) private var scenePhase
-  @State private var player: AetherPlayer?
-  @State private var ready = false
+  @State private var mediaSession: MediaSession?
   @State private var exited = false
-  @State private var seeking: Task<Void, Never>?
+  @FocusState private var loadingFocused: Bool
 
   var body: some View {
-    Button(action: toggle) {
-      ZStack {
-        Color.black
-        if let player { player.surface.opacity(ready ? 1 : 0) }
-        if !ready {
-          ProgressView("正在准备\(plan.title)").foregroundStyle(.white)
-        } else if player?.wantsPlayback == false {
-          Image(systemName: AppSymbol.playbackPaused)
-            .font(.system(size: 90)).foregroundStyle(.white).shadow(radius: 10)
-        }
+    ZStack {
+      Color.black.ignoresSafeArea()
+      if let mediaSession {
+        VideoPlayer(mediaSession: mediaSession)
+          .environmentObject(api)
+          .id(mediaSession.session.id)
+          .disabled(mediaSession.isPlayerCovered)
+          .accessibilityHidden(mediaSession.isPlayerCovered)
       }
-      .frame(maxWidth: .infinity, maxHeight: .infinity)
-      .contentShape(Rectangle())
+      if mediaSession?.isWaitingForFirstFrame != false {
+        PlaybackLoadingScreen(showsIndicator: true, message: "正在准备\(plan.title)", failureMessage: nil)
+          .focusable()
+          .focusEffectDisabled()
+          .focused($loadingFocused)
+          .onAppear { loadingFocused = true }
+          .onExitCommand { end(.cancelled) }
+      }
     }
-    .buttonStyle(.plain)
-    .focusEffectDisabled()
-    .ignoresSafeArea()
-    .accessibilityLabel(ready ? (player?.wantsPlayback == true ? "暂停\(plan.title)" : "播放\(plan.title)") : "正在准备\(plan.title)")
-    .accessibilityHint("左右跳转十秒，按返回键退出")
-    .onPlayPauseCommand(perform: toggle)
-    .onMoveCommand { direction in
-      guard ready, let player, player.isSeekable, direction == .left || direction == .right else { return }
-      let target = min(player.duration, max(0, player.position + (direction == .left ? -10 : 10)))
-      seeking?.cancel()
-      seeking = Task { _ = await player.seek(to: target) }
-    }
-    .onExitCommand { end(.cancelled) }
     .onChange(of: scenePhase) { _, phase in
       if phase == .background { end(.cancelled) }
-      else if phase == .inactive { player?.pause() }
+      else if phase == .inactive { mediaSession?.setPlaybackRequestStatus(status: .paused) }
     }
     .onReceive(api.sessionInvalidationPublisher(for: plan.snapshot)) { end(.cancelled) }
     .onReceive(api.navigationResets) { _ in end(.cancelled) }
@@ -55,16 +47,11 @@ struct TrailerPlayerView: View {
     }
   }
 
-  private func toggle() {
-    guard let player, ready else { return }
-    player.togglePlayPause()
-  }
-
   private func stop() {
-    seeking?.cancel()
-    player?.stop()
-    player = nil
-    ready = false
+    mediaSession?.trailerCaptions?.stop()
+    mediaSession?.stop()
+    mediaSession?.session.stop()
+    mediaSession = nil
   }
 
   private func end(_ result: TrailerPlan.Result) {
@@ -74,51 +61,56 @@ struct TrailerPlayerView: View {
     finish(result)
   }
 
-  private func play(_ route: PlaybackRoute, destination: PlaybackServer.Destination?) async -> TrailerPlan.FileResult {
+  private func play(_ route: PlaybackRoute, origin: TrailerPlan.Origin) async -> TrailerPlan.FileResult {
     guard !exited else { return .cancelled }
     let coordinator = api.sessionScope.playbackCoordinator
-    if let destination, !coordinator.isCurrentDestination(destination) { return .cancelled }
-    let current = makePlayer()
-    player = current
-    let payload = route.payload
-    let secrets = PlaybackEngineLog.register(secretsIn: payload, routeKind: route.kind, redactPath: destination == nil)
-    let (events, continuation) = AsyncStream<AetherPlayer.Event>.makeStream()
-    let observation = current.observe { [weak current] event, generation in
-      guard current?.generation == generation else { return }
-      continuation.yield(event)
+    if let destination = origin.destination, !coordinator.isCurrentDestination(destination) { return .cancelled }
+    let session = coordinator.trailerSession(for: plan, route: route, origin: origin)
+    #if TESTING
+    session.usePlayerForTesting(makePlayer())
+    #endif
+    let player = session.makePlayer()
+    let (results, continuation) = AsyncStream<TrailerPlan.FileResult>.makeStream()
+    session.onFailure = { [weak player] _ in
+      continuation.yield(player?.firstFrameAt == nil ? .failedToStart : .interrupted)
     }
-    let removal = destination.map { target in
+    let screen = MediaSession(
+      session: session,
+      onExit: { [weak player] _ in
+        guard let player, player.status == .ended else {
+          continuation.yield(.cancelled)
+          return
+        }
+        continuation.yield(player.firstFrameAt == nil ? .failedToStart : .finished)
+      },
+      onSwitchItem: { _, completion in completion(.discarded) })
+    let removal = origin.destination.map { target in
       coordinator.destinationRemoved(target).sink { continuation.finish() }
     }
     #if MPTV_YOUTUBE_IN_APP
-    // 远端清单可能一直停在打开阶段，尚未进入引擎的首帧等待。
-    let openingTimeout: Task<Void, Never>? = destination == nil && plan.activeYouTubeResolver != nil ? Task {
-      guard (try? await Task.sleep(for: .seconds(10))) != nil, !Task.isCancelled,
-        !ready, current.firstFrameAt == nil else { return }
-      continuation.yield(.failed(PlaybackFailure(kind: "timeout", message: "预告片起播超时")))
-    } : nil
+    var openingTimeout: Task<Void, Never>?
+    if case .youtube(let stream) = origin {
+      screen.trailerCaptions?.start(stream, session: session)
+      // 远端清单可能一直停在打开阶段，尚未进入引擎的首帧等待。
+      openingTimeout = Task {
+        guard (try? await Task.sleep(for: .seconds(10))) != nil, !Task.isCancelled,
+          screen.isWaitingForFirstFrame, player.firstFrameAt == nil else { return }
+        continuation.yield(.failedToStart)
+      }
+    }
     #endif
     defer {
       #if MPTV_YOUTUBE_IN_APP
       openingTimeout?.cancel()
       #endif
       removal?.cancel()
-      observation.cancel()
       continuation.finish()
       stop()
-      PlaybackEngineLog.unregister(secrets)
     }
-    current.load(payload, startTime: nil, selection: TrackSelectionPolicy())
-    for await event in events {
+    mediaSession = screen
+    for await result in results {
       guard !Task.isCancelled, !exited else { return .cancelled }
-      if !ready && DisplayModeGate.canRevealVideo(
-        status: current.status, hasFirstFrame: current.hasFirstFrame, isAwaitingDisplaySwitch: current.isAwaitingDisplaySwitch
-      ) { ready = true }
-      switch event {
-      case .failed: return ready || current.firstFrameAt != nil ? .interrupted : .failedToStart
-      case .statusChanged(.ended): return ready || current.firstFrameAt != nil ? .finished : .failedToStart
-      default: break
-      }
+      return result
     }
     return .cancelled
   }

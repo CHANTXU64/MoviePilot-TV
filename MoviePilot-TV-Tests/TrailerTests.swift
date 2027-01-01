@@ -1,3 +1,4 @@
+import AVFoundation
 import enum AetherEngine.PlaybackState
 import Foundation
 import SwiftUI
@@ -50,7 +51,7 @@ final class TrailerTests: XCTestCase {
   #if MPTV_YOUTUBE_IN_APP
   private func onlinePlan(_ api: APIService, reply: TrailerProtocol.Reply = .stream) throws -> TrailerPlan {
     let request = try XCTUnwrap(TrailerRequest(
-      media: MediaInfo(tmdb_id: 42, type: "电影"), season: nil, target: nil))
+      media: MediaInfo(tmdb_id: 42, title: "星际穿越", type: "电影"), season: nil, target: nil))
     let config = URLSessionConfiguration.ephemeral
     config.protocolClasses = [TrailerProtocol.self]
     config.httpAdditionalHeaders = ["Authorization": "private", "X-Emby-Token": "private"]
@@ -107,8 +108,8 @@ final class TrailerTests: XCTestCase {
     XCTAssertNil(plan.externalOnlyURL)
     XCTAssertTrue(TrailerProtocol.requests.isEmpty)
     var played: [URL] = []
-    let result = await plan.play(using: api) { route, destination in
-      XCTAssertNil(destination)
+    let result = await plan.play(using: api) { route, origin in
+      XCTAssertNil(origin.destination)
       XCTAssertTrue(route.payload.headers.isEmpty)
       if let url = route.payload.url { played.append(url) }
       let hidden = PlaybackEngineLog.secrets(in: route.payload, routeKind: route.kind, redactPath: true)
@@ -132,6 +133,370 @@ final class TrailerTests: XCTestCase {
     let body = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
     XCTAssertEqual(body["videoId"] as? String, video.value)
     XCTAssertEqual((body["context"] as? [String: [String: String]])?["client"]?["visitorData"], "guest-id")
+    XCTAssertNil(api.sessionScope.playbackCoordinator.session)
+  }
+
+  private func playback(_ api: APIService, reply: TrailerProtocol.Reply, media: URL? = nil) async throws -> MediaSession {
+    let plan = try onlinePlan(api, reply: reply)
+    var screen: MediaSession?
+    let result = await plan.play(using: api) { route, origin in
+      guard case .youtube(let stream) = origin else { return .failedToStart }
+      let route = media.map { PlaybackRoute(payload: .init(media: .url($0))) } ?? route
+      let session = api.sessionScope.playbackCoordinator.trailerSession(for: plan, route: route, origin: origin)
+      let current = MediaSession(session: session, onExit: { _ in }, onSwitchItem: { _, _ in XCTFail() })
+      screen = current
+      current.trailerCaptions?.start(stream, session: session)
+      if media != nil { current.start() }
+      return .finished
+    }
+    XCTAssertEqual(result, .finished)
+    let state = try XCTUnwrap(screen)
+    if reply != .waitForCaptions { await state.trailerCaptions?.loading?.value }
+    return state
+  }
+
+  func testChineseCaptionsFollowPlaybackClockAndTrackToggleWithoutLeakingCredentials() async throws {
+    let api = viewer()
+    let state = try await playback(api, reply: .chinese)
+    defer { state.trailerCaptions?.stop(); state.session.stop() }
+    XCTAssertEqual(state.trailerCaptions?.label, "简体中文")
+    let requests = TrailerProtocol.requests
+    XCTAssertEqual(requests.count, 3)
+    let request = try XCTUnwrap(requests.last)
+    XCTAssertEqual(request.httpMethod, "GET")
+    XCTAssertEqual(request.url?.path, "/api/timedtext")
+    XCTAssertEqual(request.url?.query, "v=aBC1234_-XY&lang=zh-CN&signature=a%2Bb%26c%3D&fmt=json3")
+    for name in ["Authorization", "Cookie", "X-Emby-Token", "X-Goog-Visitor-Id"] {
+      XCTAssertNil(request.value(forHTTPHeaderField: name))
+    }
+    func tick(_ seconds: Double) {
+      state.enginePlayer.clockDidChange(seconds, status: .playing, hasFirstFrame: true, isSeeking: false, isBuffering: false)
+    }
+    tick(34.05)
+    XCTAssertNil(state.trailerCaptions?.snapshot)
+    tick(34.15)
+    XCTAssertEqual(state.trailerCaptions?.snapshot?.text, "你好！")
+    XCTAssertEqual(state.runtime, .seconds(123))
+    let captions = try XCTUnwrap(state.trailerCaptions)
+    captions.enabled = false
+    XCTAssertNil(captions.snapshot)
+    tick(36.7)
+    captions.enabled = true
+    XCTAssertEqual(captions.snapshot?.text, "下一句")
+    tick(38)
+    XCTAssertNil(captions.snapshot)
+    tick(35)
+    XCTAssertEqual(captions.snapshot?.text, "你好！")
+  }
+
+  func testSubtitleSettingsApplyToTrailerWithoutOverwritingAccount() async throws {
+    let api = viewer()
+    let store = TrackMemoryStore(accountData: api.accountData)
+    let previous = try api.accountData.readData(for: .trackSettings)
+    defer { XCTAssertTrue(api.accountData.setData(previous, for: .trackSettings)) }
+    for (language, mode, code) in [
+      (TrackSettings.Subtitle.english, TrackSettings.Mode.off, "en"),
+      (.traditional, .on, "zh-TW"), (.simplified, .forcedOnly, "zh-CN"),
+    ] {
+      let settings = TrackSettings(subtitle: language, mode: mode)
+      XCTAssertTrue(store.saveSettings(settings))
+      let screen = try await playback(api, reply: .chinese)
+      defer { screen.trailerCaptions?.stop(); screen.session.stop() }
+      let captions = try XCTUnwrap(screen.overlayCaptions)
+      screen.enginePlayer.clockDidChange(35, status: .paused, hasFirstFrame: true, isSeeking: false, isBuffering: false)
+      XCTAssertTrue(TrailerProtocol.requests.last?.url?.query?.contains("&lang=\(code)&") == true)
+      XCTAssertEqual(captions.snapshot != nil, mode == .on)
+      XCTAssertTrue(screen.showsSubtitleButton)
+      captions.enabled.toggle()
+      XCTAssertEqual(captions.snapshot != nil, mode != .on)
+      XCTAssertEqual(store.settings, settings)
+    }
+  }
+
+  func testTranslationFollowsRequestedLanguage() async throws {
+    let api = viewer()
+    let previous = try api.accountData.readData(for: .trackSettings)
+    defer { XCTAssertTrue(api.accountData.setData(previous, for: .trackSettings)) }
+    XCTAssertTrue(TrackMemoryStore(accountData: api.accountData).saveSettings(.init(subtitle: .japanese)))
+    let screen = try await playback(api, reply: .translate)
+    defer { screen.trailerCaptions?.stop(); screen.session.stop() }
+    XCTAssertTrue(TrailerProtocol.requests.last?.url?.query?.contains("&tlang=ja") == true)
+    XCTAssertEqual(screen.trailerCaptions?.label, "日语 · 自动翻译")
+  }
+
+  func testTranslationAndOriginalFallbackWhenRateLimited() async throws {
+    let api = viewer()
+    for reply in [TrailerProtocol.Reply.translate, .limited] {
+      let state = try await playback(api, reply: reply)
+      defer { state.trailerCaptions?.stop(); state.session.stop() }
+      state.enginePlayer.clockDidChange(35, status: .playing, hasFirstFrame: true, isSeeking: false, isBuffering: false)
+      let translated = reply == .translate
+      XCTAssertEqual(state.trailerCaptions?.snapshot?.text, translated ? "译文！" : "Hello！")
+      XCTAssertEqual(state.trailerCaptions?.label?.contains("自动翻译"), translated)
+      let requests = TrailerProtocol.requests.dropFirst(2)
+      XCTAssertEqual(requests.count, translated ? 1 : 2)
+      XCTAssertEqual(requests.first?.url?.query, "v=aBC1234_-XY&lang=en&signature=a%2Bb%26c%3D&fmt=json3&tlang=zh-Hans")
+      if !translated { XCTAssertFalse(requests.last?.url?.query?.contains("tlang") == true) }
+    }
+  }
+
+  func testRateLimitedTranslationRetriesItsSourceBeforeOtherLanguages() async throws {
+    let api = viewer()
+    for reply in [TrailerProtocol.Reply.mixedLanguages, .emptySource] {
+      let screen = try await playback(api, reply: reply)
+      defer { screen.trailerCaptions?.stop(); screen.session.stop() }
+      screen.enginePlayer.clockDidChange(35, status: .playing, hasFirstFrame: true, isSeeking: false, isBuffering: false)
+      let source = "v=aBC1234_-XY&lang=ja&signature=a%2Bb%26c%3D&fmt=json3"
+      var expected = [source + "&tlang=zh-Hans", source]
+      if reply == .emptySource {
+        expected.append("v=aBC1234_-XY&lang=en&signature=a%2Bb%26c%3D&fmt=json3")
+      }
+      XCTAssertEqual(TrailerProtocol.requests.dropFirst(2).compactMap(\.url?.query), expected)
+      XCTAssertEqual(screen.trailerCaptions?.snapshot?.text, reply == .emptySource ? "Hello！" : "こんにちは！")
+    }
+  }
+
+  func testAutomaticCaptionsReplaceOldLineWithoutRequestingUnadvertisedTranslation() async throws {
+    let api = viewer()
+    let screen = try await playback(api, reply: .automatic)
+    defer { screen.trailerCaptions?.stop(); screen.session.stop() }
+    XCTAssertEqual(TrailerProtocol.requests.count, 3)
+    XCTAssertTrue(screen.trailerCaptions?.label?.contains("自动生成") == true)
+    screen.enginePlayer.clockDidChange(35, status: .playing, hasFirstFrame: true, isSeeking: false, isBuffering: false)
+    XCTAssertEqual(screen.trailerCaptions?.snapshot?.text, "Hello！")
+    screen.enginePlayer.clockDidChange(37, status: .paused, hasFirstFrame: true, isSeeking: false, isBuffering: false)
+    XCTAssertEqual(screen.trailerCaptions?.snapshot?.text, "下一句")
+  }
+
+  func testBadOrAbsentCaptionsDoNotBreakVideoOrFollowRedirects() async throws {
+    let api = viewer()
+    for reply in [TrailerProtocol.Reply.stream, .unsafe, .badCaptions, .captionRedirect] {
+      let state = try await playback(api, reply: reply)
+      defer { state.trailerCaptions?.stop(); state.session.stop() }
+      XCTAssertFalse(state.showsSubtitleButton)
+      XCTAssertTrue(TrailerProtocol.requests.allSatisfy { $0.url?.host == "www.youtube.com" })
+      XCTAssertEqual(TrailerProtocol.requests.count, reply == .captionRedirect ? 3 : 2)
+    }
+  }
+
+  /// 本地 HLS 主清单带一条默认中文 WebVTT 轨，媒体段是 12 秒黑场静音的 MPEG-TS。
+  private func trailerServer() async throws -> PlaybackHTTPFixture {
+    let file = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "trailer-hls", withExtension: "deflate"))
+    let segment = try XCTUnwrap(NSData(contentsOf: file)).decompressed(using: .zlib) as Data
+    let master = """
+      #EXTM3U
+      #EXT-X-VERSION:3
+      #EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="subs",NAME="简体中文",LANGUAGE="zh-CN",AUTOSELECT=YES,DEFAULT=YES,URI="subs.m3u8"
+      #EXT-X-STREAM-INF:BANDWIDTH=200000,CODECS="avc1.42c00b,mp4a.40.2",SUBTITLES="subs"
+      video.m3u8
+
+      """
+    return try await PlaybackHTTPFixture.start(responseForRequest: { request in
+      let path = request.split(separator: " ").dropFirst().first ?? ""
+      let type: String
+      let body: Data
+      switch path {
+      case "/master.m3u8":
+        type = "application/vnd.apple.mpegurl"
+        body = Data(master.utf8)
+      case "/video.m3u8", "/subs.m3u8":
+        let name = path == "/video.m3u8" ? "picture.ts" : "zh.vtt"
+        type = "application/vnd.apple.mpegurl"
+        body = Data("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:12\n#EXTINF:12.0,\n\(name)\n#EXT-X-ENDLIST\n".utf8)
+      case "/picture.ts":
+        type = "video/mp2t"
+        body = segment
+      case "/zh.vtt":
+        type = "text/vtt"
+        body = Data("WEBVTT\n\n00:00:00.000 --> 00:00:11.900\n原生字幕\n\n".utf8)
+      default: return Data("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".utf8)
+      }
+      let header = "HTTP/1.1 200 OK\r\nContent-Type: \(type)\r\nContent-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+      return Data(header.utf8) + body
+    })
+  }
+
+  func testYouTubeHLSUsesOneRendererAndFallsBackToNativeMenu() async throws {
+    let api = viewer()
+    let server = try await trailerServer()
+    defer { server.cancel() }
+    let port = try XCTUnwrap(server.port)
+    let media = try XCTUnwrap(URL(string: "http://127.0.0.1:\(port.rawValue)/master.m3u8"))
+    for reply in [TrailerProtocol.Reply.chinese, .badCaptions] {
+      let screen = try await playback(api, reply: reply, media: media)
+      let captions = try XCTUnwrap(screen.trailerCaptions)
+      defer { captions.stop(); screen.stop(); screen.session.stop() }
+      let player = screen.enginePlayer
+      for _ in 0..<400 {
+        if screen.canControlPlayback, !player.subtitleTracks.isEmpty,
+          reply == .chinese || screen.playbackItem?.subtitlesEnabled == true { break }
+        try await Task.sleep(for: .milliseconds(20))
+      }
+      XCTAssertTrue(screen.canControlPlayback)
+      XCTAssertTrue(player.subtitleTracks.contains(where: \.isNativelyRenderedSubtitle))
+      let item = try XCTUnwrap(captions.item)
+      let playback = try XCTUnwrap(screen.playbackItem)
+      let group = try await item.asset.loadMediaSelectionGroup(for: .legible)
+      let subtitles = try XCTUnwrap(group)
+      func checkSelected(_ expected: Bool) async throws {
+        for _ in 0..<100 {
+          if (item.currentMediaSelection.selectedMediaOption(in: subtitles) != nil) == expected { return }
+          try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTFail("原生字幕选轨未按预期生效")
+      }
+      func suppressed() -> Bool {
+        item.outputs.contains { $0 is AVPlayerItemLegibleOutput && $0.suppressesPlayerRendering }
+      }
+      XCTAssertTrue(screen.showsSubtitleButton)
+      if reply == .chinese {
+        item.select(try XCTUnwrap(subtitles.options.first), in: subtitles)
+        try await checkSelected(true)
+        XCTAssertTrue(suppressed(), "晚到的系统选轨不能与应用字幕重复绘制")
+        XCTAssertNotNil(screen.subtitleAdjustment)
+        captions.enabled = false
+        XCTAssertTrue(suppressed())
+        XCTAssertEqual(screen.readMediaInfo()?.subtitle, .off)
+      } else {
+        XCTAssertNil(screen.overlayCaptions)
+        XCTAssertTrue(playback.subtitlesEnabled)
+        try await checkSelected(true)
+        XCTAssertFalse(suppressed())
+        XCTAssertNil(screen.subtitleAdjustment)
+        XCTAssertEqual(screen.readMediaInfo()?.subtitleTrackCount, 1)
+        playback.setSubtitlesEnabled(false)
+        try await checkSelected(false)
+        XCTAssertTrue(suppressed())
+        XCTAssertEqual(screen.readMediaInfo()?.subtitle, .off)
+        playback.setSubtitlesEnabled(true)
+        try await checkSelected(true)
+        XCTAssertTrue(playback.subtitlesEnabled)
+        XCTAssertFalse(suppressed())
+      }
+      captions.stop()
+      XCTAssertFalse(suppressed())
+    }
+  }
+
+  func testExitingWhileTranslationIsPendingCancelsOriginalFallback() async throws {
+    let api = viewer()
+    let state = try await playback(api, reply: .waitForCaptions)
+    for _ in 0..<200 where TrailerProtocol.requests.count < 3 { try await Task.sleep(for: .milliseconds(10)) }
+    defer { state.session.stop() }
+    let captions = try XCTUnwrap(state.trailerCaptions)
+    captions.stop()
+    await captions.loading?.value
+    XCTAssertTrue(captions.loading?.isCancelled == true)
+    XCTAssertEqual(TrailerProtocol.requests.count, 3)
+    XCTAssertNil(state.trailerCaptions?.snapshot)
+  }
+
+  func testPresentedYouTubeTrailerShowsProgressPauseAndTimedCaptions() async throws {
+    let api = viewer()
+    let store = TrackMemoryStore(accountData: api.accountData)
+    let previous = try api.accountData.readData(for: .trackSettings)
+    let memory = try api.accountData.readData(for: .trackMemory)
+    defer { XCTAssertTrue(api.accountData.setData(previous, for: .trackSettings)) }
+    var settings = TrackSettings(audio: .french)
+    settings.defaultTextStyle = .system("classic")
+    XCTAssertTrue(store.saveSettings(settings))
+    let plan = try onlinePlan(api, reply: .longChinese)
+    let engine = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: engine.signals, canSeek: true, openStream: engine.openStream)
+    let result = try await present(api: api, plan: plan, makePlayer: { player }) { window in
+      try await engine.waitUntilEngineTakesOver(player)
+      engine.finishReading(chapters: [])
+      engine.hasFirstFrame = true
+      for _ in 0..<200 where TrailerProtocol.requests.count < 3 { try await Task.sleep(for: .milliseconds(10)) }
+      XCTAssertEqual(TrailerProtocol.requests.count, 3)
+      player.clockDidChange(35, status: .playing, hasFirstFrame: true, isSeeking: false, isBuffering: false)
+      engine.pause()
+      try await Task.sleep(for: .milliseconds(400))
+      let format = UIGraphicsImageRendererFormat()
+      format.scale = 1
+      format.preferredRange = .standard
+      let renderer = UIGraphicsImageRenderer(bounds: window.bounds, format: format)
+      @MainActor func snapshot(_ name: String) throws -> CGImage {
+        let image = renderer.image { _ in window.drawHierarchy(in: window.bounds, afterScreenUpdates: true) }
+        let attachment = XCTAttachment(image: image)
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        self.add(attachment)
+        return try XCTUnwrap(image.cgImage)
+      }
+      @MainActor func findPlayer(_ controller: UIViewController) -> VideoPlayer.UIContainerViewController? {
+        if let player = controller as? VideoPlayer.UIContainerViewController { return player }
+        for child in controller.children {
+          if let found = findPlayer(child) { return found }
+        }
+        return nil
+      }
+      let container = try XCTUnwrap(findPlayer(try XCTUnwrap(window.rootViewController)))
+      let controls = container.viewState
+      let screen = try XCTUnwrap(controls.mediaSession)
+      XCTAssertTrue(screen.enginePlayer === player)
+      XCTAssertTrue(screen.session.isPlayingExtra)
+      XCTAssertNil(screen.session.trackKey)
+      XCTAssertEqual(player.subtitleStyle, settings.subtitleStyle)
+      XCTAssertEqual(player.loadedPreferences?.audioLanguages, [])
+      XCTAssertTrue(screen.session.playback.stream.capabilities.isEmpty)
+      XCTAssertNil(screen.queue)
+      XCTAssertTrue(screen.showsSubtitleButton)
+      XCTAssertEqual(screen.trailerCaptions?.snapshot?.text, TrailerProtocol.longLine + "！")
+      XCTAssertEqual(screen.item.displayTitle, "星际穿越 · 预告片")
+      XCTAssertEqual(screen.playbackRequestStatus, .paused)
+      XCTAssertEqual(screen.timelineSeconds, .seconds(35))
+      XCTAssertEqual(screen.timelineRuntime, .seconds(123))
+      XCTAssertTrue(controls.isPresentingControls)
+      let paused = try snapshot("TrailerPaused")
+      let data = try XCTUnwrap(paused.dataProvider?.data)
+      let bytes = try XCTUnwrap(CFDataGetBytePtr(data))
+      guard paused.bitsPerPixel == 32 else { return XCTFail("需要 32 位图像采样") }
+      // 引擎替身提供黑底。控制条展开时，长句应在标题和进度条上方可见。
+      let showsCaptions = (paused.height / 2 ..< paused.height * 7 / 10).contains { y in
+        (0 ..< paused.width).contains { x in bytes[y * paused.bytesPerRow + x * 4 + 1] > 160 }
+      }
+      XCTAssertTrue(showsCaptions)
+      controls.hideControls(autoHideAt: nil)
+      try await Task.sleep(for: .milliseconds(350))
+      _ = try snapshot("TrailerCaptions")
+      let captions = try XCTUnwrap(screen.trailerCaptions)
+      let item = try XCTUnwrap(screen.playbackItem)
+      let adjustment = try XCTUnwrap(screen.subtitleAdjustment)
+      XCTAssertNil(adjustment.advanceWarning)
+      XCTAssertTrue(player.subtitleTracks.isEmpty)
+      adjustment.adjust(item, by: .seconds(2))
+      XCTAssertNil(captions.snapshot)
+      adjustment.adjust(item, by: .seconds(-4))
+      XCTAssertEqual(captions.snapshot?.text, "下一句")
+      XCTAssertEqual(player.subtitleAdvanceSecondsForTesting, 0)
+      adjustment.reset(item)
+      XCTAssertEqual(captions.snapshot?.text, TrailerProtocol.longLine + "！")
+      for enabled in [true, false, true] {
+        captions.enabled = enabled
+        let info = try XCTUnwrap(screen.readMediaInfo())
+        let label = enabled ? "简体中文" : "未开启"
+        XCTAssertEqual(info.subtitleTrackCount, 1)
+        XCTAssertEqual(MediaDetailsBriefContent.sections(info).first { $0.title == "字幕" }?.lines, [label])
+        XCTAssertEqual(MediaDetailsFullContent.audioRows(info).first { $0.title == "字幕" }?.value, label)
+      }
+      controls.showControls()
+      engine.publishTransport(.playing)
+      engine.duration = 140
+      player.clockDidChange(81, status: .playing, hasFirstFrame: true, isSeeking: false, isBuffering: false)
+      try await Task.sleep(for: .milliseconds(300))
+      XCTAssertNil(screen.trailerCaptions?.snapshot)
+      XCTAssertEqual(screen.playbackRequestStatus, .playing)
+      XCTAssertEqual(screen.timelineSeconds, .seconds(81))
+      XCTAssertEqual(screen.timelineRuntime, .seconds(140))
+      _ = try snapshot("TrailerPlaying")
+      screen.session.saveProgress()
+      XCTAssertFalse(api.sessionScope.playbackCoordinator.reporterForTesting.hasPendingProgress)
+      engine.publishTransport(.ended)
+    }
+    XCTAssertEqual(result, .finished)
+    XCTAssertEqual(store.settings, settings)
+    XCTAssertEqual(try api.accountData.readData(for: .trackMemory), memory)
     XCTAssertNil(api.sessionScope.playbackCoordinator.session)
   }
 
@@ -286,7 +651,8 @@ final class TrailerTests: XCTestCase {
   }
 
   private func present(
-    api: APIService, plan: TrailerPlan, makePlayer: @escaping @MainActor () -> AetherPlayer = { AetherPlayer() }
+    api: APIService, plan: TrailerPlan, makePlayer: @escaping @MainActor () -> AetherPlayer = { AetherPlayer() },
+    inspect: (@MainActor (UIWindow) async throws -> Void)? = nil
   ) async throws -> TrailerPlan.Result? {
     let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
     let previous = scene.windows.first(where: \.isKeyWindow)
@@ -300,6 +666,7 @@ final class TrailerTests: XCTestCase {
       window.rootViewController = nil
       previous?.makeKey()
     }
+    try await inspect?(window)
     for _ in 0..<400 where result == nil { try await Task.sleep(for: .milliseconds(50)) }
     return result
   }
@@ -348,7 +715,38 @@ final class TrailerTests: XCTestCase {
 
 #if MPTV_YOUTUBE_IN_APP
 private final class TrailerProtocol: URLProtocol {
-  enum Reply { case stream, login, wrongID, wrongHost, malformed, redirect, hold }
+  enum Reply {
+    case stream, login, wrongID, wrongHost, malformed, redirect, hold
+    case chinese, longChinese, automatic, translate, limited, unsafe, badCaptions, captionRedirect, waitForCaptions
+    case mixedLanguages, emptySource
+
+    var captions: String {
+      func track(_ code: String, host: String = "www.youtube.com", id: String = "aBC1234_-XY",
+        translatable: Bool = true) -> String {
+        """
+        {"languageCode":"\(code)","isTranslatable":\(translatable),
+         "baseUrl":"https://\(host)/api/timedtext?v=\(id)&lang=\(code)&signature=a%2Bb%26c%3D"}
+        """
+      }
+      let tracks: [String]
+      switch self {
+      case .chinese, .longChinese: tracks = [track("en"), track("zh-TW"), "null", track("zh-CN")]
+      case .translate, .limited, .waitForCaptions: tracks = [track("en")]
+      case .mixedLanguages, .emptySource: tracks = [track("en", translatable: false), track("ja")]
+      case .automatic:
+        tracks = [#"{"languageCode":"en","kind":"asr","baseUrl":"https://www.youtube.com/api/timedtext?v=aBC1234_-XY&lang=en&kind=asr"}"#]
+      case .captionRedirect: tracks = [track("zh-CN")]
+      case .unsafe: tracks = [track("zh-CN", host: "www.youtube.com.invalid"), track("en", id: "abcdefghijk")]
+      case .badCaptions: return #"{"playerCaptionsTracklistRenderer":"bad"}"#
+      default: return "null"
+      }
+      return """
+        {"playerCaptionsTracklistRenderer":{"captionTracks":[\(tracks.joined(separator: ","))],
+        "translationLanguages":[{"languageCode":"zh-Hans"},{"languageCode":"ja"}]}}
+        """
+    }
+  }
+  static let longLine = "如果沿着这条路一直向前走，我们就能在天亮以前赶到山的另一边，和大家一起出发"
   static let manifest = "https://manifest.googlevideo.com/api/manifest/hls_variant/sig/abc%2Bdef%3D/file/index.m3u8"
   private static let lock = NSLock()
   nonisolated(unsafe) private static var recorded: [URLRequest] = []
@@ -374,14 +772,32 @@ private final class TrailerProtocol: URLProtocol {
     }
     guard let url = request.url, reply != .hold else { return }
     let body: String
+    var code = 200
     if url.lastPathComponent == "visitor_id" {
       body = #"{"responseContext":{"visitorData":"guest-id"}}"#
-    } else if reply == .redirect, url.host == "www.youtube.com" {
+    } else if reply == .redirect || (reply == .captionRedirect && url.path == "/api/timedtext"), url.host == "www.youtube.com" {
       let target = URL(string: "https://other.invalid/youtubei/v1/player")!
       let response = HTTPURLResponse(url: url, statusCode: 307, httpVersion: nil,
         headerFields: ["Location": target.absoluteString])!
       client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: target), redirectResponse: response)
       return
+    } else if url.path == "/api/timedtext" {
+      if reply == .waitForCaptions { return }
+      let translated = url.query?.contains("&tlang=") == true
+      if translated && [Reply.limited, .mixedLanguages, .emptySource].contains(reply) { code = 429 }
+      let duration = reply == .automatic ? 5600 : 2600
+      let japanese = url.query?.contains("&lang=ja&") == true
+      let text = switch reply {
+      case .longChinese: Self.longLine
+      case .chinese: "你好"
+      case .mixedLanguages, .emptySource: japanese ? "こんにちは" : "Hello"
+      default: translated ? "译文" : "Hello"
+      }
+      let empty = (reply == .emptySource && japanese) || (reply == .mixedLanguages && !japanese)
+      body = empty ? #"{"events":[]}"# : """
+        {"events":[null,{"tStartMs":0},{"tStartMs":34100,"dDurationMs":\(duration),"segs":[{"utf8":"\(text)"},{"utf8":"！"}]},
+          {"tStartMs":36700,"dDurationMs":1300,"segs":[{"utf8":"下一句"}]}]}
+        """
     } else if reply == .malformed {
       body = "{}"
     } else {
@@ -390,11 +806,12 @@ private final class TrailerProtocol: URLProtocol {
       let id = reply == .wrongID ? "abcdefghijk" : "aBC1234_-XY"
       let status = reply == .login ? "LOGIN_REQUIRED" : "OK"
       body = """
-        {"playabilityStatus":{"status":"\(status)"},"videoDetails":{"videoId":"\(id)"},
+        {"playabilityStatus":{"status":"\(status)"},"videoDetails":{"videoId":"\(id)","lengthSeconds":"123"},
+        "captions":\(reply.captions),
         "streamingData":{"hlsManifestUrl":"\(address)"}}
         """
     }
-    let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+    let response = HTTPURLResponse(url: url, statusCode: code, httpVersion: nil,
       headerFields: ["Content-Type": "application/json", "Set-Cookie": "test=private; Path=/"])!
     client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
     client?.urlProtocol(self, didLoad: Data(body.utf8))

@@ -20,7 +20,7 @@ extension VideoPlayer.PlaybackControls.Toolbar.ActionButtons {
         @Environment(MediaSession.self)
         private var mediaSession
         private var systemImage: String {
-            if mediaSession.playbackItem?.subtitlesEnabled == true {
+            if mediaSession.overlayCaptions?.enabled ?? (mediaSession.playbackItem?.subtitlesEnabled == true) {
                 VideoPlayerActionButton.subtitles.systemImage
             } else {
                 VideoPlayerActionButton.subtitles.secondarySystemImage
@@ -30,7 +30,17 @@ extension VideoPlayer.PlaybackControls.Toolbar.ActionButtons {
         var body: some View {
             if let playbackItem = mediaSession.playbackItem {
                 Menu {
-                    SubtitleOptions(playbackItem: playbackItem)
+                    if let captions = mediaSession.overlayCaptions {
+                        @Bindable var captions = captions
+                        Picker(L10n.subtitles, selection: $captions.enabled) {
+                            Text(captions.label ?? L10n.unknown).tag(true)
+                            Text(L10n.off).tag(false)
+                        }
+                        .pickerStyle(.inline)
+                        .labelsHidden()
+                    } else {
+                        SubtitleOptions(playbackItem: playbackItem)
+                    }
                 } label: {
                     Label(L10n.subtitles, systemImage: systemImage)
 

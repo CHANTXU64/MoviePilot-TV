@@ -36,15 +36,23 @@ nonisolated struct YouTubeTrailerResolver: Sendable {
     struct Video: Decodable {
       let videoId: String
       let isLiveContent: Bool?
+      let lengthSeconds: LossyDecodable<String>?
     }
     struct Streams: Decodable { let hlsManifestUrl: String? }
     let playabilityStatus: Status
     let videoDetails: Video?
     let streamingData: Streams?
+    let captions: LossyDecodable<YouTubeTrailerCaptions>?
+  }
+
+  struct Stream: Sendable {
+    let url: URL
+    let duration: Double?
+    let loadCaptions: @Sendable (TrackSettings.Subtitle) async -> YouTubeTrailerCaptions.Result
   }
 
   @MainActor
-  func resolve(_ video: TrailerVideoID) async -> URL? {
+  func resolve(_ video: TrailerVideoID) async -> Stream? {
     await PlaybackMetadataLookup.withinTimeout(.seconds(5)) {
       do {
         return try await fetchManifest(for: video)
@@ -56,7 +64,7 @@ nonisolated struct YouTubeTrailerResolver: Sendable {
   }
 
   @concurrent
-  private func fetchManifest(for video: TrailerVideoID) async throws -> URL? {
+  private func fetchManifest(for video: TrailerVideoID) async throws -> Stream? {
     let context: Visitor = try await query("visitor_id")
     let visitor = context.responseContext.visitorData
     guard (1...4096).contains(visitor.utf8.count), visitor.utf8.allSatisfy({ (33...126).contains($0) }) else { return nil }
@@ -71,7 +79,12 @@ nonisolated struct YouTubeTrailerResolver: Sendable {
       Logger.info("[Trailer] YouTube 未提供可直接播放的 HLS 预告片")
       return nil
     }
-    return url
+    let duration = player.videoDetails?.lengthSeconds?.value.flatMap(UInt32.init).map(Double.init)
+    return Stream(url: url, duration: duration) { [captions = player.captions] preference in
+      guard let captions else { return .unavailable }
+      guard let tracks = captions.value else { return .failed }
+      return await tracks.load(for: video, preference: preference, using: self)
+    }
   }
 
   private func query<Response: Decodable & Sendable>(
@@ -82,11 +95,8 @@ nonisolated struct YouTubeTrailerResolver: Sendable {
       .appending(queryItems: [URLQueryItem(name: "prettyPrint", value: "false")])
     var request = URLRequest(url: url)
     let semantics = RequestSemantics.queryPost
-    request.httpMethod = semantics.httpMethod
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    request.setValue("application/json", forHTTPHeaderField: "Accept")
     request.setValue(Self.origin.absoluteString, forHTTPHeaderField: "Origin")
-    request.setValue("MoviePilot-TV/1.0 (tvOS)", forHTTPHeaderField: "User-Agent")
     // Apple 播放配置返回带音轨的自适应清单，避免依赖单独的音视频轨和脚本。
     let version = "1.02"
     request.setValue("101", forHTTPHeaderField: "X-YouTube-Client-Name")
@@ -97,13 +107,24 @@ nonisolated struct YouTubeTrailerResolver: Sendable {
     var body: [String: Any] = ["context": ["client": client]]
     body["videoId"] = video?.value
     request.httpBody = try JSONSerialization.data(withJSONObject: body)
+    return try await read(request, semantics: semantics)
+  }
+
+  func read<Response: Decodable & Sendable>(
+    _ template: URLRequest, semantics: RequestSemantics
+  ) async throws -> Response {
+    try Task.checkCancellation()
+    var request = template
+    request.httpMethod = semantics.httpMethod
+    request.setValue("application/json", forHTTPHeaderField: "Accept")
+    request.setValue("MoviePilot-TV/1.0 (tvOS)", forHTTPHeaderField: "User-Agent")
     let redirect = RequestRedirectDelegate(
       template: request, semantics: semantics, boundary: .mediaServer(baseURL: Self.origin),
       credentials: { _ in [:] }, mayRedirect: { false })
     let (data, response) = try await session.data(for: request, delegate: redirect)
     try Task.checkCancellation()
     guard redirect.failure(for: response) == nil, (response as? HTTPURLResponse)?.statusCode == 200,
-      response.url == url else { throw URLError(.badServerResponse) }
+      response.url == request.url else { throw URLError(.badServerResponse) }
     return try JSONDecoder().decode(Response.self, from: data)
   }
 }

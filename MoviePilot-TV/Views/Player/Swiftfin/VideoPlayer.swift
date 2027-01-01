@@ -42,7 +42,8 @@ struct VideoPlayer: View {
         ) { videoLayout in
             AetherVideoPlayerView(
                 player: mediaSession.enginePlayer,
-                layout: videoLayout
+                layout: videoLayout,
+                trailerCaptions: mediaSession.overlayCaptions
             )
         } playbackControls: {
             PlaybackControls()

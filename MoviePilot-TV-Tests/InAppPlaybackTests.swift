@@ -2811,8 +2811,8 @@ final class PlaybackCoordinatorTests: XCTestCase {
     let (api, plan) = try await detailTrailerPlan()
     guard case .local = plan.source else { return XCTFail("应优先使用第二份副本的本地预告片") }
     var played: [PlaybackRoute] = []
-    let result = await plan.play(using: api) { route, destination in
-      XCTAssertNotNil(destination)
+    let result = await plan.play(using: api) { route, origin in
+      XCTAssertNotNil(origin.destination)
       played.append(route)
       return route.kind == .mediaServer ? .finished : .failedToStart
     }
