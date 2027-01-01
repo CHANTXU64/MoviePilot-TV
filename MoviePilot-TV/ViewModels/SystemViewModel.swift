@@ -150,7 +150,7 @@ class SystemViewModel: ObservableObject {
     set { apiService.accountData.setBool(newValue, for: .focusEmphasis) }
   }
 
-  // MARK: - 当前账号在这台 Apple TV 上使用的媒体服务器
+  // MARK: - 这台 Apple TV 上共用的媒体服务器选择
 
   struct MediaServerOption: Identifiable, Equatable {
     let name: String
@@ -640,9 +640,13 @@ class SystemViewModel: ObservableObject {
       .sink { [weak self] in self?.objectWillChange.send() }
       .store(in: &cancellables)
 
+    apiService.mediaServerAvailabilityChanges
+      .sink { [weak self] in self?.objectWillChange.send() }
+      .store(in: &cancellables)
+
     // 账号偏好通过仓库更新时同步刷新设置页展示。
     apiService.accountData.changes(for: [
-      .defaultSearchSites, .defaultSubtitleSearchSites, .defaultMediaSearchSource, .mediaServerSelection,
+      .defaultSearchSites, .defaultSubtitleSearchSites, .defaultMediaSearchSource,
       .hardFilterRuleID, .softFilterRuleID, .trackSettings, .skipIntro, .playNextAtCredits, .focusEmphasis,
       .simplifySingleSeason, .doubanComments, .doubanRecommendations, .autoSearchNewSubscriptions, .autoRecognizeLibraryItems, .showContinueWatching, .showLatestMedia,
     ])

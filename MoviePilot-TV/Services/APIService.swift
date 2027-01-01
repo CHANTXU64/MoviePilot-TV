@@ -633,9 +633,9 @@ class APIService: ObservableObject {
     runtime = APIServiceSessionRuntime(
       identifier: state.imageNamespace, baseURL: state.baseURL, configuration: self.sessionConfiguration)
     runtime.imageDownloader.service = self
-    mediaServerSelectionObservation = self.accountData.changes(for: [.mediaServerSelection])
-      .sink { [weak self] _ in
-        guard let self else { return }
+    mediaServerSelectionObservation = accountData.mediaServerSelectionChanges
+      .sink { [weak self] address in
+        guard let self, self.isValid, self.baseURL == address else { return }
         self.activeSessionScope?.mediaServerSelectionChanged(self.accountData.selectedMediaServers)
         self.mediaServerChanges.send()
       }

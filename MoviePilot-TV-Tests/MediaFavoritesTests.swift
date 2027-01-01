@@ -37,7 +37,7 @@ final class MediaFavoritesTests: XCTestCase {
       access_token: "favorites-token", token_type: "bearer", super_user: FlexibleBool(admin),
       permissions: ["discovery": true, "subscribe": subscribe], user_id: userID, user_name: "favorites", avatar: nil)
     service.settingsForTesting = GlobalSettings(BACKEND_VERSION: version, APP_EDITION: edition)
-    // 只有传入独立存储的用例会跨实例验证账号偏好。
+    // 只有传入独立存储的用例会跨实例验证这台 TV 的选择。
     if defaults == nil, service.accountData.selectedMediaServers != nil {
       _ = service.accountData.setMediaServerSelection(nil)
     }
@@ -1233,7 +1233,7 @@ final class MediaFavoritesTests: XCTestCase {
     XCTAssertNil(backend.requests("/favorites").first?.query["server"])
   }
 
-  func testTVServerSelectionScopesFavoritesAndIsStoredPerAccount() async throws {
+  func testTVServerSelectionIsSharedAcrossAccountsAndScopesFavorites() async throws {
     let suite = UUID().uuidString
     let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
     defer { defaults.removePersistentDomain(forName: suite) }
@@ -1241,7 +1241,7 @@ final class MediaFavoritesTests: XCTestCase {
     XCTAssertTrue(api.accountData.setMediaServerSelection(["家里"]))
     let restored = makeService(defaults: defaults)
     let other = makeService(defaults: defaults, userID: 32)
-    XCTAssertNil(other.accountData.selectedMediaServers)
+    XCTAssertEqual(other.accountData.selectedMediaServers, ["家里"])
     XCTAssertEqual(restored.accountData.selectedMediaServers, ["家里"])
     let model = try await makeModel(restored)
     backend.listOverride = """
@@ -1264,7 +1264,9 @@ final class MediaFavoritesTests: XCTestCase {
     XCTAssertTrue(restored.accountData.setMediaServerSelection([]))
     XCTAssertFalse(restored.canFavorite(try XCTUnwrap(result.items.first?.target)))
     XCTAssertTrue(model.paginator.items.isEmpty)
-    XCTAssertEqual(makeService(defaults: defaults).accountData.selectedMediaServers, [])
+    XCTAssertEqual(makeService(defaults: defaults, userID: 32).accountData.selectedMediaServers, [])
+    XCTAssertTrue(other.accountData.setMediaServerSelection(nil))
+    XCTAssertNil(restored.accountData.selectedMediaServers)
   }
 
   func testSelectionWaitsForCompleteAdminListBeforeDisablingAnExternalServer() async throws {

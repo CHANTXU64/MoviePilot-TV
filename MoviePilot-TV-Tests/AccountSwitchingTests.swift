@@ -2954,6 +2954,53 @@ extension AccountSwitchingTests {
     return (coordinator, server, connection)
   }
 
+  func testTVServerSelectionSurvivesSwitchAndRemovalButStaysWithMoviePilot() throws {
+    let manager = launch()
+    let accounts = book(manager)
+    let admin = try login(manager, id: 1)
+    let first = manager.current
+    XCTAssertTrue(SystemViewModel(apiService: first).selectMediaServers(["Living"]))
+    let member = try login(manager, id: 2)
+    let settings = SystemViewModel(apiService: manager.current)
+    XCTAssertEqual(settings.selectedMediaServers, ["Living"])
+    XCTAssertFalse(first.accountData.setMediaServerSelection(nil), "切换前的旧会话不能修改共用选择")
+    XCTAssertTrue(settings.selectMediaServers([]))
+    XCTAssertNil(accounts.switchAccount(to: admin.id))
+    XCTAssertEqual(manager.current.accountData.selectedMediaServers, [])
+    XCTAssertTrue(manager.removeAccount(member))
+    XCTAssertEqual(manager.current.accountData.selectedMediaServers, [])
+    XCTAssertTrue(manager.current.accountData.setMediaServerSelection(["Bedroom"]))
+    try login(manager, id: 1, base: server + "/other")
+    XCTAssertNil(manager.current.accountData.selectedMediaServers)
+    XCTAssertTrue(manager.current.accountData.setMediaServerSelection(["Living"]))
+    XCTAssertNil(accounts.switchAccount(to: admin.id))
+    XCTAssertEqual(manager.current.accountData.selectedMediaServers, ["Bedroom"])
+    let restored = launch()
+    XCTAssertEqual(restored.current.accountData.selectedMediaServers, ["Bedroom"])
+  }
+
+  func testMemberAndBorrowedDiscReaderUseTheSameTVServerSelection() async throws {
+    let manager = launch()
+    defer { manager.current.invalidate() }
+    let (coordinator, server, _) = try await memberPlayback(manager, secondServer: true) { admin in
+      XCTAssertTrue(admin.accountData.setMediaServerSelection(["Bedroom"]))
+    }
+    XCTAssertEqual(server.name, "Bedroom")
+    XCTAssertEqual(coordinator.favoriteCatalog?.readableServerNames, ["Bedroom"])
+    let member = manager.current
+    try await member.readingDiscs { reader in
+      XCTAssertTrue(reader.canRequestSuperUserEndpoints)
+      XCTAssertFalse(member.canRequestSuperUserEndpoints)
+      XCTAssertEqual(reader.accountData.selectedMediaServers, ["Bedroom"])
+      XCTAssertTrue(SystemViewModel(apiService: member).selectMediaServers(["Living"]))
+      XCTAssertEqual(reader.accountData.selectedMediaServers, ["Living"])
+      XCTAssertFalse(reader.usesMediaServer("Bedroom"))
+    }
+    let catalog = try await coordinator.playbackServerCatalog()
+    XCTAssertEqual(catalog.readableServerNames, ["Living"])
+    XCTAssertEqual(catalog.playable.first?.access, .embyDirect)
+  }
+
   func testGrowingSelectionWhileCheckingConnectionReturnsCurrentCatalog() async throws {
     let manager = launch()
     try login(manager, id: 1)
@@ -3937,8 +3984,9 @@ extension AccountSwitchingTests {
     defaults.set("automatic", forKey: key)
     let manager = launch()
     try login(manager, id: 1)
+    XCTAssertTrue(manager.current.accountData.setMediaServerSelection(["Bedroom"]))
     try login(manager, id: 2)
-    let session = await familySession()
+    let session = await familySession(secondServer: true)
     let api = manager.current
     defer { api.invalidate() }
     api.makePlaybackCoordinatorForTesting = {
@@ -3948,6 +3996,7 @@ extension AccountSwitchingTests {
     defer { app.cancelResolving() }
     let catalog = try await app.playbackServerCatalog()
     let server = try XCTUnwrap(catalog.playable.first)
+    XCTAssertEqual(catalog.readableServerNames, ["Bedroom"])
     XCTAssertEqual(server.access, .moviePilot)
     XCTAssertFalse(api.canReadLocalDisc)
     let media = MediaInfo(tmdb_id: 42, title: "Film", type: "电影")

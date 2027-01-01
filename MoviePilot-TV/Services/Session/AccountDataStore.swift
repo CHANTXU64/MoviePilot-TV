@@ -54,7 +54,6 @@ nonisolated enum AccountPreferenceID: String, Hashable, CaseIterable {
   case exploreVisibility
   case exploreOrder
   case exploreDefault
-  case mediaServerSelection
   case mediaLibraryVisibility
   case mediaLibraryOrder
   /// 每个库各自的排序和筛选，按库编号存。
@@ -148,6 +147,7 @@ final class AccountDataStore {
   private static let deletionsKey = "episodeTrial.pendingDeletions.v1"
   private var trialDeletions: [String: TrialDeletion] = [:]
   private let updates = PassthroughSubject<(String, Set<AccountPreferenceID>), Never>()
+  let mediaServerSelectionChanges = PassthroughSubject<String, Never>()
 
   let searchHistory: SearchHistoryStore
   let searchSuggestions: SearchSuggestionStore
@@ -533,6 +533,28 @@ final class AccountDataScope {
     store.searchSuggestions.collect(names, tier: tier, accountKey: account.key)
   }
 
+  // MARK: - 同一台 Apple TV 上连接同一 MoviePilot 的账号共用
+
+  /// 服务器名只在所属 MoviePilot 内有效。切换或删除账号都不改变这台 TV 的选择。
+  private var mediaServerSelectionKey: String? {
+    guard let service = validService, !service.baseURL.isEmpty else { return nil }
+    return "mediaServerSelection." + LibraryRecognitionHistory.digest([service.baseURL])
+  }
+
+  /// nil 跟随全部启用项，空数组表示全部关闭。
+  var selectedMediaServers: Set<String>? {
+    guard let key = mediaServerSelectionKey else { return nil }
+    return store.defaults.stringArray(forKey: key).map { Set($0) }
+  }
+
+  func setMediaServerSelection(_ names: Set<String>?) -> Bool {
+    guard let service = validService, hasPreferenceAccount, let key = mediaServerSelectionKey else { return false }
+    if let names { store.defaults.set(names.sorted(), forKey: key) }
+    else { store.defaults.removeObject(forKey: key) }
+    store.mediaServerSelectionChanges.send(service.baseURL)
+    return true
+  }
+
   // MARK: - 账号偏好（当前按 profileKey 分区）
 
   private func allowsPreferenceWrite(_ policy: AccountPreferenceWritePolicy, service: APIService) -> Bool {
@@ -612,16 +634,6 @@ final class AccountDataScope {
   func notifyPreferenceChange(_ id: AccountPreferenceID) {
     guard let profile = preferencePartitionID else { return }
     store.notify([id], for: profile)
-  }
-
-  /// nil 跟随 MoviePilot 的全部启用项，空集合表示这台 TV 上一台都不用。配置名是 MP 的寻址键。
-  var selectedMediaServers: Set<String>? {
-    decoded(Set<String>.self, for: .mediaServerSelection)
-  }
-
-  func setMediaServerSelection(_ names: Set<String>?) -> Bool {
-    if let names { return save(names, for: .mediaServerSelection) }
-    return setData(nil, for: .mediaServerSelection)
   }
 
   var focusEmphasisEnabled: Bool {

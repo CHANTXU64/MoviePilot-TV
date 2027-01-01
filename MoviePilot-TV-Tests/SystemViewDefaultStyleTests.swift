@@ -368,7 +368,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
       availability: full), .autoRecognizeLibraryItems)
     for (row, shared) in [(SystemSettingsFocus.autoRecognizeLibraryItems, false), (.legacyRecognition, false),
                           (.showIndependentVideos, true), (.showContinueWatching, false), (.showLatestMedia, false),
-      (.libraryFolder("movies"), true), (.defaultLibraryDetail, true)] {
+      (.mediaServers, true), (.libraryFolder("movies"), true), (.defaultLibraryDetail, true)] {
       XCTAssertEqual(row.showsSharedIndicator(accountCount: 2, tmdbDetailSupported: true,
         playbackSupported: true, upscaleSupported: true), shared)
     }

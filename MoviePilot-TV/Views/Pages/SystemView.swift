@@ -760,7 +760,7 @@ struct SystemView: View {
         Button {
           push(.mediaServers)
         } label: {
-          row("媒体服务器", value: viewModel.mediaServerSummary, showsDisclosure: true)
+          row("媒体服务器", value: viewModel.mediaServerSummary, isShared: isShared(.mediaServers), showsDisclosure: true)
         }
         .focused($focusedItem, equals: .mediaServers)
         if canConfigureMediaLibraries {
@@ -2500,7 +2500,7 @@ struct SystemView: View {
 
   private func previewText(for page: SystemSettingsPage, focusedItem: SystemSettingsFocus?) -> String? {
     let description = previewDescription(for: page, focusedItem: focusedItem)
-    guard let focusedItem, isShared(focusedItem) else { return description }
+    guard let focusedItem, focusedItem != .mediaServers, isShared(focusedItem) else { return description }
     return (description ?? "") + "所有账号共用这项设置。"
   }
 
@@ -2531,7 +2531,7 @@ struct SystemView: View {
     case .mediaServers, .allMediaServers, .mediaServer:
       return pageDescription(for: .mediaServers)
     case .noMediaServers:
-      return "只用几台时，可以先全部关闭，再打开常用的服务器。"
+      return "同一 MoviePilot 的账号共用这份选择。只用几台时，可以先全部关闭，再打开常用的服务器。"
     case .showContinueWatching:
       return "在媒体库页显示继续观看。关闭后仍会记录播放进度。"
     case .showLatestMedia:
@@ -2652,7 +2652,7 @@ struct SystemView: View {
     case .logs:
       return "最长保留 7 天。"
     case .mediaServers:
-      return "只影响当前账号在这台 Apple TV 上的媒体库和播放。选择「全部启用」会自动包含以后新增的服务器。"
+      return "这台 Apple TV 上连接同一 MoviePilot 的账号共用这份选择。「全部启用」会自动包含以后新增的服务器。"
     case .libraryRecognition:
       return "关闭后仍可在媒体库详情中手动选择 TMDB。"
     case .recommendation, .exploreContent, .mediaLibraries:
@@ -3050,7 +3050,7 @@ enum SystemSettingsFocus: Hashable {
     guard accountCount > 1 else { return false }
     switch self {
     case .selectAccountAtLaunch, .preloadTMDBDetails, .memoryOptimization, .logRecording, .losslessSurroundAudio,
-      .moviePilotOnly, .fastStart, .discSearchButton, .defaultLibraryDetail, .showIndependentVideos, .libraryFolder:
+      .moviePilotOnly, .fastStart, .discSearchButton, .mediaServers, .defaultLibraryDetail, .showIndependentVideos, .libraryFolder:
       return true
     #if MPTV_YOUTUBE_IN_APP
     case .forceYouTubeApp:
