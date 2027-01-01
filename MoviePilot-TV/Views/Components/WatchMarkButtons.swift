@@ -192,11 +192,29 @@ nonisolated struct WatchMarkLabelKey: PreferenceKey {
 }
 #endif
 
+/// 按钮要标记的条目查到了没有。没查到之前不读观看状态，也不能标记。
+enum WatchMarkLookup {
+  case done, loading
+  case failed(retry: () -> Void)
+
+  /// 还不知道改的是一季还是整部剧，不说范围。
+  fileprivate var action: WatchMarkAction? {
+    switch self {
+    case .done: nil
+    case .loading:
+      WatchMarkAction(kind: .unspecifiedTV, title: "正在读取观看状态", icon: AppSymbol.unwatched, busy: true) {}
+    case .failed(let retry):
+      WatchMarkAction(kind: .unspecifiedTV, title: "重新读取观看状态", icon: AppSymbol.retry, busy: false, perform: retry)
+    }
+  }
+}
+
 /// 操作与错误提示由页面持有，长按菜单关闭后仍可处理回执。
 private struct WatchMarkControl<Content: View>: View {
   let marks: ManualWatchMarks
   let target: WatchMarkTarget?
   var active = true
+  var lookup = WatchMarkLookup.done
   var listed: Bool?
   var didSave: (_ result: String) -> Void = { _ in }
   @ViewBuilder var content: (WatchMarkAction?) -> Content
@@ -212,10 +230,13 @@ private struct WatchMarkControl<Content: View>: View {
 
   var body: some View {
     let bound = marks.bound(target)
-    let enabled = active && scenePhase == .active
+    let pending = lookup.action
+    let enabled = active && pending == nil && scenePhase == .active
     let request = Request(target: bound, active: enabled, refresh: interaction.refresh)
     let updates = enabled && bound?.fromCard == false ? marks.coordinator?.watchStateUpdates.eraseToAnyPublisher() : nil
-    let action = bound.map { interaction.action(for: $0, listed: listed, active: enabled, using: marks, didSave: didSave) }
+    let action = bound.map {
+      pending ?? interaction.action(for: $0, listed: listed, active: enabled, using: marks, didSave: didSave)
+    }
     return content(action)
       #if TESTING
       .preference(key: WatchMarkLabelKey.self, value: action?.accessibilityLabel)
@@ -245,8 +266,7 @@ struct WatchMarkButton: View {
   let target: WatchMarkTarget
   var compact = false
   var disabled = false
-  /// 还在确认按钮对应哪一季，先转圈，不接受操作。
-  var resolving = false
+  var lookup = WatchMarkLookup.done
   /// 详情加载失败，不会再读观看状态：留在原处灰着，不转圈。
   var unavailable = false
   /// 首屏按钮只有图标，看不出按下去做了什么，由页面提示结果。带文字的按钮成功后不提示。
@@ -254,11 +274,11 @@ struct WatchMarkButton: View {
   @Environment(\.dismiss) private var dismiss
 
   var body: some View {
-    WatchMarkControl(marks: marks, target: target, active: !disabled && !resolving, didSave: { compact ? onSaved($0) : dismiss() }) { action in
+    WatchMarkControl(marks: marks, target: target, active: !disabled, lookup: lookup, didSave: { compact ? onSaved($0) : dismiss() }) { action in
       if let action {
         if compact {
           Button(action: action.perform) {
-            LoadingIcon(systemImage: action.icon, isLoading: (action.busy || resolving) && !unavailable)
+            LoadingIcon(systemImage: action.icon, isLoading: action.busy && !unavailable)
               .foregroundStyle(.primary)
               .opacity(unavailable ? 0.35 : 1)
           }

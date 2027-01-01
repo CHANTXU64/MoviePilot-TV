@@ -1075,54 +1075,189 @@ final class MediaFavoritesTests: XCTestCase {
     XCTAssertEqual(WatchMarkInteraction.savedMessage(.movie, played: false), "已标为未看")
   }
 
+  private func seriesDetail(_ seasons: [Int], count: Int) throws -> MediaInfo {
+    let list = seasons.map { #"{"season_number":\#($0)}"# }.joined(separator: ",")
+    return try JSONDecoder().decode(MediaInfo.self, from: Data("""
+      {"tmdb_id":10,"source":"themoviedb","title":"测试","type":"电视剧",
+       "number_of_seasons":\(count),"season_info":[\(list)]}
+      """.utf8))
+  }
+
+  /// 真实详情页。所有按钮都响应 `presses`。
+  @MainActor private final class DetailPage {
+    let navigation: ImageNavigationCoordinator
+    let notifications: NotificationManager
+    let presses = PassthroughSubject<Void, Never>()
+    private(set) var labels: [String?] = []
+    private var host: UIViewController!
+    private let task: MediaPreloadTask
+
+    init(_ api: APIService, _ media: MediaInfo, itemID: String) {
+      task = MediaPreloadTask(partialMedia: media, apiService: api)
+      task.fullDetail = media
+      task.isDetailReady = true
+      let entry = ImageNavigationEntry(route: .media(media))
+      navigation = ImageNavigationCoordinator(apiService: api, initialEntry: entry, startsInitialMediaLoad: false)
+      navigation.setStackForeground(true)
+      notifications = NotificationManager(manager: api.fixtureManager)
+      let card = LibraryJumpSnapshot(server: PlaybackServer.localName, serverType: .local, itemID: itemID,
+        appLink: nil, isConfirmedByNavigation: true)
+      host = UIHostingController(rootView: MediaDetailView(
+        apiService: api, detail: media, libraryJumpSnapshot: card, preloadTask: task, isContentReady: .constant(true),
+        routeID: entry.id, pageMediaID: media.id, imageLifecycle: navigation.lifecycle(for: entry))
+        .buttonStyle(SheetPress(presses: presses))
+        .onPreferenceChange(WatchMarkLabelKey.self) { [weak self] in self?.labels.append($0) }
+        .environmentObject(navigation)
+        .environmentObject(notifications)
+        .environmentObject(MediaActionHandler(apiService: api))
+        .environmentObject(api)
+        .environment(\.scenePhase, .active))
+    }
+
+    var controller: UIViewController { host }
+
+    func close() {
+      task.cancel()
+      navigation.retire()
+    }
+  }
+
+  private static let seasonOne = #"{"item_id":"s1-1","item_type":"Season","season_number":1,"series_id":"s1"}"#
+
   func testDetailHeroMarksTheOnlySeasonAndFallsBackToTheSeries() async throws {
-    // 一季、两季、只报出一季但总数是两季、一季但媒体库里没有这一季。
-    let cases: [(seasons: [Int], count: Int, library: String, label: String)] = [
-      ([1], 1, #"[{"item_id":"s1-1","item_type":"Season","season_number":1,"series_id":"s1"}]"#, "本季，标为已看"),
-      ([1, 2], 2, #"[{"item_id":"s1-1","item_type":"Season","season_number":1,"series_id":"s1"}]"#, "整剧，标为已看"),
-      ([1], 2, #"[{"item_id":"s1-1","item_type":"Season","season_number":1,"series_id":"s1"}]"#, "整剧，标为已看"),
-      ([1], 1, "[]", "整剧，标为已看"),
+    let one = Self.seasonOne
+    let special = #"{"item_id":"s1-0","item_type":"Season","season_number":0,"series_id":"s1"}"#
+    let two = #"{"item_id":"s1-2","item_type":"Season","season_number":2,"series_id":"s1"}"#
+    // TMDB 列出的季、总季数、媒体库的季，以及按钮应该标记哪里。
+    let cases: [(seasons: [Int], count: Int, library: [String], label: String)] = [
+      ([1], 1, [one], "本季，标为已看"),
+      ([1], 1, [special, one], "本季，标为已看"),
+      ([1, 2], 2, [one], "整剧，标为已看"),
+      ([1], 2, [one], "整剧，标为已看"),
+      ([1], 1, [], "整剧，标为已看"),
+      // 媒体库把 TMDB 的一季分成了两季，只标第一季会漏掉后半部。
+      ([1], 1, [one, two], "整剧，标为已看"),
     ]
     for item in cases {
       backend.reset()
-      backend.seasonsOverride = item.library
+      backend.seasonsOverride = "[\(item.library.joined(separator: ","))]"
       backend.detailOverride = item.label.hasPrefix("本季")
         ? #"{"item_id":"s1-1","item_type":"Season","title":"第一季","series_id":"s1","season_number":1,"played":false}"#
         : #"{"item_id":"s1","item_type":"Series","title":"测试","played":false}"#
       let api = makeService(playback: false, subscribe: false)
       _ = try await makeModel(api)
-      let list = item.seasons.map { #"{"season_number":\#($0)}"# }.joined(separator: ",")
-      let media = try JSONDecoder().decode(MediaInfo.self, from: Data("""
-        {"tmdb_id":10,"source":"themoviedb","title":"测试","type":"电视剧",
-         "number_of_seasons":\(item.count),"season_info":[\(list)]}
-        """.utf8))
-      let task = MediaPreloadTask(partialMedia: media, apiService: api)
-      task.fullDetail = media
-      task.isDetailReady = true
-      let card = LibraryJumpSnapshot(server: PlaybackServer.localName, serverType: .local, itemID: "s1",
-        appLink: nil, isConfirmedByNavigation: true)
-      let entry = ImageNavigationEntry(route: .media(media))
-      let navigation = ImageNavigationCoordinator(apiService: api, initialEntry: entry, startsInitialMediaLoad: false)
-      navigation.setStackForeground(true)
-      var labels: [String?] = []
-      let host = UIHostingController(rootView: MediaDetailView(
-        apiService: api, detail: media, libraryJumpSnapshot: card, preloadTask: task, isContentReady: .constant(true),
-        routeID: entry.id, pageMediaID: media.id, imageLifecycle: navigation.lifecycle(for: entry))
-        .onPreferenceChange(WatchMarkLabelKey.self) { labels.append($0) }
-        .environmentObject(navigation)
-        .environmentObject(NotificationManager(manager: api.fixtureManager))
-        .environmentObject(MediaActionHandler(apiService: api))
-        .environmentObject(api)
-        .environment(\.scenePhase, .active))
-      let window = try show(host)
+      let page = DetailPage(api, try seriesDetail(item.seasons, count: item.count), itemID: "s1")
+      let window = try show(page.controller)
       defer {
-        task.cancel()
-        navigation.retire()
+        page.close()
         window.close()
       }
-      try await waitUntil { labels.last == item.label }
+      try await waitUntil { page.labels.last == item.label }
       try await Task.sleep(for: .milliseconds(200))
-      XCTAssertEqual(labels.last, item.label)
+      XCTAssertEqual(page.labels.last, item.label, "\(item)")
+    }
+  }
+
+  func testDetailHeroReadsTheSeasonAgainAfterItWasReplacedInTheLibrary() async throws {
+    let api = makeService(playback: false, subscribe: false)
+    _ = try await makeModel(api)
+    backend.seasonsOverride = "[\(Self.seasonOne)]"
+    let old = await api.sessionScope.favorites.resolve(FavoriteChild(series: local("s1"), season: 1))
+    XCTAssertEqual(old?.target.itemID, "s1-1", "季编号已存盘")
+    backend.seasonsOverride = #"[{"item_id":"new","item_type":"Season","season_number":1,"series_id":"s1"}]"#
+    backend.detailOverride =
+      #"{"item_id":"new","item_type":"Season","title":"第一季","series_id":"s1","season_number":1,"played":false}"#
+    let page = DetailPage(api, try seriesDetail([1], count: 1), itemID: "s1")
+    let window = try show(page.controller)
+    defer {
+      page.close()
+      window.close()
+    }
+    try await waitUntil { page.labels.last == "本季，标为已看" }
+    XCTAssertEqual(backend.requests("/detail").last?.query["itemid"], "new")
+  }
+
+  func testDetailHeroOffersRetryInsteadOfMarkingTheSeriesWhenSeasonsCannotBeRead() async throws {
+    let api = makeService(playback: false, subscribe: false)
+    _ = try await makeModel(api)
+    backend.seasonsOverride = "[\(Self.seasonOne)]"
+    backend.detailOverride =
+      #"{"item_id":"s1-1","item_type":"Season","title":"第一季","series_id":"s1","season_number":1,"played":false}"#
+    backend.failingPaths = ["/seasons"]
+    let page = DetailPage(api, try seriesDetail([1], count: 1), itemID: "s1")
+    let window = try show(page.controller)
+    defer {
+      page.close()
+      window.close()
+    }
+    try await waitUntil { page.labels.last == "重新读取观看状态" }
+    XCTAssertTrue(backend.requests("/detail").isEmpty)
+    backend.failingPaths = []
+    page.presses.send()
+    try await waitUntil { page.labels.last == "本季，标为已看" }
+    XCTAssertTrue(backend.requests("/played").isEmpty)
+  }
+
+  func testDetailFavoriteNoticeStaysOnThePageThatWasLeft() async throws {
+    for leaves in [false, true] {
+      backend.reset()
+      let api = makeService(playback: false, subscribe: false)
+      _ = try await makeModel(api)
+      backend.detailOverride = #"{"item_id":"m1","item_type":"Movie","title":"电影","played":false}"#
+      let media = MediaInfo(tmdb_id: 11, source: "themoviedb", title: "电影", type: "电影")
+      let page = DetailPage(api, media, itemID: "m1")
+      let window = try show(page.controller)
+      defer {
+        page.close()
+        window.close()
+      }
+      let favorites = api.sessionScope.favorites
+      try await waitUntil { favorites.status(of: self.local("m1")) == .known(false) && page.labels.last == "标为已看" }
+      // 状态读到后，等按钮从转圈换成可以按。
+      try await Task.sleep(for: .milliseconds(100))
+      let gate = backend.holdNext("/favorite")
+      page.presses.send()
+      try await waitUntil { self.backend.requests("/favorite").count == 1 }
+      if leaves { page.navigation.push(MediaInfo(tmdb_id: 12, source: "themoviedb", title: "另一部", type: "电影")) }
+      gate.signal()
+      try await waitUntil { favorites.status(of: self.local("m1")) == .known(true) }
+      try await Task.sleep(for: .milliseconds(100))
+      XCTAssertEqual(page.notifications.stack.notices.contains { $0.message == "已收藏" }, !leaves)
+    }
+  }
+
+  func testOnlySeasonIsMarkedFromTheHeroButStaysInTheExpandedPage() async throws {
+    backend.seasonsOverride = "[\(Self.seasonOne)]"
+    backend.detailOverride =
+      #"{"item_id":"s1-1","item_type":"Season","title":"第一季","series_id":"s1","season_number":1,"played":false}"#
+    for (seasons, expanded, shows) in [([1], false, false), ([1, 2], false, true), ([1], true, true)] {
+      let api = makeService(playback: false, subscribe: false)
+      _ = try await makeModel(api)
+      let media = try seriesDetail(seasons, count: seasons.count)
+      let source = SubscribeSeasonRequest.FavoriteSeries.known(local("s1"))
+      let probe = WatchButtonProbe()
+      let content: AnyView = expanded
+        ? AnyView(MediaEpisodeGridView(
+          request: .init(mediaInfo: media, tmdbID: 10, initialSeason: 1, initialEpisodeGroup: nil,
+            initialEpisodeOffset: nil, seriesSource: source),
+          imageLifecycle: PageImageLifecycle(), allowsRequests: true))
+        : AnyView(MediaDetailEpisodesView(
+          media: media, tmdbID: 10, subscriptionSeasons: nil, playback: nil, initialSeason: 1, seriesSource: source,
+          allowsRequests: true, isContentVisible: true, showsHeader: true, onExpand: { _ in }))
+      let host = UIHostingController(rootView: probe.observe(content)
+        .environmentObject(api)
+        .environmentObject(NotificationManager(manager: api.fixtureManager))
+        .environmentObject(ImageNavigationCoordinator(apiService: api))
+        .environment(\.scenePhase, .active))
+      let window = try show(host)
+      defer { window.close() }
+      if shows {
+        try await waitUntil { probe.label == "本季，标为已看" }
+      } else {
+        try await waitUntil { !self.backend.requests("/api/v1/tmdb/10/1").isEmpty }
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertNil(probe.label)
+      }
     }
   }
 

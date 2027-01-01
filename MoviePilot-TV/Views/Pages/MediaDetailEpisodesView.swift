@@ -691,13 +691,18 @@ private struct EpisodeBrowser: View {
   // MARK: 行头
 
   private var seasonMarkRequest: FavoriteChild? {
-    // 分季面板里有同样的按钮；只有一季时由首屏的按钮负责。
-    guard allowsRequests, !hasSeasonPanel,
-      groupID != nil || MediaDetailEpisodeSeasons.only(seasons, media: media) == nil,
+    // 分季面板里有同样的按钮。
+    guard allowsRequests, !hasSeasonPanel, !heroMarksSeason,
       let number = seasonNumber, let season = seasons.first(where: { $0.season_number == number }),
       let series = seriesSource.target,
       apiService.sessionScope.watchMarks.bound(.init(item: series, kind: .series)) != nil else { return nil }
     return .season(season, series: series, media: media, group: groupID, seasons: seasons)
+  }
+
+  /// 只有一季时，详情页由首屏的按钮标记。展开页看不到首屏，仍在这里标记。
+  private var heroMarksSeason: Bool {
+    guard case .shelf = layout, groupID == nil else { return false }
+    return MediaDetailEpisodeSeasons.only(seasons, media: media) != nil
   }
 
   private var seasonMarkTarget: WatchMarkTarget? {

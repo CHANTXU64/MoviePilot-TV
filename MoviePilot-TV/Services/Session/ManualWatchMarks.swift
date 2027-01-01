@@ -288,6 +288,17 @@ final class ManualWatchMarks {
     return bound(.child(child, resolved: result))
   }
 
+  /// 只有一季的剧，首屏按钮标记媒体库里的哪一季。每次现查：重新入库后季编号会变，存盘的编号不能用。
+  /// 媒体库里没有这一季，或还分出了其他正片季时返回 nil，改为标记整部剧。读不到季列表时抛错。
+  func onlySeason(_ child: FavoriteChild) async throws -> WatchMarkTarget? {
+    guard let api, child.episode == nil, child.groupSeason == nil,
+      let series = bound(.init(item: child.series, kind: .series)) else { throw CancellationError() }
+    let ids = try await api.librarySeasonIDs(series.item) { self.bound(series) == series }
+    guard ids.keys.allSatisfy({ $0 == child.season || $0 == 0 }), let item = series.item.child(ids[child.season])
+    else { return nil }
+    return bound(.child(child, resolved: .init(target: item)))
+  }
+
   /// 能读分季、尚无收藏入口的 MP 版本也能标记普通季。自定义分季须等完整匹配结果。
   func seasonWithoutFavorites(_ child: FavoriteChild) async -> FavoriteChild.Resolved? {
     guard let api, !api.canUseFavorites, child.episode == nil, child.groupSeason == nil, child.season >= 0,
