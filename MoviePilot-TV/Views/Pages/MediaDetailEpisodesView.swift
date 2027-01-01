@@ -485,19 +485,14 @@ private struct EpisodeBrowser: View {
 
   private func episodePage(count: Int, season: Int) -> Range<Int> {
     let hintedOffset = hintedEpisode.flatMap { $0.seasonNumber == season ? $0.index : nil }
-    let initialOffset = season == initialSeason ? initialEpisodeOffset : hintedOffset
+    let initialOffset = season == initialSeason ? initialEpisodeOffset : nil
     return DetailPageRanges.page(
-      containing: group.episodePageOffsets[season] ?? initialOffset ?? 0, in: layout.episodePages(count: count))
+      containing: group.episodePageOffsets[season] ?? initialOffset ?? hintedOffset ?? 0, in: layout.episodePages(count: count))
   }
 
   private func visibleEpisodes(_ episodes: [MoviePilotEpisode]) -> ArraySlice<MoviePilotEpisode> {
     guard let seasonNumber else { return episodes[...] }
     return episodes[episodePage(count: episodes.count, season: seasonNumber)]
-  }
-
-  private var visibleEpisodeOffset: Int? {
-    guard let seasonNumber, case .episodes(let episodes) = rowContent else { return nil }
-    return episodePage(count: episodes.count, season: seasonNumber).lowerBound
   }
 
   private var showsExpandButton: Bool {
@@ -529,9 +524,9 @@ private struct EpisodeBrowser: View {
           showsHeader: showsHeader, hasControls: hasFocusableHeaderControls,
           focus: $focus, focusedSeason: $focusedSeason,
           onSelectSeason: { group.selectedSeason = $0 },
-          onBrowse: { if group.selectedSeason != $0 { group.selectedSeason = $0 } }
-        ) {
-          shelfControls(onExpand: onExpand)
+          onBrowse: { if group.selectedSeason != $0.seasonNumber { group.selectedSeason = $0.seasonNumber } }
+        ) { episodeOffset in
+          shelfControls(episodeOffset: episodeOffset, onExpand: onExpand)
         } card: { episode, loadsImage in
           episodeCard(episode, stillSize: EpisodeCardLayout.stillSize, loadsImage: loadsImage)
         }
@@ -727,7 +722,7 @@ private struct EpisodeBrowser: View {
   }
 
   @ViewBuilder
-  private func shelfControls(onExpand: @escaping (MediaEpisodeGridRequest) -> Void) -> some View {
+  private func shelfControls(episodeOffset: Int?, onExpand: @escaping (MediaEpisodeGridRequest) -> Void) -> some View {
     // 只有剧集组的名字可能很长，可以截短，其余按钮的文字都要完整。
     seasonMarkButton
       .fixedSize(horizontal: true, vertical: false)
@@ -745,7 +740,7 @@ private struct EpisodeBrowser: View {
       Button("展开") {
         onExpand(MediaEpisodeGridRequest(
           mediaInfo: media, tmdbID: tmdbID, initialSeason: seasonNumber,
-          initialEpisodeGroup: groupID, initialEpisodeOffset: visibleEpisodeOffset, playback: playback,
+          initialEpisodeGroup: groupID, initialEpisodeOffset: episodeOffset, playback: playback,
           defaultSeasons: defaultSeasons, seriesSource: seriesSource
         ))
       }

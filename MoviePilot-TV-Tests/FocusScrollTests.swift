@@ -781,10 +781,41 @@ final class FocusScrollTests: XCTestCase {
     }
   }
 
+  func testEpisodeBrowserUsesResumePageWithinNavigationSeason() async throws {
+    try await withEpisodeBrowser(episodeCount: 40, initialSeason: 2) { model, host in
+      model.hint = EpisodeRowHint(season: 2, episodeNumber: 30)
+      let stride = EpisodeCardLayout.stillSize.width + EpisodeCardLayout.spacing
+      try await wait("已指定第 2 季，仍应在 21–40 集这一页定位到第 30 集") {
+        abs((self.horizontalScroll(in: host)?.contentOffset.x ?? -1) - 9 * stride) < 1
+      }
+      XCTAssertEqual(model.season, 2)
+    }
+  }
+
+  func testExpandingMergedTailUsesBrowsedEpisodeAcrossGridBoundary() async throws {
+    try await withEpisodeBrowser(episodeCount: 105) { model, host in
+      model.hint = EpisodeRowHint(season: 1, episodeNumber: 99)
+      let stride = EpisodeCardLayout.stillSize.width + EpisodeCardLayout.spacing
+      try await wait {
+        abs((self.horizontalScroll(in: host)?.contentOffset.x ?? -1) - 18 * stride) < 1
+      }
+      // 81–105 集这一页的第 23 张卡片是第 103 集，和续播位置分属展开网格的两页。
+      try await visitEpisode(23, model: model, host: host)
+      let expand = try XCTUnwrap(headerItems(in: host).last?.item)
+      model.press = nil
+      host.focus(expand)
+      try await wait { model.press != nil }
+      try XCTUnwrap(model.press)()
+      let offset = try XCTUnwrap(model.expanded?.initialEpisodeOffset)
+      XCTAssertEqual(offset, 102)
+      XCTAssertEqual(DetailPageRanges.current(count: 105, size: 100, offset: offset), 100..<105)
+    }
+  }
+
   /// 七季加集数范围和展开，一行放得下，不改成下拉菜单。
   func testSevenSeasonsStayAsChipsNextToThePagePickerAndExpandButton() async throws {
     try await withEpisodeBrowser(seasonCount: 7) { model, host in
-      let header = try self.headerFrames(in: host)
+      let header = try self.headerItems(in: host).map(\.frame)
       XCTAssertEqual(header.count, 9, "\(header)")
       XCTAssertGreaterThanOrEqual(try XCTUnwrap(header.first).minX, 80)
       XCTAssertLessThanOrEqual(try XCTUnwrap(header.last).maxX, host.bounds.width - 80)
@@ -793,38 +824,42 @@ final class FocusScrollTests: XCTestCase {
   }
 
   /// 集行上方那一排按钮的位置，从左到右。
-  private func headerFrames(in window: CardFocusWindow) throws -> [CGRect] {
-    @MainActor func leaves(_ container: any UIFocusItemContainer) -> [CGRect] {
-      container.focusItems(in: container.coordinateSpace.bounds).flatMap { item -> [CGRect] in
+  private func headerItems(in window: CardFocusWindow) throws -> [(item: any UIFocusItem, frame: CGRect)] {
+    typealias Item = (item: any UIFocusItem, frame: CGRect)
+    @MainActor func leaves(_ container: any UIFocusItemContainer) -> [Item] {
+      container.focusItems(in: container.coordinateSpace.bounds).flatMap { item -> [Item] in
         let children = item.focusItemContainer.map(leaves) ?? []
-        return children.isEmpty ? [container.coordinateSpace.convert(item.frame, to: window)] : children
+        return children.isEmpty ? [(item, container.coordinateSpace.convert(item.frame, to: window))] : children
       }
     }
-    let frames = leaves(try XCTUnwrap(window.rootViewController?.view.focusItemContainer))
+    let items = leaves(try XCTUnwrap(window.rootViewController?.view.focusItemContainer))
     // 最右边那个按钮所在的一排，不含单集卡片和上方的「演员」。
-    let row = try XCTUnwrap(frames.filter { $0.height < 100 && $0.maxX <= window.bounds.width }.max { $0.maxX < $1.maxX })
-    return frames.filter { abs($0.midY - row.midY) < 5 }.sorted { $0.minX < $1.minX }
+    let row = try XCTUnwrap(items.map(\.frame).filter { $0.height < 100 && $0.maxX <= window.bounds.width }.max { $0.maxX < $1.maxX })
+    return items.filter { abs($0.frame.midY - row.midY) < 5 }.sorted { $0.frame.minX < $1.frame.minX }
   }
 
   private func withEpisodeBrowser(
-    partial: Bool = false, seasonCount: Int = 2, run: (EpisodeBrowseFixture, CardFocusWindow) async throws -> Void
+    partial: Bool = false, seasonCount: Int = 2, episodeCount: Int = 80, initialSeason: Int? = nil,
+    run: (EpisodeBrowseFixture, CardFocusWindow) async throws -> Void
   ) async throws {
     let api = APIService.isolatedTestingInstance {
       APIService.testingManager(configuration: $0, type: EpisodeFocusService.self).current
     }
-    let rows = (1...seasonCount).map { #"{"season_number":\#($0),"episode_count":80}"# }
+    try XCTUnwrap(api as? EpisodeFocusService).episodeCount = episodeCount
+    let rows = (1...seasonCount).map { #"{"season_number":\#($0),"episode_count":\#(episodeCount)}"# }
     let seasons = try JSONDecoder().decode(
       [TmdbSeason].self, from: Data("[\(rows.joined(separator: ","))]".utf8))
     let media = MediaInfo(tmdb_id: 123, title: "剧集定位", type: "电视剧", season_info: seasons)
     let groups = SubscribeSeasonViewModel(mediaInfo: media, apiService: api)
     let model = EpisodeBrowseFixture(groups: groups, seasons: seasons, partial: partial)
-    let content = EpisodeBrowseHost(model: model)
+    defer { model.press = nil }
+    let content = EpisodeBrowseHost(model: model, initialSeason: initialSeason)
       .environmentObject(NotificationManager(manager: api.fixtureManager))
       .environmentObject(api)
     try await withWindow(content, makeWindow: { CardFocusWindow(windowScene: $0) }) { window in
       let host = try XCTUnwrap(window as? CardFocusWindow)
       try await wait {
-        model.outside && model.season == (partial ? 2 : 1) && self.horizontalScroll(in: host) != nil
+        model.outside && model.season == (initialSeason ?? (partial ? 2 : 1)) && self.horizontalScroll(in: host) != nil
       }
       try await run(model, host)
     }
@@ -1124,7 +1159,7 @@ final class FocusScrollTests: XCTestCase {
       root.present(modal, animated: false)
       try await wait { sheetOwnsFocus(in: window) }
       model.enter = true
-      try await wait { self.presentationProbe(in: root)?.isCheckingPresentation == true }
+      try await wait { presentationProbe(in: root)?.isCheckingPresentation == true }
       let action = try XCTUnwrap(presentationProbe(in: root))
       let send = try XCTUnwrap(action.action)
       send()
@@ -2153,14 +2188,6 @@ final class FocusScrollTests: XCTestCase {
     }
   }
 
-  private func presentationProbe(in controller: UIViewController) -> PresentationReadyAction.Controller? {
-    if let action = controller as? PresentationReadyAction.Controller { return action }
-    for child in controller.children {
-      if let action = presentationProbe(in: child) { return action }
-    }
-    return nil
-  }
-
   func testLastInitialFocusAttemptStillConfirmsRealFocus() async throws {
     let model = InitialFocusFixture()
     try await withWindow(InitialFocusHost(model: model, hasTarget: true, focusOnAttempt: 90)) { window in
@@ -2469,6 +2496,15 @@ private final class FocusScrollHost<Content: View>: UIHostingController<Content>
     super.viewDidAppear(animated)
     appeared = true
   }
+}
+
+@MainActor
+func presentationProbe(in controller: UIViewController) -> PresentationReadyAction.Controller? {
+  if let action = controller as? PresentationReadyAction.Controller { return action }
+  for child in controller.children {
+    if let action = presentationProbe(in: child) { return action }
+  }
+  return nil
 }
 
 final class CardFocusWindow: UIWindow {
@@ -2783,6 +2819,7 @@ private final class DetailShelfFixture: ObservableObject {
 @MainActor
 private final class EpisodeFocusService: APIService {
   nonisolated deinit {}
+  var episodeCount = 80
 
   override func getGroupSeasons(groupId: String, forceRefresh: Bool) async throws -> [TmdbSeason] {
     try JSONDecoder().decode([TmdbSeason].self, from: Data(#"[{"season_number":1,"episode_count":80}]"#.utf8))
@@ -2791,7 +2828,7 @@ private final class EpisodeFocusService: APIService {
   override func fetchTmdbEpisodes(
     tmdbID: Int, season: Int, episodeGroup: String?, forceRefresh: Bool
   ) async throws -> [TmdbEpisode] {
-    (1...80).map { TmdbEpisode(id: season * 100 + $0, episodeNumber: $0) }
+    (1...episodeCount).map { TmdbEpisode(id: season * 1000 + $0, episodeNumber: $0) }
   }
 }
 
@@ -2802,6 +2839,8 @@ private final class EpisodeBrowseFixture: ObservableObject {
   @Published var pageID = 0
   @Published var seasons: [TmdbSeason]
   let groups: SubscribeSeasonViewModel
+  var press: (() -> Void)?
+  var expanded: MediaEpisodeGridRequest?
   var outside = false
   var season: Int?
 
@@ -2813,6 +2852,7 @@ private final class EpisodeBrowseFixture: ObservableObject {
 
 private struct EpisodeBrowseHost: View {
   @ObservedObject var model: EpisodeBrowseFixture
+  let initialSeason: Int?
   @FocusState private var outside: Bool
 
   var body: some View {
@@ -2820,9 +2860,10 @@ private struct EpisodeBrowseHost: View {
       Button("演员") {}.focused($outside)
       MediaDetailEpisodesView(
         media: model.groups.mediaInfo, tmdbID: 123, subscriptionSeasons: model.groups, playback: nil,
-        rowHint: model.hint, defaultSeasons: model.seasons, allowsRequests: true,
-        isContentVisible: true, showsHeader: true, onExpand: { _ in },
+        initialSeason: initialSeason, rowHint: model.hint, defaultSeasons: model.seasons, allowsRequests: true,
+        isContentVisible: true, showsHeader: true, onExpand: { model.expanded = $0 },
         onSeasonChange: { model.season = $0 })
+        .buttonStyle(FocusedButtonTrigger { model.press = $0 })
         .id(model.pageID)
     }
     .ignoresSafeArea(.container, edges: .horizontal)
@@ -2855,7 +2896,7 @@ private struct FirstEpisodeShelf: View {
       season: 4, content: .episodes(episodes[...]), groupID: "4", hintedEpisodeID: episodes[16].id,
       showsHeader: showsHeader, hasControls: false, focus: $focus, focusedSeason: $season,
       onSelectSeason: { _ in }, onBrowse: { _ in }
-    ) {
+    ) { _ in
       EmptyView()
     } card: { episode, _ in
       EpisodeCard(

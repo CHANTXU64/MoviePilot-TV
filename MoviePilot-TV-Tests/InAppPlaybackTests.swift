@@ -37416,6 +37416,119 @@ extension PlaybackCoordinatorTests {
     XCTAssertTrue(streams.selected.isEmpty, "重新加载不等于同意播放替换后的文件")
   }
 
+  @MainActor
+  @Observable
+  fileprivate final class LibraryShelfFocus {
+    nonisolated deinit {}
+    let owner = UUID()
+    let handoff = PlaybackFocusHandoff()
+    var outside = false
+    var entry: UUID?
+    var ended = 0
+  }
+
+  private struct LibraryShelfHost: View {
+    let model: LibraryMovieDetailModel
+    let state: LibraryShelfFocus
+    @FocusState private var outside: Bool
+
+    var body: some View {
+      VStack {
+        Button("上一行") {}.focused($outside)
+        LibraryEpisodeShelf(model: model, ownerID: state.owner, showsHeader: true, active: true,
+          retry: {}, play: { _, _ in }, options: { _, _ in })
+          .environment(\.detailRowEntryID, state.entry)
+      }
+      .defaultFocus($outside, true)
+      .onChange(of: outside, initial: true) { _, value in state.outside = value }
+      .environment(\.playbackEndedGeneration, state.ended)
+      .environment(\.playbackFocusHandoff, state.handoff)
+      .environment(\.scenePhase, .active)
+      .ignoresSafeArea(.container, edges: .horizontal)
+    }
+  }
+
+  func testLibraryShelfKeepsBrowsedEpisodeWhenNewEpisodeSplitsTailPage() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let (coordinator, api, _) = mpPlayback()
+    _ = try await mpConnection(coordinator)
+    let server = try XCTUnwrap(coordinator.favoriteCatalog?.server(named: "mp"))
+    let origin = MediaLibraryServer(name: server.name, destination: server.destination)
+    let card = MediaServerPlayItem(id: "s1", title: "整剧", type: "电视剧", server_type: .jellyfin,
+      item_id: FlexibleString("s1"), item_type: "Series")
+    let model = LibraryMovieDetailModel(api: api, movie: .init(server: origin, itemID: "s1", card: card, library: nil))
+    func load(_ count: Int) async {
+      let episodes = (1...count).map { number in
+        let position = number == 24 && count == 26 ? 60000 : 0
+        return """
+          {"item_id":"e\(number)","item_type":"Episode","series_id":"s1","season_number":1,
+           "episode_number":\(number),"title":"第 \(number) 集","duration_ms":3600000,"resume_position_ms":\(position)}
+          """
+      }
+      PlaybackURLProtocol.stub.configure {
+        $0.browse["mp|detail|s1"] = Self.mpSeries
+        $0.browse["mp|seasons|s1"] = "[\(Self.mpSeason)]"
+        $0.browse["mp|season-episodes|s1|season1"] = "[\(episodes.joined(separator: ","))]"
+      }
+      await model.load(refresh: true)
+      XCTAssertEqual(model.directory?.rows.count, count)
+    }
+    await load(26)
+    XCTAssertEqual(model.episodeHint?.id, "e24")
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = CardFocusWindow(windowScene: scene)
+    let state = LibraryShelfFocus()
+    let content = NavigationStack { LibraryShelfHost(model: model, state: state) }
+      .environmentObject(api)
+    window.rootViewController = UIHostingController(rootView: content)
+    window.makeKeyAndVisible()
+    defer { window.isHidden = true; window.rootViewController = nil; previous?.makeKey() }
+    func shelf(_ view: UIView) -> UIScrollView? {
+      if let scroll = view as? UIScrollView, scroll.contentSize.width > window.bounds.width { return scroll }
+      for child in view.subviews {
+        if let scroll = shelf(child) { return scroll }
+      }
+      return nil
+    }
+    let system = try XCTUnwrap(UIFocusSystem.focusSystem(for: window))
+    let stride = EpisodeCardLayout.stillSize.width + EpisodeCardLayout.spacing
+    func episodeCard(at index: Int, in scroll: UIScrollView) -> (any UIFocusItem)? {
+      CardFocusWindow.cards(in: scroll).first {
+        guard let frame = HorizontalFocusVisibility.frame(of: $0, in: scroll) else { return false }
+        return abs(frame.minX - (81 + CGFloat(index) * stride)) < 1
+      }
+    }
+    try await waitUntil { state.outside && (shelf(window)?.contentOffset.x ?? 0) > 20 * stride }
+    let outside = try XCTUnwrap(system.focusedItem)
+    let first = try XCTUnwrap(shelf(window))
+    let card25 = try XCTUnwrap(episodeCard(at: 24, in: first))
+    window.focus(card25)
+    try await waitUntil { !state.outside && system.focusedItem === card25 }
+    state.handoff.target = .libraryEpisode(ownerID: state.owner, id: "e25")
+    window.focus(outside)
+    try await waitUntil { state.outside && system.focusedItem === outside }
+    await load(27)
+    XCTAssertEqual(model.episodeHint?.id, "e1")
+    try await waitUntil {
+      guard let scroll = shelf(window) else { return false }
+      return (7 * stride ..< 8 * stride).contains(scroll.contentSize.width) && scroll.contentOffset.x > 2 * stride
+    }
+    // 播放返回、从上一行重新进入，都应回到 21–27 集里的第 5 张卡。
+    let last = try XCTUnwrap(shelf(window))
+    let expected = try XCTUnwrap(episodeCard(at: 4, in: last))
+    let restore = try XCTUnwrap(presentationProbe(in: try XCTUnwrap(window.rootViewController)))
+    state.ended += 1
+    // 焦点落到卡片后，等交接确认完毕再移走，否则下一帧仍会把焦点交回起播卡片。
+    try await waitUntil {
+      state.handoff.target == nil && system.focusedItem === expected && !state.outside && !restore.isCheckingPresentation
+    }
+    window.focus(outside)
+    try await waitUntil { state.outside && system.focusedItem === outside }
+    state.entry = UUID()
+    try await waitUntil { system.focusedItem === expected }
+  }
+
   func testReopeningLibrarySeriesChecksRemoteProgressWithUnchangedSeason() async throws {
     enableInAppPlaybackPreferenceForTest()
     let (coordinator, api, _) = mpPlayback()

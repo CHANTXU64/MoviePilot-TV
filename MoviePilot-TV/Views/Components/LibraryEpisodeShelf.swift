@@ -10,8 +10,13 @@ struct LibraryEpisodeShelf: View {
   let play: (PlaybackTarget, PlaybackFocusTarget) -> Void
   let options: (String, PlaybackFocusTarget) -> Void
 
-  @State private var selected: LibraryEpisodeDirectory.Season?
-  @State private var pageStart: Int?
+  private struct Selection {
+    let season: LibraryEpisodeDirectory.Season
+    var pageStart: Int?
+    var episodeID: MoviePilotEpisode.ID?
+  }
+
+  @State private var selected: Selection?
   @State private var restore = PlaybackFocusRestore<EpisodeRowFocus>()
   @FocusState private var focus: EpisodeRowFocus?
   @FocusState private var focusedSeason: Int?
@@ -19,13 +24,18 @@ struct LibraryEpisodeShelf: View {
   var body: some View {
     let directory = model.directory
     let seasons = directory?.seasons ?? []
-    let season = selected.flatMap { seasons.contains($0) ? $0 : nil } ?? model.initialSeason
+    let selection = selected.flatMap { seasons.contains($0.season) ? $0 : nil }
+    let season = selection?.season ?? model.initialSeason
     let rows = directory?.rows.filter { $0.season == season } ?? []
     let episodes = rows.enumerated().map { MoviePilotEpisode(library: $0.element, index: $0.offset) }
-    let hint = model.episodeHint.flatMap { directory?.row(containing: $0.id)?.id }
-    let index = hint.flatMap { id in episodes.firstIndex { $0.id == id } } ?? 0
+    // 新集入库会拆开合并的尾页。按原条目在新目录中的位置选页，条目消失才退回原页。
+    let browsed = selection?.episodeID.flatMap { directory?.row(containing: $0) }
+    let anchor = browsed?.season == season ? browsed?.id : nil
+    let hint = anchor ?? model.episodeHint.flatMap { directory?.row(containing: $0.id)?.id }
+    let offset = anchor == nil ? selection?.pageStart : nil
+    let index = offset ?? hint.flatMap { id in episodes.firstIndex { $0.id == id } } ?? 0
     let pages = DetailPageRanges.episodeShelf(count: episodes.count)
-    let range = DetailPageRanges.page(containing: pageStart ?? index, in: pages)
+    let range = DetailPageRanges.page(containing: index, in: pages)
     let page = episodes[range]
     let choices = seasons.enumerated().map { offset, value in
       EpisodeSeasonOption(id: offset, title: directory?.titles[value]?.nilIfBlank ??
@@ -39,14 +49,14 @@ struct LibraryEpisodeShelf: View {
       focus: $focus, focusedSeason: $focusedSeason,
       onSelectSeason: { index in
         guard seasons.indices.contains(index) else { return }
-        selected = seasons[index]
-        pageStart = nil
-      }, onBrowse: { _ in selected = season; pageStart = range.lowerBound }
-    ) {
+        selected = Selection(season: seasons[index])
+      }, onBrowse: { episode in
+        if let season { selected = Selection(season: season, pageStart: range.lowerBound, episodeID: episode.id) }
+      }
+    ) { _ in
       if pages.count > 1 {
         EpisodePageRangePicker(episodes: episodes, pages: pages, offset: range.lowerBound) {
-          selected = season
-          pageStart = $0
+          if let season { selected = Selection(season: season, pageStart: $0) }
         }
       }
     } card: { episode, loadsImage in

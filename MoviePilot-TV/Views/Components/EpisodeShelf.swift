@@ -92,9 +92,10 @@ struct EpisodeShelf<Controls: View, Card: View>: View {
   let focus: FocusState<EpisodeRowFocus?>.Binding
   let focusedSeason: FocusState<Int?>.Binding
   let onSelectSeason: (Int) -> Void
-  /// 焦点进入某一季的单集：从这时起按用户的位置停留，不再跟着默认季变。
-  let onBrowse: (Int) -> Void
-  @ViewBuilder let controls: Controls
+  /// 只上报实际获焦的单集，自动定位到续播集不算用户浏览。
+  let onBrowse: (MoviePilotEpisode) -> Void
+  /// 展开时沿用本行的焦点入口，传递它在整季中的位置。
+  @ViewBuilder let controls: (_ episodeOffset: Int?) -> Controls
   @ViewBuilder let card: (MoviePilotEpisode, Bool) -> Card
 
   /// 横排上报的浏览位置，绑定到对应的剧集组和页首集。
@@ -158,7 +159,8 @@ struct EpisodeShelf<Controls: View, Card: View>: View {
           .focusLiftHeaderPart()
       }
       Spacer(minLength: 0)
-      HStack(spacing: 20) { controls }
+      let entry = entryEpisodeID
+      HStack(spacing: 20) { controls(content.episodes.firstIndex { $0.id == entry }) }
     }
     .font(.callout)
     .padding(.horizontal, 81)
@@ -183,9 +185,9 @@ struct EpisodeShelf<Controls: View, Card: View>: View {
         card: card
       )
       .id(rowID)
-      .onChange(of: focusedID != nil, initial: true) { _, focused in
-        guard focused, let season = page.first?.seasonNumber else { return }
-        onBrowse(season)
+      .onChange(of: focusedID, initial: true) { _, id in
+        guard let id, let episode = page.first(where: { $0.id == id }) else { return }
+        onBrowse(episode)
       }
     case .status(let status, let retry):
       EpisodeShelfStatusRow(status: status, focus: focus, stillSize: EpisodeCardLayout.stillSize, retry: retry)
