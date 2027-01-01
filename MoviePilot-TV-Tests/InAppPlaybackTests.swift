@@ -36056,6 +36056,7 @@ extension PlaybackCoordinatorTests {
 
   func testNonAdminHomeReloadsBothRowsWhenVersionArrivesAndTabReactivates() async throws {
     let (coordinator, api, _) = mpPlayback(admin: false, version: "dev")
+    defer { api.invalidate() }
     configureHomeCards("初次")
     var displayed: Bool?
     var polling: HomeViewModel?
@@ -36196,6 +36197,8 @@ extension PlaybackCoordinatorTests {
 
   private func checkMountedVideoLibrary(upgrading: Bool) async throws {
     let (_, api, _) = mpPlayback(admin: upgrading, version: upgrading ? "v3.2.9" : "v3.3.7", canExplore: true)
+    // 恢复首页设置可能让尚未完全卸载的页面重读目录。重置共享请求记录前关闭本用例的会话。
+    defer { api.invalidate() }
     let prefs = LibraryMoviePreferences.shared
     let old = prefs.showsIndependentVideos
     defer {
@@ -36249,6 +36252,7 @@ extension PlaybackCoordinatorTests {
   func testMountedHomeReadsRecoveredLocalLibraryOnReturnFromBrowse() async throws {
     let (_, api, _) = mpPlayback(
       servers: [#"{"name":"MoviePilot Local","type":"local"}"#], admin: false, version: "v3.4.1", canExplore: true)
+    defer { api.invalidate() }
     let key = "MoviePilot Local|library"
     PlaybackURLProtocol.stub.configure {
       $0.browse[key] = #"[{"id":"a","name":"剧集","server_type":"local","type":"mixed","index_state":"indexing"}]"#
@@ -36316,6 +36320,7 @@ extension PlaybackCoordinatorTests {
     let local = #"{"name":"MoviePilot Local","type":"local"}"#
     let (coordinator, api, _) = mpPlayback(
       servers: [Self.mpLibrary, local], admin: false, version: "v3.4.0", canExplore: true)
+    defer { api.invalidate() }
     configureHomeCards("外部")
     PlaybackURLProtocol.stub.configure {
       $0.browse["MoviePilot Local|playing"] = #"[{"id":"9","title":"本地续播","type":"电影","server_type":"local"}]"#
@@ -36380,6 +36385,7 @@ extension PlaybackCoordinatorTests {
         #"{"name":"no-key","type":"emby","enabled":true,"config":{"host":"lan.playback-tests.local"}}"#,
       ],
       admin: true, version: "v3.2.5")
+    defer { api.invalidate() }
     configureHomeCards("旧版")
     PlaybackURLProtocol.stub.configure { $0.browse["no-key|playing"] = "[]" }
     func count(_ endpoint: String) -> Int {

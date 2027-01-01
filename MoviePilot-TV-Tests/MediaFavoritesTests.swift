@@ -1,4 +1,5 @@
 import Combine
+import os
 import SwiftUI
 import XCTest
 
@@ -1909,6 +1910,41 @@ final class MediaFavoritesTests: XCTestCase {
       XCTAssertEqual(backend.requests("/favorites/status").count, count + 1)
       XCTAssertEqual(favorites.status(of: item), .known(true))
     }
+  }
+
+  func testLatestPollingKeepsUnchangedFavoriteMenuAndRejectsOlderFlags() async throws {
+    let service = makeService()
+    let favorites = service.sessionScope.favorites
+    let target = local("e2")
+    let other = local("e1")
+    backend.favorites = ["e2"]
+    await favorites.refresh(target)
+    await favorites.refresh(other)
+    let older = ContinuousClock.now
+    let changed = OSAllocatedUnfairLock(initialState: false)
+    let title = withObservationTracking {
+      favorites.presentation(of: target)?.title
+    } onChange: {
+      changed.withLock { $0 = true }
+    }
+    XCTAssertEqual(title, "取消收藏")
+
+    let same = try await service.fetchMediaServerLatest(server: target.server)
+    XCTAssertEqual(same.first?.favorite, true)
+    favorites.reconcileCard(false, for: target, requestedAt: older)
+    XCTAssertEqual(favorites.presentation(of: target)?.title, "取消收藏")
+    favorites.reconcileCard(true, for: other, requestedAt: .now)
+    XCTAssertEqual(favorites.status(of: other), .known(true))
+    XCTAssertFalse(changed.withLock { $0 })
+
+    var removed: [FavoriteTarget] = []
+    let observation = favorites.changes.sink { if !$0.isFavorite { removed.append($0.target) } }
+    defer { observation.cancel() }
+    backend.favorites = []
+    _ = try await service.fetchMediaServerLatest(server: target.server)
+    XCTAssertTrue(changed.withLock { $0 })
+    XCTAssertEqual(favorites.presentation(of: target)?.title, "收藏")
+    XCTAssertEqual(removed, [target])
   }
 
   func testFreshCardFlagsChangeTheMenuAndLateRowsCannotUndoAWrite() async throws {

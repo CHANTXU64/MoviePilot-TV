@@ -313,6 +313,11 @@ class HomeViewModel: ObservableObject {
     clearContinueWatching()
   }
 
+  /// 首页各行和卡片菜单共用这个模型。轮询结果不变时，跳过仍会发出通知的 @Published 赋值。
+  private func publishIfChanged<Value: Equatable>(_ keyPath: ReferenceWritableKeyPath<HomeViewModel, Value>, _ value: Value) {
+    if self[keyPath: keyPath] != value { self[keyPath: keyPath] = value }
+  }
+
   /// 一轮只取一次目录。单独刷新「继续观看」也必须同时更新可播放的服务器。
   private func refreshMedia(_ refresh: MediaRefresh) async {
     guard canReadMediaRows else {
@@ -352,7 +357,7 @@ class HomeViewModel: ObservableObject {
     }
     guard !Task.isCancelled, apiService.isSessionUnchanged(from: session) else { return }
     guard canReadMediaRows, needsCatalog() else { return }
-    catalogFailureReason = failureReason
+    publishIfChanged(\.catalogFailureReason, failureReason)
     if let catalog {
       // 原请求没点名的另一行，只有在等待期间没有更新的请求认领它时，才可以随目录变化补读。
       let changed = mediaCatalog != nil && mediaCatalog != catalog
@@ -413,12 +418,12 @@ class HomeViewModel: ObservableObject {
     guard let catalog else {
       switch row {
       case .latest:
-        latestLoadFailed = true
-        latestFailures = markingAllFailed(latestMediaServers)
+        publishIfChanged(\.latestLoadFailed, true)
+        publishIfChanged(\.latestFailures, markingAllFailed(latestMediaServers))
       case .continueWatching:
         continueWatchingConfigFailed = true
-        continueWatchingLoadFailed = true
-        continueWatchingFailures = markingAllFailed(continueWatchingServers)
+        publishIfChanged(\.continueWatchingLoadFailed, true)
+        publishIfChanged(\.continueWatchingFailures, markingAllFailed(continueWatchingServers))
       }
       return
     }
@@ -459,12 +464,11 @@ class HomeViewModel: ObservableObject {
       previousFailures: latestFailures,
       selected: apiService.accountData.string(for: .homeLatestMediaServer) ?? selectedLatestMediaServer)
     latestMediaByServer = merged.byServer
-    let hasFailure = !merged.failures.isEmpty
-    if latestLoadFailed != hasFailure { latestLoadFailed = hasFailure }
-    if latestFailures != merged.failures { latestFailures = merged.failures }
+    publishIfChanged(\.latestLoadFailed, !merged.failures.isEmpty)
+    publishIfChanged(\.latestFailures, merged.failures)
     loadLatestLinks(read.byServer, catalog: catalog)
-    if latestMediaServers != merged.servers { latestMediaServers = merged.servers }
-    displayedLatestMediaServer = merged.selected
+    publishIfChanged(\.latestMediaServers, merged.servers)
+    publishIfChanged(\.displayedLatestMediaServer, merged.selected)
     applyLatestMediaSelection()
   }
 
@@ -482,13 +486,12 @@ class HomeViewModel: ObservableObject {
       previousFailures: continueWatchingFailures,
       selected: apiService.accountData.string(for: .homeContinueWatchingServer) ?? selectedContinueWatchingServer)
     continueWatchingByServer = merged.byServer
-    let hasFailure = !merged.failures.isEmpty
-    if continueWatchingLoadFailed != hasFailure { continueWatchingLoadFailed = hasFailure }
-    if continueWatchingFailures != merged.failures { continueWatchingFailures = merged.failures }
-    if continueWatchingServers != merged.servers { continueWatchingServers = merged.servers }
+    publishIfChanged(\.continueWatchingLoadFailed, !merged.failures.isEmpty)
+    publishIfChanged(\.continueWatchingFailures, merged.failures)
+    publishIfChanged(\.continueWatchingServers, merged.servers)
     continueWatchingCatalog = catalog
     if continueWatchingConfigFailed { continueWatchingConfigFailed = false }
-    displayedContinueWatchingServer = merged.selected
+    publishIfChanged(\.displayedContinueWatchingServer, merged.selected)
     applyContinueWatchingSelection(keepingOrder: keepsShownOrder)
   }
 
@@ -669,7 +672,7 @@ class HomeViewModel: ObservableObject {
 
   private func applyLatestMediaSelection() {
     let newMedia = Self.selectedItems(selectedLatestMediaServer, byServer: latestMediaByServer)
-    if latestMedia != newMedia { latestMedia = newMedia }
+    publishIfChanged(\.latestMedia, newMedia)
   }
 
   /// 纯 MP 原盘没有服务器归属。只在展示时追加，服务器的选择、排序、失败快照都保持独立。
@@ -704,7 +707,7 @@ class HomeViewModel: ObservableObject {
     let merged = Self.merging(localDiscCards, into: remote)
     let newItems = keepingOrder && !localDiscCards.isEmpty
       ? Self.keepingShownOrder(merged, shown: continueWatching) : merged
-    if continueWatching != newItems { continueWatching = newItems }
+    publishIfChanged(\.continueWatching, newItems)
   }
 
   /// 指定服务器上这个条目能在应用内播放时的条目 ID；不能播放时为 nil。
