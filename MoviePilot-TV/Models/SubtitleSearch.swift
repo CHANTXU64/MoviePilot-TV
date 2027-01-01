@@ -247,6 +247,45 @@ nonisolated struct DownloadDirectory: Decodable, Hashable, Sendable {
   let media_category: String?
 }
 
+extension DownloadDirectory {
+  enum Purpose { case subscription, download, subtitle }
+
+  /// 订阅保留原目录路径，下载使用带存储的路径。别名只参与显示。
+  static func choices(_ directories: [Self], for purpose: Purpose) -> [PickerOption<String>] {
+    var order: [String] = []
+    var aliases: [String: [String]] = [:]
+    for item in directories {
+      let path: String
+      switch purpose {
+      case .subscription:
+        guard let value = MediaIdentifier.normalizedString(item.download_path) else { continue }
+        path = value
+      case .download:
+        guard MediaIdentifier.normalizedString(item.download_path) != nil,
+          let value = MediaIdentifier.normalizedString(item.save_path) else { continue }
+        path = value
+      case .subtitle:
+        // 有些旧响应只有 save_path，保留它的原值。显式空目录不能退化成仅存储前缀。
+        if let raw = item.download_path, MediaIdentifier.normalizedString(raw) == nil { continue }
+        guard let value = item.save_path, MediaIdentifier.normalizedString(value) != nil else { continue }
+        path = value
+      }
+      if aliases[path] == nil {
+        order.append(path)
+        aliases[path] = []
+      }
+      if let name = MediaIdentifier.normalizedString(item.name), name != path,
+        aliases[path]?.contains(name) == false {
+        aliases[path]?.append(name)
+      }
+    }
+    return order.map { path in
+      let names = aliases[path, default: []].joined(separator: " / ")
+      return PickerOption(title: names.isEmpty ? path : "\(names)（\(path)）", value: path)
+    }
+  }
+}
+
 struct SubtitleSearchRow: Identifiable {
   struct ID: Hashable {
     let identity: SubtitleInfo.ListIdentity

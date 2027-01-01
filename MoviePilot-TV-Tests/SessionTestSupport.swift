@@ -511,6 +511,12 @@ actor SessionRefreshURLProtocolStub {
   }
 
   private var requests: [URLRequest] = []
+  private var sheetBodies: [String: [Data]] = [:]
+
+  func recordedBodies(_ path: String) -> [Data] {
+    sheetBodies["/api/v1" + path] ?? []
+  }
+
   private(set) var missingSeasonQueryBodies: [Data] = []
   private(set) var lastLoginName: String?
   private(set) var lastLoginPassword: String?
@@ -566,6 +572,7 @@ actor SessionRefreshURLProtocolStub {
 
   func reset() {
     requests.removeAll()
+    sheetBodies.removeAll()
     discListings.removeAll()
     discFiles.removeAll()
     discRequests.removeAll()
@@ -717,6 +724,10 @@ actor SessionRefreshURLProtocolStub {
     }
     if url.path == "/api/v1/mediaserver/notexists", let body = request.readBodyForTesting() {
       missingSeasonQueryBodies.append(body)
+    }
+    if (url.path == "/api/v1/download" || url.path.hasPrefix("/api/v1/download/") || url.path.hasPrefix("/api/v1/transfer/manual")),
+      let body = request.readBodyForTesting() {
+      sheetBodies[url.path, default: []].append(body)
     }
     let isLogin = url.path == "/api/v1/login/access-token"
     var loginResponse: (Int, Data, [String: String])?

@@ -1105,7 +1105,9 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     let queued = try await service.manualTransfer(form: form, background: true)
     let submittedImmediately = try await service.manualTransfer(form: form, background: false)
     XCTAssertTrue(queued.success)
+    XCTAssertEqual(queued.items.map(\.state), [.accepted])
     XCTAssertTrue(submittedImmediately.success)
+    XCTAssertEqual(submittedImmediately.items.map(\.state), [.completed])
     let queries =
       await CompatibilityEndpointURLProtocol.stub.matchingQueries(suffix: "/transfer/manual")
         .map(Self.queryValues)
@@ -1115,8 +1117,13 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     )
     let bodies =
       await CompatibilityEndpointURLProtocol.stub.matchingBodies(suffix: "/transfer/manual")
-    let submitBody = try Self.jsonObject(XCTUnwrap(bodies.dropFirst().first.flatMap { $0 }))
-    XCTAssertFalse(submitBody.keys.contains("preview"))
+    XCTAssertEqual(bodies.count, 3)
+    for requestBody in bodies.dropFirst() {
+      let submitBody = try Self.jsonObject(requestBody)
+      XCTAssertFalse(submitBody.keys.contains("preview"))
+      XCTAssertEqual(submitBody["media_source"] as? String, "anilist")
+      XCTAssertEqual(submitBody["media_id"] as? String, "154587")
+    }
 
     await CompatibilityEndpointURLProtocol.stub.setManualTransferOmitsSuccess(true)
     do {
@@ -1320,6 +1327,7 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     let snapshot = CompatibilityEndpointServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     configureWriteUser(service, permission: .manage)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v2.15.6")
     let viewModel = ReorganizeViewModel(
       logIds: [81, 82],
       fileItem: nil,
@@ -1429,6 +1437,7 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     let snapshot = CompatibilityEndpointServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     configureWriteUser(service, permission: .manage)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v2.15.6")
 
     var validationCount = 0
     let viewModel = ReorganizeViewModel(
@@ -1469,6 +1478,7 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     let snapshot = CompatibilityEndpointServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     configureWriteUser(service, permission: .manage)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v2.15.6")
     let viewModel = ReorganizeViewModel(
       logIds: [81, 82],
       fileItem: nil,
@@ -1479,7 +1489,7 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
 
     XCTAssertFalse(submitted)
     // 部分受理时明确报告“已提交整理”，不再误导为“没有开始”。
-    XCTAssertEqual(viewModel.errorMessage, "部分文件已提交整理，其余失败，请重试。")
+    XCTAssertEqual(viewModel.errorMessage, "部分文件已提交整理，请核对结果后单独处理未完成项。")
   }
 
   func testReorganizeSubmitPartialAcceptanceKeepsBackendFailureReason() async throws {
@@ -1496,6 +1506,7 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     let snapshot = CompatibilityEndpointServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     configureWriteUser(service, permission: .manage)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v2.15.6")
     let viewModel = ReorganizeViewModel(
       logIds: [81, 82],
       fileItem: nil,
@@ -1508,7 +1519,7 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     // 部分受理 + 后端错误信息时，先报部分成功，再附后端原因。
     XCTAssertEqual(
       viewModel.errorMessage,
-      "部分文件已提交整理，其余失败，请重试。失败原因：目标目录不可用"
+      "部分文件已提交整理，请核对结果后单独处理未完成项。失败原因：目标目录不可用"
     )
   }
 
@@ -1526,6 +1537,7 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     let snapshot = CompatibilityEndpointServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     configureWriteUser(service, permission: .manage)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v2.15.6")
     let viewModel = ReorganizeViewModel(
       logIds: [81, 82],
       fileItem: nil,
@@ -1536,7 +1548,8 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
 
     XCTAssertFalse(submitted)
     // 全部失败时不得使用“部分已提交”措辞。
-    XCTAssertEqual(viewModel.errorMessage, "整理没有开始，请检查设置后重试。")
+    XCTAssertEqual(viewModel.errorMessage, "整理未受理，请核对整理记录。")
+    XCTAssertTrue(viewModel.needsRefresh)
   }
 
   func testApiResponseLocalizedMessageTrimsThenFallsBack() {
@@ -1632,6 +1645,7 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     let snapshot = CompatibilityEndpointServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     configureWriteUser(service, permission: .manage)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v2.15.6")
     let viewModel = ReorganizeViewModel(
       logIds: [81, 82],
       fileItem: nil,
@@ -1644,7 +1658,7 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     // 空白 message_i18n 不得遮蔽有效 message。
     XCTAssertEqual(
       viewModel.errorMessage,
-      "部分文件已提交整理，其余失败，请重试。失败原因：目标目录不可用"
+      "部分文件已提交整理，请核对结果后单独处理未完成项。失败原因：目标目录不可用"
     )
   }
 
@@ -2320,7 +2334,8 @@ private actor CompatibilityEndpointURLProtocolStub {
 
   func response(for request: URLRequest) async throws -> (HTTPURLResponse, Data) {
     requests.append(request)
-    requestBodies.append(request.readBodyForTesting())
+    let body = request.readBodyForTesting()
+    requestBodies.append(body)
     guard let url = request.url else {
       throw URLError(.badURL)
     }
@@ -2413,15 +2428,29 @@ private actor CompatibilityEndpointURLProtocolStub {
       data = subscriptionLookupResponse ?? #"{}"#.data(using: .utf8)!
     } else if url.path == "/api/v1/transfer/manual" {
       statusCode = 200
-      if manualTransferResponses.isEmpty {
-        let successField = manualTransferOmitsSuccess ? "" : #""success":true,"#
-        data = Data(
-          """
-          {\(successField)"message_i18n":"本地化预览完成","data":{"summary":{"total":1,"success":1,"failed":0},"items":[{"source":"/downloads/episode.mkv","target":"/library/Show/S01E01.mkv","success":true,"season":1,"episode":1}],"message":"预览完成"}}
-          """.utf8
-        )
-      } else {
+      if !manualTransferResponses.isEmpty {
         data = manualTransferResponses.removeFirst()
+      } else {
+        guard let body, let payload = try JSONSerialization.jsonObject(with: body) as? [String: Any]
+        else { throw URLError(.badServerResponse) }
+        let successField = manualTransferOmitsSuccess ? "" : #""success":true,"#
+        // 预览与前台提交都带 background=false，只有请求体的 preview 能区分两种回包。
+        if payload["preview"] as? Bool == true {
+          data = Data(
+            """
+            {\(successField)"message_i18n":"本地化预览完成","data":{"summary":{"total":1,"success":1,"failed":0},"items":[{"source":"/downloads/episode.mkv","target":"/library/Show/S01E01.mkv","success":true,"season":1,"episode":1}],"message":"预览完成"}}
+            """.utf8
+          )
+        } else {
+          let background = URLComponents(url: url, resolvingAgainstBaseURL: false)?
+            .queryItems?.first { $0.name == "background" }?.value == "true"
+          let state = background ? "accepted" : "completed"
+          data = Data(
+            """
+            {\(successField)"data":{"items":[{"state":"\(state)","success":true,"source":"/downloads/episode.mkv"}]}}
+            """.utf8
+          )
+        }
       }
     } else if let subscriptionActionsFail,
       url.path.hasPrefix("/api/v1/subscribe/status/")

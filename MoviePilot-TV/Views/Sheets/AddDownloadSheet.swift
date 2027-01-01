@@ -3,7 +3,7 @@ import SwiftUI
 /// 添加下载：快速确认面板。
 ///
 /// 左栏是这条资源的信息（种子标题、副标题，季集 / 大小 / 发布时间 / 做种 / 站点），
-/// 右栏是少量设置和「下载」，打开时焦点默认在「下载」上，确认一下就走。设置项都是系统菜单，不再弹第二个 Sheet；
+/// 右栏默认聚焦「下载」。关联有误时可直接修改并核对片名。
 /// 关闭交给 Menu 键，不放「取消」按钮。
 /// 不放导航栈：tvOS 26 起 sheet 按内容宽高显示；tvOS 18 的 sheet 是全屏，内容居中。
 struct AddDownloadSheet: View {
@@ -12,6 +12,7 @@ struct AddDownloadSheet: View {
   @StateObject private var viewModel: AddDownloadViewModel
   @StateObject private var sources: MediaSourceOptionsModel
   @FocusState private var isConfirmFocused: Bool
+  @State private var lookup: Task<Void, Never>?
   /// 资源识别结果，只用于展示副标题和季集，与资源卡取值一致。
   private let meta: MetaInfo?
 
@@ -37,11 +38,14 @@ struct AddDownloadSheet: View {
     panel
     // 下载可能在面板关闭后才完成。成功回调只在发起下载的面板显示期间有效。
     .onAppear { viewModel.onSuccess = { [dismiss] in dismiss() } }
-    .onDisappear { viewModel.onSuccess = nil }
+    .onDisappear {
+      lookup?.cancel()
+      viewModel.onSuccess = nil
+    }
     .task {
       await viewModel.loadData()
     }
-    .task { if viewModel.canEditVideoIdentity { await sources.load() } }
+    .task { if viewModel.canEditVideoIdentity || viewModel.canReplaceMedia { await sources.load() } }
     .cancelOnExternalNavigation()
     .alert(
       "无法识别媒体信息",
@@ -98,43 +102,38 @@ struct AddDownloadSheet: View {
             set: { viewModel.selectedDirectory = $0.isEmpty ? nil : $0 }
           ),
           options: [PickerOption(title: "自动", value: "")]
-            + viewModel.targetDirectories.map {
-              PickerOption(title: $0, value: $0)
-            },
+            + viewModel.directoryOptions,
           unavailableMessage: settingsUnavailableMessage
         )
 
         if let media = viewModel.media {
-          LabeledContent("关联媒体", value: media.resourceSearchTitle ?? "未提供片名")
+          LabeledContent(viewModel.needsMediaCheck ? "当前关联" : "关联媒体", value: media.resourceSearchTitle ?? "未提供片名")
             .lineLimit(2)
-          if let identity = media.identity {
+          if !viewModel.canReplaceMedia, let identity = media.identity {
             let source = MediaSearchSource(rawValue: identity.source)?.title ?? identity.source
             LabeledContent("\(source) ID", value: identity.mediaId)
               .lineLimit(2)
               .truncationMode(.middle)
           }
-        } else if viewModel.canEditVideoIdentity {
+        }
+        if viewModel.canEditVideoIdentity || viewModel.canReplaceMedia {
           SheetPicker(
             title: "媒体类型",
             selection: $viewModel.mediaType,
-            options: [
-              PickerOption(title: "自动", value: ""),
-              PickerOption(title: "电影", value: "电影"),
-              PickerOption(title: "电视剧", value: "电视剧"),
-            ],
-            unavailableMessage: viewModel.isSubmitting ? "正在添加…" : nil
+            options: mediaTypeOptions,
+            unavailableMessage: mediaUnavailableMessage
           )
         }
 
         // 影视类型为「自动」但已带入 ID 时照样显示，提交的值不能藏起来。
-        if viewModel.showsManualMediaFields {
+        if viewModel.showsManualMediaFields || viewModel.canReplaceMedia {
           SheetPicker(
             title: "媒体来源",
             selection: Binding(get: { viewModel.mediaSource }, set: viewModel.selectMediaSource),
             options: sources.options(including: viewModel.mediaSource).map {
               PickerOption(title: $0.title, value: $0.source)
             },
-            unavailableMessage: viewModel.isSubmitting ? "正在添加…" : nil
+            unavailableMessage: mediaUnavailableMessage
           )
 
           ManualMediaIdField(
@@ -143,9 +142,22 @@ struct AddDownloadSheet: View {
           ) { mediaId, media in
             viewModel.selectManualMedia(media, mediaId: mediaId)
           }
-          .disabled(viewModel.isSubmitting)
+          .disabled(mediaUnavailableMessage != nil)
+        }
+        if viewModel.needsMediaCheck || viewModel.replacement != nil {
+          HStack(spacing: 20) {
+            Button("恢复原关联") { viewModel.restoreMedia() }
+              .disabled(lookup != nil || viewModel.isSubmitting)
+            if viewModel.needsMediaCheck {
+              SheetActionButton(title: "核对关联", loadingTitle: "正在核对", isLoading: lookup != nil,
+                isDisabled: !viewModel.canCheckMedia, action: checkMedia)
+            }
+          }
         }
       }
+      .onChange(of: viewModel.mediaSource) { viewModel.errorMessage = nil }
+      .onChange(of: viewModel.mediaType) { viewModel.errorMessage = nil }
+      .onChange(of: viewModel.mediaId) { viewModel.errorMessage = nil }
 
       // 出错提示和其他面板一样放在主按钮上方。
       SheetRetryingMessage(
@@ -164,7 +176,7 @@ struct AddDownloadSheet: View {
         loadingTitle: viewModel.isLoading ? "加载中" : "添加中",
         isLoading: viewModel.isSubmitting || viewModel.isLoading,
         isDisabled: viewModel.loadErrorMessage != nil || !apiService.accessPolicy.canAddDownload
-          || !viewModel.isMediaIdValid,
+          || !viewModel.isMediaIdValid || viewModel.needsMediaCheck || lookup != nil,
         focus: $isConfirmFocused
       ) {
         guard apiService.accessPolicy.canAddDownload else { return }
@@ -175,6 +187,38 @@ struct AddDownloadSheet: View {
       .padding(.top, 28)
     }
     .defaultFocus($isConfirmFocused, true)
+  }
+
+  private var mediaTypeOptions: [PickerOption<String>] {
+    var options = ["电影", "电视剧"].map { PickerOption(title: $0, value: $0) }
+    if viewModel.canEditVideoIdentity {
+      options.insert(PickerOption(title: "自动", value: ""), at: 0)
+    } else if viewModel.mediaType.isEmpty {
+      options.insert(PickerOption(title: "未选择", value: ""), at: 0)
+    }
+    return options
+  }
+
+  private var mediaUnavailableMessage: String? {
+    if lookup != nil { return "正在核对…" }
+    return viewModel.isSubmitting ? "正在添加…" : nil
+  }
+
+  private func checkMedia() {
+    guard lookup == nil else { return }
+    viewModel.errorMessage = nil
+    lookup = Task {
+      defer { lookup = nil }
+      do {
+        try await viewModel.replaceMedia()
+        isConfirmFocused = true
+      } catch is CancellationError {
+      } catch let reason as AddDownloadViewModel.ReplacementError {
+        viewModel.errorMessage = reason.rawValue
+      } catch {
+        viewModel.errorMessage = APIError.readFailureText(error, fallback: "无法读取所选媒体，请核对编号。")
+      }
+    }
   }
 
   /// 加载失败优先，其次是媒体 ID 格式不对，最后是添加失败的原因。

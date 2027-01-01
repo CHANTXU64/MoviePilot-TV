@@ -2696,6 +2696,16 @@ class APIService: ObservableObject {
     return (progressKey: key, acceptedIds: res.data?.history_ids ?? fallbackIds)
   }
 
+  func matchTransferTarget(_ query: TransferTargetQuery) async throws -> MatchedTransferTarget? {
+    guard accessPolicy.canMatchHistoryTarget else { return nil }
+    let body = try await bearerRequest(endpoint: "/transfer/manual/target-path", semantics: .queryPost,
+      body: JSONEncoder().encode(query))
+    let result = try JSONDecoder().decode(ApiResponse<MatchedTransferTarget>.self, from: body)
+    try requireSuccess(result.success, message: result.localizedMessage ?? "无法匹配目的目录")
+    guard let target = result.data else { throw APIError.invalidResponse("缺少目录匹配结果") }
+    return MediaIdentifier.normalizedString(target.target_path) == nil ? nil : target
+  }
+
   /// 手动整理
   /// - 对应前端: `MoviePilot-Frontend/src/components/dialog/ReorganizeDialog.vue`
   /// - 应用场景: 执行手动文件整理或重新整理。
@@ -2705,9 +2715,9 @@ class APIService: ObservableObject {
   func manualTransfer(
     form: ReorganizeForm,
     background: Bool
-  ) async throws -> (
-    success: Bool, message: String?
-  ) {
+  ) async throws -> TransferSubmissionResult {
+    // 按发出写入时核实的协议接收回执，避免途中更新配置改变判定。
+    let version = SessionOperation.verifiedMutation?.version ?? backendVersion
     let body = try JSONEncoder().encode(form)
     let endpoint = try buildEndpoint(
       path: "/transfer/manual", params: ["background": String(background)])
@@ -2716,7 +2726,22 @@ class APIService: ObservableObject {
       semantics: .mutation(method: "POST"),
       body: body
     )
-    return try decodeStrictActionResponseSync(from: data)
+    if version.confirmed != nil, MoviePilotV2Support.isLegacy(backendVersion: version) {
+      // v2 正式提交只回顶层状态，Response.data 默认是空对象。预览明细不能当作提交回执。
+      let response = try JSONDecoder().decode(ApiResponse<[String: JSONValue]>.self, from: data)
+      guard let success = response.success, response.data?.isEmpty != false else {
+        throw APIError.invalidResponse("无法核实整理提交结果")
+      }
+      return TransferSubmissionResult(success: success, message: response.localizedMessage, items: [])
+    }
+    let response = try JSONDecoder().decode(ApiResponse<ManualTransferSubmission>.self, from: data)
+    guard let success = response.success else { throw APIError.invalidResponse("缺少整理提交状态") }
+    if success, form.reorganize == true, version.confirmedSupports("v3.0.0"),
+      response.data?.items.isEmpty != false {
+      throw APIError.invalidResponse("缺少逐文件整理结果")
+    }
+    return TransferSubmissionResult(success: success, message: response.localizedMessage,
+      items: response.data?.items ?? [])
   }
 
   func previewManualTransfer(form: ReorganizeForm) async throws -> ManualTransferPreviewData {

@@ -63,7 +63,7 @@ final class EpisodeTrialRuleViewModel: ObservableObject {
       guard apiService.isSessionUnchanged(from: session) else { return }
       options = SubscribeRuleOptions(
         sites: loaded.0.filter { $0.is_active?.value == true }, downloaders: loaded.1,
-        savePaths: SubscribeRuleChoices.savePaths(from: loaded.2), filterGroups: loaded.3)
+        savePaths: DownloadDirectory.choices(loaded.2, for: .subscription), filterGroups: loaded.3)
       let hasTrialGroup = loaded.3.contains { $0.name == EpisodeTrialFilterProvisioning.groupName }
       if hasTrialGroup { service.noteFilterGroupPresent() }
       trialGroupStatus = hasTrialGroup ? .present : .missing(wasDeleted: service.hasSeenFilterGroup)
