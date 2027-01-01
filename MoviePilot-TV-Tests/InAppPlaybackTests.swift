@@ -52852,7 +52852,7 @@ extension PlaybackCoordinatorTests {
   }
 
   func testTrialReminderFitsBetweenSkipHintsAndNeverTakesTheNextEpisodePress() async throws {
-    let (screen, container) = try await shortTrialScreen(credits: 43)
+    let (screen, container) = try await shortTrialScreen(credits: 46)
     skipClock(screen, 27)
     XCTAssertEqual(screen.segments.action?.segment.introSkipTarget, 28)
     skipClock(screen, 32.5)
@@ -52863,7 +52863,7 @@ extension PlaybackCoordinatorTests {
     let closed = ContinuousClock.now
     screen.trialReminder.countdownDidEnd(at: closed)
     // 提示刚结束就快进到片尾，订阅宽限期不能截走下一集的双击。
-    skipClock(screen, 43)
+    skipClock(screen, 46)
     XCTAssertEqual(screen.segments.action?.nextID, "e-s2e4")
     try showSkipHint(screen)
     reminderPress(container, at: closed + .milliseconds(150))
@@ -52872,8 +52872,8 @@ extension PlaybackCoordinatorTests {
   }
 
   func testTrialReminderSkipsShortEpisodeWithoutRoomBetweenHints() async throws {
-    let (screen, _) = try await shortTrialScreen(credits: 42)
-    for position in [30, 32, 33, 37, 42, 58] { skipClock(screen, Double(position)) }
+    let (screen, _) = try await shortTrialScreen(credits: 45)
+    for position in [30, 32, 33, 37, 45, 58] { skipClock(screen, Double(position)) }
     try await Task.sleep(for: .milliseconds(100))
     XCTAssertNil(screen.trialReminder.visibleOffer)
     XCTAssertEqual(screen.segments.action?.nextID, "e-s2e4")
@@ -52985,7 +52985,7 @@ extension PlaybackCoordinatorTests {
     let restarted = ContinuousClock.now
     reminder.canDisplay = true
     XCTAssertEqual(reminder.visibleOffer, offer)
-    for _ in 0..<700 where reminder.visibleOffer != nil { try await Task.sleep(for: .milliseconds(10)) }
+    for _ in 0..<1000 where reminder.visibleOffer != nil { try await Task.sleep(for: .milliseconds(10)) }
     XCTAssertNil(reminder.visibleOffer)
     XCTAssertGreaterThanOrEqual(ContinuousClock.now - restarted, .seconds(TrialSubscribeReminder.countdownSeconds))
     XCTAssertFalse(trial.remindsSubscription(episodeKey: offer.episodeKey, seasonKey: offer.seasonKey))

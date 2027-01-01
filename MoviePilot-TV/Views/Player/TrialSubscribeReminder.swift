@@ -14,7 +14,7 @@ final class TrialSubscribeReminder {
   nonisolated deinit {}
 
   /// 倒计时几秒。
-  static let countdownSeconds = 5
+  static let countdownSeconds = 8
   private static let gapSeconds = 5
   /// 提示消失后，这段时间里按下的第一下仍算数：用户可能正好在它消失时按。
   static let grace: Duration = .milliseconds(500)
