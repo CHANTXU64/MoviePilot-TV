@@ -7830,8 +7830,8 @@ final class PlaybackCoordinatorTests: XCTestCase {
       $0.items["\(other)|7"] = Self.movie(id: "7", tmdb: "222")
     }
     let api = makeService()
-    defer { _ = api.accountData.setMediaServerSelection(nil) }
-    XCTAssertTrue(api.accountData.setMediaServerSelection(["emby"]))
+    defer { _ = api.accountData.setMediaServerSelection(.all) }
+    XCTAssertTrue(api.accountData.setMediaServerSelection(.only(["emby"])))
     let coordinator = makeCoordinator(api)
     let catalog = try await coordinator.playbackServerCatalog()
     XCTAssertEqual(catalog.playableNames, ["emby"])
@@ -14588,7 +14588,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
 
   func testServerSelectionWaitsForQueuedStopAndProgress() async throws {
     let api = makeService()
-    defer { _ = api.accountData.setMediaServerSelection(nil) }
+    defer { _ = api.accountData.setMediaServerSelection(.all) }
     api.makePlaybackCoordinatorForTesting = {
       PlaybackCoordinator(apiService: $0, mediaServerSession: PlaybackURLProtocol.session,
         isEnabledInSettings: { true }, tmdbDirectory: OfflineTmdbDirectory())
@@ -14605,18 +14605,18 @@ final class PlaybackCoordinatorTests: XCTestCase {
     let settings = SystemViewModel(apiService: api)
     let load = Task { await settings.loadMediaServerOptions() }
     try await waitUntil { settings.waitingForPlaybackFinish }
-    XCTAssertFalse(settings.selectMediaServers([]))
-    XCTAssertNil(settings.selectedMediaServers)
+    XCTAssertFalse(settings.selectMediaServers(.disabled))
+    XCTAssertEqual(settings.mediaServerSelection, .all)
     gate.signal()
     await load.value
     XCTAssertTrue(requestPaths(after: before).contains("POST /Sessions/Playing/Stopped"))
     XCTAssertTrue(requestPaths(after: before).contains("POST /Users/u-admin/Items/e1/UserData"))
-    XCTAssertTrue(settings.selectMediaServers([]))
+    XCTAssertTrue(settings.selectMediaServers(.disabled))
   }
 
   func testDeselectingServerKeepsStopReportForExistingPlayback() async throws {
     let api = makeService()
-    defer { _ = api.accountData.setMediaServerSelection(nil) }
+    defer { _ = api.accountData.setMediaServerSelection(.all) }
     api.makePlaybackCoordinatorForTesting = {
       PlaybackCoordinator(apiService: $0, mediaServerSession: PlaybackURLProtocol.session,
         isEnabledInSettings: { true }, tmdbDirectory: OfflineTmdbDirectory())
@@ -14626,7 +14626,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     session.itemDidLoadForTesting()
     await coordinator.reporterForTesting.waitForQueued()
     let before = PlaybackURLProtocol.stub.requests().count
-    XCTAssertTrue(api.accountData.setMediaServerSelection([]))
+    XCTAssertTrue(api.accountData.setMediaServerSelection(.disabled))
     coordinator.endSession(session)
     await coordinator.reporterForTesting.waitForQueued()
     XCTAssertTrue(requestPaths(after: before).contains("POST /Sessions/Playing/Stopped"))
@@ -17760,7 +17760,7 @@ extension PlaybackCoordinatorTests {
     let release = holdMovieSearch(Self.lan)
     defer { release() }
     let api = makeService()
-    defer { _ = api.accountData.setMediaServerSelection(nil) }
+    defer { _ = api.accountData.setMediaServerSelection(.all) }
     api.makePlaybackCoordinatorForTesting = {
       PlaybackCoordinator(apiService: $0, mediaServerSession: PlaybackURLProtocol.session,
         isEnabledInSettings: { true }, tmdbDirectory: OfflineTmdbDirectory())
@@ -17772,7 +17772,7 @@ extension PlaybackCoordinatorTests {
     try await waitUntil {
       PlaybackURLProtocol.stub.requests().contains { $0.url.host == Self.lan && $0.url.path.hasSuffix("/Items") }
     }
-    XCTAssertTrue(api.accountData.setMediaServerSelection([]))
+    XCTAssertTrue(api.accountData.setMediaServerSelection(.disabled))
     release()
     await scan.value
     XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/Items/s1") })

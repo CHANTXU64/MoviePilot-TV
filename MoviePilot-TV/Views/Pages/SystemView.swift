@@ -1560,14 +1560,14 @@ struct SystemView: View {
   }
 
   private var mediaServersPage: some View {
-    let selection = viewModel.selectedMediaServers
+    let selection = viewModel.mediaServerSelection
     return section("媒体服务器") {
-      Button { checkMediaServerSave(viewModel.selectMediaServers(nil)) } label: {
-        row("全部启用", value: selection == nil ? "已选择" : nil)
+      Button { checkMediaServerSave(viewModel.selectMediaServers(.all)) } label: {
+        row("全部启用", value: selection == .all ? "已选择" : nil)
       }
       .focused($focusedItem, equals: .allMediaServers)
-      Button { checkMediaServerSave(viewModel.selectMediaServers([])) } label: {
-        row("全部关闭", value: selection?.isEmpty == true ? "已选择" : nil)
+      Button { checkMediaServerSave(viewModel.selectMediaServers(.disabled)) } label: {
+        row("全部关闭", value: selection == .disabled ? "已选择" : nil)
       }
       .disabled(viewModel.waitingForPlaybackFinish)
       .focused($focusedItem, equals: .noMediaServers)
@@ -1584,7 +1584,7 @@ struct SystemView: View {
         }
         ForEach(options) { server in
           Toggle(isOn: Binding(
-            get: { selection?.contains(server.name) ?? true },
+            get: { selection.contains(server.name) },
             set: { checkMediaServerSave(viewModel.setMediaServer(server.name, enabled: $0)) }
           )) {
             Text(server.displayName)
@@ -1593,16 +1593,19 @@ struct SystemView: View {
           }
           .focused($focusedItem, equals: .mediaServer(server.name))
         }
-        let unavailable = (selection ?? []).subtracting(options.map(\.name)).sorted()
+        let recorded: Set<String> = switch selection {
+        case .only(let names), .excluding(let names): names
+        }
+        let unavailable = recorded.subtracting(options.map(\.name)).sorted()
         ForEach(unavailable, id: \.self) { name in
           Button {
-            let saved = viewModel.setMediaServer(name, enabled: false)
+            let saved = viewModel.setMediaServer(name, enabled: !selection.contains(name))
             checkMediaServerSave(saved)
             if saved {
               moveFocus(to: SystemSettingsNavigation.afterRemovingServer(name, available: options.map(\.name), unavailable: unavailable))
             }
           } label: {
-            row(name, value: "暂不可用 · 移除")
+            row(name, value: selection.contains(name) ? "暂不可用 · 移除" : "暂不可用 · 取消排除")
           }
           .focused($focusedItem, equals: .mediaServer(name))
         }
@@ -2652,7 +2655,7 @@ struct SystemView: View {
     case .logs:
       return "最长保留 7 天。"
     case .mediaServers:
-      return "这台 Apple TV 上连接同一 MoviePilot 的账号共用这份选择。「全部启用」会自动包含以后新增的服务器。"
+      return "同一 MoviePilot 的账号共用这份选择。从「全部启用」开始，只排除手动关闭的服务器。从「全部关闭」开始，只启用手动打开的服务器。"
     case .libraryRecognition:
       return "关闭后仍可在媒体库详情中手动选择 TMDB。"
     case .recommendation, .exploreContent, .mediaLibraries:

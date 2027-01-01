@@ -541,16 +541,21 @@ final class AccountDataScope {
     return "mediaServerSelection." + LibraryRecognitionHistory.digest([service.baseURL])
   }
 
-  /// nil 跟随全部启用项，空数组表示全部关闭。
-  var selectedMediaServers: Set<String>? {
-    guard let key = mediaServerSelectionKey else { return nil }
-    return store.defaults.stringArray(forKey: key).map { Set($0) }
+  /// 沿用已有的数组格式表示「只启用」，排除项另带标记。两种模式共用一个键，切换时不会混用旧名单。
+  var mediaServerSelection: MediaServerSelection {
+    guard let key = mediaServerSelectionKey, let value = store.defaults.object(forKey: key) else { return .all }
+    if let names = value as? [String] { return .only(Set(names)) }
+    if let excluded = (value as? [String: [String]])?["excluded"] { return .excluding(Set(excluded)) }
+    return .all
   }
 
-  func setMediaServerSelection(_ names: Set<String>?) -> Bool {
+  func setMediaServerSelection(_ selection: MediaServerSelection) -> Bool {
     guard let service = validService, hasPreferenceAccount, let key = mediaServerSelectionKey else { return false }
-    if let names { store.defaults.set(names.sorted(), forKey: key) }
-    else { store.defaults.removeObject(forKey: key) }
+    switch selection {
+    case .only(let names): store.defaults.set(names.sorted(), forKey: key)
+    case .excluding(let names) where names.isEmpty: store.defaults.removeObject(forKey: key)
+    case .excluding(let names): store.defaults.set(["excluded": names.sorted()], forKey: key)
+    }
     store.mediaServerSelectionChanges.send(service.baseURL)
     return true
   }

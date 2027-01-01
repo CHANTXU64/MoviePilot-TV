@@ -50,7 +50,7 @@ extension APIService {
   }
 
   func usesMediaServer(_ name: String) -> Bool {
-    accountData.selectedMediaServers?.contains(name) != false
+    accountData.mediaServerSelection.contains(name)
   }
 
   /// 标准版本地库卡片仅返回站内相对地址。-1/-2/-3 分别为海报、背景、缩略图，-4 为分库封面。
@@ -381,9 +381,9 @@ extension APIService {
     guard let encoded = encodeMediaIDPathSegment(itemID), !encoded.isEmpty else { throw APIError.invalidURL }
     // 重登后若已切到 Lite，不能把指定来源的查询重发成逐台查找。
     let scopedServer = supportsNamedPlayLink ? server : nil
-    let selection = accountData.selectedMediaServers
+    let selection = accountData.mediaServerSelection
     let data = try await bearerRequest {
-      guard selection == self.accountData.selectedMediaServers, server.map(self.usesMediaServer) != false,
+      guard selection == self.accountData.mediaServerSelection, server.map(self.usesMediaServer) != false,
         scopedServer == nil || self.supportsNamedPlayLink else { throw CancellationError() }
       return try self.buildEndpoint(path: "/mediaserver/play/\(encoded)", params: ["server": scopedServer])
     }
@@ -395,13 +395,13 @@ extension APIService {
   func resolveMediaServerAppURL(
     serverName: String?, itemID: String, serverID: String? = nil
   ) async -> MediaServerAppLinkResult {
-    let selection = accountData.selectedMediaServers
+    let selection = accountData.mediaServerSelection
     guard playbackAvailability.canReadMediaRows, serverName.map(usesMediaServer) != false else { return .unavailable }
     do {
       let servers = try await playbackServers()
-      guard playbackAvailability.canReadMediaRows, selection == accountData.selectedMediaServers else { return .unavailable }
+      guard playbackAvailability.canReadMediaRows, selection == accountData.mediaServerSelection else { return .unavailable }
       // 老版和 Lite 的无来源跳转会在 MP 上逐台查询，不能借此访问 TV 已排除的服务器。
-      if let selection, servers.contains(where: { $0.isEnabled && !selection.contains($0.name) }) {
+      if servers.contains(where: { $0.isEnabled && !selection.contains($0.name) }) {
         guard supportsNamedPlayLink, let name = serverName, name.nilIfBlank != nil else { return .noItemLink }
       }
       guard let serverType = MediaLibraryAppLink.serverType(named: serverName, in: servers),
@@ -418,7 +418,7 @@ extension APIService {
       }
       guard let url = try await fetchMediaServerPlayLink(itemID: itemID, server: serverName).appURL(serverType: serverType)
       else { return .noItemLink }
-      guard selection == accountData.selectedMediaServers else { return .unavailable }
+      guard selection == accountData.mediaServerSelection else { return .unavailable }
       if requiresNamedServer && !supportsNamedPlayLink { return .noItemLink }
       // 核对最终传给 App 的目标，包含从网页链接的片段补出的编号。
       if serverType == .emby {

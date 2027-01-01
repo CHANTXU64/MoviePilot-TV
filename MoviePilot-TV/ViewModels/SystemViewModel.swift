@@ -177,11 +177,13 @@ class SystemViewModel: ObservableObject {
   @Published private(set) var mediaServerState: SourceCatalogState = .idle
   @Published private(set) var waitingForPlaybackFinish = false
 
-  var selectedMediaServers: Set<String>? { apiService.accountData.selectedMediaServers }
+  var mediaServerSelection: MediaServerSelection { apiService.accountData.mediaServerSelection }
 
   var mediaServerSummary: String {
-    guard let selectedMediaServers else { return "全部" }
-    return selectedMediaServers.isEmpty ? "全部关闭" : "已选 \(selectedMediaServers.count) 台"
+    switch mediaServerSelection {
+    case .excluding(let names): names.isEmpty ? "全部" : "已排除 \(names.count) 台"
+    case .only(let names): names.isEmpty ? "全部关闭" : "已选 \(names.count) 台"
+    }
   }
 
   /// 只读名单，不经过连接池，打开选项时不会逐台探测连接或统计媒体库。
@@ -210,17 +212,15 @@ class SystemViewModel: ObservableObject {
     }
   }
 
-  func selectMediaServers(_ selected: Set<String>?) -> Bool {
-    guard selected != selectedMediaServers else { return true }
-    guard selected == nil || !apiService.sessionScope.playbackCoordinator.isFinishingPlayback else { return false }
+  func selectMediaServers(_ selected: MediaServerSelection) -> Bool {
+    guard selected != mediaServerSelection else { return true }
+    guard selected == .all || !apiService.sessionScope.playbackCoordinator.isFinishingPlayback else { return false }
     return apiService.accountData.setMediaServerSelection(selected)
   }
 
   func setMediaServer(_ name: String, enabled: Bool) -> Bool {
     guard mediaServerState == .loaded else { return false }
-    var selected = selectedMediaServers ?? Set(mediaServerOptions.map(\.name))
-    if enabled { selected.insert(name) } else { selected.remove(name) }
-    return selectMediaServers(selected)
+    return selectMediaServers(mediaServerSelection.setting(name, enabled: enabled))
   }
 
   var showContinueWatching: Bool {

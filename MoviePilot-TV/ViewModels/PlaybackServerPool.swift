@@ -626,15 +626,14 @@ final class PlaybackServerPool {
   var selectedCatalog: PlaybackServerCatalog? {
     guard !needsSelectionRefresh, let catalog = scope.catalog else { return nil }
     // 之前暂不可用的选项只在名单仍有效时沿用。过期、切换发行版后允许按需重查。
-    if let api = scope.apiService, let selection = api.accountData.selectedMediaServers,
-      !selection.isSubset(of: catalog.readableServerNames), api.cachedPlaybackServers == nil { return nil }
+    if let api = scope.apiService, case .only(let names) = api.accountData.mediaServerSelection,
+      !names.isSubset(of: catalog.readableServerNames), api.cachedPlaybackServers == nil { return nil }
     return catalog
   }
 
-  func applyMediaServerSelection(_ selection: Set<String>?) {
+  func applyMediaServerSelection(_ selection: MediaServerSelection) {
     guard let catalog = scope.catalog else { return }
-    needsSelectionRefresh = selection.map { !$0.isSubset(of: catalog.enabledServerNames) } ?? catalog.hasExcludedServers
-    for server in catalog.servers where selection?.contains(server.name) == false {
+    for server in catalog.servers where !selection.contains(server.name) {
       if server.isMoviePilotLocal { scope.localStreams.cancelAll() }
       checkingConnections.removeValue(forKey: server.name)?.task.cancel()
       if let target = targets.removeValue(forKey: server.name) {
@@ -642,12 +641,17 @@ final class PlaybackServerPool {
       }
       scope.items.invalidate(server: server.identity)
     }
-    if needsSelectionRefresh, let servers = scope.apiService?.cachedPlaybackServers {
+    // 设置刚读到的名单可能比首页新。即使只关闭了一台，也要接纳同时恢复的其他服务器。
+    if let servers = scope.apiService?.cachedPlaybackServers {
       _ = self.catalog(in: servers)
-    } else if let selection {
-      let remaining = catalog.restricted(to: selection)
-      if remaining != catalog { scope.catalog = remaining }
+      return
     }
+    switch selection {
+    case .only(let names): needsSelectionRefresh = !names.isSubset(of: catalog.enabledServerNames)
+    case .excluding: needsSelectionRefresh = catalog.hasExcludedServers
+    }
+    let remaining = catalog.restricted(to: selection)
+    if remaining != catalog { scope.catalog = remaining }
   }
 
   /// 立即撤下内置库，保留外部服务器的连接、目录身份和个人绑定。
@@ -673,12 +677,12 @@ final class PlaybackServerPool {
     var refresh = forceRefresh
     while true {
       try scope.check()
-      let selection = scope.apiService?.accountData.selectedMediaServers
-      if selection?.isEmpty == true { return catalog(in: []) }
+      let selection = scope.apiService?.accountData.mediaServerSelection
+      if selection == .disabled { return catalog(in: []) }
       let result = try await loadCatalog(forceRefresh: refresh, waitForConnections: waitForConnections)
       try scope.check()
       // 等管理员直连核实期间也可能改选。新一轮复用刚读到的配置，只补新增服务器的检查。
-      if selection == scope.apiService?.accountData.selectedMediaServers && !needsSelectionRefresh {
+      if selection == scope.apiService?.accountData.mediaServerSelection && !needsSelectionRefresh {
         return scope.catalog ?? result
       }
       refresh = false
@@ -895,10 +899,10 @@ final class PlaybackServerPool {
     let version = scope.apiService?.backendVersion ?? .unknown
     var next: [String: Target] = [:]
     var entries: [PlaybackServer] = []
-    let selection = scope.apiService?.accountData.selectedMediaServers
+    let selection = scope.apiService?.accountData.mediaServerSelection ?? .all
     for configuration in servers {
       let name = configuration.name
-      guard selection?.contains(name) != false else { continue }
+      guard selection.contains(name) else { continue }
       let old = targets[name]
       let availability = Self.availability(
         for: configuration, version: version, moviePilotOnly: PlaybackPreferences.moviePilotOnly)
@@ -943,7 +947,7 @@ final class PlaybackServerPool {
     let enabled = servers.filter(\.isEnabled)
     let catalog = PlaybackServerCatalog(servers: entries,
       requiresStrictMatch: enabled.filter { !PlaybackServer.isMoviePilotLocal(name: $0.name, type: $0.type) }.count > 1,
-      hasExcludedServers: selection?.isEmpty == true || enabled.contains { selection?.contains($0.name) == false })
+      hasExcludedServers: selection == .disabled || enabled.contains { !selection.contains($0.name) })
     needsSelectionRefresh = false
     scope.catalog = catalog
     return catalog
@@ -1488,7 +1492,7 @@ nonisolated struct PlaybackServerCatalog: Equatable, Sendable {
       requiresStrictMatch: requiresStrictMatch, hasExcludedServers: hasExcludedServers)
   }
 
-  func restricted(to selection: Set<String>) -> Self {
+  func restricted(to selection: MediaServerSelection) -> Self {
     Self(servers: servers.filter { selection.contains($0.name) }, requiresStrictMatch: requiresStrictMatch,
       hasExcludedServers: hasExcludedServers || servers.contains { $0.isEnabled && !selection.contains($0.name) })
   }

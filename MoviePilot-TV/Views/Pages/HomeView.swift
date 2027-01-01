@@ -146,7 +146,7 @@ struct HomeView: View {
         await viewModel.loadData()
 
         guard !Task.isCancelled, viewModel.canReadMediaRows, viewModel.mediaRowScope.canReadLatest,
-          viewModel.mediaRowScope.selectedMediaServers?.isEmpty != true else { return }
+          viewModel.mediaRowScope.mediaServerSelection != .disabled else { return }
         #if TESTING
           pollingChangedForTesting?(viewModel, true)
           defer { pollingChangedForTesting?(viewModel, false) }

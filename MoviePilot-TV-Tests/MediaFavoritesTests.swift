@@ -38,8 +38,8 @@ final class MediaFavoritesTests: XCTestCase {
       permissions: ["discovery": true, "subscribe": subscribe], user_id: userID, user_name: "favorites", avatar: nil)
     service.settingsForTesting = GlobalSettings(BACKEND_VERSION: version, APP_EDITION: edition)
     // 只有传入独立存储的用例会跨实例验证这台 TV 的选择。
-    if defaults == nil, service.accountData.selectedMediaServers != nil {
-      _ = service.accountData.setMediaServerSelection(nil)
+    if defaults == nil, service.accountData.mediaServerSelection != .all {
+      _ = service.accountData.setMediaServerSelection(.all)
     }
     for id in [AccountPreferenceID.mediaLibraryVisibility, .mediaLibraryOrder] {
       service.accountData.setData(nil, for: id)
@@ -1238,11 +1238,11 @@ final class MediaFavoritesTests: XCTestCase {
     let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
     defer { defaults.removePersistentDomain(forName: suite) }
     let api = makeService(defaults: defaults)
-    XCTAssertTrue(api.accountData.setMediaServerSelection(["家里"]))
+    XCTAssertTrue(api.accountData.setMediaServerSelection(.only(["家里"])))
     let restored = makeService(defaults: defaults)
     let other = makeService(defaults: defaults, userID: 32)
-    XCTAssertEqual(other.accountData.selectedMediaServers, ["家里"])
-    XCTAssertEqual(restored.accountData.selectedMediaServers, ["家里"])
+    XCTAssertEqual(other.accountData.mediaServerSelection, .only(["家里"]))
+    XCTAssertEqual(restored.accountData.mediaServerSelection, .only(["家里"]))
     let model = try await makeModel(restored)
     backend.listOverride = """
       [{"server":"家里","server_type":"emby","item_id":"42","item_type":"Series","title":"同名剧"},
@@ -1253,7 +1253,7 @@ final class MediaFavoritesTests: XCTestCase {
     XCTAssertEqual(model.paginator.items.map(\.target.server), ["家里"])
     XCTAssertEqual(backend.requests("/favorites").map { $0.query["server"] }, ["家里"])
     XCTAssertFalse(restored.canFavorite(local("42")))
-    XCTAssertTrue(restored.accountData.setMediaServerSelection(["家里", PlaybackServer.localName]))
+    XCTAssertTrue(restored.accountData.setMediaServerSelection(.only(["家里", PlaybackServer.localName])))
     try await waitUntil { model.paginator.items.map(\.target.server) == ["家里", PlaybackServer.localName] }
     XCTAssertEqual(backend.requests("/clients").count, 1, "收藏页复用完整名单，不等首页先刷新")
     let first = try await restored.fetchFavorites(count: 2)
@@ -1261,38 +1261,38 @@ final class MediaFavoritesTests: XCTestCase {
     XCTAssertEqual(result.items.map(\.target.server), ["家里", PlaybackServer.localName])
     let reads = backend.requests("/favorites").filter { $0.query["page"] == "2" }
     XCTAssertEqual(Set(reads.compactMap { $0.query["server"] }), ["家里", PlaybackServer.localName])
-    XCTAssertTrue(restored.accountData.setMediaServerSelection([]))
+    XCTAssertTrue(restored.accountData.setMediaServerSelection(.disabled))
     XCTAssertFalse(restored.canFavorite(try XCTUnwrap(result.items.first?.target)))
     XCTAssertTrue(model.paginator.items.isEmpty)
-    XCTAssertEqual(makeService(defaults: defaults, userID: 32).accountData.selectedMediaServers, [])
-    XCTAssertTrue(other.accountData.setMediaServerSelection(nil))
-    XCTAssertNil(restored.accountData.selectedMediaServers)
+    XCTAssertEqual(makeService(defaults: defaults, userID: 32).accountData.mediaServerSelection, .disabled)
+    XCTAssertTrue(other.accountData.setMediaServerSelection(.all))
+    XCTAssertEqual(restored.accountData.mediaServerSelection, .all)
   }
 
   func testSelectionWaitsForCompleteAdminListBeforeDisablingAnExternalServer() async throws {
     let api = makeService(admin: true)
-    defer { _ = api.accountData.setMediaServerSelection(nil) }
+    defer { _ = api.accountData.setMediaServerSelection(.all) }
     let model = SystemViewModel(apiService: api)
     backend.failingPaths = ["/clients"]
     await model.loadMediaServerOptions()
     guard case .failed = model.mediaServerState else { return XCTFail("名单不完整时需要允许重试") }
     XCTAssertFalse(model.setMediaServer("家里", enabled: false))
-    XCTAssertNil(model.selectedMediaServers)
+    XCTAssertEqual(model.mediaServerSelection, .all)
     backend.failingPaths = []
     await model.loadMediaServerOptions()
     XCTAssertTrue(model.setMediaServer("家里", enabled: false))
-    XCTAssertEqual(model.selectedMediaServers, [PlaybackServer.localName])
+    XCTAssertEqual(model.mediaServerSelection, .excluding(["家里"]))
   }
 
   func testRemovingAcrossServersKeepsIndependentFavoritePagePositions() async throws {
     let api = makeService()
-    defer { _ = api.accountData.setMediaServerSelection(nil) }
+    defer { _ = api.accountData.setMediaServerSelection(.all) }
     let servers = (1...12).map { "服\($0)" }
     backend.serverNames = servers
     backend.favorites = servers.flatMap { name in
       (1...(name == "服1" ? 17 : 4)).map { "\(name)-\($0)" }
     }
-    XCTAssertTrue(api.accountData.setMediaServerSelection(Set(servers)))
+    XCTAssertTrue(api.accountData.setMediaServerSelection(.only(Set(servers))))
     let model = try await makeModel(api)
     model.loadInitialData()
     try await waitUntil { model.paginator.items.count == 48 }
@@ -1312,10 +1312,10 @@ final class MediaFavoritesTests: XCTestCase {
 
   func testEmptyFavoriteServersAreReadOnlyOncePerRound() async throws {
     let api = makeService()
-    defer { _ = api.accountData.setMediaServerSelection(nil) }
+    defer { _ = api.accountData.setMediaServerSelection(.all) }
     backend.serverNames = (1...12).map { "服\($0)" }
     backend.favorites = (1...48).map { "服1-\($0)" }
-    XCTAssertTrue(api.accountData.setMediaServerSelection(Set(backend.serverNames)))
+    XCTAssertTrue(api.accountData.setMediaServerSelection(.only(Set(backend.serverNames))))
     let model = try await makeModel(api)
     model.loadInitialData()
     try await waitUntil { model.paginator.items.count == 4 }
@@ -1331,22 +1331,22 @@ final class MediaFavoritesTests: XCTestCase {
 
   func testRemovingAServerReloadsFavoritesOnceAndHiddenChangesWaitForReturn() async throws {
     let api = makeService()
-    defer { _ = api.accountData.setMediaServerSelection(nil) }
+    defer { _ = api.accountData.setMediaServerSelection(.all) }
     backend.favorites = ["external", "local"]
     let home = HomeViewModel(apiService: api)
     await home.loadData()
     let model = try await makeModel(api)
     model.loadInitialData()
     try await waitUntil { model.paginator.items.count == 2 }
-    XCTAssertTrue(api.accountData.setMediaServerSelection(["家里"]))
+    XCTAssertTrue(api.accountData.setMediaServerSelection(.only(["家里"])))
     try await waitUntil { model.paginator.items.map(\.target.itemID) == ["external"] }
     await model.waitForRefreshForTesting()
     XCTAssertEqual(backend.requests("/favorites").count, 2)
     model.setPageActive(false)
-    XCTAssertTrue(api.accountData.setMediaServerSelection([]))
+    XCTAssertTrue(api.accountData.setMediaServerSelection(.disabled))
     _ = try await api.sessionScope.playbackCoordinator.playbackServerCatalog(waitForConnections: false)
-    XCTAssertTrue(api.accountData.setMediaServerSelection([PlaybackServer.localName]))
-    XCTAssertTrue(api.accountData.setMediaServerSelection(nil))
+    XCTAssertTrue(api.accountData.setMediaServerSelection(.only([PlaybackServer.localName])))
+    XCTAssertTrue(api.accountData.setMediaServerSelection(.all))
     XCTAssertTrue(model.paginator.items.isEmpty)
     XCTAssertEqual(backend.requests("/favorites").count, 2)
     model.setPageActive(true)
@@ -1358,7 +1358,7 @@ final class MediaFavoritesTests: XCTestCase {
 
   func testEmptySelectionSurvivesVersionAndEditionChangesUntilFavoritesReturn() async throws {
     let api = makeService()
-    defer { _ = api.accountData.setMediaServerSelection(nil) }
+    defer { _ = api.accountData.setMediaServerSelection(.all) }
     backend.favorites = ["external", "local"]
     let model = try await makeModel(api)
     model.setPageActive(true)
@@ -1366,13 +1366,13 @@ final class MediaFavoritesTests: XCTestCase {
     XCTAssertEqual(model.paginator.items.count, 2)
     for unavailable: Set<String> in [[], ["暂不可用"]] {
       model.setPageActive(false)
-      XCTAssertTrue(api.accountData.setMediaServerSelection(unavailable))
+      XCTAssertTrue(api.accountData.setMediaServerSelection(.only(unavailable)))
       _ = try await api.sessionScope.playbackCoordinator.playbackServerCatalog(waitForConnections: false)
       api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.1", APP_EDITION: "lite")
       api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0")
       XCTAssertFalse(model.paginator.isRetired)
       XCTAssertTrue(model.paginator.items.isEmpty)
-      XCTAssertTrue(api.accountData.setMediaServerSelection(nil))
+      XCTAssertTrue(api.accountData.setMediaServerSelection(.all))
       model.setPageActive(true)
       await model.waitForRefreshForTesting()
       XCTAssertEqual(model.paginator.items.map(\.target.itemID), backend.favorites)
@@ -1384,10 +1384,10 @@ final class MediaFavoritesTests: XCTestCase {
 
   func testFavoritesIncludeRecoveredServerWhenAnotherWasAlwaysAvailable() async throws {
     let api = makeService()
-    defer { _ = api.accountData.setMediaServerSelection(nil) }
+    defer { _ = api.accountData.setMediaServerSelection(.all) }
     backend.serverNames = ["A"]
     backend.favorites = ["A-1", "B-2", "C-3"]
-    XCTAssertTrue(api.accountData.setMediaServerSelection(["A", "B"]))
+    XCTAssertTrue(api.accountData.setMediaServerSelection(.only(["A", "B"])))
     let model = try await makeModel(api)
     model.setPageActive(true)
     await model.waitForRefreshForTesting()
@@ -1407,12 +1407,96 @@ final class MediaFavoritesTests: XCTestCase {
     XCTAssertEqual(backend.requests("/favorites").compactMap { $0.query["server"] }.sorted(), ["A", "A", "B"])
   }
 
-  func testServerRecoveryDuringFirstFavoritesRequestDoesNotEndPaginationEarly() async throws {
+  func testExcludingOneServerUsesNewerSettingsListForFavoritesAndPaging() async throws {
     let api = makeService()
-    defer { _ = api.accountData.setMediaServerSelection(nil) }
+    defer { _ = api.accountData.setMediaServerSelection(.all) }
+    backend.serverNames = ["A"]
+    let home = HomeViewModel(apiService: api)
+    await home.loadData()
+    XCTAssertEqual(home.mediaLibraryServers.map(\.name), ["A"])
+    backend.serverNames = ["A", "B", "C"]
+    backend.favorites = ["A-old", "C-1"] + (1...25).map { "B-\($0)" }
+    let settings = SystemViewModel(apiService: api)
+    await settings.loadMediaServerOptions()
+    XCTAssertTrue(settings.setMediaServer("A", enabled: false))
+    XCTAssertEqual(home.mediaLibraryServers.map(\.name), ["B", "C"])
+    let model = MediaFavoritesViewModel(apiService: api)
+    model.loadInitialData()
+    await model.waitForRefreshForTesting()
+    XCTAssertEqual(model.paginator.items.count, 25)
+    XCTAssertTrue(model.paginator.hasMore)
+    await model.paginator.loadMore()
+    XCTAssertEqual(model.paginator.items.count, 26)
+    XCTAssertFalse(model.paginator.hasMore)
+    let requests = backend.requests("/favorites")
+    XCTAssertEqual(requests.compactMap { $0.query["server"] }.sorted(), ["B", "B", "C"])
+    XCTAssertTrue(requests.allSatisfy { $0.query["count"] == "24" })
+    XCTAssertEqual(backend.requests("/clients").count, 2, "改选后复用设置页刚核实的名单")
+  }
+
+  func testRecoveredFavoriteOpensLibraryDetailWithoutHomeRowPolling() async throws {
+    let suite = UUID().uuidString
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let api = makeService(defaults: defaults)
+    let preferences = LibraryMoviePreferences.shared
+    let oldPreference = preferences.opensLibraryDetail
+    preferences.opensLibraryDetail = true
+    defer { preferences.opensLibraryDetail = oldPreference }
+    XCTAssertTrue(api.accountData.setBool(false, for: .showContinueWatching))
+    XCTAssertTrue(api.accountData.setBool(false, for: .showLatestMedia))
+    XCTAssertTrue(api.accountData.setMediaServerSelection(.only(["A", "B"])))
     backend.serverNames = ["A"]
     backend.favorites = ["A-1", "B-2"]
-    XCTAssertTrue(api.accountData.setMediaServerSelection(["A", "B"]))
+    let home = HomeViewModel(apiService: api)
+    await home.loadData()
+    XCTAssertEqual(home.mediaLibraryServers.map(\.name), ["A"])
+    let coordinator = api.sessionScope.playbackCoordinator
+    XCTAssertEqual(coordinator.favoriteCatalog?.hasExcludedServers, false)
+    let model = MediaFavoritesViewModel(apiService: api)
+    model.setPageActive(true)
+    await model.waitForRefreshForTesting()
+    XCTAssertEqual(model.paginator.items.map(\.target.itemID), ["A-1"])
+    backend.serverNames = ["A", "B"]
+    _ = try await coordinator.playbackServerCatalog(forceRefresh: true, waitForConnections: false)
+    await model.waitForRefreshForTesting()
+    let item = try XCTUnwrap(model.paginator.items.first { $0.target.server == "B" })
+    let source = try XCTUnwrap(home.favoriteSource(for: item))
+    XCTAssertEqual(source.destination, item.target.destination)
+    let navigation = ImageNavigationCoordinator(apiService: api)
+    defer { navigation.retire() }
+    navigation.setStackPresentation(isSelected: true, scenePhase: .active)
+    let library = MediaLibrary(server: source, info: .favorites)
+    navigation.push(MediaLibraryBrowseRequest(library: library))
+    let token = navigation.sourceToken()
+    let action = MediaActionSource(coordinator: navigation, token: token)
+    let route = await home.cardDestination(for: MediaServerPlayItem(item), server: source.name,
+      origin: source.destination, using: MediaActionHandler(apiService: api), source: action, library: library)
+    guard case .libraryMovie(let movie) = route else { return XCTFail("恢复的收藏应能进入媒体库详情") }
+    XCTAssertTrue(navigation.isCurrent(token))
+    let entry = navigation.push(movie)
+    XCTAssertEqual(navigation.topEntryID, entry.id)
+    XCTAssertEqual(movie.server, source)
+    XCTAssertEqual(movie.itemID, "B-2")
+    XCTAssertTrue(backend.requests("/latest").isEmpty)
+    XCTAssertTrue(backend.requests("/playing").isEmpty)
+    backend.serverNames = ["A"]
+    _ = try await coordinator.playbackServerCatalog(forceRefresh: true, waitForConnections: false)
+    XCTAssertNil(home.favoriteSource(for: item))
+    backend.serverNames = ["A", "B"]
+    _ = try await coordinator.playbackServerCatalog(forceRefresh: true, waitForConnections: false)
+    await model.waitForRefreshForTesting()
+    XCTAssertNil(home.favoriteSource(for: item), "同名服务器不能接管旧卡片")
+    let replacement = try XCTUnwrap(model.paginator.items.first { $0.target.server == "B" })
+    XCTAssertNotNil(home.favoriteSource(for: replacement))
+  }
+
+  func testServerRecoveryDuringFirstFavoritesRequestDoesNotEndPaginationEarly() async throws {
+    let api = makeService()
+    defer { _ = api.accountData.setMediaServerSelection(.all) }
+    backend.serverNames = ["A"]
+    backend.favorites = ["A-1", "B-2"]
+    XCTAssertTrue(api.accountData.setMediaServerSelection(.only(["A", "B"])))
     let model = try await makeModel(api)
     let gate = backend.holdNext("/favorites")
     defer { gate.signal() }
@@ -1428,10 +1512,10 @@ final class MediaFavoritesTests: XCTestCase {
 
   func testSelectedServerCanReturnWhileFavoritesStayOpen() async throws {
     let api = makeService()
-    defer { _ = api.accountData.setMediaServerSelection(nil) }
+    defer { _ = api.accountData.setMediaServerSelection(.all) }
     backend.favorites = ["local"]
     backend.hasLocalAccess = false
-    XCTAssertTrue(api.accountData.setMediaServerSelection([PlaybackServer.localName]))
+    XCTAssertTrue(api.accountData.setMediaServerSelection(.only([PlaybackServer.localName])))
     let model = try await makeModel(api)
     model.setPageActive(true)
     await model.waitForRefreshForTesting()
@@ -1453,31 +1537,31 @@ final class MediaFavoritesTests: XCTestCase {
 
   func testRestoringSelectionRebindsLocalSeriesAndSeasonWithoutHomeRefresh() async throws {
     let api = makeService(playback: false)
-    defer { _ = api.accountData.setMediaServerSelection(nil) }
+    defer { _ = api.accountData.setMediaServerSelection(.all) }
     let coordinator = api.sessionScope.playbackCoordinator
     let favorites = api.sessionScope.favorites
     let catalog = try await coordinator.playbackServerCatalog()
     let original = try XCTUnwrap(catalog.server(named: PlaybackServer.localName))
     let external = try XCTUnwrap(catalog.server(named: "家里"))
     let media = MediaInfo(tmdb_id: 10, source: "themoviedb", title: "测试", type: "电视剧")
-    XCTAssertTrue(api.accountData.setMediaServerSelection(["家里"]))
-    XCTAssertTrue(api.accountData.setMediaServerSelection([PlaybackServer.localName, "家里"]))
+    XCTAssertTrue(api.accountData.setMediaServerSelection(.only(["家里"])))
+    XCTAssertTrue(api.accountData.setMediaServerSelection(.only([PlaybackServer.localName, "家里"])))
     let current = try XCTUnwrap(coordinator.selectedServerCatalog?.server(named: PlaybackServer.localName))
     XCTAssertNotEqual(original.destination, current.destination)
     XCTAssertEqual(coordinator.selectedServerCatalog?.server(named: "家里")?.destination, external.destination)
     XCTAssertEqual(backend.requests("/clients").count, 1)
     let invalid = await favorites.resolve(FavoriteChild(series: try XCTUnwrap(local("s1").bound(to: original)), season: 2))
     XCTAssertNil(invalid)
-    XCTAssertTrue(api.accountData.setMediaServerSelection([]))
+    XCTAssertTrue(api.accountData.setMediaServerSelection(.disabled))
     api.mediaServerConfigCache.invalidateAll()
-    XCTAssertTrue(api.accountData.setMediaServerSelection(nil))
+    XCTAssertTrue(api.accountData.setMediaServerSelection(.all))
     let parent = await favorites.favoriteSeries(for: media)
     XCTAssertEqual(parent?.destination, coordinator.favoriteCatalog?.server(named: PlaybackServer.localName)?.destination)
     XCTAssertNotNil(parent?.destination)
     XCTAssertEqual(parent?.serverType, .local)
-    XCTAssertTrue(api.accountData.setMediaServerSelection(["家里"]))
+    XCTAssertTrue(api.accountData.setMediaServerSelection(.only(["家里"])))
     api.mediaServerConfigCache.invalidateAll()
-    XCTAssertTrue(api.accountData.setMediaServerSelection(nil))
+    XCTAssertTrue(api.accountData.setMediaServerSelection(.all))
     let child = await favorites.resolve(FavoriteChild(series: local("s1"), season: 2))
     XCTAssertEqual(child?.target, local("s1-2"))
     XCTAssertEqual(backend.requests("/clients").count, 3)
@@ -1485,10 +1569,10 @@ final class MediaFavoritesTests: XCTestCase {
 
   func testFinishedServerReconcilesRemovedFavoriteWhileOtherHasMore() async throws {
     let api = makeService()
-    defer { _ = api.accountData.setMediaServerSelection(nil) }
+    defer { _ = api.accountData.setMediaServerSelection(.all) }
     backend.serverNames = ["A", "B"]
     backend.favorites = (1...30).map { "A-\($0)" } + ["B-old"]
-    XCTAssertTrue(api.accountData.setMediaServerSelection(["A", "B"]))
+    XCTAssertTrue(api.accountData.setMediaServerSelection(.only(["A", "B"])))
     let model = try await makeModel(api)
     model.loadInitialData()
     await model.waitForRefreshForTesting()

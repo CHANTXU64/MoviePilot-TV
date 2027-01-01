@@ -278,10 +278,10 @@ final class SessionScope {
     mediaMappingCache.invalidateInFlight()
   }
 
-  func mediaServerSelectionChanged(_ selection: Set<String>?) {
+  func mediaServerSelectionChanged(_ selection: MediaServerSelection) {
     playbackCoordinator.mediaServerSelectionChanged(selection)
-    mediaServerLibrariesCache.invalidate { selection?.contains($0.name) == false }
-    favorites.discard { selection?.contains($0.server) == false }
+    mediaServerLibrariesCache.invalidate { !selection.contains($0.name) }
+    favorites.discard { !selection.contains($0.server) }
   }
 
   func retireLocalMediaServer() {

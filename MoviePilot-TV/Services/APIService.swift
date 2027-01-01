@@ -636,7 +636,7 @@ class APIService: ObservableObject {
     mediaServerSelectionObservation = accountData.mediaServerSelectionChanges
       .sink { [weak self] address in
         guard let self, self.isValid, self.baseURL == address else { return }
-        self.activeSessionScope?.mediaServerSelectionChanged(self.accountData.selectedMediaServers)
+        self.activeSessionScope?.mediaServerSelectionChanged(self.accountData.mediaServerSelection)
         self.mediaServerChanges.send()
       }
     mediaServerThumbnailSupported = MediaServerImageThumbnail.supports(backendVersion: state.backendVersion)

@@ -965,7 +965,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     serverPool.recognitionNamespace(for: server)
   }
 
-  func mediaServerSelectionChanged(_ selection: Set<String>?) {
+  func mediaServerSelectionChanged(_ selection: MediaServerSelection) {
     cardFocus.cancel()
     prewarm.invalidate()
     episodeResolver.invalidateEpisodeIndexes()

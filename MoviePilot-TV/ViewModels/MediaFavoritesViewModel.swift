@@ -28,10 +28,7 @@ final class MediaFavoritesViewModel: ObservableObject {
   private final class Position {
     nonisolated deinit {}
     var cursor = MediaFavoriteCursor()
-    var selection: Set<String>?
-    var pageSize: Int {
-      max(1, MediaFavoritesViewModel.pageSize / max(1, selection?.count ?? 1))
-    }
+    var selection: MediaServerSelection = .all
     var removals = 0
     /// 重新加载后，之前发出的读取不能再改位置。
     var generation = 0
@@ -46,11 +43,11 @@ final class MediaFavoritesViewModel: ObservableObject {
 
     // 正在请求时目录可能新增来源，回包时再核对，避免把缺少新来源的一页当作末页。
     func missedSource(in batch: MediaFavoritePage, api: APIService) -> Bool {
-      selection != nil && !batch.next.covers(api.sessionScope.playbackCoordinator.favoriteServers)
+      selection != .all && !batch.next.covers(api.sessionScope.playbackCoordinator.favoriteServers)
     }
 
     func remove(_ target: FavoriteTarget) {
-      cursor.remove(from: selection == nil ? nil : target.server)
+      cursor.remove(from: selection == .all ? nil : target.server)
       removals += 1
     }
   }
@@ -69,7 +66,7 @@ final class MediaFavoritesViewModel: ObservableObject {
         var next = position.cursor
         while true {
           let removals = position.removals
-          let batch = try await apiService.fetchFavorites(cursor: next, count: position.pageSize)
+          let batch = try await apiService.fetchFavorites(cursor: next, count: MediaFavoritesViewModel.pageSize)
           guard !Task.isCancelled, position.generation == generation else { throw CancellationError() }
           // 删除已显示的条目可能让下一张卡移到上一页。无法确定服务端在删除前还是删除后取数，
           // 位置变化或回包与较新的收藏状态冲突时，都从当前已消费的位置重新取。
@@ -129,8 +126,8 @@ final class MediaFavoritesViewModel: ObservableObject {
         guard let self, let coordinator else { return }
         let current = Set(coordinator.favoriteServers)
         defer { previousServers = current }
-        guard !current.isSubset(of: previousServers), self.pageActive, self.position.selection != nil,
-          self.position.selection == self.apiService.accountData.selectedMediaServers,
+        guard !current.isSubset(of: previousServers), self.pageActive, self.position.selection != .all,
+          self.position.selection == self.apiService.accountData.mediaServerSelection,
           !self.paginator.isFirstLoading, self.refreshTask == nil else { return }
         self.refresh()
       }
@@ -149,7 +146,7 @@ final class MediaFavoritesViewModel: ObservableObject {
 
   private func checkAvailability() {
     guard !paginator.isRetired else { return }
-    let selection = apiService.accountData.selectedMediaServers
+    let selection = apiService.accountData.mediaServerSelection
     // 只有失去收藏能力才永久结束。手动全关、已选服务器暂不可用都可以在当前页面恢复。
     guard apiService.canUseFavorites else {
       refreshTask?.cancel()
@@ -226,7 +223,7 @@ final class MediaFavoritesViewModel: ObservableObject {
     let removals = position.removals
     let original = position.cursor
     // 某一页在别处取消收藏后，后续每页都会前移。只读第一页和聚焦页无法确定下一页的起点。
-    let pages = original.pagesRead(count: position.pageSize)
+    let pages = original.pagesRead
     do {
       var fresh: [MediaFavorite] = []
       var seen: [FavoriteTarget: ContinuousClock.Instant] = [:]
@@ -235,7 +232,7 @@ final class MediaFavoritesViewModel: ObservableObject {
       var page = 0
       repeat {
         page += 1
-        let batch = try await apiService.fetchFavorites(cursor: next, count: position.pageSize)
+        let batch = try await apiService.fetchFavorites(cursor: next, count: MediaFavoritesViewModel.pageSize)
         guard !Task.isCancelled, !paginator.isRetired, paginator.listIdentity == list else { return }
         guard position.removals == removals, original == position.cursor,
           !position.missedSource(in: batch, api: apiService) else {
@@ -251,7 +248,7 @@ final class MediaFavoritesViewModel: ObservableObject {
       guard !needsRefresh else { return }
       // 每台读完的服务器都能独立确认哪些收藏已被移除。
       let removed = Set(paginator.items.map(\.target).filter {
-        next.finished.contains(position.selection == nil ? nil : $0.server) && seen[$0] == nil
+        next.finished.contains(position.selection == .all ? nil : $0.server) && seen[$0] == nil
       })
       if seen.contains(where: { favorites.conflictsWithList($0.key, listed: true, requestedAt: $0.value) })
         || removed.contains(where: { favorites.conflictsWithList($0, listed: false, requestedAt: started) }) {

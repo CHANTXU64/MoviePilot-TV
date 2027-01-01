@@ -192,6 +192,33 @@ nonisolated enum PlaybackLog {
   }
 }
 
+/// 选择在同一 MoviePilot 的账号间共用。只记录手动改动的名称，不从某个账号的可见列表反推其余服务器。
+nonisolated enum MediaServerSelection: Equatable, Sendable {
+  case excluding(Set<String>)
+  case only(Set<String>)
+
+  static let all = Self.excluding([])
+  static let disabled = Self.only([])
+
+  func contains(_ name: String) -> Bool {
+    switch self {
+    case .excluding(let names): !names.contains(name)
+    case .only(let names): names.contains(name)
+    }
+  }
+
+  func setting(_ name: String, enabled: Bool) -> Self {
+    switch self {
+    case .excluding(var names):
+      if enabled { names.remove(name) } else { names.insert(name) }
+      return .excluding(names)
+    case .only(var names):
+      if enabled { names.insert(name) } else { names.remove(name) }
+      return .only(names)
+    }
+  }
+}
+
 /// 应用内播放入口的统一判断，首页和详情页共用；单台服务器能否播放只看服务器目录摘要（`PlaybackServerPool.catalog`）。
 nonisolated struct InAppPlaybackAvailability {
   /// 直连需要季集列表的 TMDB 单集 ID 和入库条目所属的服务器。普通账号的入口与经 MoviePilot 播放使用同一版本门槛。
@@ -225,7 +252,7 @@ nonisolated struct InAppPlaybackAvailability {
     var canReadLatest = true
     var loadsCatalogOnly = false
     var supportsLocalMediaServer = false
-    var selectedMediaServers: Set<String>?
+    var mediaServerSelection: MediaServerSelection = .all
   }
 
   /// 管理员在旧版也能浏览和跳转媒体库。浏览不受本机播放开关影响。
