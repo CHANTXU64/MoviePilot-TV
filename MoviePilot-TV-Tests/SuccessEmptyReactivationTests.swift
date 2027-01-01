@@ -205,13 +205,13 @@ final class SuccessEmptyReactivationTests: XCTestCase {
     XCTAssertEqual(initialRequestCount, 1)
 
     // 首次激活：只刷新来源，不额外重试
-    await viewModel.refreshSources()
+    await viewModel.refreshSources(forceRefresh: false)
     let firstRequestCount = await SuccessEmptyURLProtocol.stub.requestCount(
       path: "/api/v1/recommend/tmdb_trending")
     XCTAssertEqual(firstRequestCount, 1)
 
     // 重新激活：成功空终态自动重试一次并恢复数据
-    await viewModel.refreshSources()
+    await viewModel.refreshSources(forceRefresh: false)
     await waitUntil { viewModel.paginator?.items.count == 1 }
     XCTAssertEqual(viewModel.paginator?.items.first?.title, "回归片")
   }

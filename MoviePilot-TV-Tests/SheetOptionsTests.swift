@@ -597,6 +597,7 @@ final class SheetOptionsTests: XCTestCase {
     XCTAssertTrue(submitted)
     XCTAssertFalse(model.showsReport)
     XCTAssertTrue(model.needsRefresh)
+    XCTAssertTrue(model.results.allSatisfy { $0.receipt.hasUnfinishedItems })
     XCTAssertEqual(refreshes, 1)
     let queries = await stub.queries("/transfer/manual")
     XCTAssertEqual(queries.map { $0["background"] }, ["true", "true"])
@@ -613,6 +614,7 @@ final class SheetOptionsTests: XCTestCase {
       XCTAssertFalse(submitted)
       XCTAssertTrue(model.showsReport)
       XCTAssertTrue(model.needsRefresh)
+      XCTAssertEqual(model.results.first?.receipt.hasUnfinishedItems, true)
     }
   }
 
@@ -641,6 +643,134 @@ final class SheetOptionsTests: XCTestCase {
     XCTAssertFalse(retried)
     let queries = await stub.queries(endpoint)
     XCTAssertEqual(queries.map { $0["background"] }, ["true", "true"])
+  }
+
+  func testDeletingFilesRefreshesCardStatusButDeletingOnlyHistoryDoesNot() async throws {
+    let item = try JSONDecoder().decode(TransferHistory.self, from: Data(#"{"id":1,"status":true}"#.utf8))
+    let api = service()
+    let query = try XCTUnwrap(MediaStatusQuery(MediaInfo(tmdb_id: 1, source: "themoviedb", title: "电影", type: "电影")))
+    await stub.respond("/media/status", json: #"[{"item_id":"m1","server":"Emby"}]"#)
+    let initial = try await api.mediaCardStatus(for: query)
+    XCTAssertEqual(initial.item?.itemID, "m1")
+    await stub.respond("/media/status", json: #"[{"subscribed":false}]"#)
+    for (delete, accepted) in [(false, true), (true, false), (true, true)] {
+      await stub.respond("/history/transfer", json: #"{"success":\#(accepted)}"#)
+      let result = try await api.deleteTransferHistory(item: item, deleteSource: false, deleteDest: delete)
+      XCTAssertEqual(result.success, accepted)
+      let after = try await api.mediaCardStatus(for: query)
+      XCTAssertEqual(after.item?.itemID, delete && accepted ? nil : "m1")
+    }
+    let reads = await stub.calls(under: "/media/status")
+    XCTAssertEqual(reads.count, 2)
+  }
+
+  func testRedoRefreshesLibraryAndDashboardOnlyWhenFailureMayHaveChangedFiles() async throws {
+    // 同样的超时发生在提交前核对时，不能当成整理结果未知。
+    let cases: [(status: Int?, unknown: Bool)] = [
+      (nil, false), (URLError.cannotConnectToHost.rawValue, false), (422, false),
+      (URLError.timedOut.rawValue, true), (200, true),
+    ]
+    for (status, unknown) in cases {
+      await stub.reset()
+      let api = service()
+      await stub.respond("/system/setting/MediaServers", json: #"{"value":[]}"#)
+      await stub.respond("/mediaserver/clients", json: #"[{"name":"MoviePilot Local","type":"local"}]"#)
+      _ = try await api.sessionScope.playbackCoordinator.playbackServerCatalog()
+      let movie = try XCTUnwrap(FavoriteTarget(server: PlaybackServer.localName, itemID: "m1"))
+      let dashboard = StatusViewModel(apiService: api)
+      await stub.respond("/dashboard/downloader", json: #"{"download_speed":7,"upload_speed":1}"#)
+      await stub.respond("/dashboard/statistic", json: #"{"movie_count":2}"#)
+      await stub.respond("/dashboard/storage", json: #"{"total_storage":100,"used_storage":40}"#)
+      await stub.respond("/mediaserver/detail", json: #"{"item_id":"m1","title":"原影片"}"#)
+      await dashboard.refreshAllData()
+      XCTAssertEqual(dashboard.statistic?.movie_count, 2)
+      XCTAssertEqual(dashboard.storage?.used_storage, 40)
+      let original = try await api.sessionScope.favorites.detail(of: movie)
+      XCTAssertEqual(original.title, "原影片")
+      let query = try XCTUnwrap(MediaStatusQuery(MediaInfo(tmdb_id: 1, source: "themoviedb", title: "电影", type: "电影")))
+      await stub.respond("/media/status", json: #"[{"item_id":"m1","server":"MoviePilot Local"}]"#)
+      _ = try await api.mediaCardStatus(for: query)
+
+      var refreshes = 0
+      let model = ReorganizeViewModel(logIds: [42], fileItem: nil, validateBeforeSubmit: {
+        if status == nil { throw URLError(.timedOut) }
+        return nil
+      }, onHistoryChanged: { refreshes += 1 }, apiService: api)
+      if let status {
+        // 现代后端只回 success，缺少逐文件回执。
+        await stub.respond("/transfer/manual", status: status, json: #"{"success":true}"#)
+      }
+      let submitted = await model.submit(background: true)
+      XCTAssertFalse(submitted)
+      XCTAssertEqual(model.unconfirmed, unknown)
+      XCTAssertEqual(refreshes, unknown ? 1 : 0)
+      if unknown {
+        let retried = await model.submit(background: true)
+        XCTAssertFalse(retried)
+      }
+      let writes = await stub.calls(under: "/transfer/manual")
+      XCTAssertEqual(writes.count, status == nil ? 0 : 1)
+
+      await stub.respond("/dashboard/statistic", json: #"{"movie_count":3}"#)
+      await stub.respond("/dashboard/storage", json: #"{"total_storage":100,"used_storage":60}"#)
+      await stub.respond("/mediaserver/detail", json: #"{"item_id":"m1","title":"新影片"}"#)
+      await dashboard.refreshAllData(isPolling: true)
+      XCTAssertEqual(dashboard.statistic?.movie_count, unknown ? 3 : 2)
+      XCTAssertEqual(dashboard.storage?.used_storage, unknown ? 60 : 40)
+      let current = try await api.sessionScope.favorites.detail(of: movie)
+      XCTAssertEqual(current.title, unknown ? "新影片" : "原影片")
+      await stub.respond("/media/status", json: #"[{"item_id":"m2","server":"MoviePilot Local"}]"#)
+      let refreshed = try await api.mediaCardStatus(for: query)
+      XCTAssertEqual(refreshed.item?.itemID, unknown ? "m2" : "m1")
+      for path in ["/dashboard/statistic", "/dashboard/storage", "/mediaserver/detail", "/media/status"] {
+        let reads = await stub.calls(under: path)
+        XCTAssertEqual(reads.count, unknown ? 2 : 1, path)
+      }
+    }
+  }
+
+  func testTransferBeforeFirstLibraryVisitProtectsFavoritesFromUnknownWrite() async throws {
+    let api = service()
+    await stub.respond("/transfer/manual", status: URLError.timedOut.rawValue)
+    let model = ReorganizeViewModel(logIds: [42], fileItem: nil, apiService: api)
+    XCTAssertFalse(api.hasSessionScopeForTesting)
+    let submitted = await model.submit(background: true)
+    XCTAssertFalse(submitted)
+    XCTAssertTrue(model.unconfirmed)
+    await stub.respond("/system/setting/MediaServers", json: #"{"value":[]}"#)
+    await stub.respond("/mediaserver/clients", json: #"[{"name":"MoviePilot Local","type":"local"}]"#)
+    _ = try await api.sessionScope.playbackCoordinator.playbackServerCatalog()
+    let target = try XCTUnwrap(FavoriteTarget(server: PlaybackServer.localName, itemID: "m1"))
+    for title in ["队列中", "已入库"] {
+      await stub.respond("/mediaserver/detail", json: #"{"item_id":"m1","title":"\#(title)"}"#)
+      let result = try await api.sessionScope.favorites.detail(of: target)
+      XCTAssertEqual(result.title, title)
+    }
+    let writes = await stub.calls(under: "/transfer/manual")
+    XCTAssertEqual(writes.count, 1, "复核只重读媒体库，不能重放整理")
+  }
+
+  func testLateRedoFailureDoesNotInvalidateAnotherAccount() async {
+    let api = service()
+    var refreshes = 0
+    let model = ReorganizeViewModel(logIds: [42], fileItem: nil,
+      onHistoryChanged: { refreshes += 1 }, apiService: api)
+    let endpoint = "/transfer/manual"
+    await stub.respond(endpoint, status: URLError.timedOut.rawValue)
+    await stub.holdNext(endpoint)
+    let submission = Task { await model.submit(background: true) }
+    await stub.waitForRequest(path: "/api/v1" + endpoint)
+    let other = Token(access_token: "other", token_type: "bearer", super_user: FlexibleBool(true),
+      permissions: nil, user_id: 43, user_name: "other", avatar: nil)
+    api.replaceSessionForTesting(baseURL: api.baseURL, token: other.access_token, currentUser: other)
+    let space = api.sessionScope.reads.space
+    space.replace(Storage(total_storage: 100, used_storage: 70), for: "space")
+    await stub.resumeHeld()
+    let submitted = await submission.value
+    XCTAssertFalse(submitted)
+    XCTAssertFalse(model.unconfirmed)
+    XCTAssertEqual(refreshes, 0)
+    XCTAssertEqual(space.cachedValue(for: "space")?.used_storage, 70)
   }
 
   func testMalformedReceiptsDoNotOfferBlindResubmission() async throws {
@@ -797,6 +927,7 @@ final class SheetOptionsTests: XCTestCase {
       let success = await model.submit(background: true)
       XCTAssertEqual(success, expected)
       XCTAssertEqual(model.unconfirmed, !expected)
+      if expected { XCTAssertEqual(model.results.first?.receipt.hasUnfinishedItems, true) }
     }
   }
 

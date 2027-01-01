@@ -72,17 +72,29 @@ enum TVAPIContractSourceScanner {
       ]
     var gaps: [OpenAPICoverageGap] = []
     var literals: Set<String> = []
+    var explicitMethods: [String: Set<String>] = [:]
     for file in files {
       guard let source = try? String(contentsOf: file, encoding: .utf8) else {
         gaps.append(unscanned(file.path, "源码文件读不出来，这个文件没有扫描"))
         continue
       }
       literals.formUnion(extractPathLiterals(from: source))
+      // 路径和请求语义直接相邻时还要核对方法，防止同路径的 DELETE 掩盖新增的 PATCH。
+      let pattern = #/endpoint:\s*"(\/[^"\n]+)"\s*,\s*semantics:\s*(?:[\w.]+\s*\?\s*)?(?:\.mutation\(method:\s*"([A-Z]+)"|\.queryPost\b)/#
+      for match in source.matches(of: pattern) {
+        let (_, path, method) = match.output
+        explicitMethods[String(path), default: []].insert(method.map(String.init) ?? "POST")
+      }
     }
 
     for literal in literals.sorted() {
       if shouldIgnore(literal) { continue }
-      if isCatalogued(literal) { continue }
+      if isCatalogued(literal) {
+        for method in (explicitMethods[literal] ?? []).sorted() where !isCatalogued(literal, method: method) {
+          gaps.append(unscanned("\(method) \(literal)", "路径已登记，但缺少生产入口使用的 HTTP 方法"))
+        }
+        continue
+      }
       gaps.append(
         OpenAPICoverageGap(
           kind: .sourceUnregistered,
@@ -141,19 +153,14 @@ enum TVAPIContractSourceScanner {
     return false
   }
 
-  private static func isCatalogued(_ raw: String) -> Bool {
+  private static func isCatalogued(_ raw: String, method: String? = nil) -> Bool {
     let normalized = normalizeSourcePath(raw)
-    if TVAPIContractCatalog.operations.contains(where: {
-      OpenAPIPathIndex.templatesMatch($0.pathTemplate, normalized)
-        || concreteSettingPathMatches(catalog: $0.pathTemplate, source: normalized)
-    }) {
-      return true
-    }
     let mapped = mappedTemplates(from: raw)
-    return mapped.contains { template in
-      TVAPIContractCatalog.operations.contains {
-        OpenAPIPathIndex.templatesMatch($0.pathTemplate, template)
-      }
+    return TVAPIContractCatalog.operations.contains { operation in
+      guard method == nil || operation.method == method else { return false }
+      return OpenAPIPathIndex.templatesMatch(operation.pathTemplate, normalized)
+        || concreteSettingPathMatches(catalog: operation.pathTemplate, source: normalized)
+        || mapped.contains { OpenAPIPathIndex.templatesMatch(operation.pathTemplate, $0) }
     }
   }
 

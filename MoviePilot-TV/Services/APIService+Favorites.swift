@@ -290,13 +290,14 @@ extension APIService {
   }
 
   private func favoriteData(
-    _ path: String, target: FavoriteTarget? = nil, params: [String: String?], selection: MediaServerSelection = .all
+    _ path: String, target: FavoriteTarget? = nil, params: [String: String?], selection: MediaServerSelection = .all,
+    refresh: Bool = false
   ) async throws -> Data {
     func allowed() -> Bool {
       if let target { return canFavorite(target) }
       return canUseFavorites && selection == accountData.mediaServerSelection
     }
-    let data = try await bearerRequest {
+    let data = try await bearerRequest(semantics: refresh ? .freshRead : .read) {
       guard allowed() else { throw CancellationError() }
       var query = params
       if let target { query["server"] = target.server }
@@ -517,7 +518,7 @@ extension APIService {
     guard let server = sessionScope.playbackCoordinator.favoriteCatalog?.server(named: target.server),
       let bound = target.bound(to: server), canListFavorite(bound) else { throw CancellationError() }
     let item = try await decodeOrUnwrap(
-      MoviePilotMediaItem.self, from: favoriteData("/mediaserver/detail", target: bound, params: ["itemid": bound.itemID])
+      MoviePilotMediaItem.self, from: favoriteData("/mediaserver/detail", target: bound, params: ["itemid": bound.itemID], refresh: true)
     ).normalized(for: server)
     guard item.belongs(to: server), item.item_id == bound.itemID
     else { throw APIError.invalidResponse("媒体库条目与收藏不符") }

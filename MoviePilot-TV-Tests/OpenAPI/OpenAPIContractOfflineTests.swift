@@ -1860,6 +1860,40 @@ final class OpenAPIContractCatalogIntegrityTests: XCTestCase {
     )
   }
 
+  func testTaskSettingsAndTransferTargetCatalogTracksVersionAndEncodedFields() throws {
+    let patch = "PATCH /download/{hashString}"
+    let classify = "POST /download/{hashString}/classify-source"
+    let target = "POST /transfer/manual/target-path"
+    for (version, hasTarget, hasTasks) in [
+      ("v2.13.1", false, false), ("v2.13.2", true, false), ("v2.15.6", true, false), ("v3.0.0", true, true),
+    ] {
+      let ids = Set(TVAPIContractCatalog.operations(backendVersion: version).map(\.operationID))
+      XCTAssertEqual(ids.contains(target), hasTarget, version)
+      XCTAssertEqual(ids.contains(patch), hasTasks, version)
+      XCTAssertEqual(ids.contains(classify), hasTasks, version)
+      XCTAssertTrue(ids.contains("DELETE /download/{hashString}"), version)
+    }
+    func check(_ id: String, _ request: some Encodable, required: Set<String>) throws {
+      let op = try XCTUnwrap(TVAPIContractCatalog.operations.first { $0.operationID == id })
+      let data = try JSONEncoder().encode(request)
+      let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+      XCTAssertEqual(Set(object.keys), Set(op.bodyFields.map(\.name)), id)
+      XCTAssertEqual(Set(op.requiredResponseFields.map(\.name)), required, id)
+    }
+    try check(target, TransferTargetQuery(logids: [12], target_storage: "local"), required: [])
+    try check(patch, DownloadTaskPatch(
+      downloader: "qb", tags: ["test"], trackers: ["tracker"], save_path: "/tv", category: "tv",
+      download_limit: 2, upload_limit: 1, ratio_limit: 1.5, seeding_time_limit: 60
+    ), required: ["hash", "downloader", "results"])
+    let preview = DownloadClassification(
+      hash: "hash", downloader: "qb", title: "剧", category: "tv", current_save_path: "/a", target_save_path: "/b",
+      current_content_path: "/a/old", current_root_name: "old", proposed_root_name: "new", rename_required: true,
+      changed: true, executed: false, relocated: false, renamed: false)
+    try check(classify, DownloadClassificationRequest(client: "qb", category: "tv", rename: true, preview: preview),
+      required: ["hash", "downloader", "current_save_path", "target_save_path", "rename_required",
+        "changed", "executed", "relocated", "renamed"])
+  }
+
   func testContractSourceScannerReportsSplitFilesAndUnreadableSources() throws {
     // 正向对照，走真正的扫描入口：只有“无 gap”断言时，扫描漏掉拆出的文件或读不到源码都会静默通过。
     // 临时仓库里，子目录中的扩展文件带一条未登记路径，固定扫描列表里的 RecommendViewModel 故意缺失。
@@ -1874,7 +1908,11 @@ final class OpenAPIContractCatalogIntegrityTests: XCTestCase {
       try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
     }
     try Data(#"let path = "/media/unregistered_probe""#.utf8).write(to: services.appendingPathComponent("APIService.swift"))
-    try Data(#"let path = "/contract-scan-probe/split-file/unregistered""#.utf8)
+    try Data(#"""
+      let path = "/contract-scan-probe/split-file/unregistered"
+      bearerRequest(endpoint: "/download/\(target.hash)", semantics: .mutation(method: "PUT"))
+      bearerRequest(endpoint: "/download/\(target.hash)", semantics: .mutation(method: "PATCH"))
+      """#.utf8)
       .write(to: services.appendingPathComponent("Probe/APIService+Probe.swift"))
     try Data().write(to: viewModels.appendingPathComponent("ExploreViewModel.swift"))
 
@@ -1883,6 +1921,8 @@ final class OpenAPIContractCatalogIntegrityTests: XCTestCase {
     let ids = gaps.filter { $0.kind == .sourceUnregistered }.map(\.operationID)
     XCTAssertTrue(ids.contains("/media/unregistered_probe"), "静态路径不能由动态媒体详情路径顶替")
     XCTAssertTrue(ids.contains("/contract-scan-probe/split-file/unregistered"), "拆出的扩展文件没有被扫描：\(ids)")
+    XCTAssertTrue(ids.contains(#"PUT /download/\(target.hash)"#), "同路径的其他操作不能代替 PUT")
+    XCTAssertFalse(ids.contains(#"PATCH /download/\(target.hash)"#))
     XCTAssertTrue(ids.contains { $0.hasSuffix("MoviePilot-TV/ViewModels/RecommendViewModel.swift") }, "读不到的源码要报缺口：\(ids)")
     XCTAssertFalse(ids.contains { $0.hasSuffix("ExploreViewModel.swift") }, "读得到的文件不该报缺口：\(ids)")
   }

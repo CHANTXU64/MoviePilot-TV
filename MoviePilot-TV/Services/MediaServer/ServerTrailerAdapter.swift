@@ -23,7 +23,9 @@ struct ServerTrailerAdapter {
   let config: MediaServerConnectionConfig
   let session: URLSession
 
-  func lookup(item: ServerMediaItem, expected: LibraryItemExpectation, remoteOnly: Bool = false) async throws -> Match? {
+  func lookup(
+    item: ServerMediaItem, expected: LibraryItemExpectation, remoteOnly: Bool = false, verifying file: File? = nil
+  ) async throws -> Match? {
     guard let token = config.apiKey, !token.contains("\""), !token.contains("\\"),
       token.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
     let type = MediaServerType(rawValue: client.server.type.lowercased())
@@ -45,12 +47,14 @@ struct ServerTrailerAdapter {
         let match: Match?
         if type == .jellyfin {
           match = try await server.jellyfin(
-            item, expected: expected, configuredUser: config.username, remoteOnly: remoteOnly)
+            item, expected: expected, configuredUser: config.username, remoteOnly: remoteOnly, verifyingLocal: file != nil)
           guard server.hasCurrentBinding else { return nil }
         } else {
           match = try await server.plex(item)
         }
         try client.check()
+        // 仅在收到有效回包且归属仍然成立时，才判断点播的文件是否消失或被替换。
+        if let file, match?.file != file { throw PlaybackError.notFound }
         return match
       } catch let error as URLError where [.cannotConnectToHost, .cannotFindHost, .timedOut, .dnsLookupFailed,
                                          .networkConnectionLost, .notConnectedToInternet].contains(error.code) {
@@ -75,7 +79,7 @@ struct ServerTrailerAdapter {
 
     func get<T: Decodable & Sendable>(_ path: String) async throws -> T {
       try client.check()
-      guard hasCurrentBinding else { throw PlaybackError.notFound }
+      guard hasCurrentBinding else { throw CancellationError() }
       guard let url = MediaServerBaseURL.resolve(path, under: base) else { throw URLError(.badURL) }
       var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: MediaServerHTTP.quickTimeout)
       request.allHTTPHeaderFields = headers
@@ -84,8 +88,10 @@ struct ServerTrailerAdapter {
         template: request, semantics: .freshRead, boundary: .mediaServer(baseURL: base), credentials: { [headers] _ in headers })
       let (data, response) = try await session.data(for: request, delegate: redirect)
       try client.check()
-      guard redirect.failure(for: response) == nil, (response as? HTTPURLResponse)?.statusCode == 200
+      guard redirect.failure(for: response) == nil, let http = response as? HTTPURLResponse
       else { throw URLError(.badServerResponse) }
+      if http.statusCode == 404, path != "Users" { throw PlaybackError.notFound }
+      guard http.statusCode == 200 else { throw URLError(.badServerResponse) }
       return try await Self.decode(data)
     }
 
@@ -100,12 +106,13 @@ struct ServerTrailerAdapter {
     }
 
     func jellyfin(
-      _ item: ServerMediaItem, expected: LibraryItemExpectation, configuredUser: String?, remoteOnly: Bool
+      _ item: ServerMediaItem, expected: LibraryItemExpectation, configuredUser: String?, remoteOnly: Bool,
+      verifyingLocal: Bool
     ) async throws -> Match? {
       guard let binding, let id = Self.jellyfinID(item.id) else { return nil }
       let users: [LossyDecodable<EmbyUser>] = try await get("Users")
       guard let account = EmbyPlaybackAccount(
-        users: users.compactMap(\.value), preferredNames: [client.scope.apiService?.currentUserName, configuredUser],
+        users: try LossyDecodable.validValues(users), preferredNames: [client.scope.apiService?.currentUserName, configuredUser],
         binding: binding, previous: nil), account.usesUserData, let user = Self.jellyfinID(account.userID) else { return nil }
       let detail: EmbyItem = try await get("Items/\(id)?userId=\(user)")
       let parent = detail.serverItem()
@@ -113,14 +120,17 @@ struct ServerTrailerAdapter {
         expected.accepts(parent, strict: false) else { return nil }
       let remote = Match(file: nil, video: detail.remoteTrailer, route: nil)
       if remoteOnly || detail.localTrailerCount == 0 { return remote }
-      let trailers: [LossyDecodable<EmbyItem>]
+      let trailers: [EmbyItem]
       do {
-        trailers = try await get("Items/\(id)/LocalTrailers?userId=\(user)")
+        let entries: [LossyDecodable<EmbyItem>] = try await get("Items/\(id)/LocalTrailers?userId=\(user)")
+        trailers = try LossyDecodable.validValues(entries)
       } catch {
         try client.check()
+        // 首次发现可以只提供远程预告。复核本地文件时，读失败不能当成列表为空。
+        if verifyingLocal { throw error }
         return remote
       }
-      for entry in trailers.compactMap(\.value) {
+      for entry in trailers {
         guard entry.type == "Trailer" || entry.type == "Video",
           entry.locationType?.lowercased() != "virtual", !entry.serverItem().discMetadata.denied,
           let extra = Self.jellyfinID(entry.id), extra != id else { continue }
@@ -143,7 +153,7 @@ struct ServerTrailerAdapter {
       // 先遍历全部候选。花絮只取制作相关内容，排除删减片段和正片节选。
       let order = ["trailer", "behindTheScenes", "featurette", "interview"]
       var best: (rank: Int, match: Match)?
-      for clip in (result.MediaContainer.Metadata ?? []).compactMap(\.value) {
+      for clip in try LossyDecodable.validValues(result.MediaContainer.Metadata ?? []) {
         guard clip.type == "clip", let rank = order.firstIndex(of: clip.subtype), rank < (best?.rank ?? order.count),
           clip.ratingKey?.value != id, clip.guid?.lowercased().hasPrefix("iva://") != true else { continue }
         for media in clip.Media ?? [] {

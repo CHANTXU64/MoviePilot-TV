@@ -86,8 +86,61 @@ final class HomeViewModelMediaServerSnapshotTests: XCTestCase {
     XCTAssertTrue(model.latestMedia.isEmpty)
   }
 
+  func testAutomaticPollingUsesFixedCatalogLifetimeButAlwaysFetchesLatest() async {
+    let api = makeService()
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.1")
+    XCTAssertTrue(api.supportsLocalMediaServer)
+    let model = HomeViewModel(apiService: api)
+    let start = Date()
+    api.mediaServerCacheTimeForTesting = start
+    let stub = HomeMediaServerSnapshotURLProtocol.stub
+    func reads(_ path: String) -> Int { stub.requestPaths().filter { $0.hasSuffix(path) }.count }
+    await model.loadData()
+    for elapsed in [10, 100, 299] {
+      api.mediaServerCacheTimeForTesting = start.addingTimeInterval(TimeInterval(elapsed))
+      await model.refreshData(includeContinueWatching: false)
+    }
+    XCTAssertEqual(reads("/system/setting/MediaServers"), 1)
+    XCTAssertEqual(reads("/mediaserver/clients"), 1)
+    XCTAssertEqual(reads("/mediaserver/latest"), 8)
+    XCTAssertEqual(reads("/mediaserver/playing"), 2)
+    api.mediaServerCacheTimeForTesting = start.addingTimeInterval(301)
+    await model.refreshData(includeContinueWatching: false)
+    XCTAssertEqual(reads("/system/setting/MediaServers"), 2, "读缓存不能续期")
+    XCTAssertEqual(reads("/mediaserver/clients"), 2)
+    XCTAssertEqual(reads("/mediaserver/playing"), 2)
+    await model.refreshData()
+    XCTAssertEqual(reads("/system/setting/MediaServers"), 3, "主动刷新应跳过缓存")
+    XCTAssertEqual(reads("/mediaserver/clients"), 3)
+    XCTAssertEqual(reads("/mediaserver/playing"), 4)
+  }
+
+  func testPollingRetriesFailedConfigurationButNotForAnOfflineLibrary() async {
+    let api = makeService()
+    let model = HomeViewModel(apiService: api)
+    let stub = HomeMediaServerSnapshotURLProtocol.stub
+    func configReads() -> Int { stub.requestPaths().filter { $0.hasSuffix("/system/setting/MediaServers") }.count }
+    await model.loadData()
+    stub.setMediaServersResult(.httpStatus500)
+    await model.refreshData()
+    await model.refreshData(includeContinueWatching: false)
+    XCTAssertNotNil(model.catalogFailureReason, "配置强刷失败，旧配置不能冒充恢复")
+    XCTAssertEqual(configReads(), 3)
+    stub.setMediaServersResult(.success)
+    stub.setLatestResult(server: "emby", .httpStatus500)
+    for _ in 0..<3 { await model.refreshData(includeContinueWatching: false) }
+    XCTAssertNil(model.catalogFailureReason)
+    XCTAssertTrue(model.latestLoadFailed)
+    XCTAssertEqual(configReads(), 4, "最近添加失败只需重试列表")
+    stub.setLatestResult(server: "emby", .success(["恢复"]))
+    await model.refreshData(includeContinueWatching: false)
+    XCTAssertFalse(model.latestLoadFailed)
+    XCTAssertEqual(model.latestMedia.first?.title, "恢复")
+  }
+
   func testLatestPollingSkipsRepeatedCatalogFailureAndPublishesRecovery() async {
-    let model = HomeViewModel(apiService: makeService())
+    let api = makeService()
+    let model = HomeViewModel(apiService: api)
     let stub = HomeMediaServerSnapshotURLProtocol.stub
     await model.loadData()
     var changes = 0
@@ -95,6 +148,7 @@ final class HomeViewModelMediaServerSnapshotTests: XCTestCase {
     defer { observation.cancel() }
 
     stub.setMediaServersResult(.httpStatus500)
+    api.mediaServerCacheTimeForTesting = Date().addingTimeInterval(301)
     await model.refreshData(includeContinueWatching: false)
     XCTAssertGreaterThan(changes, 0)
     XCTAssertNotNil(model.catalogFailureReason)

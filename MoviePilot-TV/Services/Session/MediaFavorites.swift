@@ -60,15 +60,15 @@ final class MediaFavorites {
   #if TESTING
     var queuedDetailReads: Int { detailReads.queuedCount }
   #endif
-  @ObservationIgnored private let details: CoalescingCache<FavoriteTarget, MoviePilotMediaItem>
+  @ObservationIgnored private let details: PlaybackItemCache.DisplayCache
   @ObservationIgnored private let checks = CoalescingCache<FavoriteTarget, MoviePilotMediaItem>(
     ttl: 0, capacity: 1, cancelsAbandonedLoads: true, ttlForValue: { _ in nil })
 
-  init(apiService: APIService, now: @escaping () -> Date = Date.init) {
+  init(apiService: APIService, display: PlaybackItemCache.DisplayCache? = nil, now: @escaping () -> Date = Date.init) {
     self.apiService = apiService
     self.now = now
     episodes = CoalescingCache(ttl: 600, capacity: 256, renewsTTLOnAccess: false, cancelsAbandonedLoads: true, now: now)
-    details = CoalescingCache(ttl: 12 * 3600, capacity: 512, renewsTTLOnAccess: false, cancelsAbandonedLoads: true, now: now)
+    details = display ?? CoalescingCache(ttl: 12 * 3600, capacity: 512, renewsTTLOnAccess: false, cancelsAbandonedLoads: true, now: now)
   }
 
   /// 按钮同时观察 MP 版本、本地库权限和服务器目录。失效时即使还没有状态读数也能撤下。
@@ -271,7 +271,8 @@ final class MediaFavorites {
     guard api.canBrowseLibrary(on: source) else { throw CancellationError() }
     // 打开单季复用卡片补标题时读到的详情。所属剧集编号缺失或已失效时再查。
     if forNavigation { detailReads.prioritize(bound.requestID) }
-    let detail = try await api.sessionCachedValue(details, key: bound, acceptsCachedValue: { item in
+    let key = PlaybackItemCache.DisplayKey(server: server.identity, target: bound)
+    let detail = try await api.sessionCachedValue(details, key: key, acceptsCachedValue: { item in
       guard forNavigation else { return true }
       guard let series = bound.child(item.series_id) else { return false }
       return status(of: series) != .missing
@@ -279,14 +280,16 @@ final class MediaFavorites {
       [detailReads, details] in
       try await detailReads.run(key: bound.requestID, background: !forNavigation) {
         guard api.canBrowseLibrary(on: source), api.canFavorite(bound) else { throw CancellationError() }
-        do { return try await api.fetchFavoriteDetail(bound) }
+        do { return try await api.fetchFavoriteDetail(bound).presentationOnly() }
         catch let error as APIError where error.isNotFound {
-          if api.canFavorite(bound) { details.removeCachedValue(forKey: bound) }
+          if api.canFavorite(bound) { details.removeCachedValue(forKey: key) }
           throw error
         }
       }
     }
-    guard api.canBrowseLibrary(on: source), api.canFavorite(bound) else { throw CancellationError() }
+    guard api.canBrowseLibrary(on: source), api.canFavorite(bound),
+      api.sessionScope.playbackCoordinator.favoriteCatalog?.server(named: target.server)?.identity == server.identity
+    else { throw CancellationError() }
     return detail
   }
 
@@ -312,7 +315,7 @@ final class MediaFavorites {
 
   private func forgetMissing(_ target: FavoriteTarget, api: APIService) async {
     checks.invalidate(target)
-    details.invalidate(target)
+    details.invalidate { $0.target == target }
     seasons.invalidate(target)
     episodes.invalidate { key in
       guard key.series.server == target.server else { return false }
@@ -512,7 +515,7 @@ final class MediaFavorites {
       }
     } catch let error as APIError where error.isNotFound {}
     guard api.canListFavorite(series), !Task.isCancelled else { throw CancellationError() }
-    details.invalidate(target)
+    details.invalidate { $0.target == target }
     if store.episode(for: key) == id { store.forget(key) }
     return nil
   }
@@ -559,7 +562,7 @@ final class MediaFavorites {
         result = nil
       }
       guard !listing.isSuperseded, api.canListFavorite(series), !Task.isCancelled else { throw CancellationError() }
-      if missing, let target = series.child(file.id.itemID) { details.invalidate(target) }
+      if missing, let target = series.child(file.id.itemID) { details.invalidate { $0.target == target } }
       if let mapping {
         if let result, result.confirmed, !file.confirmed || file.item.tmdbEpisodeID == mapping.tmdbEpisode {
           if store.episode(for: mapping) != result.target.itemID { store.record(result.target.itemID, for: mapping) }
@@ -675,7 +678,7 @@ final class MediaFavorites {
     availabilityChanged()
     statusReads.invalidate(where: matches)
     checks.invalidate(where: matches)
-    details.invalidate(where: matches)
+    details.invalidate { matches($0.target) }
     seasons.invalidate(where: matches)
     episodes.invalidate { matches($0.series) }
     saving = saving.filter { !matches($0.key) }

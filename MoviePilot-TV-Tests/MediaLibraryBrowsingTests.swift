@@ -282,6 +282,24 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     XCTAssertEqual(saved["stopped"]?.shouldCheck(at: now.addingTimeInterval(86400)), false)
   }
 
+  func testPositiveRecognitionRechecksAfterWeekAndExpiresAfterThirtyDays() {
+    let api = makeService()
+    let account = api.accountData
+    let history = api.sessionScope.libraryRecognition
+    let key = UUID().uuidString
+    defer { history.forgetMatch(key, account: account) }
+    let start = Date()
+    history.now = { start }
+    history.record(123, key: key, account: account)
+    history.now = { start.addingTimeInterval(7 * 86400 - 1) }
+    XCTAssertFalse(history.shouldCheck(key))
+    XCTAssertEqual(history.match(key, account: account), 123)
+    history.now = { start.addingTimeInterval(7 * 86400) }
+    XCTAssertTrue(history.shouldCheck(key))
+    history.now = { start.addingTimeInterval(30 * 86400) }
+    XCTAssertNil(history.match(key, account: account))
+  }
+
   func testRecognitionUsesFirstResultAndBacksOffWithoutStoppingOnTransportFailure() throws {
     let api = makeService()
     let account = api.accountData
@@ -1679,6 +1697,16 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     XCTAssertEqual(stub.queries("/browse").map { $0["start_index"] }, ["0", "60", "108"])
     XCTAssertEqual(model.paginator.items.count, 45, "重复的条目只留一个")
     XCTAssertFalse(model.paginator.hasMore)
+  }
+
+  func testNonemptyFiltersSharedAcrossPagesWithinTheSameLibrary() async throws {
+    stub.handler = { _, _ in #"{"genres":["动作"],"years":[2024]}"# }
+    let api = makeService()
+    for id in ["7", "7", "8"] {
+      let filters = try await api.fetchMediaServerFilters(server: server(), libraryID: id)
+      XCTAssertEqual(filters.years, [2024])
+    }
+    XCTAssertEqual(stub.queries("/filters").count, 2)
   }
 
   func testEmptyFilterOptionsAreReadAgain() async throws {

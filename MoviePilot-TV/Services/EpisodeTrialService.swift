@@ -940,6 +940,8 @@ final class EpisodeTrialService: ObservableObject {
     else {
       return unavailableProgress(for: request.key, api: api)
     }
+    // 页面可见时不弹后台通知，但首次就绪仍需更新同剧卡片和详情。普通查集不触发刷新。
+    let tracking = isTracked(request.key) && progress[request.key]?.isReady != true
     var result: EpisodeTrialProgress
     do {
       result = try await advance(request, kind: kind, operation: operation)
@@ -952,6 +954,9 @@ final class EpisodeTrialService: ObservableObject {
       result = reported
     }
     progress[request.key] = result
+    if tracking, result.isReady, !isTornDown {
+      api.sessionScope.libraryContentChanged(.work(type: "tv", identities: request.knownIdentities))
+    }
     return result
   }
 

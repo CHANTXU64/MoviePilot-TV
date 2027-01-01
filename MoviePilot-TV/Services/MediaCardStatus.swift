@@ -1,5 +1,54 @@
 import Foundation
 
+extension MediaIdentity {
+  /// nil 表示没有同来源的有效编号可供比较。
+  nonisolated func matchesLibraryWork(_ ids: [String: String]) -> Bool? {
+    let key = ExternalMediaID.normalizedSource(source)
+    guard let id = ids[key], let expected = ExternalMediaID.valid(mediaId, source: key) else { return nil }
+    return id == expected
+  }
+}
+
+/// 整理和删除可能同时改变旧作品和新作品。试看则有明确的来源编号及 TMDB 别名。
+nonisolated enum LibraryContentChange: Sendable {
+  case files
+  case work(type: String, identities: Set<MediaIdentity>)
+
+  func concerns(_ query: MediaStatusQuery) -> Bool {
+    switch self {
+    case .files: return true
+    case .work(let type, let identities):
+      return identities.contains { query.matchesMapping($0, type: type) }
+    }
+  }
+
+  func concerns(_ media: MediaInfo) -> Bool {
+    concerns(MediaStatusQuery(media), tmdbID: media.tmdb_id)
+  }
+
+  /// 原生库可能尚未读到整剧资料，或者只有其他来源的编号。只有可比较的编号明确不符才跳过。
+  func concernsLibraryItem(type: String, detail: MoviePilotMediaItem?) -> Bool {
+    guard case .work(let changedType, let identities) = self else { return true }
+    guard changedType == type else { return false }
+    let ids = detail?.libraryWorkIDs ?? [:]
+    var compared = false
+    for identity in identities {
+      guard let matches = identity.matchesLibraryWork(ids) else { continue }
+      if matches { return true }
+      compared = true
+    }
+    return !compared
+  }
+
+  func concerns(_ query: MediaStatusQuery?, tmdbID: Int?) -> Bool {
+    guard case .work(let type, let identities) = self else { return true }
+    guard let query, type == MediaIdentifier.normalizedTMDBType(query.mtype) else { return false }
+    if concerns(query) { return true }
+    guard let id = tmdbID else { return false }
+    return identities.contains(MediaIdentity(source: "themoviedb", mediaId: String(id)))
+  }
+}
+
 /// 与 Web 的 /media/status 查询和缓存键一致。标题和年份也参与后端的跨来源回查。
 nonisolated struct MediaStatusQuery: Hashable, Encodable, Sendable {
   let media_source: String?

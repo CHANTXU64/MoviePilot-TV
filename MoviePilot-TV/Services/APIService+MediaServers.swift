@@ -86,7 +86,7 @@ extension APIService {
   /// - 应用场景: 获取已配置的媒体服务器（Emby/Jellyfin/Plex）列表。该接口是首页仪表盘展示“最新入库”、“正在播放”及“媒体库统计”的基础数据源。
   func fetchMediaServers() async throws -> [MediaServerConf] {
     // API returns { data: { value: [...] } }；上游把 name/type 声明为可选，列表逐条容错。
-    let data = try await bearerRequest(endpoint: "/system/setting/MediaServers")
+    let data = try await bearerRequest(endpoint: "/system/setting/MediaServers", semantics: .freshRead)
     let config = try await decodeOrUnwrap(MediaServerConfigList.self, from: data)
     return config.value
   }
@@ -101,6 +101,12 @@ extension APIService {
       guard let self else { throw CancellationError() }
       return try await self.fetchMediaServers()
     }
+  }
+
+  /// 管理员读取内置库时，临时故障允许沿用旧列表，但下一轮轮询仍要核实。
+  var playbackServerConfigNeedsRetry: Bool {
+    (canRequestSuperUserEndpoints && mediaServerConfigCache.isRefreshFallback(for: "MediaServers"))
+      || ((!canRequestSuperUserEndpoints || supportsLocalMediaServer) && mediaServerConfigCache.isRefreshFallback(for: "clients"))
   }
 
   /// 外部配置只从管理员配置接口取，内置库只从已确认的标准版客户端名单补齐。
@@ -183,7 +189,7 @@ extension APIService {
       mediaServerConfigCache, key: "clients", forceRefresh: forceRefresh
     ) { [weak self] in
       guard let self else { throw CancellationError() }
-      let data = try await self.bearerRequest {
+      let data = try await self.bearerRequest(semantics: .freshRead) {
         guard self.playbackAvailability.canReadMediaRows else { throw CancellationError() }
         return "/mediaserver/clients"
       }
@@ -207,7 +213,7 @@ extension APIService {
   /// - 应用场景: 首页仪表盘展示最近添加的影片
   func fetchMediaServerLatest(server: String) async throws -> [MediaServerPlayItem] {
     let requestedAt = ContinuousClock.now
-    let data = try await bearerRequest {
+    let data = try await bearerRequest(semantics: .freshRead) {
       guard self.accessPolicy.canReadLatestMedia, self.usesMediaServer(server) else { throw CancellationError() }
       return try self.buildEndpoint(path: "/mediaserver/latest", params: ["server": server])
     }
@@ -325,9 +331,16 @@ extension APIService {
   /// - 对应前端: 同 `browseMediaServer`（`mediaserver/filters`）
   /// - 备注: v3.2.10 起才有；后端读不到媒体服务器时也回空列表。
   func fetchMediaServerFilters(server: MediaLibraryServer, libraryID: String) async throws -> MediaServerFilterOptions {
-    let data = try await libraryData(
-      on: server, path: "/mediaserver/filters", params: ["server": server.name, "library_id": libraryID])
-    return try await decodeOrUnwrap(MediaServerFilterOptions.self, from: data)
+    guard canBrowseLibrary(on: server) else { throw CancellationError() }
+    let result = try await sessionCachedValue(
+      sessionScope.reads.filters, key: .init(server: server, libraryID: libraryID)
+    ) {
+      let data = try await self.libraryData(
+        on: server, path: "/mediaserver/filters", params: ["server": server.name, "library_id": libraryID])
+      return try await self.decodeOrUnwrap(MediaServerFilterOptions.self, from: data)
+    }
+    guard canBrowseLibrary(on: server) else { throw CancellationError() }
+    return result
   }
 
   /// 查询媒体是否已入库，返回媒体服务器中的条目（MoviePilot 媒体库同步表），未入库为 nil。
@@ -339,6 +352,16 @@ extension APIService {
   ///   v3.2.6 起 `data.item.server` 是条目所属服务器的配置名称，与 ID 取自同一条记录；更早的版本或旧缓存没有这个键，
   ///   这时配置多台服务器需要调用方逐台确认归属。服务器名称只是候选，不代替逐台查找。
   func fetchMediaServerItemRef(media: MediaInfo, sourceSeason: Int? = nil) async throws -> MediaServerItemRef? {
+    let spec = backendEndpoints.mediaServerExistsEndpoint(identity: media.identity, media: media)
+    var params = spec.params
+    if let sourceSeason { params["season"] = String(sourceSeason) }
+    let endpoint = try buildEndpoint(path: spec.path, params: params)
+    return try await sessionCachedValue(sessionScope.reads.existence, key: .init(endpoint, media: media)) {
+      try await self.readMediaServerItemRef(media: media, sourceSeason: sourceSeason)
+    }
+  }
+
+  private func readMediaServerItemRef(media: MediaInfo, sourceSeason: Int?) async throws -> MediaServerItemRef? {
     struct MediaServerExistsData: Decodable {
       let item: [String: String]?
     }

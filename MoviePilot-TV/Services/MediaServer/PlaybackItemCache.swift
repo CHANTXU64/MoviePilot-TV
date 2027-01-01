@@ -79,10 +79,160 @@ final class PlaybackItemCache {
     let policy: AdditionalPartsCachePolicy
   }
 
+  nonisolated struct DisplayKey: Hashable, Sendable {
+    let server: UUID
+    let target: FavoriteTarget
+  }
+
+  typealias DisplayCache = CoalescingCache<DisplayKey, MoviePilotMediaItem>
+  private static let displayLifetime: TimeInterval = 12 * 3600
+  private static let displayCapacity = 512
+  private static let directoryLifetime: TimeInterval = 10 * 60
+  private(set) lazy var display = DisplayCache(ttl: Self.displayLifetime, capacity: Self.displayCapacity,
+    renewsTTLOnAccess: false, cancelsAbandonedLoads: true,
+    ttlForEntry: { [weak self] key, item in self?.displayTTL(key, item) }, now: now)
+
+  /// 后台任务没有可供客户端追踪的完成编号。只记录作品范围，自动识别时不能排除其他作品。
+  private struct PendingWork: Hashable {
+    let type: String?
+    let identity: MediaIdentity?
+  }
+
+  /// 只比较能反映换片、重新识别或目录变化的字段。观看进度、签名图片地址等不能证明文件变化。
+  private struct DisplaySnapshot: Equatable {
+    let title: String
+    let ids: [String: String]
+    let children: Int?
+    let sizes: [Int64?]?
+  }
+
+  private let now: () -> Date
+  private var pending: [PendingWork: Date] = [:]
+  private var provisional: [DisplayKey: DisplaySnapshot] = [:]
+
+  func notePendingTransfer(_ form: ReorganizeForm, previous: TransferHistory?) {
+    let submitted = now()
+    pending = pending.filter { submitted.timeIntervalSince($0.value) < Self.displayLifetime }
+    provisional.removeAll()
+    // 重整可能删除旧目标、另存为不同作品，两边的媒体服务器索引都可能滞后。
+    if form.logid > 0 {
+      let old = previous?.id == form.logid ? previous : nil
+      let identity = MediaIdentifier.resolve(source: old?.media_source, mediaId: old?.media_id)
+      pending[PendingWork(type: MediaIdentifier.normalizedTMDBType(old?.type), identity: identity)] = submitted
+    }
+    if !form.from_history || form.logid <= 0 {
+      let identity = MediaIdentifier.resolve(source: form.media_source, mediaId: form.media_id,
+        tmdbId: form.tmdbid, doubanId: form.doubanid, bangumiId: form.bangumiid, anilistId: form.anilistid)
+      pending[PendingWork(type: MediaIdentifier.normalizedTMDBType(form.type_name), identity: identity)] = submitted
+    }
+    if pending.count >= Self.displayCapacity {
+      pending = [PendingWork(type: nil, identity: nil): submitted]
+    }
+  }
+
+  /// 不把排队期间的播放详情提升为长期展示资料。原有播放预热和合并在途读取仍可用。
+  func needsTransferCheck(_ item: MoviePilotMediaItem) -> Bool {
+    pendingSince(item) != nil
+  }
+
+  private func pendingSince(_ item: MoviePilotMediaItem) -> Date? {
+    guard !pending.isEmpty else { return nil }
+    let cutoff = now().addingTimeInterval(-Self.displayLifetime)
+    let kind: String? = switch item.item_type.lowercased() {
+    case "movie": "movie"
+    case "series", "show", "season", "episode": "tv"
+    default: nil
+    }
+    let ids = item.libraryWorkIDs
+    var latest: Date?
+    for (work, date) in pending where date > (latest ?? cutoff) {
+      if let type = work.type, let kind, type != kind { continue }
+      if work.identity?.matchesLibraryWork(ids) == false { continue }
+      latest = date
+    }
+    return latest
+  }
+
+  private func displayTTL(_ key: DisplayKey, _ item: MoviePilotMediaItem) -> TimeInterval? {
+    guard item.title.nilIfBlank != nil else { return nil }
+    guard let submitted = pendingSince(item) else { return Self.displayLifetime }
+    // 没有完成信号时，首个目录周期按需核实，之后至多复用一个目录周期。
+    // 限制从提交时算起，反复进页不延长，也不为此启动后台轮询。
+    if now().timeIntervalSince(submitted) >= Self.directoryLifetime { return Self.directoryLifetime }
+    let snapshot = DisplaySnapshot(title: item.title, ids: item.libraryWorkIDs, children: item.child_count,
+      sizes: item.media_sources?.map(\.size))
+    if let old = provisional[key], old != snapshot {
+      // 文件可能分批入库。已变化的条目可以复用，但仍按目录的周期复核，避免把中间版本固定半天。
+      return Self.directoryLifetime
+    }
+    if provisional.count < Self.displayCapacity { provisional[key] = snapshot }
+    return nil
+  }
+
+  /// 仅用于再次核对原服务器上的编号，不保存入库结论、用户进度或播放地址。
+  let libraryIDs: CoalescingCache<MediaStatusQuery, Key>
+
+  nonisolated struct TrailerKey: Hashable, Sendable {
+    let item: Key
+    let connection: UUID
+    let expected: LibraryItemExpectation
+    let strict: Bool
+    let remoteOnly: Bool
+  }
+
+  /// 只保存客户端已验证的文件标识和视频编号。点播时重新找文件、生成播放路由。
+  struct TrailerHint: Sendable {
+    let file: ServerTrailerAdapter.File?
+    let video: TrailerVideoID?
+    let tmdbID: Int?
+    let strict: Bool
+  }
+
+  nonisolated struct WorkKey: Hashable, Sendable {
+    let item: Key
+    let connection: UUID
+    let batch: Bool
+  }
+
+  /// 仅供卡片、搜索和手动跳转。只保留能确认电影、整剧身份的展示字段，不把文件或续播状态交给播放。
+  let works: CoalescingCache<WorkKey, ServerMediaItem?>
+  let trailers: CoalescingCache<TrailerKey, TrailerHint?>
+  let directDirectories: CoalescingCache<Key, ServerEpisodeRead>
+  nonisolated struct DirectoryKey: Hashable, Sendable {
+    let series: Key
+    let browseOnly: Bool
+  }
+
+  nonisolated struct DirectorySeason: Hashable, Sendable {
+    let directory: DirectoryKey
+    let id: String?
+    let number: Int?
+    let count: Int?
+    let title: String
+  }
+
+  // 季表没有观看进度的修订号。跨页面只留分集预览，续播和选集用本轮本人清单。
+  let seasonLists: CoalescingCache<DirectoryKey, [MoviePilotMediaItem]>
+  let directorySeasons: CoalescingCache<DirectorySeason, ServerEpisodeRead>
   let moviePilotDetails: CoalescingCache<Key, MoviePilotMediaItem>
   private let parts: CoalescingCache<PlaybackPartsKey, PartList>
 
   init(now: @escaping () -> Date) {
+    self.now = now
+    libraryIDs = CoalescingCache(ttl: 3600, capacity: 1024, renewsTTLOnAccess: false, now: now)
+    works = CoalescingCache(ttl: 3600, capacity: 256, renewsTTLOnAccess: false, cancelsAbandonedLoads: true,
+      ttlForValue: { item in
+        guard let item, LibraryItemLink(item: item)?.tmdbID != nil else { return nil }
+        return 3600
+      }, now: now)
+    trailers = CoalescingCache(ttl: 3600, capacity: 96, renewsTTLOnAccess: false, cancelsAbandonedLoads: true,
+      ttlForValue: { $0?.file != nil || $0?.video != nil ? 3600 : nil }, now: now)
+    // 直连没有按季修订信息，目录带本人进度，只在同一次打开中共享请求。
+    directDirectories = CoalescingCache(ttl: 0, capacity: 1, cancelsAbandonedLoads: true, ttlForValue: { _ in nil }, now: now)
+    seasonLists = CoalescingCache(ttl: 0, capacity: 1, cancelsAbandonedLoads: true, ttlForValue: { _ in nil }, now: now)
+    directorySeasons = CoalescingCache(ttl: Self.directoryLifetime, capacity: 80, renewsTTLOnAccess: false, cancelsAbandonedLoads: true,
+      ttlForValue: { $0.items.isEmpty || !$0.gaps.isEmpty || !$0.unreadSeasons.isEmpty ? nil : Self.directoryLifetime },
+      previewOnly: { ServerEpisodeRead(items: $0.items.map { $0.directoryPreview() }) }, now: now)
     moviePilotDetails = CoalescingCache(
       ttl: MoviePilotMediaClient.detailTTL, capacity: 32, renewsTTLOnAccess: false, now: now)
     let ttl = EpisodeResolver.episodeIndexTTL
@@ -122,6 +272,14 @@ final class PlaybackItemCache {
   }
 
   func invalidate(server: UUID) {
+    provisional = provisional.filter { $0.key.server != server }
+    libraryIDs.invalidate { libraryIDs.cachedValue(for: $0)?.server == server }
+    display.invalidate { $0.server == server }
+    works.invalidate { $0.item.server == server }
+    trailers.invalidate { $0.item.server == server }
+    directDirectories.invalidate { $0.server == server }
+    seasonLists.invalidate { $0.series.server == server }
+    directorySeasons.invalidate { $0.directory.series.server == server }
     combinedEpisodes = combinedEpisodes.filter { $0.key.server != server }
     moviePilotDetails.invalidate { $0.server == server }
     episodeMaps.invalidate { $0.series.server == server }
@@ -129,14 +287,64 @@ final class PlaybackItemCache {
   }
 
   func invalidateDetails() {
+    // 作品编号由条目详情派生，显式核对后不能再从旧详情拿到变更前的编号。
+    works.invalidateAll()
+    trailers.invalidateAll()
     moviePilotDetails.invalidateAll()
     episodeMaps.invalidateAll()
     parts.invalidate { $0.policy == .derivedFromItem }
   }
 
+  /// 编号已被替换，旧文件不能再从详情、目录预览或预告片入口读回。
+  func invalidateLibraryItem(_ key: Key) {
+    moviePilotDetails.invalidate(key)
+    works.invalidate { $0.item == key }
+    trailers.invalidate { $0.item == key }
+    display.invalidate { $0.server == key.server && $0.target.itemID == key.itemID }
+    invalidateDirectory(key)
+  }
+
   func invalidateParts() { parts.invalidateAll() }
 
+  func invalidateWatchState(on destinations: Set<PlaybackServer.Destination>) {
+    directDirectories.invalidate { destinations.contains($0.destination) }
+    seasonLists.invalidate { destinations.contains($0.series.destination) }
+    directorySeasons.invalidate { destinations.contains($0.directory.series.destination) }
+    // 无法确定具体分卷或版本时，同一目标内全部更新。
+    parts.invalidate { key in
+      guard let destination = key.target.primary.identity.destination else { return true }
+      return destinations.contains(destination)
+    }
+  }
+
+  /// 已核实分集失效。相同集数下换文件不会改变季表，浏览和仅浏览两套目录一起丢弃。
+  func invalidateEpisode(_ id: String, seriesID: String, on server: PlaybackServer) {
+    let series = Key(server: server, itemID: seriesID)
+    let file = Key(server: server, itemID: id)
+    moviePilotDetails.invalidate(file)
+    combinedEpisodes[file] = nil
+    invalidateDirectory(series)
+  }
+
+  private func invalidateDirectory(_ series: Key) {
+    episodeMaps.invalidate { $0.series == series }
+    directDirectories.invalidate(series)
+    seasonLists.invalidate { $0.series == series }
+    directorySeasons.invalidate { $0.directory.series == series }
+  }
+
+  func invalidateDirectories() {
+    directDirectories.invalidateAll()
+    seasonLists.invalidateAll()
+    directorySeasons.invalidateAll()
+  }
+
   func invalidateAll() {
+    libraryIDs.invalidateAll()
+    display.invalidateAll()
+    works.invalidateAll()
+    trailers.invalidateAll()
+    invalidateDirectories()
     combinedEpisodes.removeAll()
     moviePilotDetails.invalidateAll()
     episodeMaps.invalidateAll()

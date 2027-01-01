@@ -851,6 +851,93 @@ final class MediaDetailViewHeaderActionTests: XCTestCase {
   }
 
   @MainActor
+  func testNewDetailRechecksAnEarlierNegativeForSameMovieAndSameSeries() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = DetailHeaderSubscriptionServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    let stub = DetailHeaderSubscriptionURLProtocol.stub
+    await stub.reset()
+    service.baseURLForTesting = "http://detail-header-subscription-tests.local"
+    configureDetailHeaderSubscriptionAccess(service)
+    let movie = MediaInfo(tmdb_id: 776_657, title: "同名电影", type: "电影", year: "2020")
+    let series = MediaInfo(tmdb_id: 776_658, title: "同名剧集", type: "电视剧")
+    let old = try await service.checkSubscription(media: movie)
+    let oldList = try await service.fetchSubscriptions()
+    XCTAssertFalse(old)
+    XCTAssertTrue(oldList.isEmpty)
+    await stub.setResolvedSubscription(tmdbId: 776_657, id: 7005)
+    await stub.setSubscriptionSnapshot([
+      Subscribe(id: 7006, name: "同名剧集", type: "电视剧", season: 1, tmdbid: 776_658)
+    ])
+
+    for detail in [movie, series] {
+      let preload = MediaPreloadTask(partialMedia: detail, apiService: service)
+      preload.fullDetail = detail
+      preload.isDetailReady = true
+      if detail.type == "电影" {
+        _ = await preload.refreshDirectSubscription(for: detail)
+        XCTAssertEqual(preload.isSubscribed, false)
+      } else {
+        let seasons = SubscribeSeasonViewModel(mediaInfo: detail, apiService: service)
+        preload.seasonViewModel = seasons
+        _ = await seasons.checkSubscriptionStatus()
+        XCTAssertTrue(seasons.subscribedSeasons.isEmpty)
+      }
+      let model = MediaDetailViewModel(detail: detail, apiService: service)
+      model.preloadTask = preload
+      _ = await MediaDetailView.applyReadyPreloadedDetail(from: preload, to: model, hasRefreshedSubscription: false)
+      if detail.type == "电影" { XCTAssertTrue(model.isSubscribed) }
+      else { XCTAssertTrue(preload.seasonViewModel?.subscribedSeasons.contains(1) == true) }
+    }
+    let movies = await stub.lookupRequestCount(tmdbId: 776_657)
+    let lists = await stub.subscriptionSnapshotRequestCount()
+    XCTAssertEqual(movies, 2)
+    XCTAssertEqual(lists, 2)
+  }
+
+  @MainActor
+  func testInitialDetailSharesPreloadButActiveRefreshAndFallbackHintsReadAgain() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(DetailHeaderSubscriptionURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    let snapshot = DetailHeaderSubscriptionServiceSnapshot.capture(service: service)
+    defer { snapshot.restore(to: service) }
+    let stub = DetailHeaderSubscriptionURLProtocol.stub
+    await stub.reset()
+    await stub.setResolvedSubscription(tmdbId: 776_656, id: 7004)
+    service.baseURLForTesting = "http://detail-header-subscription-tests.local"
+    configureDetailHeaderSubscriptionAccess(service)
+    let detail = MediaInfo(tmdb_id: 776_656, title: "同名", type: "电影", year: "2020")
+    let preload = MediaPreloadTask(partialMedia: detail, apiService: service)
+    preload.fullDetail = detail
+    preload.isDetailReady = true
+    _ = await preload.refreshDirectSubscription(for: detail)
+    let model = MediaDetailViewModel(detail: detail, apiService: service)
+    model.preloadTask = preload
+    _ = await MediaDetailView.applyReadyPreloadedDetail(from: preload, to: model, hasRefreshedSubscription: false)
+    let initial = await stub.lookupRequestCount(tmdbId: 776_656)
+    XCTAssertEqual(initial, 1)
+    await stub.setResolvedSubscription(tmdbId: 776_656, id: nil)
+    _ = try await service.checkSubscription(media: .init(tmdb_id: 776_656, title: "同名", type: "电影", year: "2021"))
+    _ = try await service.checkSubscription(media: .init(tmdb_id: 776_656, title: "改名", type: "电影", year: "2020"))
+    _ = await model.refreshSubscriptionStatus()
+    let refreshed = await stub.lookupRequestCount(tmdbId: 776_656)
+    XCTAssertEqual(refreshed, 4)
+    XCTAssertEqual(preload.isSubscribed, false)
+
+    // 即便同一个预载对象还在，第二个详情页也不能继承第一次交接的核验时间。
+    await stub.setResolvedSubscription(tmdbId: 776_656, id: 7005)
+    let reopened = MediaDetailViewModel(detail: detail, apiService: service)
+    reopened.preloadTask = preload
+    _ = await MediaDetailView.applyReadyPreloadedDetail(from: preload, to: reopened, hasRefreshedSubscription: false)
+    let afterReentry = await stub.lookupRequestCount(tmdbId: 776_656)
+    XCTAssertEqual(afterReentry, 5)
+    XCTAssertEqual(preload.isSubscribed, true)
+  }
+
+  @MainActor
   func testDetailReadyHandlerRefreshesSubscriptionWhenPreloadCompletesAfterViewAppears()
     async throws
   {

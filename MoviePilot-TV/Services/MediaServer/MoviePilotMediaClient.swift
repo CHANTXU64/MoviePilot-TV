@@ -12,11 +12,12 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
   private let isExtra: Bool
   let series_name, overview, premiere_date, official_rating: String?
   let season_number, episode_number, part_count, child_count: Int?
-  let rating, duration_ms, resume_position_ms: Double?
-  let played, can_play: Bool?
+  let rating, duration_ms: Double?
+  private(set) var resume_position_ms: Double?
+  private(set) var played, can_play: Bool?
   let discMetadata: BluRayMetadata
   let tmdb_id, tvdb_id, imdb_id, douban_id: String?
-  let media_sources: [Source]?
+  private(set) var media_sources: [Source]?
   let poster, backdrop, thumb: String?
   let useCookies: Bool?
   let genres: [String]
@@ -26,7 +27,7 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
     let name: String
     let type, role, image: String?
   }
-  let chapters: [Chapter]?
+  private(set) var chapters: [Chapter]?
   private(set) var parts: [Part]?
 
   private enum CodingKeys: String, CodingKey {
@@ -93,6 +94,31 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
     }
   }
 
+  /// 整剧用剧的编号。季和单集上的外部编号不能用来排除整剧变更。
+  var libraryWorkIDs: [String: String] {
+    guard ["movie", "series", "show"].contains(item_type.lowercased()) else { return [:] }
+    let ids = ["tmdb": tmdb_id, "douban": douban_id, "imdb": imdb_id, "tvdb": tvdb_id]
+    return discMetadata.identities(ids.compactMapValues { $0 }) ?? [:]
+  }
+
+  /// 仅供展示。文件概览保留格式与轨道说明，不能把播放地址、分卷、进度或版本编号带进长期缓存。
+  func presentationOnly() -> Self {
+    var copy = self
+    copy.played = nil
+    copy.can_play = nil
+    copy.resume_position_ms = nil
+    copy.chapters = nil
+    copy.parts = nil
+    copy.media_sources = media_sources?.map { source in
+      var summary = source
+      summary.id = ""
+      summary.direct_url = nil
+      summary.chapters = nil
+      return summary
+    }
+    return copy
+  }
+
   struct Part: Decodable, Sendable {
     var item_id: String?
     let media_source_id: String?
@@ -101,12 +127,13 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
   }
 
   struct Source: Decodable, Sendable {
-    let id: String
-    let name, container, direct_url: String?
+    fileprivate(set) var id: String
+    let name, container: String?
+    fileprivate(set) var direct_url: String?
     let duration_ms: Double?
     let size: Int64?
     let streams: [Stream?]
-    let chapters: [Chapter]?
+    fileprivate(set) var chapters: [Chapter]?
 
     private enum CodingKeys: String, CodingKey { case id, name, container, direct_url, duration_ms, size, streams, chapters }
 
@@ -426,16 +453,19 @@ struct MoviePilotMediaClient: Sendable {
     }
   }
 
-  func detail(_ id: String, timeout: TimeInterval? = nil, forceRefresh: Bool = false) async throws -> MoviePilotMediaItem? {
+  func detail(
+    _ id: String, timeout: TimeInterval? = nil, forceRefresh: Bool = false, forDisplay: Bool = false
+  ) async throws -> MoviePilotMediaItem? {
     let key = PlaybackItemCache.Key(server: server, itemID: id)
     do {
       let detail = try await browse(cached: true) {
         try await scope.items.moviePilotDetails.value(
-          for: key, forceRefresh: forceRefresh, flightGroup: panelRead?.flightGroup, validate: check
+          for: key, forceRefresh: forceRefresh, flightGroup: panelRead?.flightGroup,
+          acceptsCachedValue: { !forDisplay || !scope.items.needsTransferCheck($0) }, validate: check
         ) {
           let started = ContinuousClock.now
           let response: MoviePilotMediaItem = try await read(
-            "/mediaserver/detail", itemID: key.itemID, timeout: timeout, semantics: forceRefresh ? .freshRead : .read)
+            "/mediaserver/detail", itemID: key.itemID, timeout: timeout, semantics: forceRefresh || forDisplay ? .freshRead : .read)
           let detail = response.normalized(for: server)
           guard detail.item_id == key.itemID, detail.belongs(to: server) else {
             throw MediaServerError(server: server.name, operation: .readItem, reason: .invalidResponse)
@@ -537,6 +567,28 @@ struct MoviePilotMediaClient: Sendable {
   private func gap(_ season: Int?, _ reason: String, kind: ServerEpisodeRead.Gap.Kind = .incomplete) -> ServerEpisodeRead.Gap {
     let region = season.map { "第\($0)季" } ?? "剧集"
     return .init(season: season, reason: "“\(server.name)”的\(region)未读全，\(reason)。请重新核对或手动选集", kind: kind)
+  }
+
+  private func directorySeasonKey(
+    _ season: MoviePilotMediaItem, in key: PlaybackItemCache.DirectoryKey
+  ) throws -> PlaybackItemCache.DirectorySeason {
+    guard season.belongs(to: server), season.item_type.lowercased() == "season",
+      season.series_id == nil || season.series_id == key.series.itemID else { throw invalidEpisodes }
+    return .init(directory: key, id: season.seasonItemID, number: season.season_number,
+      count: season.child_count, title: season.title)
+  }
+
+  private func directorySeason(
+    _ season: MoviePilotMediaItem, key: PlaybackItemCache.DirectoryKey, hasOtherSeasons: Bool, refresh: Bool
+  ) async throws -> ServerEpisodeRead {
+    let cache = scope.items.directorySeasons
+    let entry = try directorySeasonKey(season, in: key)
+    // 空季或读取失败后不再预览上次的文件。普通重进可以合并并发请求，显式刷新仍取代旧请求。
+    cache.removeCachedValue(forKey: entry)
+    return try await cache.value(for: entry, forceRefresh: refresh, validate: { try checkListing(key.browseOnly) }) {
+      try await readSeason(season, seriesID: key.series.itemID, hasOtherSeasons: hasOtherSeasons,
+        refresh: true, browseOnly: key.browseOnly)
+    }
   }
 
   private func readSeason(
@@ -837,12 +889,22 @@ struct MoviePilotMediaClient: Sendable {
   }
 
   func episodes(
-    seriesID: String, refresh: Bool = false, browseOnly: Bool = false,
+    seriesID: String, refresh: Bool = false, browseOnly: Bool = false, directory: Bool = false,
     preferredSeason: Int? = nil, preview: (@MainActor (ServerEpisodeRead) -> Void)? = nil
   ) async throws -> ServerEpisodeRead {
     let seriesID = server.playbackItemID(seriesID)
-    let seasons = try await listing("/mediaserver/seasons", seriesID: seriesID,
-      semantics: refresh ? .freshRead : .read, browseOnly: browseOnly)
+    let key = PlaybackItemCache.DirectoryKey(series: .init(server: server, itemID: seriesID), browseOnly: browseOnly)
+    let seasons: [MoviePilotMediaItem]
+    if directory {
+      seasons = try await scope.items.seasonLists.value(for: key, forceRefresh: refresh,
+        validate: { try checkListing(browseOnly) }
+      ) {
+        try await listing("/mediaserver/seasons", seriesID: seriesID, semantics: .freshRead, browseOnly: browseOnly)
+      }
+    } else {
+      seasons = try await listing("/mediaserver/seasons", seriesID: seriesID,
+        semantics: refresh ? .freshRead : .read, browseOnly: browseOnly)
+    }
     let normalizedSeasons = seasons.map { $0.normalized(for: server) }
     let hasOtherSeasons = seasons.count > 1
     var lists = Array(repeating: ServerEpisodeRead(items: []), count: seasons.count)
@@ -851,6 +913,15 @@ struct MoviePilotMediaClient: Sendable {
       let first = preferredSeason.flatMap { number in seasons.firstIndex { $0.season_number == number } }
         ?? seasons.firstIndex { $0.season_number != 0 } ?? order.first
       if preview != nil, let first { order.remove(at: first); order.insert(first, at: 0) }
+      if directory, !refresh, let first, let preview {
+        let season = normalizedSeasons[first]
+        let entry = try directorySeasonKey(season, in: key)
+        if var cached = scope.items.directorySeasons.cachedValue(for: entry) {
+          try checkListing(browseOnly)
+          recordSeason(season, files: cached.items, in: &cached)
+          preview(cached)
+        }
+      }
       @MainActor func accept(_ index: Int, _ read: ServerEpisodeRead) throws {
         try checkListing(browseOnly)
         lists[index] = read
@@ -864,8 +935,13 @@ struct MoviePilotMediaClient: Sendable {
         if offset >= Self.seasonConcurrency, let (index, read) = try await group.next() { try accept(index, read) }
         try checkListing(browseOnly)
         let normalized = normalizedSeasons[index]
-        group.addTask { (index, try await readSeason(normalized, seriesID: seriesID, hasOtherSeasons: hasOtherSeasons,
-          refresh: refresh, browseOnly: browseOnly)) }
+        group.addTask {
+          if directory {
+            return (index, try await directorySeason(normalized, key: key, hasOtherSeasons: hasOtherSeasons, refresh: refresh))
+          }
+          return (index, try await readSeason(normalized, seriesID: seriesID, hasOtherSeasons: hasOtherSeasons,
+            refresh: refresh, browseOnly: browseOnly))
+        }
       }
       for try await (index, read) in group { try accept(index, read) }
     }

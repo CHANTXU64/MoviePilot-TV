@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import XCTest
 
@@ -3913,6 +3914,9 @@ final class EpisodeTrialServiceTests: XCTestCase {
       let added = await service.addFilterRules()
       XCTAssertEqual(added, .ready)
       XCTAssertTrue(service.hasSeenFilterGroup)
+      let first = EpisodeTrialRuleViewModel(service: service, apiService: api)
+      await first.load()
+      XCTAssertEqual(first.trialGroupStatus, .present)
       backend.removeRuleGroup(name: EpisodeTrialFilterProvisioning.groupName)
       let writes = backend.ruleWriteAttemptCount
 
@@ -3932,6 +3936,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
       let editor = EpisodeTrialRuleViewModel(service: service, apiService: api)
       await editor.load()
       XCTAssertEqual(editor.trialGroupStatus, .missing(wasDeleted: true), "设置页说明是被删了")
+      XCTAssertTrue(service.needsFilterGroupDeletedNotice(for: request.key), "旧的选项不能清掉删除提示")
       await editor.addTrialGroup()
       XCTAssertEqual(editor.trialGroupStatus, .present)
       XCTAssertNil(editor.addTrialGroupError)
@@ -4353,6 +4358,11 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }])
     try await withService(sleep: sleeper.sleep, availability: { _, _ in library.value }) { api, service, _, request in
       let notices = ReadyNoticeRecorder(api: api)
+      var refreshes = 0
+      let observation = api.sessionScope.libraryContentChanges.sink { change in
+        if change.concerns(request.media) { refreshes += 1 }
+      }
+      defer { observation.cancel() }
       let page = try await openPage(service, request)
       _ = await service.start(request)
       try await waitUntil { service.progress[request.key]?.isReady == true }
@@ -4361,6 +4371,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
       await page.value
       try await Task.sleep(for: .milliseconds(100))
       XCTAssertEqual(notices.messages, [])
+      XCTAssertEqual(refreshes, 1, "页面可见也要刷新同剧详情，重复核对不重复刷新")
     }
   }
 

@@ -96,6 +96,14 @@ final class PlaybackScope {
   let discRecords: CoalescingCache<DiscWorkKey, (rows: [DiscHistory], partial: Bool)>
   let discInventories: CoalescingCache<DiscWork, (checkedAt: Date, result: DiscInventory)>
 
+  /// 文件整理后，浏览提示、完整查找和盘内元数据都可能指向旧文件。手选目录与观看记录仍保留。
+  func invalidateDiscReads() {
+    discRecords.invalidateAll()
+    discHints.invalidateAll()
+    discMetadata.invalidateAll()
+    discInventories.invalidateAll()
+  }
+
   func libraryHints(for work: DiscWork) -> [DiscPath] {
     guard let api = apiService, let catalog else { return [] }
     return catalog.playable.flatMap { server -> [DiscPath] in
@@ -121,6 +129,15 @@ final class PlaybackScope {
   let strmReachability = STRMReachability()
   let removedDestinations = PassthroughSubject<[MediaLibraryServer], Never>()
   let catalogChanges = PassthroughSubject<Void, Never>()
+  let changedLibraryEpisodes = PassthroughSubject<LibraryQueuedEpisode, Never>()
+
+  func libraryEpisodeChanged(_ entry: LibraryQueuedEpisode) {
+    guard canContinue, let server = catalog?.server(named: entry.series.server.name),
+      server.destination == entry.series.server.destination else { return }
+    items.invalidateEpisode(entry.id, seriesID: entry.series.id, on: server)
+    changedLibraryEpisodes.send(entry)
+  }
+
   fileprivate(set) var catalog: PlaybackServerCatalog? {
     didSet {
       if oldValue != catalog { catalogChanges.send() }
@@ -290,7 +307,8 @@ final class PlaybackScope {
     self.now = now
     // 展示名和原名独立刷新。浏览时可沿用上次命中，播放仍须重新验盘。
     discHints = CoalescingCache(ttl: 300, capacity: 96, renewsTTLOnAccess: false,
-      retainsExpiredValues: true, cancelsAbandonedLoads: true, now: now)
+      retainsExpiredValues: true, cancelsAbandonedLoads: true,
+      ttlForValue: { !$0.partial && !$0.records.isEmpty ? 3600 : 300 }, now: now)
     discRecords = CoalescingCache(ttl: 60, capacity: 16, renewsTTLOnAccess: false,
       cancelsAbandonedLoads: true, ttlForValue: { $0.partial ? nil : 60 }, now: now)
     discInventories = CoalescingCache(ttl: 60, capacity: 24, renewsTTLOnAccess: false, retainsExpiredValues: true,
@@ -501,10 +519,7 @@ final class PlaybackServerPool {
   func tearDown() {
     adminProxyChanges = nil
     cancelConnectionChecks()
-    scope.discRecords.invalidateAll()
-    scope.discHints.invalidateAll()
-    scope.discMetadata.invalidateAll()
-    scope.discInventories.invalidateAll()
+    scope.invalidateDiscReads()
     scope.items.invalidateAll()
     scope.localStreams.cancelAll()
     scope.strmReachability.reset()
@@ -723,7 +738,7 @@ final class PlaybackServerPool {
       guard server.type.lowercased() == "emby", catalog.servers.filter({ $0.name == server.name }).count == 1 else {
         return nil
       }
-      // 首页后台刷新只强制重读服务器列表，直连核实沿用连接有效期。
+      // 首页即使强制重读服务器列表，直连核实仍沿用连接有效期。
       return verifyConnection(server, proxy: proxy, forceRefresh: forceRefresh && waitForConnections)
     }
     if waitForConnections {

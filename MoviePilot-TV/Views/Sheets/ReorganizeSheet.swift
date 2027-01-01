@@ -42,6 +42,7 @@ struct ReorganizeSheet: View {
         fileItem: fileItem,
         targetStorage: targetStorage,
         sourceStorages: records.map(\.redoSourceStorage),
+        records: records,
         validateBeforeSubmit: validateBeforeSubmit,
         onHistoryChanged: onHistoryChanged,
         sourceSession: sourceSession, apiService: apiService

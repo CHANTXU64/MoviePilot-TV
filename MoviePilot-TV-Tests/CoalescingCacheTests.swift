@@ -70,6 +70,33 @@ final class CoalescingCacheTests: XCTestCase {
     }
   }
 
+  func testPreviewOnlyKeepsDisplayFieldsButJoinsLiveReads() async throws {
+    let cache = CoalescingCache<String, [Int]>(ttl: 600, capacity: 2, previewOnly: { Array($0.prefix(1)) })
+    let initial = try await cache.value(for: "season", validate: {}) { [1, 20] }
+    XCTAssertEqual(initial, [1, 20])
+    XCTAssertEqual(cache.cachedValue(for: "season"), [1])
+    let gate = LoadGate()
+    let first = Task {
+      try await cache.value(for: "season", validate: {}) {
+        await gate.wait()
+        return [2, 50]
+      }
+    }
+    for _ in 0..<100 where cache.waitingCallers(for: "season") == 0 { await Task.yield() }
+    let second = Task {
+      try await cache.value(for: "season", validate: {}) {
+        XCTFail("同一季的并发读取应共用本轮结果")
+        return []
+      }
+    }
+    for _ in 0..<100 where cache.waitingCallers(for: "season") < 2 { await Task.yield() }
+    XCTAssertEqual(cache.waitingCallers(for: "season"), 2)
+    gate.open()
+    let values = try await [first.value, second.value]
+    XCTAssertEqual(values, [[2, 50], [2, 50]])
+    XCTAssertEqual(cache.cachedValue(for: "season"), [2])
+  }
+
   func testRefreshFallbackKeepsDisplayValueUntilVerifiedAgain() async throws {
     let cache = CoalescingCache<String, String>(
       ttl: 60, capacity: 2, ttlForValue: { $0.isEmpty ? nil : 60 })
@@ -196,6 +223,29 @@ final class CoalescingCacheTests: XCTestCase {
     XCTAssertEqual(queue, Set(1...21))
     XCTAssertEqual(reads, 1)
     XCTAssertEqual(cache.cachedValue(for: "series"), queue)
+  }
+
+  func testLightweightRequestOnlyRetainsResponseWhenJoinedByDetail() async throws {
+    let cache = CoalescingCache<String, String>(ttl: 60, capacity: 2)
+    let gate = LoadGate()
+    let first = Task {
+      try await cache.value(for: "key", retainResult: false, validate: {}) {
+        await gate.wait()
+        return "shared"
+      }
+    }
+    await gate.waitForArrival()
+    let joined = Task {
+      try await cache.value(for: "key", validate: {}, load: { "duplicate" })
+    }
+    await Task.yield()
+    gate.open()
+    let result = try await joined.value
+    _ = try await first.value
+    XCTAssertEqual(result, "shared")
+    XCTAssertEqual(cache.cachedValue(for: "key"), "shared")
+    _ = try await cache.value(for: "light", retainResult: false, validate: {}, load: { "one-off" })
+    XCTAssertNil(cache.cachedValue(for: "light"))
   }
 
   func testConcurrentReadsShareOneInFlightLoad() async throws {

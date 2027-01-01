@@ -265,13 +265,13 @@ class RecommendViewModel: ObservableObject {
     apiService.accountData.setData(nil, for: .recommendOrder)
   }
 
-  func refreshSources(selectShelf: Bool = true) async {
+  func refreshSources(selectShelf: Bool = true, forceRefresh: Bool = true) async {
     loadConfig()
     guard apiService.accessPolicy.canRecommend else { return }
     sourceCatalogState = .loading
     var loadedExtraSourcesSuccessfully = false
     do {
-      let sources = try await apiService.fetchRecommendSources()
+      let sources = try await apiService.fetchRecommendSources(forceRefresh: forceRefresh)
       // 页面已离开（.task 取消）时旧回包不得应用。
       guard !Task.isCancelled else { return }
       extraSourceSnapshot = sources

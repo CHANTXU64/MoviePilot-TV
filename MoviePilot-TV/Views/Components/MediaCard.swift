@@ -372,7 +372,10 @@ struct CardLibraryLookup: View {
             guard let mapping else { return true }
             return query.matchesMapping(mapping.identity, type: mapping.type)
           }
-          .prepend(nil)
+          .map { _ in () }
+          .merge(with: api.sessionScope.libraryContentChanges.filter { $0.concerns(query) }.map { _ in () })
+          .prepend(())
+          .buffer(size: 1, prefetch: .byRequest, whenFull: .dropOldest)
         for await _ in refresh.values {
           guard !Task.isCancelled else { return }
           do {

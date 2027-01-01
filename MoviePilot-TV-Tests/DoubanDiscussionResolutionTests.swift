@@ -864,14 +864,21 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     try await waitUntil("第 1 季短评") { viewModel.doubanCommentsPaginator.items.count == 1 }
     XCTAssertEqual(viewModel.doubanChipTitle(for: .comment), "第1季 短评 1")
 
+    DoubanResolutionStubURLProtocol.commentIDs = ["season2"]
     viewModel.doubanSeasonDidChange(2)
-    try await waitUntil("第 2 季短评") { viewModel.doubanChipTitle(for: .comment) == "第2季 短评 1" }
+    try await waitUntil("第 2 季短评") {
+      viewModel.doubanChipTitle(for: .comment) == "第2季 短评 1"
+        && viewModel.doubanCommentsPaginator.items.first?.body == "短评 season2"
+    }
     XCTAssertEqual(DoubanResolutionStubURLProtocol.interestCalls.map(\.doubanID), ["26359270", "26853828"])
 
     viewModel.doubanSeasonDidChange(1)
-    try await waitUntil("切回第 1 季短评") { viewModel.doubanChipTitle(for: .comment) == "第1季 短评 1" }
+    try await waitUntil("切回时恢复第 1 季已缓存的短评") {
+      viewModel.doubanChipTitle(for: .comment) == "第1季 短评 1"
+        && viewModel.doubanCommentsPaginator.items.first?.body == "短评 c1"
+    }
     XCTAssertEqual(
-      DoubanResolutionStubURLProtocol.interestCalls.map(\.doubanID), ["26359270", "26853828", "26359270"])
+      DoubanResolutionStubURLProtocol.interestCalls.map(\.doubanID), ["26359270", "26853828"])
     XCTAssertTrue(lookups.imdbCalls.isEmpty)
     XCTAssertEqual(lookups.recognitionCalls.map(\.season), [2])
   }
@@ -918,9 +925,11 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     XCTAssertEqual(DoubanResolutionStubURLProtocol.interestCalls.map(\.doubanID), ["26359270"])
 
     lookups.recognitionResult = .success("26853828")
+    DoubanResolutionStubURLProtocol.commentIDs = ["season2"]
     viewModel.doubanSeasonDidChange(2)
     try await waitUntil("第 2 季可匹配时换掉详情条目") {
       viewModel.doubanChipTitle(for: .comment) == "第2季 短评 1"
+        && viewModel.doubanCommentsPaginator.items.first?.body == "短评 season2"
     }
     XCTAssertEqual(lookups.recognitionCalls.map(\.season), [1, 2])
     XCTAssertEqual(DoubanResolutionStubURLProtocol.interestCalls.map(\.doubanID), ["26359270", "26853828"])
@@ -930,11 +939,12 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     viewModel.doubanSeasonDidChange(1)
     try await waitUntil("切回第 1 季仍显示详情条目") {
       viewModel.doubanChipTitle(for: .comment) == "短评 1"
+        && viewModel.doubanCommentsPaginator.items.first?.body == "短评 c1"
     }
     XCTAssertEqual(lookups.recognitionCalls.map(\.season), [1, 2, 1])
     XCTAssertEqual(
       DoubanResolutionStubURLProtocol.interestCalls.map(\.doubanID),
-      ["26359270", "26853828", "26359270"])
+      ["26359270", "26853828"])
   }
 
   /// 从第 2 季进来、第一次切到第 1 季：同样要回到详情自带的未分季条目，而不是保留第 2 季。
@@ -2756,9 +2766,10 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     try await waitUntil("来源短评") { viewModel.doubanCommentsPaginator.items.count == 1 }
     XCTAssertEqual(viewModel.doubanJumpTarget?.douban_id, "1292052")
 
+    DoubanResolutionStubURLProtocol.commentIDs = ["season2"]
     viewModel.doubanSeasonDidChange(2)
     try await waitUntil("第 2 季识别结果") {
-      DoubanResolutionStubURLProtocol.interestCalls.contains { $0.doubanID == "2222222" }
+      viewModel.doubanCommentsPaginator.items.first?.body == "短评 season2"
     }
     XCTAssertEqual(lookups.recognitionCalls.count, 1)
     XCTAssertEqual(lookups.recognitionCalls.first?.season, 2)
@@ -2768,9 +2779,10 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
 
     viewModel.doubanSeasonDidChange(1)
     XCTAssertEqual(lookups.recognitionCalls.count, 1, "切回来源季不应再识别")
-    try await waitUntil("切回来源季后重拉短评") {
-      DoubanResolutionStubURLProtocol.interestCalls.filter { $0.doubanID == "1292052" }.count == 2
+    try await waitUntil("切回来源季后恢复来源短评") {
+      viewModel.doubanCommentsPaginator.items.first?.body == "短评 c1"
     }
+    XCTAssertEqual(DoubanResolutionStubURLProtocol.interestCalls.map(\.doubanID), ["1292052", "2222222"])
     XCTAssertEqual(viewModel.doubanJumpTarget?.douban_id, "1292052")
   }
 
@@ -2817,17 +2829,19 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     viewModel.applyFullDetail(detail)
     try await waitUntil("来源短评") { viewModel.doubanCommentsPaginator.items.count == 1 }
 
+    DoubanResolutionStubURLProtocol.commentIDs = ["season2"]
     viewModel.doubanSeasonDidChange(2)
     try await waitUntil("第 2 季识别结果") {
-      DoubanResolutionStubURLProtocol.interestCalls.contains { $0.doubanID == "2222222" }
+      viewModel.doubanCommentsPaginator.items.first?.body == "短评 season2"
     }
     XCTAssertEqual(lookups.recognitionCalls.count, 1)
 
     viewModel.doubanSeasonDidChange(1)
     XCTAssertEqual(lookups.recognitionCalls.count, 1, "切回来源季不应再识别")
-    try await waitUntil("切回来源季后重拉短评") {
-      DoubanResolutionStubURLProtocol.interestCalls.filter { $0.doubanID == "1292052" }.count == 2
+    try await waitUntil("切回来源季后恢复来源短评") {
+      viewModel.doubanCommentsPaginator.items.first?.body == "短评 c1"
     }
+    XCTAssertEqual(DoubanResolutionStubURLProtocol.interestCalls.map(\.doubanID), ["1292052", "2222222"])
     XCTAssertEqual(viewModel.doubanJumpTarget?.douban_id, "1292052")
   }
 
@@ -3699,21 +3713,26 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     viewModel.applyFullDetail(detail)
     try await waitUntil("第 1 季反查条目的推荐先加载") {
       DoubanResolutionStubURLProtocol.recommendCalls.contains { $0.doubanID == "2222222" }
-        && !viewModel.doubanRecommendPaginator.items.isEmpty
+        && viewModel.doubanRecommendPaginator.items.first?.title == "推荐 2222222 1-1"
     }
 
+    try await waitUntil("第 1 季短评") { viewModel.doubanCommentsPaginator.items.first?.body == "短评 c1" }
+    DoubanResolutionStubURLProtocol.commentIDs = ["source"]
     viewModel.doubanSeasonDidChange(2)
     try await waitUntil("切到来源季后推荐换成卡片条目") {
-      DoubanResolutionStubURLProtocol.recommendCalls.contains { $0.doubanID == "123" }
-        && !viewModel.doubanRecommendPaginator.items.isEmpty
+      viewModel.doubanCommentsPaginator.items.first?.body == "短评 source"
+        && DoubanResolutionStubURLProtocol.recommendCalls.contains { $0.doubanID == "123" }
+        && viewModel.doubanRecommendPaginator.items.first?.title == "推荐 123 1-1"
     }
 
     // 再切到别的季并反查成功：推荐已经锁定卡片条目，不再换。
     viewModel.doubanSeasonDidChange(3)
     try await waitUntil("第 3 季反查完成") {
-      DoubanResolutionStubURLProtocol.interestCalls.filter { $0.doubanID == "2222222" }.count >= 2
+      lookups.recognitionCalls.last?.season == 3 && viewModel.doubanCommentsPaginator.items.first?.body == "短评 c1"
     }
-    try await Task.sleep(for: .milliseconds(100))
+    XCTAssertEqual(DoubanResolutionStubURLProtocol.interestCalls.map(\.doubanID), ["2222222", "123"])
+    XCTAssertEqual(viewModel.doubanRecommendPaginator.items.first?.title, "推荐 123 1-1",
+      "短评切回反查结果时，推荐仍绑定来源卡片，即使两个条目都有缓存")
     XCTAssertEqual(
       DoubanResolutionStubURLProtocol.recommendCalls.filter { $0.doubanID == "2222222" }.count, 1,
       "锁定来源条目后切季不再按反查条目重拉推荐")
@@ -4352,9 +4371,9 @@ private final class DoubanResolutionStubURLProtocol: URLProtocol {
         payload = Data(
           """
           {"success":true,"data":[
-            {"id":"d\(page)-1","tmdb_id":\(page * 10 + 1),"title":"推荐 \(page)-1",
+            {"id":"d\(page)-1","tmdb_id":\(page * 10 + 1),"title":"推荐 \(doubanID) \(page)-1",
              "type":"电影","media_source":"themoviedb"},
-            {"id":"d\(page)-2","tmdb_id":\(page * 10 + 2),"title":"推荐 \(page)-2",
+            {"id":"d\(page)-2","tmdb_id":\(page * 10 + 2),"title":"推荐 \(doubanID) \(page)-2",
              "type":"电影","media_source":"themoviedb"}
           ]}
           """.utf8)

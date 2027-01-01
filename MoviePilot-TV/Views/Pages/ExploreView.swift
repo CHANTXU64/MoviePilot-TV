@@ -131,7 +131,7 @@ private struct ExploreRootContent: View {
       viewModel.setPageActive(isSelected)
       guard isSelected else { return }
       // 刷新来源：目录成功时解析最新描述，失败时保留旧快照。
-      await viewModel.refreshSources()
+      await viewModel.refreshSources(forceRefresh: false)
     }
   }
 

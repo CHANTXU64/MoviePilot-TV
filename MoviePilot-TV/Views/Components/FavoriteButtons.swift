@@ -18,7 +18,7 @@ extension MediaFavorites {
   /// 条目已经不在媒体库时为 nil，不显示按钮。`target` 是「这一季」这类补充，首屏按钮不带。
   func presentation(
     of itemID: FavoriteTarget, target: String = "", listed: Bool? = nil, librarySeason: Int? = nil,
-    allowsRemovingMissing: Bool = false
+    allowsRemovingMissing: Bool = false, allowsAdding: Bool = true
   ) -> Presentation? {
     guard canPresent(itemID) else { return nil }
     let season = librarySeason.map { $0 == 0 ? "特别篇" : "第 \($0) 季" }
@@ -34,6 +34,7 @@ extension MediaFavorites {
     case .failed:
       return Presentation(title: "重新读取收藏状态", systemImage: AppSymbol.retry, isLoading: isLoading)
     case .known(let isFavorite):
+      guard isFavorite || allowsAdding else { return nil }
       return Presentation(
         title: isFavorite ? "取消收藏" + (season ?? "") : title,
         systemImage: isFavorite ? AppSymbol.favorited : AppSymbol.favorite,
@@ -127,6 +128,7 @@ struct SheetFavoriteButton: View {
   var refreshesOnAppear = true
   var replacing = false
   var allowsRemovingMissing = false
+  var allowsAdding = true
   /// 需要默认聚焦时传入。
   var focus: FocusState<Bool>.Binding? = nil
 
@@ -138,7 +140,8 @@ struct SheetFavoriteButton: View {
       if let presentation = replacing
         ? MediaFavorites.Presentation(title: "", systemImage: AppSymbol.favorite, isLoading: true)
         : favorites.presentation(
-          of: itemID, target: target, librarySeason: librarySeason, allowsRemovingMissing: allowsRemovingMissing) {
+          of: itemID, target: target, librarySeason: librarySeason, allowsRemovingMissing: allowsRemovingMissing,
+          allowsAdding: allowsAdding) {
         SheetActionButton(
           title: presentation.title, systemImage: presentation.systemImage,
           loadingTitle: replacing ? "正在重新查找" : (favorites.isSaving(itemID) ? "正在保存" : "正在读取收藏状态"),

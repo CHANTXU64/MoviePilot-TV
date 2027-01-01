@@ -97,9 +97,13 @@ class HomeViewModel: ObservableObject {
   /// 当前目录中能在应用内播放的媒体服务器名称。
   var inAppPlayableServers: Set<String> { mediaCatalog?.playableNames ?? [] }
   private let cardResolver: LibraryCardResolver
-  private var libraryLinksTask: Task<Void, Never>?
+  private var loadingLinks: (items: [String: [MediaServerPlayItem]], task: Task<Void, Never>)?
+  private func cancelLatestLinks() {
+    loadingLinks?.task.cancel()
+    loadingLinks = nil
+  }
   #if TESTING
-    func waitForLatestLinksForTesting() async { await libraryLinksTask?.value }
+    func waitForLatestLinksForTesting() async { await loadingLinks?.task.value }
   #endif
   /// 「最近添加」里海报读不出来的条目改用的 TMDB 海报，键见 `itemKey`。
   private var posterFallbacks = ImageFallbackStore<PosterRequestIdentity>()
@@ -323,7 +327,7 @@ class HomeViewModel: ObservableObject {
     guard remaining != catalog else { return }
     updateCatalog(remaining)
     if mediaRowScope.canReadLatest {
-      applyLatestMedia(ServerItemsRead(), catalog: remaining, session: apiService.sessionSnapshot())
+      applyLatestMedia(ServerItemsRead(), catalog: remaining, polling: false)
     }
     if mediaRowScope.canReadContinueWatching {
       applyContinueWatching(ServerItemsRead(), catalog: remaining, keepsShownOrder: false)
@@ -374,7 +378,12 @@ class HomeViewModel: ObservableObject {
     let catalog: PlaybackServerCatalog?
     var failureReason: String?
     do {
-      catalog = try await apiService.sessionScope.playbackCoordinator.playbackServerCatalog(forceRefresh: true, waitForConnections: false)
+      // 轮询只更新最近添加。沿用会话内 5 分钟固定有效期，仍经连接池核对当前服务器及个人绑定。
+      // 进页、主动刷新、写回和配置失败恢复都立即重读。
+      let force = refresh != .latest || mediaCatalog == nil || catalogFailureReason != nil
+        || continueWatchingConfigFailed || apiService.playbackServerConfigNeedsRetry
+      catalog = try await apiService.sessionScope.playbackCoordinator.playbackServerCatalog(
+        forceRefresh: force, waitForConnections: false)
     } catch is CancellationError {
       return
     } catch {
@@ -401,7 +410,7 @@ class HomeViewModel: ObservableObject {
     let rows = rowLoads.compactMap { $0.value.request == request ? $0.key : nil }
     let tasks = rows.map { row in
       let task = Task {
-        await self.loadRow(row, catalog: catalog, session: session, keepsShownOrder: refresh != .both)
+        await self.loadRow(row, catalog: catalog, session: session, refresh: refresh)
       }
       rowLoads[row]?.task = task
       return task
@@ -431,7 +440,7 @@ class HomeViewModel: ObservableObject {
     }
     mediaCatalog = catalog
     if !changed.isEmpty {
-      libraryLinksTask?.cancel()
+      cancelLatestLinks()
       cardResolver.clear(servers: changed)
       applyLatestMediaSelection()
       applyContinueWatchingSelection()
@@ -440,8 +449,9 @@ class HomeViewModel: ObservableObject {
 
   private func loadRow(
     _ row: MediaServerItemRow, catalog: PlaybackServerCatalog?, session: APIServiceSessionSnapshot,
-    keepsShownOrder: Bool
+    refresh: MediaRefresh
   ) async {
+    let keepsShownOrder = refresh != .both
     guard !Task.isCancelled, apiService.isSessionUnchanged(from: session) else { return }
     guard let catalog else {
       switch row {
@@ -481,11 +491,11 @@ class HomeViewModel: ObservableObject {
     // 所有可读服务器都参与补全。按配置顺序拼接，保留各服务器的原始排名。
     let titles = servers.flatMap { read.byServer[$0]?.map(\.title) ?? [] }
     apiService.accountData.collectSearchNames(titles, tier: row == .continueWatching ? .personal : .discovery)
-    if row == .latest { applyLatestMedia(read, catalog: catalog, session: session) }
+    if row == .latest { applyLatestMedia(read, catalog: catalog, polling: refresh == .latest) }
   }
 
   private func applyLatestMedia(
-    _ read: ServerItemsRead, catalog: PlaybackServerCatalog, session: APIServiceSessionSnapshot
+    _ read: ServerItemsRead, catalog: PlaybackServerCatalog, polling: Bool
   ) {
     let merged = Self.mergedRow(
       read, catalog: catalog, previous: latestMediaByServer,
@@ -494,7 +504,7 @@ class HomeViewModel: ObservableObject {
     latestMediaByServer = merged.byServer
     publishIfChanged(\.latestLoadFailed, !merged.failures.isEmpty)
     publishIfChanged(\.latestFailures, merged.failures)
-    loadLatestLinks(read.byServer, catalog: catalog)
+    loadLatestLinks(read.byServer, catalog: catalog, polling: polling)
     publishIfChanged(\.latestMediaServers, merged.servers)
     publishIfChanged(\.displayedLatestMediaServer, merged.selected)
     applyLatestMediaSelection()
@@ -665,7 +675,7 @@ class HomeViewModel: ObservableObject {
 
   /// 当前账号不能读取目录时清空两行，不算加载失败。
   private func clearLatestMedia() {
-    libraryLinksTask?.cancel()
+    cancelLatestLinks()
     latestMediaByServer = [:]
     latestMediaServers = []
     latestLoadFailed = false
@@ -788,15 +798,21 @@ class HomeViewModel: ObservableObject {
     return item.playbackKind == .series || inAppPlaybackItemID(item, server: server) == nil
   }
 
-  /// 「最近添加」每次读到列表后，各台服务器的卡片一起重读。
-  private func loadLatestLinks(_ latestByServer: [String: [MediaServerPlayItem]], catalog: PlaybackServerCatalog) {
-    libraryLinksTask?.cancel()
-    libraryLinksTask = Task { [weak self] in
+  /// 只处理本轮成功读取的服务器。轮询按变化补查编号，进页和重试仍核实整行。
+  private func loadLatestLinks(
+    _ latestByServer: [String: [MediaServerPlayItem]], catalog: PlaybackServerCatalog, polling: Bool
+  ) {
+    // 慢连接的一次批查可能跨过下一轮轮询。相同列表沿用在途任务，避免每轮取消再重发。
+    if polling, loadingLinks?.items == latestByServer { return }
+    cancelLatestLinks()
+    let task = Task { [weak self] in
       for (name, items) in latestByServer {
         guard let server = catalog.playableServer(named: name) else { continue }
-        await self?.loadLibraryLinks(for: items, on: server)
+        await self?.loadLibraryLinks(for: items, on: server, source: polling ? .poll : .refresh)
       }
+      if !Task.isCancelled { self?.loadingLinks = nil }
     }
+    loadingLinks = (latestByServer, task)
   }
 
   /// 这个库的服务器当前怎么连；不能在应用内播放，或同名配置已经改指别的服务器时为 nil。
@@ -817,7 +833,10 @@ class HomeViewModel: ObservableObject {
 
   /// 列表只批量读取媒体服务器的元数据，不按标题搜索。
   @discardableResult
-  func loadLibraryLinks(for items: [MediaServerPlayItem], on server: PlaybackServer, library: MediaLibrary? = nil) async -> Bool {
+  func loadLibraryLinks(
+    for items: [MediaServerPlayItem], on server: PlaybackServer, library: MediaLibrary? = nil,
+    source: LibraryCardResolver.BatchSource = .library
+  ) async -> Bool {
     guard !Task.isCancelled, apiService.accessPolicy.canViewDetails, allowsLibraryRecognition(in: library),
       mediaCatalog?.playableServer(named: server.name)?.destination == server.destination else { return false }
     let cards = items.compactMap { item -> (id: String, item: MediaServerPlayItem)? in
@@ -825,8 +844,7 @@ class HomeViewModel: ObservableObject {
         let id = inAppPlaybackItemID(item, server: server.name) else { return nil }
       return (id, item)
     }
-    if cards.isEmpty { return true }
-    return await cardResolver.preload(cards, on: server)
+    return await cardResolver.preload(cards, on: server, source: source)
   }
 
   /// SwiftUI 的卡片任务只取消自己提交的这一轮，避免旧卡失焦时取消新卡的工作。

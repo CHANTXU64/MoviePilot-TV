@@ -291,6 +291,7 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertEqual(home.continueWatching.map(\.title), ["在看"])
 
     await stub.respond("/mediaserver/clients", json: #"[{"name":"Living","type":"jellyfin"}]"#)
+    api.mediaServerCacheTimeForTesting = Date().addingTimeInterval(301)
     await home.refreshData(includeContinueWatching: false)
     XCTAssertNotEqual(home.mediaServerDestination(named: "Living"), original)
     XCTAssertTrue(home.latestMedia.isEmpty)
@@ -4516,7 +4517,7 @@ extension AccountSwitchingTests {
     XCTAssertTrue(settings.selectMediaServers(.disabled))
   }
 
-  func testHomePollingRefreshesServerListWithoutRecheckingDirectConnectionUntilExpiry() async throws {
+  func testHomePollingReusesServerListAndChecksDirectConnectionOnItsOwnSchedule() async throws {
     let manager = launch()
     try login(manager, id: 1)
     try login(manager, id: 2)
@@ -4536,7 +4537,9 @@ extension AccountSwitchingTests {
       now.addTimeInterval(10)
     }
     let lists = await stub.calls(under: "/mediaserver/clients")
-    XCTAssertEqual(lists.count, 4)
+    XCTAssertEqual(lists.count, 1)
+    let latestReads = await stub.calls(under: "/mediaserver/latest")
+    XCTAssertEqual(latestReads.count, 4)
     for path in ["/system/setting/MediaServers", "/mediaserver/account-bindings", "/System/Info/Public", "/Users"] {
       let calls = await stub.calls(under: path)
       XCTAssertEqual(calls.count, 1, path)

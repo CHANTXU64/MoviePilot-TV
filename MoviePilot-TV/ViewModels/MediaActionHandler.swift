@@ -473,7 +473,7 @@ class MediaActionHandler: ObservableObject {
     targetTmdbId: Int? = nil,
     notifyWhenUnrecognized: Bool = true,
     useSharedMapping: Bool = true,
-    refreshRecognition: Bool = false,
+    retryRecognitionMiss: Bool = false,
     mappingMedia: MediaInfo? = nil,
     routeSourceSeason: Int? = nil,
     source: MediaActionSource? = nil,
@@ -542,7 +542,7 @@ class MediaActionHandler: ObservableObject {
           originalTitle: item.original_title,
           season: (mappingMedia ?? item).season,
           origin: MediaRecognitionOrigin(media: item),
-          refreshRecognition: refreshRecognition
+          retryMiss: retryRecognitionMiss
         )
       } catch is CancellationError {
         return nil

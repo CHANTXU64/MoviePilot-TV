@@ -136,6 +136,7 @@ class ReorganizeViewModel: ObservableObject {
   private var cancellables = Set<AnyCancellable>()
 
   private var logIds: [Int] = []
+  private let history: [Int: TransferHistory]
   /// 历史重做按每条记录的实际来源判断跨存储，缺省存储按本地处理。
   private let sourceStorages: [String?]
   private let explicitTargetStorage: String?
@@ -285,10 +286,10 @@ class ReorganizeViewModel: ObservableObject {
     return entries
   }
 
-  private func directoryStorageIdentity(_ rawStorage: String?) -> String {
+  private func directoryStorageIdentity(_ rawStorage: String?, in options: [StorageConf]? = nil) -> String {
     let value = rawStorage?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
     guard !value.isEmpty else { return "local" }
-    return resolvedStorageReference(value) ?? value
+    return resolvedStorageReference(value, in: options) ?? value
   }
 
   func storageTitle(for identity: String) -> String {
@@ -312,7 +313,8 @@ class ReorganizeViewModel: ObservableObject {
   }
 
   /// 把类型别名或实例 ID 解析成已配置存储的稳定引用；解析不到时返回空。
-  private func resolvedStorageReference(_ reference: String?) -> String? {
+  private func resolvedStorageReference(_ reference: String?, in options: [StorageConf]? = nil) -> String? {
+    let storages = options ?? self.storages
     guard
       let value = reference?.trimmingCharacters(in: .whitespacesAndNewlines),
       !value.isEmpty
@@ -413,6 +415,7 @@ class ReorganizeViewModel: ObservableObject {
     fileItem: FileItem?,
     targetStorage: String? = nil,
     sourceStorages: [String?] = [],
+    records: [TransferHistory] = [],
     validateBeforeSubmit: (() async throws -> String?)? = nil,
     onHistoryChanged: (() -> Void)? = nil,
     sourceSession: APIServiceSessionSnapshot? = nil,
@@ -420,6 +423,7 @@ class ReorganizeViewModel: ObservableObject {
     apiService: APIService
   ) {
     self.apiService = apiService
+    history = Dictionary(records.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     self.sourceStorages = sourceStorages
     self.validateBeforeSubmit = validateBeforeSubmit
     self.onHistoryChanged = onHistoryChanged
@@ -514,6 +518,32 @@ class ReorganizeViewModel: ObservableObject {
     }.store(in: &cancellables)
   }
 
+  /// 路径会决定实际的目标存储和移动方式。打开整理面板与提交核对都直接读取服务器。
+  private func readConfig() async throws -> ([TransferDirectoryConf], [StorageConf]) {
+    async let dirsTask = apiService.fetchLibraryDirectories()
+    async let storagesTask = apiService.fetchStorages()
+
+    let loadedStorages = try await storagesTask
+    // 读目录和提交整理走不同的功能级权限：MoviePilot v3.3.5 起
+    // `/storage/directories` 走 storage.settings（管理 + 文件管理），从整理记录提交
+    // 走 transfer.history（管理 + 历史记录）；v3.0.0–v3.3.4 两者都只要求 manage。
+    // 因此「管理开着、单独关掉文件管理」的用户能提交却读不到目录。目录读不到时只
+    // 清空目录选项，存储列表和表单仍可用，不能把整个面板判为加载失败
+    // （Web 的 ReorganizeDialog 同样 catch 目录错误后继续）。只容忍 403：临时故障
+    // 仍交给外层显示错误并允许重试；取消由外层统一处理，不发布本轮结果。
+    let loadedDirectories: [TransferDirectoryConf]
+    do {
+      loadedDirectories = try await dirsTask
+    } catch let error as APIError {
+      guard case .confirmedForbidden(let statusCode, _) = error, statusCode == 403 else {
+        throw error
+      }
+      Logger.warning("[Reorganize] 没有文件管理权限，目录选项留空: \(error)")
+      loadedDirectories = []
+    }
+    return (loadedDirectories, loadedStorages)
+  }
+
   func loadConfig() async {
     guard canTransfer else {
       clearLoadedConfig()
@@ -525,27 +555,7 @@ class ReorganizeViewModel: ObservableObject {
     isLoading = true
     defer { isLoading = false }
     do {
-      async let dirsTask = apiService.fetchLibraryDirectories()
-      async let storagesTask = apiService.fetchStorages()
-
-      let loadedStorages = try await storagesTask
-      // 读目录和提交整理走不同的功能级权限：MoviePilot v3.3.5 起
-      // `/storage/directories` 走 storage.settings（管理 + 文件管理），从整理记录提交
-      // 走 transfer.history（管理 + 历史记录）；v3.0.0–v3.3.4 两者都只要求 manage。
-      // 因此「管理开着、单独关掉文件管理」的用户能提交却读不到目录。目录读不到时只
-      // 清空目录选项，存储列表和表单仍可用，不能把整个面板判为加载失败
-      // （Web 的 ReorganizeDialog 同样 catch 目录错误后继续）。只容忍 403：临时故障
-      // 仍交给外层显示错误并允许重试；取消由外层统一处理，不发布本轮结果。
-      let loadedDirectories: [TransferDirectoryConf]
-      do {
-        loadedDirectories = try await dirsTask
-      } catch let error as APIError {
-        guard case .confirmedForbidden(let statusCode, _) = error, statusCode == 403 else {
-          throw error
-        }
-        Logger.warning("[Reorganize] 没有文件管理权限，目录选项留空: \(error)")
-        loadedDirectories = []
-      }
+      let (loadedDirectories, loadedStorages) = try await readConfig()
       guard apiService.isSessionUnchanged(from: sessionSnapshot), canTransfer
       else {
         clearLoadedConfig()
@@ -671,6 +681,9 @@ class ReorganizeViewModel: ObservableObject {
       if needsRefresh, apiService.isSessionUnchanged(from: snapshot) { onHistoryChanged?() }
     }
     var sending = false
+    let selected = matchedDirectory
+    // 目录显示时可以退回原字符串。提交时必须区分已配置的实例与恰好同名的失效引用。
+    let storage = selected.flatMap { resolvedStorageReference($0.library_storage) }
     do {
       let requirement = MutationRequirement.transfer(
         reflink: forms.contains { $0.transfer_type == "reflink" },
@@ -685,6 +698,19 @@ class ReorganizeViewModel: ObservableObject {
         guard apiService.isSessionUnchanged(from: snapshot), canTransfer else {
           throw CancellationError()
         }
+        // 表单打开期间也可能换目录配置。只比较所选路径，不能用新默认值改写本次操作。
+        if let selected, let target = forms.first {
+          let (directories, storages) = try await readConfig()
+          try apiService.validateSessionSnapshot(snapshot)
+          guard canTransfer else { throw CancellationError() }
+          guard case .matched(let current) = directoryMatch(
+            forPath: normalizedPath(target.target_path), targetStorage: target.target_storage,
+            directories: directories, storages: storages
+          ), current == selected, resolvedStorageReference(current.library_storage, in: storages) == storage else {
+            errorMessage = "目标目录或存储已变化，未提交整理。请重新打开面板并选择目标目录。"
+            return false
+          }
+        }
         guard forms == preparedSubmissionForms() else {
           throw APIError.requestRejected("整理设置已变化，请重新确认。")
         }
@@ -696,7 +722,7 @@ class ReorganizeViewModel: ObservableObject {
           sending = true
           let result = try await apiService.manualTransfer(
             form: submittedForm,
-            background: background
+            background: background, previous: history[submittedForm.logid]
           )
           guard apiService.isSessionUnchanged(from: snapshot) else {
             throw CancellationError()
@@ -1108,19 +1134,22 @@ class ReorganizeViewModel: ObservableObject {
     case none
   }
 
-  private func directoryMatch(forPath path: String, targetStorage: String?) -> DirectoryMatch {
+  private func directoryMatch(
+    forPath path: String, targetStorage: String?,
+    directories: [TransferDirectoryConf]? = nil, storages: [StorageConf]? = nil
+  ) -> DirectoryMatch {
     guard !path.isEmpty else { return .none }
-    let candidates = directories.filter { normalizedPath($0.library_path) == path }
+    let candidates = (directories ?? self.directories).filter { normalizedPath($0.library_path) == path }
     guard !candidates.isEmpty else { return .none }
-    if let selected = resolvedStorageReference(targetStorage) {
+    if let selected = resolvedStorageReference(targetStorage, in: storages) {
       guard
         let matched = candidates.first(where: {
-          directoryStorageIdentity($0.library_storage) == selected
+          directoryStorageIdentity($0.library_storage, in: storages) == selected
         })
       else { return .none }
       return .matched(matched)
     }
-    let identities = Set(candidates.map { directoryStorageIdentity($0.library_storage) })
+    let identities = Set(candidates.map { directoryStorageIdentity($0.library_storage, in: storages) })
     guard identities.count == 1 else { return .ambiguous }
     return .matched(candidates[0])
   }
