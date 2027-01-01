@@ -744,7 +744,7 @@ final class MediaSession {
         self.ended()
       }
     case .playPart(let id): switchPlayback(.part(id, .automatic))
-    case .playNext(let next): playNewItem(intent: next)
+    case .playNext(let next): playNewItem(intent: next, skippingCredits: false, automatic: true)
     case .lookUpNext:
       guard let queue else { return stop() }
       lookUpNextAfterEnd(queue)
@@ -764,7 +764,7 @@ final class MediaSession {
       self.nextLookupTask = nil
       self.isSwitchingItem = false
       switch result {
-      case .play(let intent): self.playNewItem(intent: intent)
+      case .play(let intent): self.playNewItem(intent: intent, skippingCredits: false, automatic: true)
       case .unavailable(let reason): self.finish(notice: reason)
       }
     }
@@ -1078,11 +1078,13 @@ final class MediaSession {
     playNewItem(intent: intent, skippingCredits: false)
   }
 
-  func playNewItem(intent: PlaybackIntent, skippingCredits: Bool) {
+  func playNewItem(intent: PlaybackIntent, skippingCredits: Bool, automatic: Bool = false) {
     guard !isStopped, interruptionMessage == nil, let itemID = intent.item.playbackItemID else { return }
+    var episode = intent.item.queuedEpisode
+    if automatic, case .adjacent(.next, _) = episode?.gapFallback { episode?.gapFallback = .autoplay }
     switchPlayback(.item(
       itemID, sourceID: intent.configuration.mediaSourceID,
-      position: intent.configuration.startSeconds?.seconds ?? 0, episode: intent.item.queuedEpisode,
+      position: intent.configuration.startSeconds?.seconds ?? 0, episode: episode,
       skippingCredits: skippingCredits, libraryEpisode: intent.item.libraryEpisode))
   }
 
@@ -1123,6 +1125,13 @@ final class MediaSession {
           self.itemDidChange(keepingPlaybackStatus: true, sameSource: versionID == nil)
         } else {
           self.itemDidChange(keepingPlaybackStatus: request.isPartSeek)
+          if case .item(_, nil, _, let requested?, _, nil) = request, requested.gapFallback != nil,
+            let actual = self.session.episode?.episode, actual.tmdbEpisodeID != requested.episode.tmdbEpisodeID {
+            let skipped = requested.episode
+            let label = skipped.episodeNumber.map { "第 \(skipped.seasonNumber) 季 第 \($0) 集" }
+              ?? skipped.name?.nilIfBlank ?? "目标剧集"
+            self.postNotice("\(label) 暂时无法播放，已跳过")
+          }
         }
         return
       case .failed(let reason): message = reason

@@ -8713,6 +8713,165 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(body["LastPlayedDate"] as? String, "1970-01-01T00:00:00Z")
   }
 
+  func testExitRetriesUnsentEmbyProgressWithFreshDataWithoutRepeatingStopped() async throws {
+    let path = "/Users/u-admin/Items/e1"
+    PlaybackURLProtocol.stub.configure {
+      $0.items["\(Self.lan)|e1"] = #"{"Id":"e1","Type":"Episode","UserData":{"IsFavorite":true}}"#
+      $0.transportFailures[path + "/UserData"] = [.cannotConnectToHost]
+    }
+    await stubEmbyConnection.finish(stoppedItem())
+    let requests = PlaybackURLProtocol.stub.requests()
+    XCTAssertEqual(requests.filter { $0.url.path == "/Sessions/Playing/Stopped" }.count, 1)
+    XCTAssertEqual(requests.filter { $0.url.path == path }.count, 2)
+    XCTAssertEqual(requests.last?.url.path, path + "/UserData")
+    let body = try lastPlaybackRequestBody(path: path + "/UserData")
+    XCTAssertEqual(body["IsFavorite"] as? Bool, true)
+    XCTAssertEqual(body["PlaybackPositionTicks"] as? Int, 600_000_000)
+  }
+
+  func testEmbyProgressLogsSafeFailureReasonsAndSupersededRetry() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let store = PersistentLogStore(directory: directory)
+    Logger.bootstrap(handler: PersistentLogHandler(store: store))
+    defer {
+      Logger.bootstrap(handler: PrintLogHandler())
+      try? FileManager.default.removeItem(at: directory)
+    }
+    let path = "/Users/u-admin/Items/e1"
+    let item = "\(Self.lan)|e1"
+    for status in [401, 404, 503] {
+      PlaybackURLProtocol.stub.configure { $0.itemStatus[item] = status }
+      await stubEmbyConnection.finish(stoppedItem())
+    }
+    PlaybackURLProtocol.stub.configure {
+      $0.itemStatus[item] = nil
+      $0.transportFailures[path] = [.cannotConnectToHost]
+    }
+    await stubEmbyConnection.finish(stoppedItem())
+    PlaybackURLProtocol.stub.configure {
+      $0.items[item] = #"{"Id":"e1","Type":"Episode","UserData":{"Played":false}}"#
+      $0.transportFailures[path + "/UserData"] = [.cannotConnectToHost]
+    }
+    let write = Task { await self.stubEmbyConnection.finish(self.stoppedItem()) }
+    try await waitUntil { PlaybackURLProtocol.stub.requests().contains { $0.url.path == path + "/UserData" } }
+    PlaybackURLProtocol.stub.configure {
+      $0.items[item] = #"{"Id":"e1","Type":"Episode","UserData":{"Played":true}}"#
+    }
+    await write.value
+    XCTAssertEqual(PlaybackURLProtocol.stub.requests().filter { $0.url.path == path + "/UserData" }.count, 1)
+    let records = await store.records(matching: LogQuery())
+    let log = records.records.map(\.message).joined(separator: "\n")
+    for reason in ["HTTP 401", "HTTP 404", "HTTP 503", "连不上服务器", "观看状态已更新"] {
+      XCTAssertTrue(log.contains(reason), reason)
+    }
+    for secret in [Self.lan, "emby-key", "u-admin", "/Items/"] {
+      XCTAssertFalse(log.contains(secret))
+    }
+  }
+
+  func testExitNeverReplacesSameSecondProgressWithoutInitialEmbySnapshot() async throws {
+    let path = "/Users/u-admin/Items/e1"
+    PlaybackURLProtocol.stub.configure {
+      $0.items["\(Self.lan)|e1"] =
+        #"{"Id":"e1","Type":"Episode","UserData":{"LastPlayedDate":"1970-01-01T00:00:00Z","PlaybackPositionTicks":800000000}}"#
+      $0.transportFailures[path] = [.cannotFindHost]
+    }
+    await stubEmbyConnection.finish(stoppedItem(completed: true))
+    let requests = PlaybackURLProtocol.stub.requests()
+    XCTAssertEqual(requests.filter { $0.url.path == path }.count, 1)
+    XCTAssertFalse(requests.contains { $0.url.path == path + "/UserData" })
+  }
+
+  func testExitRetryComparesEmbyProgressEvenWhenLastPlayedDateDoesNotChange() async throws {
+    let path = "/Users/u-admin/Items/e1/UserData"
+    for field in [#""PlaybackPositionTicks":800000000"#, #""Played":true"#, #""IsFavorite":true"#] {
+      PlaybackURLProtocol.stub.reset()
+      let original = #"{"Id":"e1","Type":"Episode","UserData":{"LastPlayedDate":"1970-01-01T00:00:00Z"}}"#
+      PlaybackURLProtocol.stub.configure {
+        $0.items["\(Self.lan)|e1"] = original
+        $0.transportFailures[path] = [.cannotConnectToHost]
+      }
+      let write = Task { await self.stubEmbyConnection.finish(self.stoppedItem()) }
+      try await waitUntil { PlaybackURLProtocol.stub.requests().contains { $0.url.path == path } }
+      PlaybackURLProtocol.stub.configure {
+        $0.items["\(Self.lan)|e1"] = String(original.dropLast(2)) + "," + field + "}}"
+      }
+      await write.value
+      let favorite = field.contains("IsFavorite")
+      XCTAssertEqual(PlaybackURLProtocol.stub.requests().filter { $0.url.path == path }.count, favorite ? 2 : 1)
+      if favorite {
+        let body = try lastPlaybackRequestBody(path: path)
+        XCTAssertEqual(body["IsFavorite"] as? Bool, true)
+      }
+    }
+  }
+
+  func testEmbyRetryKeepsManualMarkWaitingOnThePlaybackDestination() async throws {
+    try await checkEmbyManualMarkDuringRetry(switchEpisode: false)
+  }
+
+  func testEmbyRetryAfterEpisodeSwitchKeepsManualMarkWaiting() async throws {
+    try await checkEmbyManualMarkDuringRetry(switchEpisode: true)
+  }
+
+  private func checkEmbyManualMarkDuringRetry(switchEpisode: Bool) async throws {
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSessionWithUserData(coordinator)
+    let catalog = try await coordinator.playbackServerCatalog()
+    let destination = try XCTUnwrap(catalog.server(named: "emby")?.destination)
+    if switchEpisode {
+      PlaybackURLProtocol.stub.configure {
+        $0.items["\(Self.lan)|e2"] =
+          #"{"Id":"e2","Type":"Episode","SeriesId":"s1","ParentIndexNumber":1,"IndexNumber":2,"UserData":{"PlayCount":1}}"#
+      }
+      coordinator.switchItem(to: "e2", in: session)
+      await coordinator.switchTaskForTesting?.value
+      XCTAssertEqual(session.item.id, "e2")
+    }
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.positionConfirmed(60, isPlaying: true))
+    await coordinator.reporterForTesting.waitForQueued()
+    let path = "/Users/u-admin/Items/\(session.item.id)"
+    PlaybackURLProtocol.stub.configure { $0.transportFailures[path + "/UserData"] = [.cannotConnectToHost] }
+    coordinator.endSession(session)
+    try await waitUntil { PlaybackURLProtocol.stub.requests().contains { $0.url.path == path + "/UserData" } }
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    let count = PlaybackURLProtocol.stub.requests().count
+    PlaybackURLProtocol.stub.configure { $0.itemGate = gate }
+    try await waitUntilBlocked(on: "GET " + path, after: count)
+    XCTAssertTrue(coordinator.reporterForTesting.hasReports(for: destination))
+    XCTAssertThrowsError(try coordinator.beginWatchMark(.unknown, on: destination))
+    gate.signal()
+    await coordinator.waitForReports(beforeMarking: destination)
+    XCTAssertFalse(coordinator.reporterForTesting.hasReports(for: destination))
+    let mark = try coordinator.beginWatchMark(.unknown, on: destination)
+    coordinator.finishWatchMark(mark)
+  }
+
+  func testExitDoesNotReplayUnconfirmedOrSupersededEmbyProgress() async throws {
+    let path = "/Users/u-admin/Items/e1/UserData"
+    for error: URLError.Code in [.timedOut, .networkConnectionLost, .notConnectedToInternet] {
+      PlaybackURLProtocol.stub.reset()
+      PlaybackURLProtocol.stub.configure {
+        $0.items["\(Self.lan)|e1"] = #"{"Id":"e1","Type":"Episode","UserData":{"IsFavorite":true}}"#
+        $0.transportFailures[path] = [error]
+      }
+      var ending = stoppedItem()
+      ending.canRetry = { error != .notConnectedToInternet }
+      await stubEmbyConnection.finish(ending)
+      XCTAssertEqual(PlaybackURLProtocol.stub.requests().filter { $0.url.path == path }.count, 1)
+    }
+    PlaybackURLProtocol.stub.reset()
+    PlaybackURLProtocol.stub.configure {
+      $0.items["\(Self.lan)|e1"] =
+        #"{"Id":"e1","Type":"Episode","UserData":{"LastPlayedDate":"2026-01-01T09:01:02Z"}}"#
+      $0.transportFailures["/Users/u-admin/Items/e1"] = [.cannotFindHost]
+    }
+    await stubEmbyConnection.finish(stoppedItem())
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path == path })
+  }
+
   func testStoppingAfterFinishingMarksPlayedAndClearsResumePoint() async throws {
     PlaybackURLProtocol.stub.configure {
       $0.items = [
@@ -20761,6 +20920,66 @@ extension PlaybackCoordinatorTests {
     coordinator.endCurrentSession()
   }
 
+  func testSwitchingToRescrapedEpisodeUsesCachedListForUnnumberedReplacement() async throws {
+    configureDefaultOrderLibrary()
+    let path = "/api/v1/tmdb/100/2"
+    PlaybackURLProtocol.stub.configure { $0.tmdbEpisodes[path] = Self.defaultSeason2 }
+    let api = makeService()
+    let coordinator = makeCoordinator(api)
+    defer { coordinator.endCurrentSession() }
+    await run(coordinator, .episode(try queued(0), accepting: .numberMatches))
+    let session = try XCTUnwrap(coordinator.session)
+    let cached = try await api.fetchTmdbEpisodes(tmdbID: 100, season: 2, episodeGroup: nil)
+    XCTAssertTrue(cached.contains { $0.id == 557 })
+    let replacement = Self.embyEpisode("replacement", season: 2, episode: 5, tmdb: nil)
+    PlaybackURLProtocol.stub.configure {
+      $0.items["\(Self.lan)|e-s2e5"] = Self.embyEpisode("e-s2e5", season: 2, episode: 5, tmdb: 999)
+      $0.episodes["\(Self.lan)|s1"] = Self.embyEpisodes(replacement)
+      $0.items["\(Self.lan)|replacement"] = replacement
+      $0.tmdbEpisodes[path] = "[]"
+    }
+    coordinator.switchItem(to: "e-s2e5", episode: try queued(2), in: session)
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(session.item.id, "replacement")
+    XCTAssertEqual(session.episode?.episode.tmdbEpisodeID, 557)
+  }
+
+  func testSecondServerCanReadNativeSeasonAfterFirstServersEmptyResult() async throws {
+    configureLibraryWithoutEpisodeIDs(Self.embyEpisode("early", season: 2, episode: 1, tmdb: nil))
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    let second = "lan2.playback-tests.local"
+    let path = "/api/v1/tmdb/100/2"
+    let candidate =
+      #"{"Id":"ready","Type":"Episode","SeriesId":"t1","ParentIndexNumber":2,"IndexNumber":3,"PremiereDate":"2025-10-02"}"#
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = "[\(Self.embyServer(name: "emby", host: Self.lan)),\(Self.embyServer(name: "emby2", host: second))]"
+      $0.providerSearch["\(second)|tmdb.100"] = Self.series(id: "t1")
+      $0.episodes["\(second)|t1"] = Self.embyEpisodes(candidate)
+      $0.episodesGates[second] = gate
+      $0.items["\(second)|ready"] = candidate
+      $0.tmdbEpisodes[path] = "[]"
+    }
+    let coordinator = makeCoordinator(makeService())
+    defer { coordinator.endCurrentSession() }
+    let target = try queued(0)
+    var failed = false
+    let row = await coordinator.episodePlaybackLookup(for: [target.episode], context: target.context) { partial in
+      guard !failed, partial.incompleteServers.contains("emby") else { return }
+      failed = true
+      PlaybackURLProtocol.stub.configure {
+        $0.tmdbEpisodes[path] = Self.datedDefaultSeason2
+        $0.episodesGates[second] = nil
+      }
+      gate.signal()
+    }
+    XCTAssertTrue(failed)
+    XCTAssertEqual(row?.candidates[555]?.first?.item.id, "ready")
+    XCTAssertEqual(EpisodeEntry(availability: row?.availability.first).primaryAction, .play)
+    await run(coordinator, .episode(target, accepting: .confirmedOnly))
+    XCTAssertEqual(coordinator.session?.item.id, "ready")
+  }
+
   func testSwitchingToARescrapedItemPlaysTheCurrentCopy() async throws {
     // 队列给的第 12 集是 e-s2e5，换集前 Emby 重新刮削，它成了 999，557 换成了 e-557。
     configureDefaultOrderLibrary()
@@ -30640,6 +30859,7 @@ private final class PlaybackStub: @unchecked Sendable {
     /// 本地库在生成清单时分配会话，收到请求与真正生成清单的顺序可能不同。
     var beginLocalSession: (@Sendable (String) -> Void)?
     var progressReceipts: [String: String] = [:]
+    var transportFailures: [String: [URLError.Code]] = [:]
     var progressGates: [String: DispatchSemaphore] = [:]
     var playedStatus = 200
     var bindings: String?
@@ -30685,6 +30905,7 @@ private final class PlaybackStub: @unchecked Sendable {
     var rejectedKeyGate: DispatchSemaphore?
     var certificateGate: DispatchSemaphore?
     var itemGate: DispatchSemaphore?
+    var itemGates: [String: DispatchSemaphore] = [:]
     var batchItemsGate: DispatchSemaphore?
     var refreshGate: DispatchSemaphore?
     var refreshStatus = 204
@@ -30779,6 +31000,9 @@ private final class PlaybackStub: @unchecked Sendable {
     defer { lock.unlock() }
     recorded.append(request)
     var response = scenario
+    if scenario.transportFailures[request.url.path]?.isEmpty == false {
+      scenario.transportFailures[request.url.path]?.removeFirst()
+    }
     if !scenario.unavailableOnce.isEmpty, request.url.path.hasSuffix("/storage/list"),
       let file = try? JSONDecoder().decode(DiscFileItem.Input.self, from: request.body),
       scenario.unavailableOnce.remove(file.path) != nil {
@@ -30822,6 +31046,10 @@ private final class PlaybackURLProtocol: URLProtocol {
       timeout: request.timeoutInterval, cachePolicy: request.cachePolicy, method: request.httpMethod ?? "GET", url: url,
       headers: request.allHTTPHeaderFields ?? [:], body: Self.body(of: request))
     let scenario = Self.stub.record(recorded)
+    if let code = scenario.transportFailures[url.path]?.first {
+      client?.urlProtocol(self, didFailWithError: URLError(code))
+      return
+    }
 
     if host == "mp.playback-tests.local" {
       if url.path == "/api/v1/system/setting/MediaServers" {
@@ -31027,7 +31255,7 @@ private final class PlaybackURLProtocol: URLProtocol {
       if let status = scenario.itemStatus["\(host)|\(itemID)"] {
         respond(status, "{}")
       } else if let item = scenario.items["\(host)|\(itemID)"] {
-        respond(200, item, after: scenario.itemGate)
+        respond(200, item, after: scenario.itemGates["\(host)|\(itemID)"] ?? scenario.itemGate)
       } else {
         respond(404, "")
       }
@@ -44901,6 +45129,662 @@ extension PlaybackCoordinatorTests {
     coordinator.endCurrentSession()
   }
 
+  private func absoluteEpisodeFixture(date: String = "2025-05-01", firstCount: Int = 2) throws -> QueuedEpisode {
+    let file = Self.mpEpisode.replacingOccurrences(of: "第一集", with: "第三集").replacingOccurrences(of: #""episode_number":1"#,
+      with: #""episode_number":3,"premiere_date":"\#(date)""#)
+    let original = try mpSeriesFixture(detail: #""played":false"#, episode: file)
+    let list = #"[{"id":21,"season_number":2,"episode_number":1,"air_date":"2025-05-01"},{"id":22,"season_number":2,"episode_number":2,"air_date":"2025-05-08"}]"#
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaSeasons = #"[{"season_number":0,"episode_count":5},{"season_number":1,"episode_count":\#(firstCount)},{"season_number":2,"episode_count":2}]"#
+      $0.tmdbEpisodes["/api/v1/media/groups/100"] = "[]"
+      $0.tmdbEpisodes["/api/v1/tmdb/100/2"] = list
+    }
+    let season = MoviePilotEpisode.list(try JSONDecoder().decode([TmdbEpisode].self, from: Data(list.utf8)), season: 2)
+    return QueuedEpisode(context: original.context, episode: season[0], seasonEpisodes: season)
+  }
+
+  func testAbsoluteEpisodeResumesFromVerifiedNextSeasonWithoutCountingSpecials() async throws {
+    let (coordinator, _, streams) = mpPlayback(admin: false)
+    defer { coordinator.endCurrentSession() }
+    let queued = try absoluteEpisodeFixture()
+    let result = await coordinator.episodePlaybackLookup(for: queued.seasonEpisodes, context: queued.context)
+    let row = try XCTUnwrap(result)
+    XCTAssertEqual(row.candidates[21]?.first?.id.itemID, "e1")
+    XCTAssertEqual(EpisodeEntry(availability: row.availability[0]).primaryAction, .play)
+    XCTAssertNil(row.candidates[22]?.first)
+    await run(coordinator, .episode(queued, accepting: .confirmedOnly))
+    XCTAssertEqual(coordinator.session?.item.id, "e1")
+    XCTAssertEqual(coordinator.session?.startSeconds, 60)
+    XCTAssertEqual(streams.selected, ["mp|e1|source1"])
+    XCTAssertTrue(transferHistoryQueries().isEmpty)
+  }
+
+  func testAbsoluteEpisodeQueueFillsGapOnlyAfterNativeLookup() async throws {
+    let (coordinator, _, _) = mpPlayback(admin: false)
+    defer { coordinator.endCurrentSession() }
+    let queued = try absoluteEpisodeFixture()
+    let nextFile = #"{"item_id":"e4","item_type":"Episode","title":"第四集","season_number":1,"episode_number":4,"series_id":"s1","premiere_date":"2025-05-08","duration_ms":3600000}"#
+    PlaybackURLProtocol.stub.configure {
+      let key = "mp|season-episodes|s1|season1"
+      if let list = $0.browse[key] { $0.browse[key] = String(list.dropLast()) + ",\(nextFile)]" }
+      $0.browse["mp|detail|e4"] = String(nextFile.dropLast()) + #","media_sources":[{"id":"source4"}]}"#
+    }
+    await run(coordinator, .episode(queued, accepting: .confirmedOnly))
+    let session = try XCTUnwrap(coordinator.session)
+    guard case .play(let next, _) = try await coordinator.adjacentEpisode(.next, from: session.playback, refresh: true)
+    else { return XCTFail("原生和剧集组都缺集时，应以总集号找回下一集") }
+    XCTAssertEqual(next.item.id, "e4")
+    XCTAssertEqual(next.episode.tmdbEpisodeID, 22)
+    coordinator.switchItem(to: next.item.id, episode: next.queued(in: queued.context), in: session)
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(session.item.id, "e4")
+    XCTAssertEqual(session.episode?.episode.tmdbEpisodeID, 22)
+  }
+
+  private static func absoluteQueueExtra(date: String? = "2025-05-16") -> String {
+    let premiere = date.map { #","PremiereDate":"\#($0)""# } ?? ""
+    return #"{"Id":"extra","Type":"Episode","SeriesId":"s1","ParentIndexNumber":1,"IndexNumber":4\#(premiere)}"#
+  }
+
+  private func absoluteQueue(
+    _ coordinator: PlaybackCoordinator, last: Int = 3, conflict: Bool = false, remoteThird: Bool = false,
+    startAtLast: Bool = false
+  ) async throws -> PlaybackSession {
+    let first = Self.embyEpisode("current", season: 2, episode: 1, tmdb: 21)
+    let following = Self.embyEpisode("native", season: 2, episode: last, tmdb: 20 + last)
+    let list = (1...last).map {
+      #"{"id":\#(20 + $0),"season_number":2,"episode_number":\#($0),"air_date":"2025-05-\#(10 + $0 * 3)"}"#
+    }.joined(separator: ",")
+    let extra = Self.absoluteQueueExtra()
+    configureLibraryWithoutEpisodeIDs(first, following, extra)
+    PlaybackURLProtocol.stub.configure {
+      $0.tmdbEpisodes["/api/v1/media/groups/100"] = "[]"
+      $0.tmdbEpisodes["/api/v1/tmdb/100/1"] = Self.twoEpisodeSeason1
+      $0.tmdbEpisodes["/api/v1/tmdb/100/2"] = "[\(list)]"
+      $0.mediaSeasons = #"[{"season_number":1,"episode_count":2},{"season_number":2,"episode_count":\#(last)}]"#
+      if remoteThird {
+        let second = "lan2.playback-tests.local"
+        $0.mediaServers = "[\(Self.embyServer(name: "emby", host: Self.lan)),\(Self.embyServer(name: "emby2", host: second))]"
+        $0.episodes["\(Self.lan)|s1"] = Self.embyEpisodes(first, extra)
+        $0.providerSearch["\(second)|tmdb.100"] = Self.series(id: "t1")
+        $0.episodes["\(second)|t1"] = Self.embyEpisodes(following)
+      }
+      if conflict { $0.items["\(Self.lan)|extra"] = Self.absoluteQueueExtra(date: "2025-06-10") }
+    }
+    let season = MoviePilotEpisode.list(
+      try JSONDecoder().decode([TmdbEpisode].self, from: Data("[\(list)]".utf8)), season: 2)
+    let start = QueuedEpisode(context: context(group: nil), episode: season[startAtLast ? last - 1 : 0], seasonEpisodes: season)
+    await run(coordinator, .episode(start, accepting: .confirmedOnly))
+    return try XCTUnwrap(coordinator.session)
+  }
+
+  func testAbsoluteEpisodeQueueSkipsContradictedDetailAndSwitchesToNativeEpisode() async throws {
+    let coordinator = makeCoordinator(makeService())
+    defer { coordinator.endCurrentSession() }
+    let session = try await absoluteQueue(coordinator, conflict: true)
+    guard case .play(let next, let skipped) = try await coordinator.adjacentEpisode(.next, from: session.playback, refresh: true)
+    else { return XCTFail("应保留原有跨缺集连播") }
+    XCTAssertTrue(skipped)
+    XCTAssertEqual(next.item.id, "native")
+    let context = try XCTUnwrap(session.episode?.context)
+    coordinator.switchItem(to: next.item.id, episode: next.queued(in: context), in: session)
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(session.item.id, "native")
+    XCTAssertEqual(session.episode?.episode.tmdbEpisodeID, 23)
+  }
+
+  func testAbsoluteEpisodeQueueReturnsToNativeRouteIfRecoveredFileVanishesBeforeSwitch() async throws {
+    let coordinator = makeCoordinator(makeService())
+    defer { coordinator.endCurrentSession() }
+    let session = try await absoluteQueue(coordinator)
+    guard case .play(let next, _) = try await coordinator.adjacentEpisode(.next, from: session.playback)
+    else { return XCTFail("可以按总集号补齐第二集") }
+    XCTAssertEqual(next.item.id, "extra")
+    PlaybackURLProtocol.stub.configure { $0.items["\(Self.lan)|extra"] = nil }
+    let context = try XCTUnwrap(session.episode?.context)
+    coordinator.switchItem(to: next.item.id, episode: next.queued(in: context), in: session)
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(session.item.id, "native")
+    XCTAssertEqual(session.episode?.episode.tmdbEpisodeID, 23)
+  }
+
+  private func absoluteQueueScreen(
+    _ coordinator: PlaybackCoordinator, remoteThird: Bool = false
+  ) async throws -> (PlaybackSession, MediaSession, EngineSignalsStandIn) {
+    let session = try await absoluteQueue(coordinator, remoteThird: remoteThird)
+    let (screen, engine) = partScreen(coordinator, session)
+    try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
+    engine.duration = 3600
+    engine.finishReading(chapters: [])
+    engine.hasFirstFrame = true
+    try await waitUntil { screen.queue?.nextItem?.item.id == "extra" && !screen.isPlayerCovered }
+    return (session, screen, engine)
+  }
+
+  func testAbsoluteEpisodeManualNextShowsServerErrorAndCanRetrySameEpisode() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let (session, screen, _) = try await absoluteQueueScreen(coordinator)
+    defer { screen.stop() }
+    let next = try XCTUnwrap(screen.queue?.nextItem)
+    PlaybackURLProtocol.stub.configure { $0.itemStatus["\(Self.lan)|extra"] = 503 }
+    screen.playNewItem(intent: next)
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(session.item.id, "current")
+    XCTAssertTrue(screen.commandError?.contains("503") == true)
+    XCTAssertNil(screen.consumePlaybackNotice())
+    PlaybackURLProtocol.stub.configure { $0.itemStatus["\(Self.lan)|extra"] = nil }
+    screen.commandError = nil
+    screen.playNewItem(intent: next)
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(session.item.id, "extra")
+    XCTAssertEqual(session.episode?.episode.tmdbEpisodeID, 22)
+    XCTAssertNil(screen.consumePlaybackNotice())
+  }
+
+  func testAbsoluteEpisodeEndSwitchReportsSkippedEpisodeAfterServerFailure() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let (session, screen, engine) = try await absoluteQueueScreen(coordinator)
+    defer { screen.stop() }
+    PlaybackURLProtocol.stub.configure { $0.itemStatus["\(Self.lan)|extra"] = 503 }
+    engine.publishTransport(.ended)
+    try await waitUntil { session.item.id != "current" || coordinator.session == nil }
+    XCTAssertTrue(coordinator.session === session)
+    XCTAssertEqual(session.item.id, "native")
+    XCTAssertEqual(session.episode?.episode.tmdbEpisodeID, 23)
+    let notice = try XCTUnwrap(screen.consumePlaybackNotice())
+    XCTAssertTrue(notice.contains("第 2 季") && notice.contains("第 2 集") && notice.contains("跳过"), notice)
+    XCTAssertNil(screen.consumePlaybackNotice())
+  }
+
+  func testAbsoluteEpisodeManualQueuePickNeverSubstitutesAnotherEpisode() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let (session, screen, _) = try await absoluteQueueScreen(coordinator)
+    defer { screen.stop() }
+    let queue = try XCTUnwrap(screen.queue as? MoviePilotEpisodeQueue)
+    try await waitUntil { queue.items.contains { $0.itemID == "extra" } }
+    let pick = try XCTUnwrap(queue.items.first { $0.itemID == "extra" })
+    PlaybackURLProtocol.stub.configure { $0.items["\(Self.lan)|extra"] = nil }
+    queue.select(pick)
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(session.item.id, "current")
+    XCTAssertNotNil(screen.commandError)
+    XCTAssertNil(screen.consumePlaybackNotice())
+  }
+
+  func testAbsoluteEpisodePreviousKeepsDirectionAfterUnnumberedFileChanged() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let session = try await absoluteQueue(coordinator, startAtLast: true)
+    defer { coordinator.endCurrentSession() }
+    XCTAssertEqual(session.episode?.episode.tmdbEpisodeID, 23)
+    guard case .play(let prior, _) = try await coordinator.adjacentEpisode(.previous, from: session.playback)
+    else { return XCTFail("应先找到第二集") }
+    XCTAssertEqual(prior.item.id, "extra")
+    PlaybackURLProtocol.stub.configure {
+      $0.items["\(Self.lan)|extra"] = Self.embyEpisode("extra", season: 1, episode: 7, tmdb: nil)
+    }
+    let context = try XCTUnwrap(session.episode?.context)
+    coordinator.switchItem(to: prior.item.id, episode: prior.queued(in: context), in: session)
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(session.item.id, "current")
+    XCTAssertEqual(session.episode?.episode.tmdbEpisodeID, 21)
+  }
+
+  func testAbsoluteEpisodeManualNextStaysIfDetailRecheckAloneFails() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let (session, screen, _) = try await absoluteQueueScreen(coordinator)
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal(); screen.stop() }
+    let next = try XCTUnwrap(screen.queue?.nextItem)
+    try await waitUntil { (screen.queue as? MoviePilotEpisodeQueue)?.items.contains { $0.itemID == "extra" } == true }
+    let stub = PlaybackURLProtocol.stub
+    let before = stub.requests().count
+    stub.configure { $0.itemGate = gate }
+    screen.playNewItem(intent: next)
+    try await waitUntil { stub.requests().dropFirst(before).contains { $0.url.path.hasSuffix("/Items/extra") } }
+    stub.configure {
+      $0.itemGate = nil
+      $0.itemStatus["\(Self.lan)|extra"] = 503
+    }
+    gate.signal()
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertGreaterThan(stub.requests().dropFirst(before).filter { $0.url.path.hasSuffix("/Items/extra") }.count, 1)
+    XCTAssertEqual(session.item.id, "current")
+    XCTAssertNotNil(screen.commandError)
+    XCTAssertNil(screen.consumePlaybackNotice())
+  }
+
+  func testAbsoluteEpisodeManualNextCanRetryWhenDetailDateIsMissing() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let (session, screen, _) = try await absoluteQueueScreen(coordinator)
+    defer { screen.stop() }
+    let next = try XCTUnwrap(screen.queue?.nextItem)
+    let key = "\(Self.lan)|extra"
+    PlaybackURLProtocol.stub.configure { $0.items[key] = Self.absoluteQueueExtra(date: nil) }
+    screen.playNewItem(intent: next)
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(session.item.id, "current")
+    XCTAssertTrue(screen.commandError?.contains("播出日期") == true, screen.commandError ?? "没有说明日期无法核实")
+    XCTAssertNil(screen.consumePlaybackNotice())
+
+    PlaybackURLProtocol.stub.configure { $0.items[key] = Self.absoluteQueueExtra() }
+    screen.commandError = nil
+    screen.playNewItem(intent: next)
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(session.item.id, "extra")
+    XCTAssertEqual(session.episode?.episode.tmdbEpisodeID, 22)
+    XCTAssertNil(screen.commandError)
+    XCTAssertNil(screen.consumePlaybackNotice())
+  }
+
+  func testAbsoluteEpisodeEndStillContinuesWhenDetailDateIsMissing() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let (session, screen, engine) = try await absoluteQueueScreen(coordinator)
+    defer { screen.stop() }
+    PlaybackURLProtocol.stub.configure { $0.items["\(Self.lan)|extra"] = Self.absoluteQueueExtra(date: nil) }
+    engine.publishTransport(.ended)
+    try await waitUntil { session.item.id != "current" || coordinator.session == nil }
+    XCTAssertEqual(session.item.id, "native")
+    XCTAssertTrue(screen.consumePlaybackNotice()?.contains("第 2 集") == true)
+  }
+
+  func testAbsoluteEpisodeManualNextSkipsConflictingUnnumberedFile() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let (session, screen, _) = try await absoluteQueueScreen(coordinator)
+    defer { screen.stop() }
+    let next = try XCTUnwrap(screen.queue?.nextItem)
+    PlaybackURLProtocol.stub.configure { $0.items["\(Self.lan)|extra"] = Self.absoluteQueueExtra(date: "2025-06-10") }
+    screen.playNewItem(intent: next)
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(session.item.id, "native")
+    XCTAssertTrue(screen.consumePlaybackNotice()?.contains("第 2 集") == true)
+    XCTAssertNil(screen.commandError)
+  }
+
+  func testAbsoluteEpisodeManualNextFindsNewCopyAfterUnnumberedFileChanged() async throws {
+    try await checkNewNativeCopyAfterQueueLookup(autoplay: false)
+  }
+
+  func testAbsoluteEpisodeAutoplayRefreshesBeforeSkippingNewNativeCopy() async throws {
+    try await checkNewNativeCopyAfterQueueLookup(autoplay: true)
+  }
+
+  private func checkNewNativeCopyAfterQueueLookup(autoplay: Bool) async throws {
+    let coordinator = makeCoordinator(makeService())
+    let (session, screen, engine) = try await absoluteQueueScreen(coordinator)
+    defer { screen.stop() }
+    let next = try XCTUnwrap(screen.queue?.nextItem)
+    let newCopy = Self.embyEpisode("new", season: 2, episode: 2, tmdb: 22)
+    PlaybackURLProtocol.stub.configure {
+      $0.episodes["\(Self.lan)|s1"] = Self.embyEpisodes(
+        Self.embyEpisode("current", season: 2, episode: 1, tmdb: 21), newCopy,
+        Self.embyEpisode("native", season: 2, episode: 3, tmdb: 23))
+      $0.items["\(Self.lan)|new"] = newCopy
+      if autoplay {
+        $0.itemStatus["\(Self.lan)|extra"] = 503
+      } else {
+        $0.items["\(Self.lan)|extra"] = Self.embyEpisode("extra", season: 1, episode: 7, tmdb: nil)
+      }
+    }
+    if autoplay {
+      engine.publishTransport(.ended)
+      try await waitUntil { session.item.id != "current" || coordinator.session == nil }
+    } else {
+      screen.playNewItem(intent: next)
+      await coordinator.switchTaskForTesting?.value
+    }
+    XCTAssertEqual(session.item.id, "new")
+    XCTAssertEqual(session.episode?.episode.tmdbEpisodeID, 22)
+    XCTAssertNil(screen.consumePlaybackNotice())
+    XCTAssertNil(screen.commandError)
+  }
+
+  func testAbsoluteEpisodeAutoplayKeepsOtherServerStopReason() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let (_, screen, engine) = try await absoluteQueueScreen(coordinator, remoteThird: true)
+    defer { screen.stop() }
+    PlaybackURLProtocol.stub.configure { $0.itemStatus["\(Self.lan)|extra"] = 503 }
+    engine.publishTransport(.ended)
+    try await waitUntil { coordinator.session == nil }
+    let notice = try XCTUnwrap(coordinator.notice?.message)
+    XCTAssertTrue(notice.contains("另一台媒体服务器") && notice.contains("emby2"), notice)
+  }
+
+  func testAbsoluteEpisodeManualNextOnlySkipsReplacedFileWithNotice() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let (session, screen, _) = try await absoluteQueueScreen(coordinator)
+    defer { screen.stop() }
+    let next = try XCTUnwrap(screen.queue?.nextItem)
+    PlaybackURLProtocol.stub.configure {
+      $0.items["\(Self.lan)|extra"] = Self.embyEpisode("extra", season: 1, episode: 4, tmdb: 999)
+    }
+    screen.playNewItem(intent: next)
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(session.item.id, "native")
+    XCTAssertEqual(session.episode?.episode.tmdbEpisodeID, 23)
+    XCTAssertTrue(screen.consumePlaybackNotice()?.contains("第 2 集") == true)
+  }
+
+  func testAbsoluteEpisodeSlowCatalogSharesDeadlineAcrossQueueGaps() async throws {
+    let coordinator = makeCoordinator(makeService())
+    defer { coordinator.endCurrentSession() }
+    let session = try await absoluteQueue(coordinator, last: 5)
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure { $0.mediaSeasonsGate = gate }
+    let next = await PlaybackMetadataLookup.withinTimeout(.seconds(5)) {
+      try? await coordinator.adjacentEpisode(.next, from: session.playback)
+    }
+    guard case .play(let entry, true) = next else { return XCTFail("跳过三个缺集不应重复等待同一份季表") }
+    XCTAssertEqual(entry.item.id, "native")
+  }
+
+  func testAbsoluteEpisodeHonorsSavedFileOnCardAndCanForgetIt() async throws {
+    let (coordinator, api, streams) = mpPlayback(admin: false)
+    defer {
+      coordinator.endCurrentSession()
+      api.accountData.save([EpisodeFileMemory.Record](), for: .episodeFileMemory)
+    }
+    let queued = try absoluteEpisodeFixture()
+    PlaybackURLProtocol.stub.configure {
+      let key = "mp|season-episodes|s1|season1"
+      if let list = $0.browse[key] {
+        $0.browse[key] = String(list.dropLast()) + "," + String(list.dropFirst()).replacingOccurrences(of: "e1", with: "e2")
+      }
+      $0.browse["mp|detail|e2"] = $0.browse["mp|detail|e1"]?.replacingOccurrences(of: "e1", with: "e2")
+    }
+    func files() async throws -> [EpisodeFileCandidate] {
+      let row = await coordinator.episodePlaybackLookup(for: queued.seasonEpisodes, context: queued.context)
+      return try XCTUnwrap(row?.candidates[21])
+    }
+    let before = try await files()
+    XCTAssertEqual(before.map(\.item.id), ["e1", "e2"])
+    let selected = try XCTUnwrap(before.last)
+    try await coordinator.setRemembered(selected, context: queued.context, episode: queued.episode, remember: true)
+    let updated = try await files()
+    let card = try XCTUnwrap(updated.first)
+    XCTAssertTrue(card.remembered)
+    XCTAssertEqual(card.item.id, "e2")
+    await run(coordinator, .episode(queued, accepting: .confirmedOnly))
+    XCTAssertEqual(coordinator.session?.item.id, "e2")
+    XCTAssertEqual(streams.selected, ["mp|e2|source2"])
+    coordinator.endCurrentSession()
+    try await coordinator.setRemembered(card, context: queued.context, episode: queued.episode, remember: false)
+    let reset = try await files()
+    XCTAssertFalse(reset.contains(where: \.remembered))
+    XCTAssertEqual(reset.first?.item.id, "e1")
+  }
+
+  func testAbsoluteEpisodeRequiresCompleteCountsAndMatchingDate() async throws {
+    for (date, count) in [("2025-06-10", 2), ("", 2), ("2025-05-01", 1)] {
+      PlaybackURLProtocol.stub.reset()
+      let (coordinator, _, _) = mpPlayback(admin: false)
+      let queued = try absoluteEpisodeFixture(date: date, firstCount: count)
+      let result = await coordinator.episodePlaybackLookup(for: queued.seasonEpisodes, context: queued.context)
+      let row = try XCTUnwrap(result)
+      XCTAssertNil(row.candidates[21]?.first)
+      XCTAssertNotEqual(EpisodeEntry(availability: row.availability[0]).primaryAction, .play)
+      coordinator.endCurrentSession()
+    }
+  }
+
+  func testAbsoluteEpisodeRejectsDetailDateMatchingTwoEpisodes() async throws {
+    let (coordinator, _, streams) = mpPlayback(admin: false)
+    defer { coordinator.endCurrentSession() }
+    let queued = try absoluteEpisodeFixture()
+    PlaybackURLProtocol.stub.configure {
+      let key = "/api/v1/tmdb/100/2"
+      $0.tmdbEpisodes[key] = $0.tmdbEpisodes[key]?.replacingOccurrences(of: "2025-05-08", with: "2025-05-03")
+      $0.browse["mp|detail|e1"] = $0.browse["mp|detail|e1"]?.replacingOccurrences(of: "2025-05-01", with: "2025-05-02")
+    }
+    let row = await coordinator.episodePlaybackLookup(for: queued.seasonEpisodes, context: queued.context)
+    XCTAssertNil(row?.candidates[21]?.first)
+    XCTAssertEqual(row?.availability.first?.allowsTrial, true)
+    let trial = await coordinator.episodeAvailability(for: [queued.episode], context: queued.context, forceRefresh: true)
+    XCTAssertEqual(trial?.first?.allowsTrial, true)
+    await run(coordinator, .episode(queued, accepting: .confirmedOnly))
+    XCTAssertNil(coordinator.session)
+    XCTAssertTrue(streams.selected.isEmpty)
+  }
+
+  func testAbsoluteEpisodeFailedReadsNeverBlockTrialEvenWithOtherUnplacedFiles() async throws {
+    let (coordinator, _, _) = mpPlayback(admin: false)
+    let queued = try absoluteEpisodeFixture()
+    for available in [false, true, false, true] {
+      _ = try absoluteEpisodeFixture()
+      PlaybackURLProtocol.stub.configure {
+        let key = "mp|season-episodes|s1|season1"
+        let extra = Self.mpEpisode.replacingOccurrences(of: "e1", with: "e5")
+          .replacingOccurrences(of: #""episode_number":1"#, with: #""episode_number":5"#)
+        if let list = $0.browse[key] { $0.browse[key] = String(list.dropLast()) + ",\(extra)]" }
+        if !available { $0.tmdbEpisodes["/api/v1/tmdb/100/2"] = "[]" }
+      }
+      let result = await coordinator.episodePlaybackLookup(for: queued.seasonEpisodes, context: queued.context, forceRefresh: true)
+      let row = try XCTUnwrap(result)
+      XCTAssertEqual(row.candidates[21]?.first?.id.itemID, available ? "e1" : nil)
+      XCTAssertEqual(row.availability[0].allowsTrial, !available)
+      XCTAssertTrue(row.availability[1].allowsTrial)
+    }
+  }
+
+  func testAbsoluteEpisodeSingleTargetReusesNativeTableAndSkipsUnrelatedSeasons() async throws {
+    let (coordinator, _, _) = mpPlayback(admin: false)
+    let queued = try absoluteEpisodeFixture()
+    PlaybackURLProtocol.stub.configure {
+      let key = "mp|season-episodes|s1|season1"
+      let extra = #"{"item_id":"e5","item_type":"Episode","title":"第五集","season_number":1,"episode_number":5,"series_id":"s1","premiere_date":"2026-05-01"}"#
+      if let list = $0.browse[key] { $0.browse[key] = String(list.dropLast()) + ",\(extra)]" }
+      $0.mediaSeasons = #"[{"season_number":1,"episode_count":2},{"season_number":2,"episode_count":2},{"season_number":3,"episode_count":1}]"#
+    }
+    let result = await coordinator.episodePlaybackLookup(for: [queued.episode], context: queued.context, forceRefresh: true)
+    XCTAssertEqual(result?.candidates[21]?.first?.id.itemID, "e1")
+    let paths = PlaybackURLProtocol.stub.requests().map(\.url.path)
+    XCTAssertEqual(paths.filter { $0 == "/api/v1/tmdb/100/1" }.count, 1)
+    XCTAssertEqual(paths.filter { $0 == "/api/v1/tmdb/100/2" }.count, 1)
+    XCTAssertFalse(paths.contains("/api/v1/tmdb/100/3"))
+  }
+
+  func testAbsoluteEpisodeTimeoutKeepsFinalGroupCandidateInPanel() async throws {
+    try await checkAbsolutePanelTimeout(forceRefresh: false)
+  }
+
+  func testAbsoluteEpisodeRefreshPublishesGroupFileBeforeOtherEpisodesTimeOut() async throws {
+    try await checkAbsolutePanelTimeout(forceRefresh: true)
+  }
+
+  private func checkAbsolutePanelTimeout(forceRefresh: Bool) async throws {
+    let (coordinator, _, _) = mpPlayback(admin: false)
+    let queued = try absoluteEpisodeFixture()
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure {
+      Self.addFourthSeason(to: &$0, matching: 22)
+      $0.mediaSeasons = #"[{"season_number":1,"episode_count":2},{"season_number":2,"episode_count":2}]"#
+      $0.tmdbEpisodesGates["/api/v1/tmdb/100/2"] = gate
+    }
+    let panel = PlaybackPanelRead(timeout: .milliseconds(600))
+    var details: Task<EpisodeFileDetails?, Never>?
+    let row = await coordinator.episodePlaybackLookup(
+      for: queued.seasonEpisodes, context: queued.context, forceRefresh: forceRefresh, panel: panel
+    ) { partial in
+      guard details == nil, let file = partial.candidates[22]?.first, file.id.itemID == "alternate",
+        file.match?.recovery == .dated, panel.remaining > .zero else { return }
+      details = Task {
+        await coordinator.episodeFileDetails(
+          for: queued.seasonEpisodes[1], context: queued.context, candidate: file, panel: panel)
+      }
+    }
+    let tracks = await details?.value
+    XCTAssertEqual(tracks?.defaultSourceID, "alt")
+    XCTAssertTrue(PlaybackURLProtocol.stub.requests().contains { $0.url.path == "/api/v1/tmdb/100/2" })
+    XCTAssertEqual(row?.candidates[22]?.first?.id.itemID, "alternate")
+    XCTAssertEqual(row?.candidates[22]?.first?.match?.recovery, .dated)
+    XCTAssertEqual(row?.availability[0].allowsTrial, true)
+  }
+
+  func testAbsoluteEpisodeInSecondSeasonRespectsKnownFirstSeasonConflict() async throws {
+    for (conflict, staleDetail) in [(false, false), (true, false), (false, true)] {
+      PlaybackURLProtocol.stub.reset()
+      let (coordinator, _, _) = mpPlayback(admin: false)
+      let queued = try absoluteEpisodeFixture()
+      PlaybackURLProtocol.stub.configure {
+        let season2 = Self.mpSeason.replacingOccurrences(of: "season1", with: "season2")
+          .replacingOccurrences(of: #""season_number":1"#, with: #""season_number":2"#)
+        $0.browse["mp|seasons|s1"] = "[\(Self.mpSeason),\(season2)]"
+        $0.browse["mp|season-episodes|s1|season2"] = $0.browse["mp|season-episodes|s1|season1"]?
+          .replacingOccurrences(of: #""season_number":1"#, with: #""season_number":2"#)
+        if !staleDetail {
+          $0.browse["mp|detail|e1"] = $0.browse["mp|detail|e1"]?
+            .replacingOccurrences(of: #""season_number":1"#, with: #""season_number":2"#)
+        }
+        $0.browse["mp|season-episodes|s1|season1"] = "[\(Self.mpEpisode.replacingOccurrences(of: "e1", with: "native"))]"
+        if conflict {
+          $0.tmdbEpisodes["/api/v1/tmdb/100/1"] = String(Self.twoEpisodeSeason1.dropLast())
+            + #",{"id":13,"season_number":1,"episode_number":3}]"#
+        }
+      }
+      let row = await coordinator.episodePlaybackLookup(for: queued.seasonEpisodes, context: queued.context)
+      XCTAssertEqual(row?.candidates[21]?.first?.id.itemID, conflict || staleDetail ? nil : "e1")
+      XCTAssertEqual(row?.availability[0].allowsTrial, conflict || staleDetail)
+      if !conflict && !staleDetail {
+        await run(coordinator, .episode(queued, accepting: .confirmedOnly))
+        XCTAssertEqual(coordinator.session?.item.id, "e1")
+        coordinator.endCurrentSession()
+      }
+    }
+  }
+
+  private func absoluteEpisodeOnTwoServers() throws -> QueuedEpisode {
+    configureLibraryWithoutEpisodeIDs()
+    let fixture = try absoluteEpisodeFixture()
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaServers = "[\(Self.embyServer(name: "emby", host: Self.lan)),\(Self.embyServer(name: "other", host: Self.wan))]"
+      for (host, id) in [(Self.lan, "first"), (Self.wan, "second")] {
+        let file = #"{"Id":"\#(id)","Type":"Episode","SeriesId":"s1","ParentIndexNumber":1,"IndexNumber":3,"PremiereDate":"2025-05-01"}"#
+        $0.providerSearch["\(host)|tmdb.100"] = Self.series()
+        $0.episodes["\(host)|s1"] = Self.embyEpisodes(file)
+        $0.items["\(host)|s1"] = Self.series()
+        $0.items["\(host)|\(id)"] = file
+      }
+    }
+    return QueuedEpisode(context: context(group: nil), episode: fixture.episode, seasonEpisodes: fixture.seasonEpisodes)
+  }
+
+  func testAbsoluteEpisodeOffersBothServersAndStartsRememberedCopy() async throws {
+    let queued = try absoluteEpisodeOnTwoServers()
+    let api = makeService()
+    let coordinator = makeCoordinator(api)
+    defer {
+      coordinator.endCurrentSession()
+      api.accountData.save([EpisodeFileMemory.Record](), for: .episodeFileMemory)
+    }
+    let row = await coordinator.episodePlaybackLookup(for: [queued.episode], context: queued.context)
+    XCTAssertEqual(row?.candidates[21]?.map(\.item.id), ["first", "second"])
+    let selected = try XCTUnwrap(row?.candidates[21]?.first { $0.item.id == "second" })
+    try await coordinator.setRemembered(selected, context: queued.context, episode: queued.episode, remember: true)
+    let updated = await coordinator.episodePlaybackLookup(for: [queued.episode], context: queued.context)
+    XCTAssertEqual(updated?.candidates[21]?.first?.item.id, "second")
+    XCTAssertTrue(updated?.candidates[21]?.first?.remembered == true)
+    await run(coordinator, .episode(queued, accepting: .confirmedOnly))
+    XCTAssertEqual(coordinator.session?.item.id, "second")
+    XCTAssertEqual(coordinator.session?.connection.serverName, "other")
+  }
+
+  func testAbsoluteEpisodeTriesSecondServerWhenFirstCannotPlay() async throws {
+    let queued = try absoluteEpisodeOnTwoServers()
+    let coordinator = makeCoordinator(makeService())
+    defer { coordinator.endCurrentSession() }
+    PlaybackURLProtocol.stub.configure { $0.playbackInfoByItem["\(Self.lan)|first"] = #"{"MediaSources":[]}"# }
+    await run(coordinator, .episode(queued, accepting: .confirmedOnly))
+    XCTAssertEqual(coordinator.session?.item.id, "second")
+    XCTAssertTrue(PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/first/PlaybackInfo") })
+  }
+
+  func testAbsoluteEpisodeRecomputesWithNewCatalogDuringVerification() async throws {
+    let queued = try absoluteEpisodeOnTwoServers()
+    let coordinator = makeCoordinator(makeService())
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    let stub = PlaybackURLProtocol.stub
+    stub.configure { $0.itemGates["\(Self.wan)|second"] = gate }
+    let lookup = Task { await coordinator.episodePlaybackLookup(for: [queued.episode], context: queued.context) }
+    try await waitUntil { stub.requests().contains { $0.url.path.hasSuffix("/Items/second") } }
+    stub.configure {
+      $0.mediaServers = "[\(Self.embyServer(name: "emby", host: Self.lan)),\(Self.embyServer(name: "new", host: Self.wan))]"
+      $0.episodes["\(Self.wan)|s1"] = Self.embyEpisodes(Self.embyEpisode("replacement", season: 2, episode: 1, tmdb: 21))
+    }
+    let catalog = try await coordinator.playbackServerCatalog(forceRefresh: true)
+    XCTAssertNil(catalog.playableServer(named: "other"))
+    XCTAssertNotNil(catalog.playableServer(named: "new"))
+    gate.signal()
+    let result = await lookup.value
+    XCTAssertEqual(result?.availability.first, .playable(server: "new"))
+    XCTAssertEqual(result?.candidates[21]?.map(\.item.id), ["replacement"])
+  }
+
+  func testAbsoluteEpisodePanelKeepsVerifiedServerWhenOtherTimesOut() async throws {
+    let queued = try absoluteEpisodeOnTwoServers()
+    let coordinator = makeCoordinator(makeService())
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure { $0.itemGates["\(Self.wan)|second"] = gate }
+    let panel = PlaybackPanelRead(timeout: .milliseconds(800))
+    var early: [String]?
+    let row = await coordinator.episodePlaybackLookup(
+      for: [queued.episode], context: queued.context, forceRefresh: true, panel: panel
+    ) { update in
+      if panel.remaining > .zero, let files = update.candidates[21], !files.isEmpty { early = files.map(\.item.id) }
+    }
+    XCTAssertTrue(PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/Items/second") })
+    XCTAssertEqual(early, ["first"])
+    XCTAssertEqual(row?.candidates[21]?.map(\.item.id), ["first"])
+  }
+
+  func testAbsoluteEpisodeCannotReplaceOtherServersNativeFileOrResume() async throws {
+    let direct = Self.embyServer(name: "emby", host: Self.lan)
+    let (coordinator, _, streams) = mpPlayback(servers: [Self.mpLibrary, direct])
+    defer { coordinator.endCurrentSession() }
+    let queued = try absoluteEpisodeFixture()
+    let native = Self.watchedEpisode("original", season: 2, episode: 1, tmdb: 21, position: 480)
+    PlaybackURLProtocol.stub.configure {
+      $0.users = #"[{"Id":"u-a","Name":"A"}]"#
+      $0.bindings = "[\(Self.mpBound()),\(Self.mpBound("emby", server: "emby"))]"
+      $0.providerSearch["\(Self.lan)|tmdb.100"] = Self.series()
+      $0.episodes["\(Self.lan)|s1"] = Self.embyEpisodes(native)
+      $0.items["\(Self.lan)|original"] = native
+      $0.playbackInfo = Self.playbackInfo()
+    }
+    let row = await coordinator.episodePlaybackLookup(for: queued.seasonEpisodes, context: queued.context)
+    XCTAssertEqual(row?.candidates[21]?.map(\.item.id), ["original"])
+    await run(coordinator, .episode(queued, accepting: .confirmedOnly))
+    XCTAssertEqual(coordinator.session?.item.id, "original")
+    XCTAssertEqual(coordinator.session?.startSeconds, 480)
+    XCTAssertTrue(streams.selected.isEmpty)
+  }
+
+  func testAbsoluteEpisodeDoesNotOverrideGroupOrAmbiguousAirDate() async throws {
+    for hasGroup in [true, false] {
+      PlaybackURLProtocol.stub.reset()
+      let (coordinator, _, _) = mpPlayback(admin: false)
+      let queued = try absoluteEpisodeFixture()
+      PlaybackURLProtocol.stub.configure {
+        if hasGroup {
+          $0.tmdbEpisodes["/api/v1/media/groups/100"] = #"[{"id":"alt","name":"其他顺序","group_count":1,"episode_count":3}]"#
+          $0.tmdbEpisodes["/api/v1/media/group/seasons/alt"] = #"[{"season_number":1,"episode_count":3}]"#
+          $0.tmdbEpisodes["/api/v1/tmdb/100/1?episode_group=alt"] =
+            #"[{"id":11,"season_number":1,"episode_number":1},{"id":12,"season_number":1,"episode_number":2},{"id":22,"season_number":1,"episode_number":3,"air_date":"2025-05-01"}]"#
+        } else {
+          $0.tmdbEpisodes["/api/v1/tmdb/100/2"] =
+            #"[{"id":21,"season_number":2,"episode_number":1,"air_date":"2025-05-01"},{"id":22,"season_number":2,"episode_number":2,"air_date":"2025-05-02"}]"#
+        }
+      }
+      let result = await coordinator.episodePlaybackLookup(for: queued.seasonEpisodes, context: queued.context)
+      let row = try XCTUnwrap(result)
+      XCTAssertNil(row.candidates[21]?.first)
+      XCTAssertEqual(row.candidates[22]?.first?.id.itemID, hasGroup ? "e1" : nil)
+      coordinator.endCurrentSession()
+    }
+  }
+
   /// 本人经 MP 只能看到原生编号，默认目录没有 S04。相同的单集在另一组里按总集号显示。
   private func missingFourthSeason(
     count: Int = 19, dates: Bool = true, titles: [(server: String, group: String)] = []
@@ -52199,6 +53083,71 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(mpWrites.count, 4)
     XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/user/current") })
     XCTAssertEqual(bindingRequests.count, 2)
+  }
+
+  func testMPLocalExitRetriesOnlyUnsentStopOnceWithSameSequenceAndSession() async throws {
+    for code: URLError.Code in [.cannotConnectToHost, .notConnectedToInternet, .timedOut, .networkConnectionLost] {
+      PlaybackURLProtocol.stub.reset()
+      let (coordinator, _, session) = try await mpLocalSession()
+      session.itemDidLoadForTesting()
+      session.handleCurrent(.positionConfirmed(980, isPlaying: true))
+      await coordinator.reporterForTesting.waitForQueued()
+      PlaybackURLProtocol.stub.configure {
+        $0.transportFailures["/api/v1/mediaserver/progress"] = code == .notConnectedToInternet ? [code, code] : [code]
+      }
+      coordinator.endCurrentSession()
+      await coordinator.reporterForTesting.waitForQueued()
+      let retried = code == .cannotConnectToHost || code == .notConnectedToInternet
+      XCTAssertEqual(mpEventNames, retried ? ["Start", "Stop", "Stop"] : ["Start", "Stop"])
+      XCTAssertEqual(mpEvents.compactMap { $0["seq"] as? Int }, retried ? [1, 2, 2] : [1, 2])
+      XCTAssertEqual(Set(mpEvents.compactMap { $0["play_session_id"] as? String }), ["local-session"])
+      XCTAssertFalse(mpWrites.contains { $0.url.lastPathComponent == "played" })
+    }
+  }
+
+  func testMPExternalUserDataDoesNotOverwriteAnotherDevicesProgressOnRetry() async throws {
+    try await checkUnsentExternalStop(mode: "userdata", type: "emby")
+  }
+
+  func testMPExternalSessionDoesNotRepeatStopOrReverseManualMark() async throws {
+    for type in ["jellyfin", "emby", "plex"] {
+      PlaybackURLProtocol.stub.reset()
+      try await checkUnsentExternalStop(mode: "session", type: type)
+    }
+  }
+
+  private func checkUnsentExternalStop(mode: String, type: String) async throws {
+    let (coordinator, _, session) = try await mpProgressSession(mode: mode, type: type)
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.positionConfirmed(7000, isPlaying: true))
+    await coordinator.reporterForTesting.waitForQueued()
+    PlaybackURLProtocol.stub.configure {
+      $0.transportFailures["/api/v1/mediaserver/progress"] = [.cannotConnectToHost]
+    }
+    coordinator.endCurrentSession()
+    await coordinator.reporterForTesting.waitForQueued()
+    XCTAssertEqual(mpEventNames, ["Start", "Stop"])
+    XCTAssertFalse(mpWrites.contains { $0.url.lastPathComponent == "played" })
+  }
+
+  func testMPLocalExitDoesNotRetryStopAfterCredentialRotation() async throws {
+    let (coordinator, api, session) = try await mpLocalSession(admin: true)
+    session.itemDidLoadForTesting()
+    session.handleCurrent(.positionConfirmed(980, isPlaying: true))
+    let reporter = coordinator.reporterForTesting
+    await reporter.waitForQueued()
+    PlaybackURLProtocol.stub.configure {
+      $0.transportFailures["/api/v1/mediaserver/progress"] = [.cannotConnectToHost]
+    }
+    coordinator.endCurrentSession()
+    try await waitUntil { self.mpEventNames.last == "Stop" }
+    let original = api.session
+    replacePlaybackAccount(on: api, switchingUser: false)
+    XCTAssertNotEqual(api.session.credentialID, original.credentialID)
+    XCTAssertEqual(api.session.instanceID, original.instanceID)
+    await reporter.waitForQueued()
+    XCTAssertEqual(mpEventNames, ["Start", "Stop"])
+    XCTAssertFalse(mpWrites.contains { $0.url.lastPathComponent == "played" })
   }
 
   func testMPProgressStopRequiresSuccessfulReportedReceiptBeforePlayed() async throws {

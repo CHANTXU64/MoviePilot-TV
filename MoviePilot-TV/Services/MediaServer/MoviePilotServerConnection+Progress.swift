@@ -91,7 +91,8 @@ extension MoviePilotServerConnection {
     }
 
     func send(
-      _ event: PlaybackReportEvent, progress: WatchProgress, isPaused: Bool, tracks: PlaybackTrackIndices
+      _ event: PlaybackReportEvent, progress: WatchProgress, isPaused: Bool, tracks: PlaybackTrackIndices,
+      ending: PlaybackEnd? = nil
     ) async {
       // `/played` 只接受绑定账号。没绑定时已到片尾就按片长上报，由 MP 记为看完。
       let marksByPosition = event == .stopped && progress.completed && client.requiresPersonalBinding && !binding.hasPersonalBinding
@@ -108,8 +109,17 @@ extension MoviePilotServerConnection {
         client_id: PlaybackDevice.id, device_name: "Apple TV", app_version: AppVersionInfo.currentAppVersion(),
         play_method: "DirectPlay")
       do {
-        let receipt: ApiResponse<ProgressReceipt> = try await write(
-          "/mediaserver/progress", body: request, authorization: authorization)
+        let credential = client.scope.apiService?.session.credentialID
+        // 只有本地库会拒绝同一条目已失效的会话。外部 Stop 也可能直接修改已看状态。
+        let retryable = client.server.isMoviePilotLocal && hasServerSession ? ending : nil
+        let receipt: ApiResponse<ProgressReceipt> = try await PlaybackEnd.write(ending: retryable) { retry in
+          if retry {
+            guard writeAuthorization == authorization,
+              credential == client.scope.apiService?.session.credentialID, ending?.canRetry() == true
+            else { throw CancellationError() }
+          }
+          return try await write("/mediaserver/progress", body: request, authorization: authorization)
+        }
         if client.server.isMoviePilotLocal {
           // 新设备取流会替换当前会话。MP 仍可能返回 200，但已拒收旧会话的心跳。
           guard receipt.success == true, receipt.data?.mode == "userdata",
@@ -157,17 +167,17 @@ extension MoviePilotServerConnection {
     isPaused: Bool, tracks: PlaybackTrackIndices
   ) async throws {
     guard case .withProgress(let reports) = stream.reporting, case .progress(let progress) = position else { return }
-    await reports.send(event, progress: progress, isPaused: isPaused, tracks: tracks)
+    await reports.send(event, progress: progress, isPaused: isPaused, tracks: tracks, ending: nil)
   }
 
   func finish(_ ending: PlaybackEnd) async {
     guard case .withProgress(let reports) = ending.stream.reporting, let progress = ending.progress else { return }
-    await reports.send(.stopped, progress: progress, isPaused: true, tracks: ending.tracks)
+    await reports.send(.stopped, progress: progress, isPaused: true, tracks: ending.tracks, ending: ending)
   }
 
   func saveProgress(_ stream: PreparedStream, progress: WatchProgress, tracks: PlaybackTrackIndices) async {
     guard case .withProgress(let reports) = stream.reporting else { return }
-    await reports.send(.progress(.pause), progress: progress, isPaused: true, tracks: tracks)
+    await reports.send(.progress(.pause), progress: progress, isPaused: true, tracks: tracks, ending: nil)
   }
 }
 
@@ -215,7 +225,7 @@ private extension MoviePilotServerConnection.ProgressReports {
     guard result.success == true, result.data == true else { throw APIError.invalidResponse("已看状态未确认") }
   }
 
-  /// 背景写入不触发主动补核，也不能自动重发。保留失败回执里的绑定信息。
+  /// 背景写入不触发主动补核。保留失败回执里的绑定信息。
   private func write<Body: Encodable, Result: Decodable>(
     _ path: String, body: Body, authorization: UUID
   ) async throws -> ApiResponse<Result> {

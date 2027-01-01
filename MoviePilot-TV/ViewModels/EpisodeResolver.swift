@@ -348,8 +348,10 @@ final class EpisodeResolver {
         let round = RefreshRound(
           forced: forceRefresh, allowsPreview: forDisplay && allowsHistoryPreview && !forceRefresh, panel: panel)
         let ids = Set(episodes.compactMap(\.tmdbEpisodeID))
+        // 普通清单各服独立读取，成功结果和在途请求由会话缓存共享。
+        let reads = forceRefresh ? MoviePilotReads(scope: self.scope, context: context, forced: true) : nil
         let native = try await self.episodeLookups(
-          context, catalog: catalog, forceRefresh: forceRefresh, refresh: round, checking: target,
+          context, catalog: catalog, forceRefresh: forceRefresh, refresh: round, reads: reads, checking: target,
           remembering: ids, progressive: onUpdate != nil
         ) { lookups, pending in
           guard let onUpdate else { return }
@@ -361,9 +363,9 @@ final class EpisodeResolver {
         }
         guard !native.isEmpty else { return nil }
         let lookups = try await self.recoverForDisplay(
-          in: native, ids: ids, context: context, catalog: catalog, round: round
+          in: native, ids: ids, context: context, catalog: catalog, round: round, reads: reads, episodes: episodes
         ) { partial in
-          guard let onUpdate, !forceRefresh else { return }
+          guard let onUpdate, !forceRefresh || panel != nil else { return }
           let update = try await self.displayLookup(
             episodes, context: context, lookups: partial, catalog: catalog, forDisplay: forDisplay,
             progressRead: progressRead, round: round, includeParts: panel == nil)
@@ -658,7 +660,7 @@ final class EpisodeResolver {
             context, catalog: catalog, refresh: round, checking: episode, remembering: [id])
           let lookups = EpisodeAvailability.serverFile(episode, lookups: native) != nil ? native
             : try await self.recoverMissing(
-              in: native, ids: [id], context: context, catalog: catalog, round: round)
+              in: native, ids: [id], context: context, catalog: catalog, round: round, episodes: [episode])
           guard let selected = EpisodeAvailability.serverFile(episode, lookups: lookups),
             let current = catalog.playableServer(named: selected.server) else { return nil }
           server = current
@@ -919,7 +921,8 @@ final class EpisodeResolver {
         let native = try await self.episodeIndex(
           selected, on: connection, policy: catalog.itemIDPolicy(on: server.name, for: context),
           refresh: round, target: episode)
-        let index = try await self.recoverIfNeeded(native, for: [candidate.episode], context: selected, round: round)
+        let index = try await self.recoverIfNeeded(native, for: [candidate.episode], context: selected, round: round,
+          targets: [episode])
         guard let current = index.candidates(for: candidate.episode, series: context.tmdbID, on: server)
           .first(where: candidate.stillMatches) else { throw PlaybackError.notFound }
         let fresh = try await self.verifiedFile(current, in: index, on: connection, detail: detail)
@@ -1318,7 +1321,7 @@ final class EpisodeResolver {
     if !provisional, case .openPanel(let target) = choice, let id = target.tmdbEpisodeID,
       !loaded.contains(where: { if case .loaded(let index) = $0 { return index.episodeIDs.contains(id) }; return false }) {
       let fallback = try await recoverMissing(
-        in: loaded, ids: [id], context: context, catalog: catalog, round: round, reads: reads)
+        in: loaded, ids: [id], context: context, catalog: catalog, round: round, reads: reads, episodes: [target])
       if fallback != loaded {
         loaded = fallback
         choice = try await choose(progress, loaded, false)
@@ -1802,29 +1805,34 @@ final class EpisodeResolver {
   /// 补查与本次面板的原生清单共用截止时间。超时只标记仍未核实的服务器，保留可操作的文件。
   private func recoverForDisplay(
     in native: [ServerEpisodeLookup], ids: Set<Int>, context: EpisodePlaybackContext,
-    catalog: PlaybackServerCatalog, round: RefreshRound,
+    catalog: PlaybackServerCatalog, round: RefreshRound, reads: MoviePilotReads?, episodes: [MoviePilotEpisode],
     onPartial: @escaping @MainActor ([ServerEpisodeLookup]) async throws -> Void
   ) async throws -> [ServerEpisodeLookup] {
     guard let panel = round.panel else {
       return try await recoverMissing(
-        in: native, ids: ids, context: context, catalog: catalog, round: round, onPartial: onPartial)
+        in: native, ids: ids, context: context, catalog: catalog, round: round, reads: reads, episodes: episodes,
+        onPartial: onPartial)
     }
     var visible = native
+    var completed: [ServerEpisodeLookup]?
     if panel.remaining > .zero {
       let result: Result<[ServerEpisodeLookup], Error>? = await PlaybackMetadataLookup.withinTimeout(panel.remaining) {
         do {
           return .success(try await self.recoverMissing(
-            in: native, ids: ids, context: context, catalog: catalog, round: round
+            in: native, ids: ids, context: context, catalog: catalog, round: round, reads: reads, episodes: episodes,
+            onVerified: { completed = $0 }
           ) { update in
             try self.scope.check()
             visible = update
-            try await onPartial(update)
+            // 强刷期间只发布各服原生和剧集组都已核对完的结果。
+            if !round.forced || completed != nil { try await onPartial(update) }
           })
         } catch { return .failure(error) }
       }
       if let result { return try result.get() }
     }
     try scope.check()
+    if let completed { return completed }
     return visible.map { lookup in
       guard case .loaded(var index) = lookup, index.checkingGroups || index.needsRecovery(for: ids) else { return lookup }
       index.checkingGroups = false
@@ -1836,6 +1844,7 @@ final class EpisodeResolver {
   private func recoverMissing(
     in original: [ServerEpisodeLookup], ids: Set<Int>, context: EpisodePlaybackContext,
     catalog: PlaybackServerCatalog, round: RefreshRound, reads: MoviePilotReads? = nil,
+    episodes: [MoviePilotEpisode] = [], onVerified: ([ServerEpisodeLookup]) -> Void = { _ in },
     onPartial: @MainActor ([ServerEpisodeLookup]) async throws -> Void = { _ in }
   ) async throws -> [ServerEpisodeLookup] {
     var lookups = original
@@ -1854,10 +1863,12 @@ final class EpisodeResolver {
     guard !pending.isEmpty else { return original }
     if checking { try await onPartial(lookups) }
     let reads = reads ?? MoviePilotReads(scope: scope, context: context, forced: round.forced)
+    var directories: [Int: EpisodeGroupRecovery] = [:]
     for position in pending {
       guard case .loaded(let native) = lookups[position] else { continue }
       let missing = ids.subtracting(native.episodeIDs)
-      let result = try await recover(native, context: context, round: round, reads: reads, seeking: missing) { partial in
+      let result = try await recover(native, context: context, round: round, reads: reads, seeking: missing,
+        directoryReady: { directories[position] = $0 }) { partial in
         guard native.checkingGroups, !missing.isDisjoint(with: partial.uncertain.keys) else { return }
         var update = lookups
         update[position] = .loaded(partial)
@@ -1867,16 +1878,103 @@ final class EpisodeResolver {
       lookups[position] = try await applyingMemory(
         to: [.loaded(result)], for: added, context: context, targets: catalog.playable, panel: round.panel)[0]
     }
+    // 所有服务器都按原有规则选完后才补缺。慢请求或读不到资料时保留完整的原结果。
+    var missing = ids
+    for case .loaded(let index) in lookups { missing.subtract(index.episodeIDs) }
+    guard !missing.isEmpty, !directories.isEmpty, !episodes.isEmpty else { return lookups }
+    let targets = episodes.filter { $0.tmdbEpisodeID.map(missing.contains) == true }
+    guard context.episodeGroup != nil || targets.contains(where: { $0.seasonNumber > 1 }) else { return lookups }
+    onVerified(lookups)
+    if missing.count < ids.count { try await onPartial(lookups) }
+    // 缺集由全服原生和剧集组结果一次确定。各服共用时限，按原位置回填，不按响应先后选片。
+    let panel = round.panel
+    try await withThrowingTaskGroup(of: (Int, ServerEpisodeIndex).self) { group in
+      for position in pending {
+        guard let directory = directories[position], case .loaded(let index) = lookups[position] else { continue }
+        group.addTask { [missing] in
+          let extra = try await self.supplementAbsolute(
+            index, directory: directory, reads: reads, ids: missing, episodes: targets, context: context,
+            panel: panel, remembering: true)
+          return (position, extra)
+        }
+      }
+      for try await (position, extra) in group {
+        try scope.check()
+        guard !missing.isDisjoint(with: extra.episodeIDs) else { continue }
+        lookups[position] = .loaded(extra)
+        if panel != nil {
+          onVerified(lookups)
+          if !group.isEmpty { try await onPartial(lookups) }
+        }
+      }
+    }
     return lookups
+  }
+
+  /// 总集号只提供线索。文件详情核实后才改变缺集、试看和队列判断。
+  private func supplementAbsolute(
+    _ index: ServerEpisodeIndex, directory: EpisodeGroupRecovery, reads: MoviePilotReads,
+    ids: Set<Int>, episodes: [MoviePilotEpisode], context: EpisodePlaybackContext, panel: PlaybackPanelRead?,
+    remembering: Bool = false
+  ) async throws -> ServerEpisodeIndex {
+    guard !ids.isEmpty, index.needsRecovery(for: ids),
+      let server = serverPool.currentServer(named: index.serverName) else { return index }
+    let limit = min(panel?.remaining ?? PlaybackMetadataLookup.timeout, reads.absoluteTimeRemaining)
+    guard limit > .zero else { return index }
+    let positions = context.episodeGroup == nil ? episodes.filter { $0.tmdbEpisodeID.map(ids.contains) == true } : []
+    @MainActor @Sendable
+    func verifiedIndex() async throws -> ServerEpisodeIndex {
+      let proposal = try await directory.addingAbsoluteEpisodes(
+        to: index, reads: reads.absoluteLookup(), seeking: ids, targets: positions)
+      let added = ids.intersection(proposal.episodeIDs).subtracting(index.episodeIDs)
+      guard !added.isEmpty else { return index }
+      let files = added.sorted().flatMap { proposal.candidates(for: $0, series: context.tmdbID, on: server) }
+      return try await self.serverPool.withConnection(to: server, panel: panel) { connection in
+        let checks = try await EpisodeMatchLoader.readBatch(Array(files.indices)) { offset in
+          _ = try await self.verifiedFile(files[offset], in: proposal, on: connection)
+        }
+        try self.scope.check()
+        try self.serverPool.checkDestination(server.destination)
+        var verified: [Int: [ServerEpisodeIndex.UncertainFile]] = [:]
+        for (offset, candidate) in files.enumerated() {
+          if case .failure(let error)? = checks[offset] { try PlaybackServerPool.rethrowIfInterrupted(error) }
+          guard case .success? = checks[offset], let match = candidate.match,
+            proposal.recoveryEvidence[candidate.item.id]?.verified == true else { continue }
+          verified[candidate.episode, default: []].append(.init(item: candidate.item, match: match))
+        }
+        var result = index
+        for (id, choices) in verified {
+          result.addRecovered(choices, for: id, evidence: proposal.recoveryEvidence)
+        }
+        guard remembering else { return result }
+        return try await self.applyingMemory(to: result, for: Set(verified.keys), context: context, on: connection)
+      }
+    }
+    let result: Result<ServerEpisodeIndex, Error>? = await PlaybackMetadataLookup.withinTimeout(limit) {
+      do { return .success(try await verifiedIndex()) }
+      catch { return .failure(error) }
+    }
+    try scope.check()
+    do { return try result?.get() ?? index }
+    catch {
+      try PlaybackServerPool.rethrowIfInterrupted(error)
+      return index
+    }
   }
 
   /// 指定的文件或队列目标先查本服，其他季的遗漏不阻塞已经命中的集。
   private func recoverIfNeeded(
     _ native: ServerEpisodeIndex, for ids: Set<Int>, context: EpisodePlaybackContext, round: RefreshRound?,
-    reads: MoviePilotReads? = nil
+    reads: MoviePilotReads? = nil, targets: [MoviePilotEpisode]
   ) async throws -> ServerEpisodeIndex {
     guard native.needsRecovery(for: ids) else { return native }
-    return try await recover(native, context: context, round: round, reads: reads, seeking: ids)
+    let reads = reads ?? MoviePilotReads(scope: scope, context: context, forced: round?.forced == true)
+    var directory: EpisodeGroupRecovery?
+    let result = try await recover(native, context: context, round: round, reads: reads, seeking: ids,
+      directoryReady: { directory = $0 })
+    guard !targets.isEmpty, let directory else { return result }
+    return try await supplementAbsolute(result, directory: directory, reads: reads,
+      ids: ids.subtracting(result.episodeIDs), episodes: targets, context: context, panel: round?.panel)
   }
 
   private func previousRecovery(for index: ServerEpisodeIndex, series: Int) -> EpisodeGroupRecovery.Previous? {
@@ -1929,7 +2027,8 @@ final class EpisodeResolver {
 
   private func recover(
     _ native: ServerEpisodeIndex, context: EpisodePlaybackContext, round: RefreshRound?, reads: MoviePilotReads?,
-    seeking ids: Set<Int>, onPartial: @MainActor (ServerEpisodeIndex) async throws -> Void = { _ in }
+    seeking ids: Set<Int>, directoryReady: (EpisodeGroupRecovery) -> Void = { _ in },
+    onPartial: @MainActor (ServerEpisodeIndex) async throws -> Void = { _ in }
   ) async throws -> ServerEpisodeIndex {
     var index = native
     previousRecovery(for: index, series: context.tmdbID)?.apply(to: &index)
@@ -1952,7 +2051,9 @@ final class EpisodeResolver {
       let unverified = Set(native.unplacedFiles.compactMap { file in
         native.previousRecoveryIDs[file.id] == nil ? nil : file.seasonNumber
       })
-      return EpisodeGroupRecovery.unavailable(unverified).applying(to: native, hints: .init())
+      let directory = EpisodeGroupRecovery.unavailable(unverified)
+      if manual == nil { directoryReady(directory) }
+      return directory.applying(to: native, hints: .init())
     }
     // 直连已按路径查过整理记录，不再发起中转专用的无路径线索查询。
     let needsHints = manual == nil && native.unplacedFiles.contains { $0.path?.nilIfBlank == nil }
@@ -1991,6 +2092,7 @@ final class EpisodeResolver {
       proof.excludedGroups = proof.fallbackGroups
       evidence[season] = proof
     }
+    if manual == nil { directoryReady(directory) }
     let result = directory.applying(
       to: native, hints: hints ?? .init(), manual: manual != nil,
       unverified: seasons.filter { evidence[$0]?.verified != true },
@@ -2591,15 +2693,18 @@ final class EpisodeResolver {
   /// 播放中的当前服务器上这部剧的集索引，ID 核对规则按当前的服务器配置。
   private func sessionEpisodeIndex(
     _ context: EpisodePlaybackContext, on connection: any MediaServerConnection, forceRefresh: Bool = false,
-    checking target: MoviePilotEpisode? = nil, remembering ids: Set<Int> = [], reads: MoviePilotReads? = nil
+    checking target: MoviePilotEpisode? = nil, remembering ids: Set<Int> = [], reads: MoviePilotReads? = nil,
+    episodes: [MoviePilotEpisode] = []
   ) async throws -> SessionIndex {
     try await serverPool.withEpisodeConnection(from: connection) { catalog, connection in
       let policy = catalog.itemIDPolicy(on: connection.serverName, for: context)
       let round = RefreshRound(forced: forceRefresh)
+      // 刷新文件清单不要求丢弃有效分集表。播完追更时由导航提供本轮的指定季刷新策略。
       let native = try await self.episodeIndex(
         context, on: connection, policy: policy, refresh: round, reads: reads, target: target)
       let requested = target?.tmdbEpisodeID.map { Set([$0]) } ?? ids
-      let index = try await self.recoverIfNeeded(native, for: requested, context: context, round: round, reads: reads)
+      let index = try await self.recoverIfNeeded(native, for: requested, context: context, round: round, reads: reads,
+        targets: target.map { [$0] } ?? episodes)
       let checked = try await self.applyingMemory(to: index, for: requested, context: context, on: connection)
       return SessionIndex(index: checked, policy: policy, connectionID: connection.cacheIdentity)
     }
@@ -2832,7 +2937,8 @@ final class EpisodeResolver {
           manual = RefreshRound(forced: false)
           manual?.manualGroup = match.episodeGroup
         }
-        let raw = try await self.recoverIfNeeded(native, for: [tmdbEpisodeID], context: queued.context, round: manual)
+        let raw = try await self.recoverIfNeeded(native, for: [tmdbEpisodeID], context: queued.context, round: manual,
+          targets: [queued.episode])
         let index = choice?.remembered == true
           ? try await self.applyingMemory(to: raw, for: [tmdbEpisodeID], context: queued.context, on: connection) : raw
         guard let current = index.candidates(
@@ -2938,7 +3044,8 @@ final class EpisodeResolver {
         // 原生未命中仍须强刷，不能让旧清单中的按组推测遮住刚入库的文件。
         let native = candidates.compactMap { lookups[$0.name] }
         let results = try await recoverMissing(
-          in: native, ids: [tmdbEpisodeID], context: queued.context, catalog: catalog, round: cachedRound)
+          in: native, ids: [tmdbEpisodeID], context: queued.context, catalog: catalog, round: cachedRound,
+          episodes: [queued.episode])
         var recovered: [PlaybackServer] = []
         for case .loaded(let index) in results {
           guard let server = candidates.first(where: { $0.name == index.serverName }),
@@ -2947,9 +3054,11 @@ final class EpisodeResolver {
           verified[server.name] = index
           if index.episodeIDs.contains(tmdbEpisodeID) { recovered.append(server) }
         }
+        let remembered = EpisodeAvailability.rememberedFile(tmdbEpisodeID, lookups: results)?.server
         servers = recovered.sorted { lhs, rhs in
           func rank(_ server: PlaybackServer) -> Int {
-            verified[server.name]?.uncertainEpisodes(tmdbEpisodeID: tmdbEpisodeID).first?.match.credibilityRank ?? .max
+            if server.name == remembered { return .min }
+            return verified[server.name]?.uncertainEpisodes(tmdbEpisodeID: tmdbEpisodeID).first?.match.credibilityRank ?? .max
           }
           return rank(lhs) < rank(rhs)
         }
@@ -3098,7 +3207,7 @@ final class EpisodeResolver {
     /// 重新读取条目时未能确认索引里的匹配，需要刷新集索引。
     var foundStale = false
     /// 只知道条目 ID、条目上又没有编号，要按集索引核对。
-    var needsIndex = false
+    var detailForIndex: ServerMediaItem?
 
     /// 都没播成时报给用户的原因：读取失败在前（稍后重试可能就好），不能直连在后；都没有时为 nil。
     var error: Error? { failure ?? unsupported }
@@ -3108,7 +3217,7 @@ final class EpisodeResolver {
     case prepared(PlaybackPlan)
     case stale(PlaybackError?)
     case missingEpisodeID
-    case needsIndex
+    case needsIndex(ServerMediaItem)
   }
 
   /// 通用起播许可不覆盖编号冲突。只有用户在面板明确选择的文件才能播放。
@@ -3158,7 +3267,7 @@ final class EpisodeResolver {
         case .changed: return .stale(nil)
         case .recoveryDateConflict: return .stale(Self.recoveryDateChanged)
         case .lostEpisodeID: return .missingEpisodeID
-        case .needsIndex: return .needsIndex
+        case .needsIndex: return .needsIndex(detail)
         }
       }
       switch result {
@@ -3168,8 +3277,8 @@ final class EpisodeResolver {
       case .success(.stale(let reason)):
         attempt.foundStale = true
         attempt.missingIdentity = attempt.missingIdentity ?? reason
-      case .success(.needsIndex):
-        attempt.needsIndex = true
+      case .success(.needsIndex(let detail)):
+        attempt.detailForIndex = detail
       case .success(.missingEpisodeID):
         attempt.foundStale = true
         attempt.missingIdentity = .episodeUnavailable(
@@ -3185,11 +3294,18 @@ final class EpisodeResolver {
     return attempt
   }
 
+  /// 重新读取时已确认队列条目消失或指向另一集，且同集的其他副本也无法接替。
+  struct StaleQueueItem: LocalizedError {
+    let reason: PlaybackError
+    var errorDescription: String? { reason.errorDescription }
+  }
+
   /// 播放中换到另一集：先试要求的条目；它已经不在、对不上、没有编号要按集索引核对、读取失败或不能直连时，
   /// 才读集索引，试同一集在这台服务器上的其他条目（要求的条目过时了就重读集索引）。
   /// 都没播成时：有读取失败或不能直连就报它；否则按集索引说明（没读全时说是哪一步失败，见 `ServerEpisodeIndex.availability`）。
   func prepareSwitchedEpisode(
-    _ itemID: String, _ queued: QueuedEpisode, on connection: any MediaServerConnection
+    _ itemID: String, _ queued: QueuedEpisode, on connection: any MediaServerConnection,
+    gap: QueuedEpisode.GapFallback? = nil
   ) async throws -> PlaybackPlan {
     try scope.check()
     guard let tmdbEpisodeID = queued.episode.tmdbEpisodeID else {
@@ -3198,25 +3314,39 @@ final class EpisodeResolver {
     let requested = try await self.prepareFirstPlayable(
       [ServerMediaItem(id: itemID, kind: .episode)], on: connection, episode: queued, tmdbEpisodeID: tmdbEpisodeID)
     if let prepared = requested.prepared { return prepared }
-    // 要求的条目是包含多集的文件（记着的是第一集的编号），或者没有编号（按整理记录、季号集号对上的）时，
-    // 上面按单集编号核对不过；按集索引记的样子再核对一次。缓存的集索引核对不过时重读一次。
-    var refreshed = requested.foundStale
+    // 无编号和合并文件要按当前索引核实。手动切集时，旧依据只用于判断文件失效，
+    // 临时读不到补查结果不能作为跳到另一集的依据。
+    var supplemental: EpisodeFileJudgement?
+    var stale = requested.foundStale
+    var unconfirmedDate = false
+    if case .adjacent(_, let judgement) = gap, let file = judgement.file, let detail = requested.detailForIndex {
+      supplemental = judgement
+      let fresh = connection.playbackDetail(detail, matching: file)
+      let date = judgement.recoveryDates.conflict(with: fresh)
+      stale = !ServerEpisodeIndex.matchesDirectFile(file, fresh, matchedEpisode: false)
+      if let owner = judgement.listedSeriesID, let current = fresh.seriesID, owner != current { stale = true }
+      if case .differs? = date { stale = true }
+      unconfirmedDate = !stale && date == .unknown
+    }
+    var refreshed = stale
     var index: ServerEpisodeIndex
     var alternate: EpisodeAttempt
     repeat {
       do {
         index = try await sessionEpisodeIndex(queued.context, on: connection, forceRefresh: refreshed, checking: queued.episode).index
-      } catch let error where !(error is CancellationError) {
+      } catch {
+        try PlaybackServerPool.rethrowIfInterrupted(error)
         throw requested.error ?? error
       }
       let alternates = index.playableEpisodes(tmdbEpisodeID: tmdbEpisodeID, forQueue: true).filter {
-        requested.needsIndex || $0.id != itemID || $0.tmdbEpisodeID != tmdbEpisodeID
+        requested.detailForIndex != nil || $0.id != itemID || $0.tmdbEpisodeID != tmdbEpisodeID
       }
       alternate = try await self.prepareFirstPlayable(
         alternates, on: connection, episode: queued, tmdbEpisodeID: tmdbEpisodeID,
         index: index)
       if let prepared = alternate.prepared { return prepared }
-      guard !refreshed, alternate.foundStale else { break }
+      if supplemental?.recovery?.superseded == true { stale = true }
+      guard !refreshed, alternate.foundStale || (supplemental != nil && alternates.isEmpty) else { break }
       refreshed = true
     } while true
     if let error = requested.failure ?? alternate.failure ?? requested.unsupported ?? alternate.unsupported {
@@ -3225,23 +3355,28 @@ final class EpisodeResolver {
     let availability = index.availability(of: tmdbEpisodeID)
     if case .failed(let reason) = availability { throw PlaybackError.episodeUnavailable(reason) }
     if let missingIdentity = requested.missingIdentity ?? alternate.missingIdentity { throw missingIdentity }
+    if unconfirmedDate { throw PlaybackError.episodeUnavailable("暂时无法根据播出日期确认这一集，请稍后重试") }
+    let reason: PlaybackError
     switch availability {
     case .uncertain(let server, let match) where match.requiresManualConfirmation:
       throw PlaybackError.episodeUnavailable(match.queueConflictMessage(server: server))
     case .playable, .uncertain, .notOnServer:
-      throw PlaybackError.episodeUnavailable("媒体服务器“\(connection.serverName)”上已经找不到这一集")
+      reason = .episodeUnavailable("媒体服务器“\(connection.serverName)”上已经找不到这一集")
     case .checking(let server, _):
       // 播放器里不会自动更新，请用户稍后再试。
       throw PlaybackError.episodeUnavailable(EpisodeAvailability.checkingQueueMessage(server: server))
     case let other:
-      throw PlaybackError.episodeUnavailable(other.message ?? EpisodeAvailability.notOnServerMessage)
+      reason = .episodeUnavailable(other.message ?? EpisodeAvailability.notOnServerMessage)
     }
+    if stale { throw StaleQueueItem(reason: reason) }
+    throw reason
   }
 
   // MARK: - 播放队列（上一集、下一集）
 
   func adjacentEpisode(
-    _ direction: EpisodeNavigator.Direction, from playback: PreparedPlayback, refresh: Bool = false
+    _ direction: EpisodeNavigator.Direction, from playback: PreparedPlayback, refresh: Bool = false,
+    includeAbsolute: Bool = true
   ) async throws -> EpisodeNavigator.Outcome {
     try scope.check()
     guard let queued = playback.episode else { return .end }
@@ -3287,7 +3422,8 @@ final class EpisodeResolver {
       status: { [weak self] episode in
         guard let self else { throw CancellationError() }
         return try await self.queueStatus(
-          episode, context: queued.context, current: playback.connection, currentIndex: refreshedIndex, reads: reads)
+          episode, context: queued.context, current: playback.connection, currentIndex: refreshedIndex,
+          reads: reads, includeAbsolute: includeAbsolute)
       })
   }
 
@@ -3332,7 +3468,7 @@ final class EpisodeResolver {
       list = known
     }
     let current = ServerEpisodeLookup.loaded(try await sessionEpisodeIndex(
-      queued.context, on: playback.connection, remembering: Set(list.compactMap(\.tmdbEpisodeID))).index)
+      queued.context, on: playback.connection, remembering: Set(list.compactMap(\.tmdbEpisodeID)), episodes: list).index)
     return try await EpisodeNavigator.playableEntries(in: list, discProgram: queued.discProgram) { episode in
       EpisodeQueueStatus.onCurrentServer(episode, lookup: current) ?? .absent
     }
@@ -3369,7 +3505,7 @@ final class EpisodeResolver {
   /// `currentIndex` 是刚重读到的当前服务器的集索引（播完时），没有时读缓存。
   private func queueStatus(
     _ episode: MoviePilotEpisode, context: EpisodePlaybackContext, current: any MediaServerConnection,
-    currentIndex: SessionIndex?, reads: MoviePilotReads
+    currentIndex: SessionIndex?, reads: MoviePilotReads, includeAbsolute: Bool
   ) async throws -> EpisodeQueueStatus {
     try await serverPool.withEpisodeConnection(from: current) { catalog, current in
       var currentLookup: ServerEpisodeLookup
@@ -3388,8 +3524,11 @@ final class EpisodeResolver {
           currentLookup = .failed(server: current.serverName, message: PlaybackError.message(for: error))
         }
       }
+      var directory: EpisodeGroupRecovery?
       if case .loaded(let index) = currentLookup, let id = episode.tmdbEpisodeID {
-        let matched = try await self.recoverIfNeeded(index, for: [id], context: context, round: nil, reads: reads)
+        let matched = index.needsRecovery(for: [id])
+          ? try await self.recover(index, context: context, round: nil, reads: reads, seeking: [id],
+            directoryReady: { directory = $0 }) : index
         currentLookup = .loaded(try await self.applyingMemory(to: matched, for: [id], context: context, on: current))
       }
       if let status = EpisodeQueueStatus.onCurrentServer(episode, lookup: currentLookup) { return status }
@@ -3399,7 +3538,19 @@ final class EpisodeResolver {
         others = try await self.recoverMissing(
           in: others, ids: [id], context: context, catalog: catalog, round: RefreshRound(forced: false), reads: reads)
       }
-      return EpisodeQueueStatus.resolve(episode, current: currentLookup, others: others)
+      let original = EpisodeQueueStatus.resolve(episode, current: currentLookup, others: others)
+      switch original {
+      case .absent, .unmatched:
+        if includeAbsolute, let directory, let id = episode.tmdbEpisodeID, case .loaded(let index) = currentLookup {
+          let extra = try await self.supplementAbsolute(index, directory: directory, reads: reads,
+            ids: [id], episodes: [episode], context: context, panel: nil, remembering: true)
+          if let file = extra.playableEpisode(tmdbEpisodeID: id) {
+            return .supplemental(file, extra.judgement(of: file, as: id))
+          }
+        }
+      default: break
+      }
+      return original
     }
   }
 }

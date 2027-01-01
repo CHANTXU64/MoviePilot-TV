@@ -263,6 +263,7 @@ nonisolated struct EpisodeGroupRecovery: Sendable {
 
     @MainActor var verified: Bool {
       !superseded && !native.fallback && !groups.isRefreshFallback && fallbackGroups.isSubset(of: excludedGroups)
+        && !lists.contains { $0.key.episodeGroup == nil && $0.value.isRefreshFallback }
     }
 
     @MainActor func check() throws {
@@ -496,6 +497,128 @@ nonisolated struct EpisodeGroupRecovery: Sendable {
       }
     }
     for (id, files) in candidates { result.addRecovered(files, for: id, evidence: proofs) }
+    return result
+  }
+
+  struct AbsoluteSeason {
+    let episodes: [Int: TmdbEpisode]
+    private let airDays: [Int?: [TmdbEpisode]]
+
+    init?(_ list: [TmdbEpisode], season: Int, count: Int?) {
+      guard list.count == count, !list.isEmpty else { return nil }
+      var rows: [Int: TmdbEpisode] = [:]
+      var ids = Set<Int>()
+      for row in list {
+        guard row.seasonNumber == season, let id = row.id, id > 0, ids.insert(id).inserted,
+          let number = row.episodeNumber, (1...list.count).contains(number), rows[number] == nil else { return nil }
+        rows[number] = row
+      }
+      episodes = rows
+      airDays = Dictionary(grouping: list) { AirDateCheck.day($0.airDate)?.number }
+    }
+
+    /// 详情可能给出与清单不同的日期。只保留日期容差范围会重叠的竞争集，避免每份文件遍历整季。
+    func dates(for episode: TmdbEpisode, matching file: ServerMediaItem) -> Dates? {
+      guard airDays[nil] == nil, let date = episode.airDate, let day = AirDateCheck.day(date)?.number,
+        AirDateCheck.compare(server: file.premiereDate, moviePilot: date) == .matches else { return nil }
+      let margin = AirDateCheck.toleranceDays * 2
+      var rivals = Set<String>()
+      for nearby in (day - margin)...(day + margin) {
+        for other in airDays[nearby] ?? [] where other.id != episode.id {
+          guard let value = other.airDate, Dates.rulesOut(value, for: file.premiereDate) else { return nil }
+          rivals.insert(value)
+        }
+      }
+      return .init(values: [date], alternatives: rivals)
+    }
+  }
+
+  /// 只处理原生编号缺位、且其他剧集组也没有解释的单集。文件可能全放在第一季，
+  /// 也可能已按季存放但仍使用从第 1 季起算的连续集号。
+  @MainActor
+  func addingAbsoluteEpisodes(
+    to index: ServerEpisodeIndex, reads: MoviePilotReads, seeking ids: Set<Int>, targets: [MoviePilotEpisode]
+  ) async throws -> ServerEpisodeIndex {
+    let positions = Set(targets.compactMap { episode in
+      episode.episodeNumber.map { Position(season: episode.seasonNumber, number: $0) }
+    })
+    guard targets.isEmpty || positions.contains(where: { $0.season > 1 }) else { return index }
+    let pending = index.recoveryInputs.filter { input in
+      let file = input.item
+      return (input.restriction == nil || input.restriction == .needsDate) && file.tmdbEpisodeID == nil
+        && input.position.season > 0 && input.position.number > 1
+        && ServerEpisodeIndex.SeasonCopy(file, listedSeriesIDs: index.listedSeriesIDs).seriesID != nil
+        && (file.episodeNumberEnd == nil || file.episodeNumberEnd == file.episodeNumber)
+        && AirDateCheck.day(file.premiereDate) != nil && entries[input.position] == nil
+        && index.nativeEvidence[input.position.season] != nil
+        && !index.recoveryFailures.contains(input.position.season)
+    }
+    guard !pending.isEmpty else { return index }
+    let catalog: [TmdbSeason]
+    do { catalog = try await reads.seasons(episodeGroup: nil) }
+    catch {
+      try Task.checkCancellation()
+      return index
+    }
+    let candidates = Self.absolutePositions(pending, catalog: catalog).filter {
+      positions.isEmpty || positions.contains(Position(season: $0.season, number: $0.number))
+    }
+    guard !candidates.isEmpty else { return index }
+    let seasons = Set(candidates.map(\.season))
+    let keys = seasons.sorted().map { EpisodeListKey(episodeGroup: nil, season: $0) }
+    let tables = try await EpisodeMatchLoader.readBatch(keys) { try await reads.seasonList($0) }
+    var verified: [Int: AbsoluteSeason] = [:]
+    for (key, value) in tables {
+      guard let list = try? value.get() else { continue }
+      let count = catalog.first { $0.season_number == key.season }?.episode_count
+      verified[key.season] = AbsoluteSeason(list, season: key.season, count: count)
+    }
+    var files: [Int: [ServerEpisodeIndex.UncertainFile]] = [:]
+    var proofs: [String: Evidence] = [:]
+    var evidence: [Int: [Int: Evidence]] = [:]
+    for candidate in candidates {
+      let source = candidate.input.position
+      let file = candidate.input.item
+      guard let count = catalog.first(where: { $0.season_number == source.season })?.episode_count, source.number > count,
+        let target = verified[candidate.season], let episode = target.episodes[candidate.number],
+        let id = episode.id, ids.contains(id), let dates = target.dates(for: episode, matching: file)
+      else { continue }
+      if evidence[source.season]?[candidate.season] == nil {
+        evidence[source.season, default: [:]][candidate.season] = reads.evidence(
+          for: source.season, native: index.nativeEvidence[source.season], manualGroup: nil,
+          absoluteSeason: candidate.season, catalog: catalog)
+      }
+      guard var proof = evidence[source.season]?[candidate.season], proof.verified else { continue }
+      proof.dates = dates
+      proofs[file.id] = proof
+      let match = UncertainEpisodeMatch(
+        season: source.season, episode: source.number, episodeGroup: nil, airDate: .matches, recovery: .dated)
+      files[id, default: []].append(.init(item: file, match: match))
+    }
+    var result = index
+    for (id, choices) in files { result.addRecovered(choices, for: id, evidence: proofs) }
+    return result
+  }
+
+  private static func absolutePositions(
+    _ inputs: [Input], catalog: [TmdbSeason]
+  ) -> [(input: Input, season: Int, number: Int)] {
+    guard catalog.allSatisfy({ $0.subscriptionSeason != nil }) else { return [] }
+    let regular = catalog.compactMap { row in row.season_number.map { (season: $0, count: row.episode_count) } }
+      .filter { $0.season > 0 }.sorted { $0.season < $1.season }
+    guard regular.count > 1, Set(regular.map(\.season)).count == regular.count else { return [] }
+    var result: [(Input, Int, Int)] = []
+    var offset = 0
+    for (index, row) in regular.enumerated() {
+      guard row.season == index + 1, let count = row.count, count > 0, count <= Int.max - offset else { break }
+      if offset > 0 {
+        for input in inputs where input.position.season == 1 || input.position.season == row.season {
+          let local = input.position.number - offset
+          if local > 0, local <= count { result.append((input, row.season, local)) }
+        }
+      }
+      offset += count
+    }
     return result
   }
 

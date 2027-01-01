@@ -177,6 +177,30 @@ struct PlaybackEnd: Sendable {
   /// 首帧前失败的版本只上报停止，没有可写回的观看进度。
   let progress: WatchProgress?
   let tracks: PlaybackTrackIndices
+  var canRetry: @MainActor @Sendable () -> Bool = { true }
+
+  @MainActor func checkRetry() throws {
+    try Task.checkCancellation()
+    guard canRetry() else {
+      Logger.info("[Playback] 退出上报已失效，跳过进度补发")
+      throw CancellationError()
+    }
+  }
+
+  /// 仅退出时给未建连的进度请求一次机会。超时、断流和服务端回执都不能证明写入未生效。
+  @MainActor static func write<T>(
+    ending: Self?, _ send: @MainActor (_ retry: Bool) async throws -> T
+  ) async throws -> T {
+    do {
+      return try await send(false)
+    } catch APIError.networkError(let cause) {
+      guard let ending, APIError.failedBeforeSending(cause) else { throw APIError.networkError(cause) }
+      try ending.checkRetry()
+      try await Task.sleep(for: .milliseconds(500))
+      try ending.checkRetry()
+      return try await send(true)
+    }
+  }
 }
 
 /// 连接级能力：建立连接时已知，给协调器、详情页和首页用。
@@ -633,7 +657,10 @@ protocol PlaybackProgressReporting: Sendable {
   func playbackResumed()
   /// 仅发布明确的进度限制，临时等待账号或版本核实不代表本次停写。
   var progressNotices: AnyPublisher<String?, Never> { get }
-  func send(_ event: PlaybackReportEvent, progress: WatchProgress, isPaused: Bool, tracks: PlaybackTrackIndices) async
+  func send(
+    _ event: PlaybackReportEvent, progress: WatchProgress, isPaused: Bool, tracks: PlaybackTrackIndices,
+    ending: PlaybackEnd?
+  ) async
 }
 
 /// 选定版本、可以交给播放器的流。

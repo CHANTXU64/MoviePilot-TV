@@ -278,6 +278,12 @@ nonisolated struct QueuedEpisode: Equatable, Sendable {
   var discProgram: DiscEpisodeProgram?
   /// 前面播过的离散合并集，只有沿下一集前进时传递，手选一集时清空。
   var previouslyCovered: Set<Int> = []
+  /// 仅相邻集导航补入的文件允许跨缺集回退。手选具体集数没有回退目标。
+  enum GapFallback: Equatable, Sendable {
+    case adjacent(EpisodeNavigator.Direction, EpisodeFileJudgement)
+    case autoplay
+  }
+  var gapFallback: GapFallback?
   /// 冻结按下播放时的目标。优先副本、轨道选择和确认风险各有独立的含义。
   enum Intent: Equatable, Sendable {
     case episode
@@ -716,6 +722,7 @@ nonisolated struct EpisodePlaybackLookup: Equatable, Sendable {
 nonisolated enum EpisodeQueueStatus: Equatable, Sendable {
   /// 当前服务器上能播（含只按季号集号对上的，接着播时不打断）
   case playable(ServerMediaItem)
+  case supplemental(ServerMediaItem, EpisodeFileJudgement)
   /// 当前服务器上确认没有，第一台有的是 `server`
   case elsewhere(server: String)
   /// 确认哪台服务器上都没有，可以跳过
@@ -769,10 +776,11 @@ nonisolated struct EpisodeQueueEntry: Equatable, Sendable {
   let seasonEpisodes: [MoviePilotEpisode]
   var previouslyCovered: Set<Int> = []
   var discProgram: DiscEpisodeProgram?
+  var gapFallback: QueuedEpisode.GapFallback?
 
   func queued(in context: EpisodePlaybackContext) -> QueuedEpisode {
     QueuedEpisode(context: context, episode: episode, seasonEpisodes: seasonEpisodes,
-      discProgram: discProgram, previouslyCovered: previouslyCovered)
+      discProgram: discProgram, previouslyCovered: previouslyCovered, gapFallback: gapFallback)
   }
 }
 
@@ -880,13 +888,15 @@ nonisolated enum EpisodeNavigator {
           index += direction.step
           continue
         }
-        switch try await status(episode) {
-        case .playable(let item):
+        let decision = try await status(episode)
+        switch decision {
+        case .playable(let item), .supplemental(let item, _):
           let program = queued.discProgram.flatMap { $0.includes(episode, item: item) ? $0 : nil }
           if item.id == currentItemID && program == nil { break }
-          return .play(
-            EpisodeQueueEntry(episode: episode, item: item, seasonEpisodes: list, previouslyCovered: remaining, discProgram: program),
-            skippedMissing: skippedMissing)
+          var entry = EpisodeQueueEntry(
+            episode: episode, item: item, seasonEpisodes: list, previouslyCovered: remaining, discProgram: program)
+          if case .supplemental(_, let judgement) = decision { entry.gapFallback = .adjacent(direction, judgement) }
+          return .play(entry, skippedMissing: skippedMissing)
         case .absent:
           skippedMissing = true
         case .unmatched(let server, let unverified):

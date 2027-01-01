@@ -151,7 +151,6 @@ final class PlaybackSession: Identifiable {
     }
     if let entry = prepared.libraryEpisode {
       next.queueContext = .library(entry)
-      next.playbackDestination = prepared.playbackDestination
     } else if next.episode == nil { next.setEpisodeContext(prepared.episode) }
     next.discExpectation = prepared.discExpectation
     if next.linkedDisc == nil { next.linkedDisc = prepared.discForReturn }
@@ -541,6 +540,11 @@ final class PlaybackSession: Identifiable {
     if isItemLoaded, player?.firstFrameAt != nil { mainProgress.didShowFrame() }
     let ended = endCurrentItem(replacingWith: next, skippingCredits: skippingCredits) ?? interruption?.update
     var next = next
+    // 委托直连换密钥后可能重建连接，沿用新连接已核实的目标。只有同一连接能直接继承旧目标。
+    if next.playbackDestination == nil {
+      next.playbackDestination = next.connection.delegatedAuthorization?.destination
+        ?? (next.connection.cacheIdentity == connection.cacheIdentity ? prepared.playbackDestination : nil)
+    }
     if case .item = operation {
       // 同一个文件可能覆盖多集，用户选中了另一集时以新的判断为准。
       cancelEpisodeContextLoad()
@@ -700,25 +704,29 @@ final class PlaybackSession: Identifiable {
     let connection: any MediaServerConnection
     let stream: PreparedStream
     let item: PlaybackReporter.Item
+    let destination: PlaybackServer.Destination?
     let position: Double
     let tracks: PlaybackTrackIndices
 
     func save(_ update: PlaybackReporter.Update, on reporter: PlaybackReporter) {
-      reporter.enqueue(.saveProgress, for: item, update: update, reports: stream.reporting) {
+      reporter.enqueue(.saveProgress, for: item, destination: destination, update: update, reports: stream.reporting) {
         await connection.saveProgress(stream, progress: update.progress, tracks: tracks)
       }
     }
 
     func finish(_ update: PlaybackReporter.Update?, on reporter: PlaybackReporter) {
-      let ending = PlaybackEnd(stream: stream, positionSeconds: position, progress: update?.progress, tracks: tracks)
-      reporter.enqueue(.finish, for: item, update: update, reports: stream.reporting) { [connection] in
+      let ending = PlaybackEnd(
+        stream: stream, positionSeconds: position, progress: update?.progress, tracks: tracks,
+        canRetry: { [weak reporter, item] in reporter?.canRetryFinish(for: item) == true })
+      reporter.enqueue(.finish, for: item, destination: destination, update: update, reports: stream.reporting) { [connection] in
         await connection.finish(ending)
       }
     }
   }
 
   private var fileReport: FileReport {
-    FileReport(connection: connection, stream: prepared.stream, item: reportedItem, position: currentSeconds,
+    FileReport(connection: connection, stream: prepared.stream, item: reportedItem,
+      destination: prepared.playbackDestination, position: currentSeconds,
       tracks: mainProgress.disc?.tracks ?? player?.reportedTracks ?? .init())
   }
 
@@ -1108,7 +1116,8 @@ final class PlaybackSession: Identifiable {
       tracks = player?.reportedTracks ?? .init()
       update = snapshot
     }
-    reporter.enqueue(event == .start ? .start : kind, for: reportedItem, update: update, reports: reports) {
+    reporter.enqueue(event == .start ? .start : kind, for: reportedItem, destination: prepared.playbackDestination,
+      update: update, reports: reports) {
       do {
         try await connection.report(event, for: stream, position: position, isPaused: isPaused, tracks: tracks)
       } catch {

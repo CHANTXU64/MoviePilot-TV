@@ -16,6 +16,7 @@ final class MoviePilotReads {
     private enum Source { case cached, loaded, refreshed }
     private var current: (task: Task<Result<[Row], Error>, Never>, source: Source)?
     private(set) var observation: Observation?
+    private(set) var rows: [Row]?
     var canCheckCoverage: Bool { current?.source == .cached }
     nonisolated deinit {}
 
@@ -26,6 +27,7 @@ final class MoviePilotReads {
     ) async throws -> [Row] {
       func start(_ source: Source, fallback: [Row]?) {
         observation = nil
+        rows = nil
         current = (Task {
           do {
             let rows = try await fetch(source == .refreshed)
@@ -50,6 +52,7 @@ final class MoviePilotReads {
           continue
         }
         if observation == nil { observation = observe(rows) }
+        self.rows = rows
         return rows
       }
       throw CancellationError()
@@ -64,6 +67,20 @@ final class MoviePilotReads {
   private var nativeCatalog: CoalescingCache<SessionScope.SeasonQuery, [TmdbSeason]>.Observation?
   private var requestedHistory = Set<String>()
 
+  /// 所有缺集、所有服务器共用一个补查时限。只借用已经读到的表，补查失败不影响随后的原生查询。
+  private lazy var absoluteDeadline = ContinuousClock.now.advanced(by: PlaybackMetadataLookup.timeout)
+  var absoluteTimeRemaining: Duration { ContinuousClock.now.duration(to: absoluteDeadline) }
+
+  private lazy var supplement = MoviePilotReads(scope: scope, context: context, forced: forced)
+
+  func absoluteLookup() -> MoviePilotReads {
+    supplement.lists.merge(lists) { _, current in current }
+    supplement.catalogs.merge(catalogs) { _, current in current }
+    if let nativeCatalog { supplement.nativeCatalog = nativeCatalog }
+    supplement.groupRead = groupRead
+    return supplement
+  }
+
   /// 同一轮可能跨服务器或连续跳过缺集，只有第一次需要发起编排线索查询。
   func claimHistory(for key: String) -> Bool {
     requestedHistory.insert(key).inserted
@@ -76,16 +93,38 @@ final class MoviePilotReads {
   }
 
   func evidence(
-    for season: Int, native: EpisodeGroupRecovery.Native?, manualGroup: String?
+    for season: Int, native: EpisodeGroupRecovery.Native?, manualGroup: String?,
+    absoluteSeason: Int? = nil, catalog: [TmdbSeason] = []
   ) -> EpisodeGroupRecovery.Evidence? {
     guard let groupRead, let native else { return nil }
+    var origin = native
+    var observed = lists.compactMapValues(\.observation).filter {
+      $0.key.episodeGroup != nil && $0.key.season == season
+        && (manualGroup == nil || $0.key.episodeGroup == manualGroup)
+    }
+    if let absoluteSeason {
+      let key = EpisodeListKey(episodeGroup: nil, season: absoluteSeason)
+      guard let api = scope.apiService, let nativeCatalog, let target = lists[key]?.observation,
+        !native.superseded, !native.fallback else { return nil }
+      observed[key] = target
+      // 偏移依赖前面每一季的集数。只核对手头已有的分集表，不为查一集重读整部剧。
+      for row in catalog {
+        guard let prior = row.subscriptionSeason, prior > 0, prior < absoluteSeason else { continue }
+        let priorKey = EpisodeListKey(episodeGroup: nil, season: prior)
+        guard let list = lists[priorKey]?.rows ?? api.cachedTmdbEpisodes(tmdbID: context.tmdbID, season: prior) else {
+          if prior == season { return nil }
+          continue
+        }
+        guard EpisodeGroupRecovery.AbsoluteSeason(list, season: prior, count: row.episode_count) != nil,
+          let path = try? api.tmdbEpisodesEndpoint(tmdbID: context.tmdbID, season: prior, episodeGroup: nil) else { return nil }
+        observed[priorKey] = lists[priorKey]?.observation ?? api.sessionScope.tmdbEpisodesCache.observe(list, for: path)
+      }
+      origin = .init(list: native.list, catalog: nativeCatalog)
+    }
     return .init(
-      native: native, groups: groupRead,
+      native: origin, groups: groupRead,
       catalogs: catalogs.compactMapValues(\.observation).filter { manualGroup == nil || $0.key == manualGroup },
-      lists: lists.compactMapValues(\.observation).filter {
-        $0.key.season == season && $0.key.episodeGroup != nil
-          && (manualGroup == nil || $0.key.episodeGroup == manualGroup)
-      })
+      lists: observed)
   }
 
   init(scope: PlaybackScope, context: EpisodePlaybackContext, forced: Bool, refreshingSeason: Int? = nil) {
