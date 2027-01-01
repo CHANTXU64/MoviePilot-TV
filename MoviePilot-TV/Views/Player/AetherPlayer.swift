@@ -519,11 +519,18 @@ final class AetherPlayer {
       }
       options.boundsResumedHeadFetch = tuning.fastStart
       options.vodStartsPromptly = tuning.fastStart
+      if case .library(let container) = payload.origin,
+        !PlaybackPayload.isPlaylist(container: container, url: url) {
+        options.forwardBufferSegments = tuning.readAhead.forwardBufferSegments
+      }
       options.sharesSourceBytes = true
       options.sourceByteStoreMemoryBytes = 32 << 20
     }
     // 目录输入不走引擎 HTTP 取头，转为本地 VOD 后仍可采用快速起播策略。
-    if payload.disc != nil { options.vodStartsPromptly = tuning.fastStart }
+    if payload.disc != nil {
+      options.vodStartsPromptly = tuning.fastStart
+      options.forwardBufferSegments = tuning.readAhead.forwardBufferSegments
+    }
     options.audioBridgeMode = losslessAudioPreference ? .lossless : .surroundCompat
     return options
   }
@@ -635,6 +642,8 @@ final class AetherPlayer {
     var videoReader: ProtectedVideoReader?
     var readerReconnecting = false
     var discReader: MoviePilotDiscDirectoryReader?
+    var transfer = PlaybackMediaInfo.Transfer()
+    var readerBytes: Int64? { videoReader?.sourceBytesFetched ?? discReader?.sourceBytesFetched }
     var validatingDisc = false
     var startTime: Double?
     var preferences: LoadPreferences?
@@ -2180,6 +2189,16 @@ final class AetherPlayer {
     }
     // `@Published` 在赋值前发出新值：这里只用传进来的值，或合并到下一轮主线程再读引擎。
     receive(signals.state) { $0.engineStateWillChange(to: $1) }
+    receive(engine.diagnostics.$liveTelemetry) { player, telemetry in
+      guard let telemetry else {
+        player.active.transfer = .init()
+        return
+      }
+      let bytes = player.active.payload?.url?.isFileURL == true
+        ? nil : player.active.readerBytes ?? telemetry.demuxerBytesFetched
+      player.active.transfer.record(
+        route: player.engine.videoRoute, sourceBytes: bytes, playerBytes: telemetry.networkTransferredBytes)
+    }
     receive(signals.maxSupportedRate) { player, limit in
       let minimum = Self.defaultRates.lowerBound
       player.supportedRates = limit.isFinite ? minimum...max(minimum, Double(limit)) : Self.defaultRates
@@ -2687,7 +2706,8 @@ final class AetherPlayer {
     info.video.frameRate = Info.frameRate(engine.sourceVideoFrameRate)
     info.video.bitrate = Info.bitrate(Double(engine.sourceVideoBitrate))
     info.video.decoding = Info.decoding(engine.activeVideoDecoder)
-    if case .confirmed(let range) = engine.dynamicRangeState { info.video.output = Info.rangeName(range) }
+    info.video.setDynamicRange(
+      engine.dynamicRangeState, conversion: engine.dolbyVisionConversion, fold: engine.dolbyVisionFoldState)
     info.video.upscale = Info.upscale(
       to: active.isUpscaleDisabled ? nil : engine.activeUpscale?.targetSize, wasDisabled: active.isUpscaleDisabled)
 
@@ -2716,12 +2736,8 @@ final class AetherPlayer {
     let telemetry = engine.liveTelemetry
     info.bitrate = Info.bitrate(telemetry?.instantBitrateMbps.map { $0 * 1_000_000 })
     info.buffered = Info.buffered(until: engine.clock.bufferedPosition, from: engine.clock.currentTime)
-    // 自定义读取器的源端字节不进入引擎统计，原生回环仍单独显示 AVPlayer 的本机传输速率。
-    let sample = active.videoReader?.transferSample()
-    let throughput = engine.videoRoute == .software && sample != nil ? sample?.mbps : telemetry?.networkThroughputMbps
     info.setTransfer(
-      route: engine.videoRoute, throughputMbps: throughput,
-      bytesFetched: sample?.bytes ?? telemetry?.demuxerBytesFetched ?? 0, cachedBytes: telemetry?.cachedBytes,
+      route: engine.videoRoute, transfer: active.transfer, readerBytes: active.readerBytes, cachedBytes: telemetry?.cachedBytes,
       hits: telemetry?.softwareCacheSeekHits, misses: telemetry?.softwareCacheSeekMisses)
     info.droppedFrames = telemetry?.droppedFrameCount.map { "\($0)" }
     info.memory = Info.memory(Info.memoryFootprint())
@@ -2730,6 +2746,7 @@ final class AetherPlayer {
 
   #if TESTING
     var engineAudioDelayForTesting: Double { engine.audioDelaySeconds }
+    var sampledSourceBytesForTesting: Int64? { active.transfer.bytesFetched(for: engine.videoRoute) }
 
     /// 模拟引擎重建管线时清空激活字幕轨，保留用户的字幕选择。
     func clearEngineSubtitleForTesting() { engine.clearSubtitle() }

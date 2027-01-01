@@ -47,11 +47,13 @@ final class EngineSignalsStandIn {
 
   private(set) var requestedAutoplay: Bool?
   private(set) var requestedLineArt: LineArtSettings?
+  private(set) var requestedForwardBufferSegments: [Int?] = []
 
   /// 只替代打开媒体文件这一步，就绪时机、片长和首帧仍由用例分别发布。
   func openStream(_ options: LoadOptions) async throws {
     requestedAutoplay = options.autoplay
     requestedLineArt = options.upscaleScaler == .lineArt ? options.lineArt : nil
+    requestedForwardBufferSegments.append(options.forwardBufferSegments)
     // 上一段已经就绪也要等新一次发布，避免载入完成时提前确认新段的轨道。
     for await ready in $isSessionReady.dropFirst().values where ready { return }
     try Task.checkCancellation()

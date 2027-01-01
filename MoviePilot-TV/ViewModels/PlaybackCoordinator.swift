@@ -232,6 +232,7 @@ enum PlaybackError: LocalizedError, Equatable {
 /// 解析完成、可以交给播放器的结果。
 struct PreparedPlayback {
   private(set) var connection: any MediaServerConnection
+  var isTrailer: Bool { connection is TrailerConnection }
 
   /// 仅交给播放器的这一份保留当前条目的读取和写回能力。目录、预热和待确认的条目仍须使用有效连接。
   func forPlayback() -> Self {

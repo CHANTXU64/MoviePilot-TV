@@ -679,6 +679,27 @@ final class TrailerTests: XCTestCase {
     XCTAssertTrue(player.wantsPlayback)
   }
 
+  func testLocalTrailerKeepsAutomaticReadAheadInSharedPlayer() async throws {
+    let saved = UserDefaults.standard.object(forKey: "playbackTuning")
+    defer { UserDefaults.standard.set(saved, forKey: "playbackTuning") }
+    PlaybackTuning(readAhead: .maximum).save()
+    let api = viewer()
+    let request = try XCTUnwrap(TrailerRequest(
+      media: MediaInfo(tmdb_id: 42, type: "电影"), season: nil, target: nil))
+    let route = PlaybackRoute(payload: .init(media: .url(mp4)))
+    let plan = TrailerPlan(request: request, source: .local(fallback: { _ in nil }) {
+      ([route], nil)
+    }, snapshot: api.sessionSnapshot())
+    let session = api.sessionScope.playbackCoordinator.trailerSession(for: plan, route: route, origin: .local(nil))
+    defer { session.stop() }
+    let signals = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: signals.signals, openStream: signals.openStream)
+    session.usePlayerForTesting(player)
+    session.start()
+    try await signals.waitUntilEngineTakesOver(player)
+    XCTAssertEqual(signals.requestedForwardBufferSegments, [nil], "同为 HTTP 文件，预告片不使用正片的最大预读窗口")
+  }
+
   func testPresentedTrailerPlaysFixtureToEndAndDoesNotOpenYouTube() async throws {
     let api = viewer()
     let file = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "track-selection", withExtension: "mkv"))

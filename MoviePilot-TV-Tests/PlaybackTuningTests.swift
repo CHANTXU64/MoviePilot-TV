@@ -79,6 +79,50 @@ final class PlaybackTuningTests: XCTestCase {
     XCTAssertNil(local.sourceByteStoreMemoryBytes)
   }
 
+  func testReadAheadIsSharedForLibraryVODAndKeepsEngineStorageLimits() {
+    let key = "playbackTuning"
+    let defaults = UserDefaults.standard
+    let previous = defaults.object(forKey: key)
+    defer { defaults.set(previous, forKey: key) }
+    defaults.set(["readAhead": "unknown", "fastStart": false] as [String: Any], forKey: key)
+    let model = SystemViewModel(apiService: APIService.isolatedTestingInstance())
+    let movie = ServerMediaSource(id: "film", container: "mkv")
+    func load(
+      _ url: String, source: ServerMediaSource? = nil, title: DiscTitle? = nil,
+      origin: PlaybackPayload.Origin = .library(container: "mkv")
+    ) -> LoadOptions {
+      AetherPlayer.makeLoadOptions(
+        payload: .init(media: .url(URL(string: url)!), origin: origin, discTitle: title),
+        preferences: .init(), matchContentEnabled: true, source: source)
+    }
+    let address = "https://example.invalid/stream"
+    XCTAssertEqual(model.playbackTuning.readAhead, .automatic)
+    XCTAssertNil(load(address, source: movie).forwardBufferSegments)
+    let segments: [Int?] = [nil, 15, 75, 150, .max]
+    XCTAssertEqual(PlaybackTuning.ReadAhead.allCases.map(\.title), ["自动", "约 1 分钟", "约 5 分钟", "约 10 分钟", "尽可能多"])
+    for (option, expected) in zip(PlaybackTuning.ReadAhead.allCases, segments) {
+      model.playbackTuning.readAhead = option
+      let result = load(address, source: movie)
+      XCTAssertEqual(result.forwardBufferSegments, expected)
+      XCTAssertNil(result.sessionCacheByteBudget)
+      XCTAssertEqual(result.softwarePacketCacheStorage, .automatic)
+      XCTAssertFalse(result.retainsSessionCacheAfterStop)
+      XCTAssertNil(result.vodSegmentDuration)
+      XCTAssertFalse(result.vodStartsPromptly)
+      XCTAssertEqual(result.sourceByteStoreMemoryBytes, 32 << 20)
+    }
+    XCTAssertEqual(SystemViewModel(apiService: APIService.isolatedTestingInstance()).playbackTuning.readAhead, .maximum)
+    XCTAssertEqual(load(address, title: .id(1)).forwardBufferSegments, .max)
+    XCTAssertEqual(load(address, origin: .library(container: "strm")).forwardBufferSegments, .max)
+    XCTAssertEqual(load(address, origin: .library(container: nil)).forwardBufferSegments, .max)
+    XCTAssertNil(load("file:///movie.mkv", source: movie).forwardBufferSegments)
+    XCTAssertNil(load(address + ".M3U8?token=a", source: movie).forwardBufferSegments)
+    XCTAssertNil(load(address, title: .id(1), origin: .library(container: "hls")).forwardBufferSegments)
+    XCTAssertNil(load(address, origin: .standalone).forwardBufferSegments, "独立预告片不受媒体库预读设置影响")
+    model.playbackTuning.readAhead = .automatic
+    XCTAssertNil(load(address, source: movie).forwardBufferSegments)
+  }
+
   func testAnime4KModeAndSizeOverrideStandardUpscalingOnlyWhenAvailable() {
     let modes: [PlaybackTuning.Animation: LineArtSettings.Mode] = [
       .restore: .restore, .soft: .restoreSoft, .denoise: .denoise, .upscaleOnly: .upscaleOnly,
@@ -117,7 +161,7 @@ final class PlaybackTuningTests: XCTestCase {
         upscaleSupported: upscale)
     }
 
-    for item: SystemSettingsFocus in [.upscaling, .upscaleMode, .preferAtmos, .fastStart, .discSearchButton,
+    for item: SystemSettingsFocus in [.upscaling, .upscaleMode, .preferAtmos, .readAhead, .fastStart, .discSearchButton,
       .dolbyVision, .nativeVideoFrameRecovery] {
       XCTAssertTrue(marked(item), "\(item) 的变更会影响所有账号")
       XCTAssertFalse(marked(item, accounts: 1))

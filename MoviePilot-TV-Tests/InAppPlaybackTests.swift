@@ -12868,8 +12868,9 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(screen.item.id, "e2", "界面的条目跟着换了")
     XCTAssertNotEqual(screen.state, .loadingItem, "新条目已起播，不再停在加载中")
     XCTAssertEqual(player.generation, firstGeneration + 1, "新条目只载入一次，旧条目不再额外停止")
-    XCTAssertEqual(
-      try XCTUnwrap(player.loadedPayload), session.playback.stream.primary.payload, "交给播放器的是新条目的载荷")
+    var expectedPayload = session.playback.stream.primary.payload
+    expectedPayload.origin = .library(container: session.mediaSource.container)
+    XCTAssertEqual(try XCTUnwrap(player.loadedPayload), expectedPayload, "交给播放器的是新条目的载荷")
     XCTAssertEqual(
       player.loadedPreferences, TrackSelectionPolicy().loadPreferences(), "起播语言偏好由策略提供，不能在会话层丢失")
     let started = PlaybackURLProtocol.stub.requests().dropFirst(before)
@@ -42786,6 +42787,30 @@ extension PlaybackCoordinatorTests {
     coordinator.endCurrentSession()
   }
 
+  func testNetworkReadAheadAppliesToIndependentDiscOnServerStream() async throws {
+    let saved = UserDefaults.standard.object(forKey: "playbackTuning")
+    defer { UserDefaults.standard.set(saved, forKey: "playbackTuning") }
+    PlaybackTuning(readAhead: .fiveMinutes).save()
+    configureMovie(playbackInfo: #"""
+      {"MediaSources":[
+        {"Id":"two","Name":"DISC2/Bluray","Container":"bluray","RunTimeTicks":36246210000},
+        {"Id":"one","Name":"DISC1/Bluray","Container":"bluray","RunTimeTicks":109096763330}]}
+      """#)
+    let coordinator = makeCoordinator(makeService())
+    await run(coordinator, .serverItem(serverName: "emby", itemID: "m1"))
+    defer { coordinator.endCurrentSession() }
+    let session = try XCTUnwrap(coordinator.session)
+    XCTAssertTrue(session.playback.isIndependentDisc)
+    XCTAssertNotNil(session.streamURL)
+    let signals = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: signals.signals, openStream: signals.openStream)
+    session.usePlayerForTesting(player)
+    session.start()
+    try await signals.waitUntilEngineTakesOver(player)
+    XCTAssertNil(player.loadedPayload?.discTitle)
+    XCTAssertEqual(signals.requestedForwardBufferSegments, [75], "进度和选轨独立的服务器原流也使用媒体库点播的预读设置")
+  }
+
   func testBluRayOnlyNumberedMovieSetOverridesServerOrder() async throws {
     let two = #"{"Id":"two","Name":"DISC 02/Bluray","Container":"mpegts"}"#
     let one = #"{"Id":"one","Name":"电影","VideoType":"BluRay","Path":"/film/DISC1","Container":"mpegts"}"#
@@ -51023,6 +51048,9 @@ extension PlaybackCoordinatorTests {
   }
 
   func testMPFirstFrameTimeoutRetriesSameVersionOnBackupRoute() async throws {
+    let saved = UserDefaults.standard.object(forKey: "playbackTuning")
+    defer { UserDefaults.standard.set(saved, forKey: "playbackTuning") }
+    PlaybackTuning(readAhead: .fiveMinutes).save()
     let (coordinator, _) = mpStreaming()
     PlaybackURLProtocol.stub.configure {
       $0.browse["mp|stream-info|42|v42"] = Self.manifest(routes: """
@@ -51041,6 +51069,7 @@ extension PlaybackCoordinatorTests {
     try await signals.waitUntilEngineTakesOver(player)
     let original = player.generation
     XCTAssertEqual(session.streamURL?.host, "files")
+    XCTAssertEqual(signals.requestedForwardBufferSegments, [nil], "远端播放列表沿用系统缓冲")
     XCTAssertFalse(session.playback.stream.primary.payload.checksSTRMRedirects)
     signals.settleRoute(chapters: [], route: .remoteBypass)
     signals.becomeReadyWhileLoading()
@@ -51050,6 +51079,7 @@ extension PlaybackCoordinatorTests {
     try await signals.waitUntilEngineTakesOver(player)
     XCTAssertNotEqual(player.generation, original)
     XCTAssertEqual(signals.requestedAutoplay, true)
+    XCTAssertEqual(signals.requestedForwardBufferSegments, [nil, 75], "回退到同版本的文件线路后，按设备选择预读")
     signals.finishReading(chapters: [])
     signals.hasFirstFrame = true
     try await waitUntil { player.firstFrameAt != nil }

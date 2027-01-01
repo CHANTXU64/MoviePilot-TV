@@ -98,7 +98,13 @@ struct PlaybackRoutes {
 
   init(_ playback: PreparedPlayback, history: STRMReachability) {
     self.history = history
-    routes = playback.stream.allRoutes
+    // 预告片也能使用媒体服务器的取流地址，播放用途由会话确定。
+    let origin: PlaybackPayload.Origin = playback.isTrailer ? .standalone : .library(container: playback.stream.source.container)
+    routes = playback.stream.allRoutes.map { route in
+      var route = route
+      route.payload.origin = origin
+      return route
+    }
     guard playback.stream.routePolicy == .directSTRMWithServerFallback,
       routes.count == 2, routes[0].kind == .strmDirect, routes[1].kind == .mediaServer,
       let url = routes[0].payload.url else {

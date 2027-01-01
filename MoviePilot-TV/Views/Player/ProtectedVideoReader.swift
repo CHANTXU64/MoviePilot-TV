@@ -190,18 +190,9 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
     }
   }
   private var bytesReceived: Int64 = 0
-  private var lastSample: (time: ContinuousClock.Instant, bytes: Int64)?
+  /// 只计本指针通过校验的响应正文，缓存命中不重复计入。
+  var sourceBytesFetched: Int64 { condition.withLock { bytesReceived } }
 
-  /// 详细面板打开时每秒采样。只计通过校验的响应正文，缓存命中不重复计入。
-  func transferSample(at time: ContinuousClock.Instant = .now) -> (bytes: Int64, mbps: Double?) {
-    condition.withLock {
-      defer { lastSample = (time, bytesReceived) }
-      guard let lastSample, bytesReceived > lastSample.bytes else { return (bytesReceived, nil) }
-      let elapsed = lastSample.time.duration(to: time).seconds
-      guard elapsed > 0, elapsed < 2 else { return (bytesReceived, nil) }
-      return (bytesReceived, Double(bytesReceived - lastSample.bytes) * 8 / elapsed / 1_000_000)
-    }
-  }
   /// 请求已经发出，收到的字节都被取走，后面的还没到。放不动而积压时缓冲不会是空的。
   var isShortOfData: Bool {
     condition.withLock {

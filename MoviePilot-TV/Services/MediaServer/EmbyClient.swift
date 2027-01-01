@@ -126,8 +126,7 @@ struct EmbyClient {
     guard version.uniqueSourceID == source.id else { return .failure(.ambiguousVersion) }
     guard case .success(let url) = source.directSTRMCandidate else { return source.directSTRMCandidate }
     // 原生 HLS 不提供逐跳校验，已知播放列表直接交给 Emby 取流。
-    guard !["m3u8", "m3u", "hls"].contains(source.container?.lowercased() ?? ""),
-      !["m3u8", "m3u"].contains(url.pathExtension.lowercased()) else { return .failure(.playlist) }
+    guard !PlaybackPayload.isPlaylist(container: source.container, url: url) else { return .failure(.playlist) }
     guard !apiKey.isEmpty, url.absoluteString.range(of: apiKey, options: .caseInsensitive) == nil,
       let decoded = url.absoluteString.removingPercentEncoding,
       decoded.range(of: apiKey, options: .caseInsensitive) == nil
