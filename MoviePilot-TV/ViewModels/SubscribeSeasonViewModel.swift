@@ -186,7 +186,15 @@ class SubscribeSeasonViewModel: ObservableObject {
   @Published private(set) var defaultSeasonInfos: [TmdbSeason]
   let episodeGroupCatalog: EpisodeGroupCatalog
   var episodeGroups: [EpisodeGroup] { episodeGroupCatalog.groups }
-  @Published var selectedGroupId: String = ""
+  @Published var selectedGroupId: String = "" {
+    didSet {
+      guard selectedGroupId != oldValue else { return }
+      // 季表会随选择立即切换，同号的季也不能沿用上一组的入库状态。
+      isSeasonAvailabilityLoaded = false
+      seasonsNotExisted = [:]
+      seasonLoadError = nil
+    }
+  }
   // 季库状态映射：0-已入库 (Available), 1-部分缺失 (Partial), 2-完全缺失 (Missing)
   @Published var seasonsNotExisted: [Int: Int] = [:]
   @Published var isSeasonAvailabilityLoaded: Bool = false
@@ -195,10 +203,11 @@ class SubscribeSeasonViewModel: ObservableObject {
   @Published var seasonLoadError: String?
   var hasSeasonLoadError: Bool { seasonLoadError != nil }
 
-  /// 加载态：加载中，或首次加载还没开始且没有预带的季信息。
-  /// 独立季订阅页第一帧时加载任务还没跑，不能先显示「未查询到季集信息」。
+  /// 只在还没有目标组的季表时占位。入库和订阅状态的更新不撤下已显示的卡片。
   var showsLoadingState: Bool {
-    isLoading || (!hasLoaded && seasonInfos.isEmpty && !hasSeasonLoadError)
+    guard seasonInfos.isEmpty, !hasSeasonLoadError else { return false }
+    if let effectiveEpisodeGroup, episodeGroupCatalog.seasonsByGroup[effectiveEpisodeGroup] == nil { return true }
+    return isLoading || !hasLoaded
   }
 
   // 各季的订阅状态

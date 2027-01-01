@@ -2,6 +2,11 @@ import Kingfisher
 import SwiftUI
 import UIKit
 
+extension EnvironmentValues {
+  /// 换组时卡片会重建，海报和剧照交给有容量上限的 Kingfisher 缓存复用。
+  @Entry var cachesCardImagesInMemory = false
+}
+
 /// 卡片共用的可释放图片 surface。
 ///
 /// `PageImageLifecycle` 会直接调用底层 UIImageView 清图，因此被 NavigationStack 隐藏的页面
@@ -9,6 +14,7 @@ import UIKit
 struct PageManagedImage: View {
   @Environment(\.pageImageLifecycle) private var pageImageLifecycle
   @Environment(\.gridImageDemandContext) private var gridImageDemandContext
+  @Environment(\.cachesCardImagesInMemory) private var cachesCardImagesInMemory
   @State private var demandLease = PageImageDemandLease()
 
   let url: URL?
@@ -34,7 +40,7 @@ struct PageManagedImage: View {
       isEnabled: isEnabled,
       role: role,
       participatesInPageLifecycle: participatesInPageLifecycle,
-      skipsMemoryCache: skipsMemoryCache,
+      skipsMemoryCache: skipsMemoryCache && !(role == .content && cachesCardImagesInMemory),
       scaleFactor: scaleFactor,
       loadsDiskFileSynchronously: loadsDiskFileSynchronously,
       fadeDuration: fadeDuration,
@@ -377,15 +383,17 @@ final class PageImageSlot: PageImageResource, GridImageDemandResource {
       options.append(.loadDiskFileSynchronously)
     }
 
+    // 卡片命中内存时在本次 UIView 更新中装图。读盘和下载仍由 Kingfisher 在后台完成。
+    options.append(.callbackQueue(role == .content ? .mainCurrentOrAsync : .mainAsync))
     downloadTask = KingfisherManager.shared.retrieveImage(
       with: service.imageSource(for: url),
       options: options
     ) { [weak self] result in
-      Task { @MainActor [weak self] in
+      MainActor.assumeIsolated {
         guard let self, requestGeneration == self.generation else { return }
         switch result {
         case .success(let value):
-          self.acceptRetrievedImage(value.image, fromMemoryCache: value.cacheType == .memory)
+          self.acceptRetrievedImage(value.image, cached: value.cacheType.cached)
         case .failure:
           self.acceptRetrievalFailure()
         }
@@ -394,7 +402,7 @@ final class PageImageSlot: PageImageResource, GridImageDemandResource {
   }
 
   /// 接收一次有效解码结果。下载回调与状态机测试共用同一生产转换入口。
-  func acceptRetrievedImage(_ image: UIImage, fromMemoryCache: Bool = false) {
+  func acceptRetrievedImage(_ image: UIImage, cached: Bool = false) {
     downloadTask = nil
     isRetrieving = false
     didFail = false
@@ -404,15 +412,15 @@ final class PageImageSlot: PageImageResource, GridImageDemandResource {
     let preview = role.isDetailBackdrop ? lifecycle?.backdropPreview(for: key) : nil
     // 每次解码都按这张图重做缩略图；上面已经拿到正在显示的旧缩略图，下面仍从它淡入新原图。
     prepareBackdropPreviewIfNeeded(from: image, refreshesSameKey: true)
-    let defaultFadeDuration = cachesGridImageInMemory && fromMemoryCache ? 0 : fadeDuration
+    let cachedCard = role == .content && cached
     let imageFadeDuration: TimeInterval
     if role.isDetailBackdrop, let lifecycle {
       imageFadeDuration = MediaDetailBackgroundPresentation.backdropInstallFadeDuration(
-        defaultFadeDuration: defaultFadeDuration,
+        defaultFadeDuration: fadeDuration,
         presentation: lifecycle.detailBackdropPresentation
       )
     } else {
-      imageFadeDuration = defaultFadeDuration
+      imageFadeDuration = cachedCard ? 0 : fadeDuration
     }
     for surface in liveDemandingSurfaces {
       if let preview, surface.image === preview {
@@ -420,7 +428,11 @@ final class PageImageSlot: PageImageResource, GridImageDemandResource {
       } else {
         surface.install(image, fadeDuration: imageFadeDuration)
       }
-      surface.notifySuccess(for: key)
+      if cachedCard {
+        scheduleNotifySuccess(on: surface, generation: generation)
+      } else {
+        surface.notifySuccess(for: key)
+      }
     }
   }
 
@@ -436,7 +448,9 @@ final class PageImageSlot: PageImageResource, GridImageDemandResource {
     isRetrieving = false
     guard shouldLoadImage else { return }
     didFail = true
-    notifyFailureOnSurfaces()
+    for surface in liveDemandingSurfaces {
+      scheduleNotifyFailure(on: surface, generation: generation)
+    }
   }
 
   /// 详情背景的缩略图：长边 320 像素并模糊过，放大到全屏也只是柔和的模糊背景，不会像马赛克。
@@ -459,12 +473,6 @@ final class PageImageSlot: PageImageResource, GridImageDemandResource {
       } else {
         surface.clearRenderedImage()
       }
-    }
-  }
-
-  private func notifyFailureOnSurfaces() {
-    for surface in liveDemandingSurfaces {
-      surface.notifyFailure(for: key)
     }
   }
 

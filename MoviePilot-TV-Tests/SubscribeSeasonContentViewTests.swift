@@ -1,4 +1,5 @@
 import Combine
+import Kingfisher
 import SwiftUI
 import XCTest
 
@@ -1687,6 +1688,269 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     XCTAssertFalse(viewModel.isSeasonAvailabilityLoaded)
     XCTAssertTrue(viewModel.seasonsNotExisted.isEmpty)
     XCTAssertFalse(viewModel.isLoading)
+  }
+
+  private final class CardHost<Content: View>: UIHostingController<Content> {
+    nonisolated deinit {}
+    private(set) var appeared = false
+
+    override func viewDidAppear(_ animated: Bool) {
+      super.viewDidAppear(animated)
+      appeared = true
+    }
+  }
+
+  private func cardImage(in view: UIView) -> PageManagedImageView? {
+    if let surface = view as? PageManagedImageView { return surface }
+    for child in view.subviews {
+      if let surface = cardImage(in: child) { return surface }
+    }
+    return nil
+  }
+
+  func testSeasonManagementClosesRemovedSeasonPreview() async throws {
+    try await checkSeasonPreview(response: #"[{"season_number":1}]"#, expected: [1])
+  }
+
+  func testSeasonManagementClosesPreviewOnEmptyOrFailedCatalog() async throws {
+    try await checkSeasonPreview(response: "[]", expected: [])
+    try await checkSeasonPreview(response: "{}", status: 429, expected: nil)
+  }
+
+  func testSeasonManagementKeepsPreviewWhenSameSeasonMovesAndMetadataChanges() async throws {
+    try await checkSeasonPreview(
+      response: #"[{"season_number":1},{"season_number":2,"name":"新名称"}]"#, expected: [1, 2], updatedName: "新名称")
+  }
+
+  func testSeasonManagementDoesNotRetargetPreviewWhenSeasonNumbersRepeat() async throws {
+    let other = try JSONDecoder().decode(TmdbSeason.self, from: Data(#"{"season_number":2,"name":"另一季"}"#.utf8))
+    try await checkSeasonPreview(
+      initial: [try makeSeason(number: 2), other],
+      response: #"[{"season_number":2,"name":"另一季"}]"#, expected: [2])
+    try await checkSeasonPreview(
+      response: #"[{"season_number":2,"name":"上篇"},{"season_number":2,"name":"下篇"}]"#, expected: [2, 2])
+  }
+
+  private func checkSeasonPreview(
+    initial: [TmdbSeason]? = nil, response: String, status: Int = 200, expected: [Int]?, updatedName: String? = nil
+  ) async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "http://subscription-snapshot-tests.local"
+    configureSubscriptionSnapshotAccess(service)
+    let stub = SubscriptionSnapshotURLProtocol.stub
+    await stub.reset()
+    let gate = SubscriptionSnapshotAsyncGate()
+    await stub.setUnfilteredSeasonsResponse(response, status: status, waitFor: gate)
+    try await stub.setDefaultSubscriptions([])
+    let seasons = try initial ?? [makeSeason(number: 2)]
+    let model = SubscribeSeasonViewModel(
+      mediaInfo: MediaInfo(tmdb_id: 987_668, title: "更新季目录", type: "电视剧", season_info: seasons),
+      apiService: service)
+    let load = Task { await model.loadSeasonManagementData() }
+    defer { Task { await gate.open() } }
+    await gate.waitForWaiter()
+    XCTAssertTrue(model.isLoading)
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previousWindow = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    let coordinator = ImageNavigationCoordinator(apiService: service)
+    coordinator.setStackForeground(true)
+    let preview = try XCTUnwrap(SubscribeSeasonContentView(viewModel: model).seasonCards(model.seasonInfos[...]).first)
+    XCTAssertEqual(preview.season.season_number, 2)
+    let host = CardHost(rootView:
+      SubscribeSeasonContentView(viewModel: model, layout: .grid(coordinator.rootLifecycle), loadsImages: false,
+        hostsSubscriptionActions: false, selectedSeasonDetail: preview)
+        .environment(\.pageImageLifecycle, coordinator.rootLifecycle)
+        .environmentObject(NotificationManager(manager: service.fixtureManager))
+        .environmentObject(coordinator)
+        .environmentObject(service))
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previousWindow?.makeKey()
+      coordinator.retire()
+    }
+    try await waitUntil(timeout: 10) {
+      guard host.appeared, let sheet = host.presentedViewController else { return false }
+      return sheet.transitionCoordinator == nil
+    }
+    let originalSheet = try XCTUnwrap(host.presentedViewController)
+    await gate.open()
+    await load.value
+    XCTAssertEqual(model.hasSeasonLoadError, expected == nil)
+    if let expected { XCTAssertEqual(model.seasonInfos.compactMap(\.season_number), expected) }
+    if let updatedName {
+      host.view.setNeedsLayout()
+      host.view.layoutIfNeeded()
+      XCTAssertTrue(host.presentedViewController === originalSheet)
+      XCTAssertFalse(originalSheet.isBeingDismissed)
+      let updated = try XCTUnwrap(preview.current(in: model))
+      XCTAssertEqual(updated.season.name, updatedName)
+      XCTAssertEqual(SubscribeSeasonContentView(viewModel: model).seasonPanel(for: updated.season).action, .subscribe)
+    } else {
+      XCTAssertNil(preview.current(in: model))
+      try await waitUntil(timeout: 3) { host.presentedViewController == nil }
+    }
+    XCTAssertNil(model.sheetSubscribe)
+    XCTAssertNil(model.showUnsubscribeConfirm)
+  }
+
+  func testGroupSwitchUsesSelectedEpisodeStillOnFirstLayout() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "http://subscription-snapshot-tests.local"
+    configureSubscriptionSnapshotAccess(service)
+    let stub = SubscriptionSnapshotURLProtocol.stub
+    await stub.reset()
+    let media = MediaInfo(tmdb_id: 987_667, title: "同季号不同剧照", type: "电视剧")
+    let model = SubscribeSeasonViewModel(mediaInfo: media, initialEpisodeGroup: "a", apiService: service)
+    let processor = DownsamplingImageProcessor(size: EpisodeCardLayout.stillSize)
+    let cache = KingfisherManager.shared.cache
+    var keys: [String: String] = [:]
+    defer {
+      for key in keys.values { cache.removeImage(forKey: key, processorIdentifier: processor.identifier) }
+    }
+    for (index, group) in ["a", "b"].enumerated() {
+      await stub.setGroupSeasons(groupId: group, seasonNumber: 1)
+      try await model.episodeGroupCatalog.loadSeasons(groupID: group, apiService: service)
+      let path = "/\(UUID()).jpg"
+      let endpoint = try service.tmdbEpisodesEndpoint(tmdbID: 987_667, season: 1, episodeGroup: group)
+      service.sessionScope.tmdbEpisodesCache.replace(
+        [TmdbEpisode(id: index + 10, episodeNumber: 1, stillPath: path)], for: endpoint)
+      let url = try XCTUnwrap(service.getSeasonPosterURL(posterPath: path, mediaPosterPath: nil))
+      let key = service.imageSource(for: url).cacheKey
+      let image = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 36)).image { context in
+        (index == 0 ? UIColor.blue : UIColor.red).setFill()
+        context.fill(CGRect(x: 0, y: 0, width: 64, height: 36))
+      }
+      keys[group] = key
+      try await cache.store(image, forKey: key, processorIdentifier: processor.identifier)
+      try await cache.removeImage(forKey: key, processorIdentifier: processor.identifier, fromDisk: false)
+      XCTAssertEqual(cache.imageCachedType(forKey: key, processorIdentifier: processor.identifier), .disk)
+    }
+    XCTAssertNil(service.cachedTmdbEpisodes(tmdbID: 987_667, season: 1))
+    let host = CardHost(rootView: MediaDetailEpisodesView(
+      media: media, tmdbID: 987_667, subscriptionSeasons: model, playback: nil,
+      allowsRequests: true, isContentVisible: true, showsHeader: true, onExpand: { _ in })
+      .environmentObject(service)
+      .environmentObject(NotificationManager(manager: service.fixtureManager)))
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let window = UIWindow(windowScene: scene)
+    window.rootViewController = host
+    window.isHidden = false
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+    }
+    try await waitUntil(timeout: 15) { host.appeared && self.cardImage(in: window)?.image != nil }
+    let first = try XCTUnwrap(cardImage(in: window)?.image)
+    model.selectedGroupId = "b"
+    try await waitUntil {
+      guard let image = self.cardImage(in: window)?.image else { return false }
+      return image !== first
+    }
+    let stills = ["a": first, "b": try XCTUnwrap(cardImage(in: window)?.image)]
+    for key in keys.values {
+      XCTAssertEqual(cache.imageCachedType(forKey: key, processorIdentifier: processor.identifier), .memory)
+    }
+    for group in ["a", "b", "a"] {
+      model.selectedGroupId = group
+      host.view.setNeedsLayout()
+      host.view.layoutIfNeeded()
+      let surface = try XCTUnwrap(cardImage(in: window))
+      XCTAssertTrue(surface.image === stills[group], "首帧不能是灰底或上一组的剧照")
+      XCTAssertEqual(surface.lastInstallFadeDuration, 0)
+    }
+  }
+
+  func testGroupSwitchDisplaysSharedPosterWhileAvailabilityIsPending() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "http://subscription-snapshot-tests.local"
+    configureSubscriptionSnapshotAccess(service)
+    let stub = SubscriptionSnapshotURLProtocol.stub
+    await stub.reset()
+    await stub.setEpisodeGroupsResponse(
+      #"[{"id":"a","name":"A","group_count":1,"episode_count":8},{"id":"b","name":"B","group_count":1,"episode_count":8}]"#)
+    for group in ["a", "b"] { await stub.setGroupSeasons(groupId: group, seasonNumber: 1) }
+    try await stub.setDefaultSubscriptions([])
+    let media = MediaInfo(
+      tmdb_id: 987_666, title: "切换剧集组", type: "电视剧", poster_path: "/\(UUID()).jpg")
+    let model = SubscribeSeasonViewModel(mediaInfo: media, initialEpisodeGroup: "a", apiService: service)
+    try await model.loadEpisodeGroups()
+    await model.loadData()
+    try await model.episodeGroupCatalog.loadSeasons(groupID: "b", apiService: service)
+    XCTAssertEqual(model.getStatusText(season: 1), "已入库")
+    let url = try XCTUnwrap(service.getSeasonPosterURL(posterPath: nil, mediaPosterPath: media.poster_path))
+    let key = service.imageSource(for: url).cacheKey
+    let processor = MediaCard.posterProcessor(for: MediaCard.defaultPosterSize)
+    let cache = KingfisherManager.shared.cache
+    let image = UIGraphicsImageRenderer(size: CGSize(width: 32, height: 48)).image { context in
+      UIColor.red.setFill()
+      context.fill(CGRect(x: 0, y: 0, width: 32, height: 48))
+    }
+    try await cache.store(image, forKey: key, processorIdentifier: processor.identifier)
+    defer { cache.removeImage(forKey: key, processorIdentifier: processor.identifier) }
+    try await cache.removeImage(forKey: key, processorIdentifier: processor.identifier, fromDisk: false)
+
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previousWindow = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    let coordinator = ImageNavigationCoordinator(apiService: service)
+    coordinator.setStackForeground(true)
+    let host = CardHost(rootView:
+      SubscribeSeasonContentView(viewModel: model, title: "分季订阅", hostsSubscriptionActions: false)
+        .environment(\.pageImageLifecycle, coordinator.rootLifecycle)
+        .environmentObject(coordinator)
+        .environmentObject(service))
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previousWindow?.makeKey()
+      coordinator.retire()
+    }
+    try await waitUntil(timeout: 15) { host.appeared && self.cardImage(in: window)?.image != nil }
+    let first = try XCTUnwrap(cardImage(in: window)?.image)
+    XCTAssertEqual(cache.imageCachedType(forKey: key, processorIdentifier: processor.identifier), .memory)
+    func assertPosterOnNextLayout() throws {
+      host.view.setNeedsLayout()
+      host.view.layoutIfNeeded()
+      let surface = try XCTUnwrap(cardImage(in: window))
+      XCTAssertTrue(surface.image === first, "目标组已有季表和海报，第一帧就应复用原图")
+      XCTAssertEqual(surface.lastInstallFadeDuration, 0)
+    }
+    for group in ["b", "a"] {
+      let gate = SubscriptionSnapshotAsyncGate()
+      await stub.setSeasonAvailabilityGate(gate)
+      defer { Task { await gate.open() } }
+      model.selectedGroupId = group
+      XCTAssertNil(model.getStatusText(season: 1), "同号的季不能沿用上一组的入库状态")
+      try assertPosterOnNextLayout()
+      let reading = expectation(description: "正在核对 \(group) 组的入库状态")
+      Task {
+        await gate.waitForWaiter()
+        reading.fulfill()
+      }
+      await fulfillment(of: [reading], timeout: 3)
+      XCTAssertFalse(model.showsLoadingState)
+      XCTAssertTrue(model.isLoading)
+      let season = try XCTUnwrap(model.seasonInfos.first)
+      XCTAssertNil(SubscribeSeasonContentView(viewModel: model).seasonPanel(for: season).action)
+      try assertPosterOnNextLayout()
+      await gate.open()
+      try await waitUntil { model.isSeasonAvailabilityLoaded && !model.isLoading }
+      XCTAssertEqual(SubscribeSeasonContentView(viewModel: model).seasonPanel(for: season).action, .subscribe)
+    }
+    let count = await stub.requestCount(path: "/api/v1/media/group/seasons/a")
+    XCTAssertEqual(count, 1)
   }
 
   func testGroupPickerKeepsSeasonAtTopDuringAndAfterEmptyGroupLoad() async throws {
@@ -3781,8 +4045,8 @@ private actor SubscriptionSnapshotURLProtocolStub {
     episodeGroupsData = Data(json.utf8)
   }
 
-  func setUnfilteredSeasonsResponse(_ json: String, status: Int = 200) {
-    unfilteredSeasonsResponse = SubscriptionSnapshotStubResponse(statusCode: status, data: Data(json.utf8))
+  func setUnfilteredSeasonsResponse(_ json: String, status: Int = 200, waitFor gate: SubscriptionSnapshotAsyncGate? = nil) {
+    unfilteredSeasonsResponse = SubscriptionSnapshotStubResponse(statusCode: status, data: Data(json.utf8), gate: gate)
   }
 
   func setEpisodeGroupsGate(_ gate: SubscriptionSnapshotAsyncGate?) {
@@ -3919,6 +4183,7 @@ private actor SubscriptionSnapshotURLProtocolStub {
     if path == "/api/v1/media/seasons" {
       let query = request.url.flatMap { URLComponents(url: $0, resolvingAgainstBaseURL: false) }?.queryItems
       if let unfilteredSeasonsResponse, query?.contains(where: { $0.name == "season" }) != true {
+        if let gate = unfilteredSeasonsResponse.gate { await gate.wait() }
         return unfilteredSeasonsResponse
       }
       return try jsonResponse(Self.seasonsJSON)

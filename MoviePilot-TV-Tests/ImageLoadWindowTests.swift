@@ -313,6 +313,68 @@ final class ImageLoadWindowTests: XCTestCase {
     secondLease.cancel()
   }
 
+  func testCardInstallsMemoryHitBeforeConfigureReturnsAndDefersCallbacks() async throws {
+    let url = try XCTUnwrap(URL(string: "https://example.invalid/\(UUID()).jpg"))
+    let processor = MediaCard.posterProcessor(for: MediaCard.defaultPosterSize)
+    let key = fixtureClient.imageSource(for: url).cacheKey
+    let cache = KingfisherManager.shared.cache
+    let image = try XCTUnwrap(UIImage(systemName: "film"))
+    try await cache.store(image, forKey: key, processorIdentifier: processor.identifier, toDisk: false)
+    defer { cache.removeImage(forKey: key, processorIdentifier: processor.identifier, fromDisk: false) }
+    let surface = PageManagedImageView(apiService: fixtureClient)
+    let demand = PageImageDemandLease()
+    var successes = 0
+    func configure(_ enabled: Bool) {
+      surface.configure(
+        url: url, processor: processor, isEnabled: enabled, role: .content,
+        participatesInPageLifecycle: true, skipsMemoryCache: true, loadsDiskFileSynchronously: false,
+        fadeDuration: 0.25, onSuccess: { successes += 1 }, onFailure: { XCTFail("缓存读取失败") },
+        lifecycle: nil, gridImageDemandContext: nil, demandLease: demand)
+    }
+    configure(true)
+    XCTAssertTrue(surface.image === image)
+    XCTAssertEqual(surface.lastInstallFadeDuration, 0)
+    configure(false)
+    XCTAssertNil(surface.image)
+    configure(true)
+    XCTAssertTrue(surface.image === image)
+    XCTAssertEqual(surface.lastInstallFadeDuration, 0)
+    XCTAssertEqual(successes, 0)
+    for _ in 0..<50 where successes == 0 { try await Task.sleep(for: .milliseconds(5)) }
+    XCTAssertEqual(successes, 1, "只通知仍在显示的那次请求")
+    surface.detach()
+    demand.cancel()
+  }
+
+  func testCardInstallsDiskHitWithoutFadeAndDoesNotRetainTransientImage() async throws {
+    let url = try XCTUnwrap(URL(string: "https://example.invalid/\(UUID()).jpg"))
+    let processor = DownsamplingImageProcessor(size: EpisodeCardLayout.stillSize)
+    let key = fixtureClient.imageSource(for: url).cacheKey
+    let cache = KingfisherManager.shared.cache
+    let image = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 36)).image { context in
+      UIColor.blue.setFill()
+      context.fill(CGRect(x: 0, y: 0, width: 64, height: 36))
+    }
+    try await cache.store(image, forKey: key, processorIdentifier: processor.identifier)
+    defer { cache.removeImage(forKey: key, processorIdentifier: processor.identifier) }
+    try await cache.removeImage(forKey: key, processorIdentifier: processor.identifier, fromDisk: false)
+    let surface = PageManagedImageView(apiService: fixtureClient)
+    let demand = PageImageDemandLease()
+    let installed = expectation(description: "从磁盘恢复剧照")
+    surface.configure(
+      url: url, processor: processor, isEnabled: true, role: .content,
+      participatesInPageLifecycle: true, skipsMemoryCache: true, loadsDiskFileSynchronously: false,
+      fadeDuration: 0.25, onSuccess: { installed.fulfill() }, onFailure: { XCTFail("缓存读取失败") },
+      lifecycle: nil, gridImageDemandContext: nil, demandLease: demand)
+    XCTAssertNil(surface.image, "不能在主线程同步读盘")
+    await fulfillment(of: [installed], timeout: 3)
+    XCTAssertNotNil(surface.image)
+    XCTAssertEqual(surface.lastInstallFadeDuration, 0)
+    XCTAssertEqual(cache.imageCachedType(forKey: key, processorIdentifier: processor.identifier), .disk)
+    surface.detach()
+    demand.cancel()
+  }
+
   func testSharedSlotRestoresDecodedImageWhenDisabledDemandIsReenabled() throws {
     let slot = PageImageSlot(
       key: "shared-restore",

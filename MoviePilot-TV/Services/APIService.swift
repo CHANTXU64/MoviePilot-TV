@@ -4064,9 +4064,9 @@ class APIService: ObservableObject {
     return (loaded, unverified)
   }
 
-  /// 起播等待已到期时只读当前会话的默认顺序，不等待在途请求。
-  func cachedTmdbEpisodes(tmdbID: Int, season: Int) -> [TmdbEpisode]? {
-    guard let key = try? tmdbEpisodesEndpoint(tmdbID: tmdbID, season: season, episodeGroup: nil) else { return nil }
+  /// 只读当前会话中指定编排的集表，不等待在途请求。起播查默认顺序时不传剧集组。
+  func cachedTmdbEpisodes(tmdbID: Int, season: Int, episodeGroup: String? = nil) -> [TmdbEpisode]? {
+    guard let key = try? tmdbEpisodesEndpoint(tmdbID: tmdbID, season: season, episodeGroup: episodeGroup) else { return nil }
     return sessionScope.tmdbEpisodesCache.cachedValue(for: key)
   }
 

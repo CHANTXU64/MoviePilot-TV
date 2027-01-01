@@ -414,7 +414,7 @@ private struct EpisodeBrowser: View {
   /// 本行要停的那一集（提示指向的、在当前显示的季里的那一集）。
   private var hintedEpisode: MoviePilotEpisode? {
     guard groupID == nil, let hint = appliedHint, hint.season == seasonNumber,
-      case .loaded(let episodes) = group.episodeStates[hint.season]
+      case .loaded(let episodes) = displayState(for: hint.season)
     else { return nil }
     return hint.episode(in: episodes)
   }
@@ -434,6 +434,20 @@ private struct EpisodeBrowser: View {
     case status(ShelfStatusCard.Status, retry: (() -> Void)?)
   }
 
+  /// 切组的第一帧早于加载任务。仅用同组、同季的有效缓存布置卡片和续播锚点。
+  private func displayState(for season: Int) -> EpisodeLoadState<[MoviePilotEpisode]>? {
+    let state = group.episodeStates[season]
+    switch state {
+    case .loaded, .failed: return state
+    case .loading, nil:
+      guard allowsRequests, apiService.isSessionUnchanged(from: catalog.owner),
+        group.episodeRetries[season, default: 0] == 0,
+        let cached = apiService.cachedTmdbEpisodes(tmdbID: tmdbID, season: season, episodeGroup: groupID)
+      else { return state }
+      return .loaded(MoviePilotEpisode.list(cached, season: season))
+    }
+  }
+
   private var rowContent: RowContent {
     guard let seasonNumber else {
       switch group.seasonLoad {
@@ -446,7 +460,7 @@ private struct EpisodeBrowser: View {
       }
     }
     let retry = { group.episodeRetries[seasonNumber, default: 0] += 1 }
-    switch group.episodeStates[seasonNumber] {
+    switch displayState(for: seasonNumber) {
     case .loaded(let episodes) where !episodes.isEmpty:
       return .episodes(episodes)
     case .loaded:
@@ -860,6 +874,7 @@ private struct EpisodeBrowser: View {
       onShowDetails: { presentEpisode(episode) },
       onFocus: onFocus
     )
+    .environment(\.cachesCardImagesInMemory, true)
     .focused($focus, equals: .episode(episode.id))
   }
 
