@@ -1027,15 +1027,22 @@ struct PersonResultRow: View {
 /// 最多 12 张，按列从上往下排。一次挂载所有列，末列只有一张时仍然靠上。
 struct BestResultColumns<Card: View>: View {
   let items: [BestResultItem]
-  @ViewBuilder let card: (Int, BestResultItem) -> Card
+  let anchorID: String?
+  let usesFocusWindow: Bool
+  @ViewBuilder let card: (Int, BestResultItem, Bool) -> Card
 
   var body: some View {
-    let columns = DetailPageRanges.ranges(count: items.count, size: items.count <= 3 ? 1 : 2)
+    let rows = items.count <= 3 ? 1 : 2
+    let columns = DetailPageRanges.ranges(count: items.count, size: rows)
+    let anchorColumn = anchorID.flatMap { id in items.firstIndex { $0.id == id } }.map { $0 / rows }
     HStack(alignment: .top, spacing: 26) {
       ForEach(columns, id: \.lowerBound) { column in
+        let nearby = ImageLoadWindow.containsHorizontalItem(
+          at: column.lowerBound / rows, itemCount: columns.count, anchorIndex: anchorColumn,
+          cardKind: .bestResultColumn, usesFocusWindow: usesFocusWindow)
         VStack(spacing: 26) {
           ForEach(Array(items[column].enumerated()), id: \.element.id) { entry in
-            card(column.lowerBound + entry.offset, entry.element)
+            card(column.lowerBound + entry.offset, entry.element, nearby)
           }
         }
       }
@@ -1077,17 +1084,11 @@ private struct BestResultRow: View {
       .padding(.leading, 8)
 
       FocusedCardScrollView {
-        BestResultColumns(items: items) { index, item in
-          let loadsImage = loadsPageImages
-            && ImageLoadWindow.containsHorizontalItem(
-              at: index,
-              itemCount: items.count,
-              anchorIndex: imageAnchorId.flatMap { id in
-                items.firstIndex(where: { $0.id == id })
-              },
-              cardKind: .media,
-              usesFocusWindow: memoryOptimization.isEnabled(using: apiService)
-            )
+        BestResultColumns(
+          items: items, anchorID: focusedItemId ?? imageAnchorId,
+          usesFocusWindow: memoryOptimization.isEnabled(using: apiService)
+        ) { _, item, nearby in
+          let loadsImage = loadsPageImages && nearby
           switch item {
           case .media(let media):
             let subtitle = BestResultCard.mediaSubtitle(for: media)

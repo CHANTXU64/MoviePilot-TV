@@ -164,6 +164,10 @@ struct SubscribeSeasonContentView: View {
   @Environment(\.scenePhase) private var scenePhase
   /// 打开着季面板的那一季：按下季卡片打开，订阅、取消订阅都在面板里。
   @State var selectedSeasonDetail: SeasonCard? = nil
+  #if TESTING
+    /// Sheet 不继承外层的按钮样式，在面板内部挂载按键探针。
+    var decorateSeasonSheetForTesting: ((SeasonDetailSheet) -> AnyView)?
+  #endif
   /// 季面板关掉后要做的事：订阅表单、取消确认不能叠在面板上弹出，先关面板再弹。
   @State private var pendingSeasonAction: (card: SeasonCard, action: SeasonDetailSheet.Action)?
   @State private var seasonPageOffset = 0
@@ -233,7 +237,6 @@ struct SubscribeSeasonContentView: View {
         expandedGrid(imageLifecycle: imageLifecycle)
       }
     }
-    .environment(\.cachesCardImagesInMemory, true)
     .onChange(of: viewModel.selectedGroupId) { _, _ in
       seasonPageOffset = 0
       Task { await viewModel.fetchSeasons() }
@@ -252,7 +255,7 @@ struct SubscribeSeasonContentView: View {
     }
     .sheet(item: $selectedSeasonDetail, onDismiss: runAfterSeasonSheetDismiss) { card in
       if let current = card.current(in: viewModel) {
-        SeasonDetailSheet(
+        let sheet = SeasonDetailSheet(
           season: current.season, mediaInfo: viewModel.mediaInfo, panel: seasonPanel(for: current.season),
           favorites: apiService.sessionScope.favorites, watchMarks: apiService.sessionScope.watchMarks,
           favoriteChild: viewModel.isLoading ? nil : current.favoriteChild(series: favoriteSeries, viewModel: viewModel)
@@ -260,6 +263,11 @@ struct SubscribeSeasonContentView: View {
           pendingSeasonAction = (current, action)
           selectedSeasonDetail = nil
         }
+        #if TESTING
+          if let decorateSeasonSheetForTesting { decorateSeasonSheetForTesting(sheet) } else { sheet }
+        #else
+          sheet
+        #endif
       }
     }
   }

@@ -93,8 +93,7 @@ struct PersonCard: View {
         url: url,
         processor: Self.imageProcessor(for: CGSize(width: width, height: height)),
         isEnabled: loadsImage,
-        participatesInPageLifecycle: true,
-        skipsMemoryCache: true
+        participatesInPageLifecycle: true
       )
     }
     .frame(width: width, height: height)

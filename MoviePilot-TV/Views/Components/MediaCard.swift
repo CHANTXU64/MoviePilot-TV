@@ -575,7 +575,7 @@ struct MediaCard: View {
         processor: Self.posterProcessor(for: CGSize(width: width, height: height)),
         isEnabled: loadsImage,
         participatesInPageLifecycle: true,
-        skipsMemoryCache: true,
+        cachedFallbackURL: posterFallbackUrl,
         onFailure: {
           // 降尺寸海报加载失败（如第三方 URL 被改写）时，回退到原始 URL 重试一次。
           guard !posterLoadFailed, posterUrl != nil else { return }

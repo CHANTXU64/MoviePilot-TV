@@ -640,9 +640,24 @@ struct HomeCardImageWindow<Content: View>: View {
   }
 }
 
+/// 滚动位置和图片锚点属于同一台服务器。暂时离开横排时保留两者，切换服务器时一起重置。
+private struct HomeServerShelf<Content: View>: View {
+  let focusedID: String?
+  @ViewBuilder let content: (String?) -> Content
+  @State private var anchor: String?
+
+  var body: some View {
+    // 行头刚接住焦点时，父视图还可能带着上一台服务器的焦点编号。
+    FocusedCardScrollView { content(anchor) }
+      .onChange(of: focusedID) { _, id in
+        if let id { anchor = id }
+      }
+  }
+}
+
 /// 媒体库页的一行媒体服务器条目。各行共用行头、图片加载窗口和起播焦点交接，
 /// 只有行头控件、卡片样子和按下去做什么不同。
-private struct MediaSectionView: View {
+struct MediaSectionView: View {
   @EnvironmentObject private var apiService: APIService
 
   /// 这一行放的是什么。
@@ -693,7 +708,6 @@ private struct MediaSectionView: View {
   @EnvironmentObject private var navigationCoordinator: ImageNavigationCoordinator
   @FocusState private var focusedItemId: String?
   @State private var hasRedirectedFocus: Bool = false
-  @State private var imageAnchorId: String?
   /// 这一行的实例身份，焦点只交回起播的那一个。
   @State private var focusOwnerID = UUID()
   /// 播放结束后等着补写焦点的媒体卡（见 `playbackFocusReturn`）。
@@ -827,10 +841,9 @@ private struct MediaSectionView: View {
           .frame(maxWidth: .infinity, minHeight: 120)
           .padding(.top, 25)
       } else {
-        FocusedCardScrollView {
+        HomeServerShelf(focusedID: focusedItemId) { anchor in
           // 这几行只展示一批卡片。连续按左右时，下一张即使还在屏幕外也要能接住焦点。
           HStack(spacing: 40) {
-            let anchor = focusedItemId ?? imageAnchorId
             let index = items.firstIndex { $0.id == anchor }
             let retain = !memoryOptimization.isEnabled(using: apiService)
             ForEach(Array(items.enumerated()), id: \.element.id) { entry in
@@ -859,13 +872,11 @@ private struct MediaSectionView: View {
           .padding(.top, 25)
           .padding(.bottom, 30)
           .onChange(of: focusedItemId) { _, newId in
-            // Push 或上下文菜单可能暂时清空焦点；保留当前图片窗口锚点。
-            guard let newId else { return }
             // 首次从下方进入时，下一次上移应能离开这一行。
-            if isFirstRow { hasRedirectedFocus = true }
-            imageAnchorId = newId
+            if isFirstRow, newId != nil { hasRedirectedFocus = true }
           }
         }
+        .id(selectedServer)
         .scrollClipDisabled()
         .focusSection()
       }

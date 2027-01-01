@@ -1718,8 +1718,11 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
   }
 
   func testSeasonManagementKeepsPreviewWhenSameSeasonMovesAndMetadataChanges() async throws {
-    try await checkSeasonPreview(
-      response: #"[{"season_number":1},{"season_number":2,"name":"新名称"}]"#, expected: [1, 2], updatedName: "新名称")
+    for group in [nil, "alternate"] {
+      try await checkSeasonPreview(
+        response: #"[{"season_number":1},{"season_number":2,"name":"新名称","overview":"第一行\n第二行\n第三行\n第四行"}]"#,
+        expected: [1, 2], group: group, subscribe: true)
+    }
   }
 
   func testSeasonManagementDoesNotRetargetPreviewWhenSeasonNumbersRepeat() async throws {
@@ -1732,7 +1735,8 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
   }
 
   private func checkSeasonPreview(
-    initial: [TmdbSeason]? = nil, response: String, status: Int = 200, expected: [Int]?, updatedName: String? = nil
+    initial: [TmdbSeason]? = nil, response: String, status: Int = 200, expected: [Int]?,
+    group: String? = nil, subscribe: Bool = false
   ) async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self) }
@@ -1742,26 +1746,38 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     let stub = SubscriptionSnapshotURLProtocol.stub
     await stub.reset()
     let gate = SubscriptionSnapshotAsyncGate()
-    await stub.setUnfilteredSeasonsResponse(response, status: status, waitFor: gate)
     try await stub.setDefaultSubscriptions([])
     let seasons = try initial ?? [makeSeason(number: 2)]
     let model = SubscribeSeasonViewModel(
       mediaInfo: MediaInfo(tmdb_id: 987_668, title: "更新季目录", type: "电视剧", season_info: seasons),
-      apiService: service)
+      initialEpisodeGroup: group, apiService: service)
+    if let group {
+      await stub.setGroupSeasons(groupId: group, seasonNumber: 2)
+      try await model.episodeGroupCatalog.loadSeasons(groupID: group, apiService: service)
+      service.sessionScope.groupSeasonsCache.invalidateAll()
+      await stub.setGroupSeasons(groupId: group, json: response, waitFor: gate)
+    } else {
+      await stub.setUnfilteredSeasonsResponse(response, status: status, waitFor: gate)
+    }
     let load = Task { await model.loadSeasonManagementData() }
     defer { Task { await gate.open() } }
     await gate.waitForWaiter()
     XCTAssertTrue(model.isLoading)
     let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
     let previousWindow = scene.windows.first(where: \.isKeyWindow)
-    let window = UIWindow(windowScene: scene)
+    let window = CardFocusWindow(windowScene: scene)
     let coordinator = ImageNavigationCoordinator(apiService: service)
     coordinator.setStackForeground(true)
     let preview = try XCTUnwrap(SubscribeSeasonContentView(viewModel: model).seasonCards(model.seasonInfos[...]).first)
     XCTAssertEqual(preview.season.season_number, 2)
+    let probe = DetailButtonProbe()
+    defer { probe.press = nil }
     let host = CardHost(rootView:
       SubscribeSeasonContentView(viewModel: model, layout: .grid(coordinator.rootLifecycle), loadsImages: false,
-        hostsSubscriptionActions: false, selectedSeasonDetail: preview)
+        hostsSubscriptionActions: false, selectedSeasonDetail: preview,
+        decorateSeasonSheetForTesting: { sheet in
+          AnyView(sheet.buttonStyle(FocusedButtonTrigger { probe.press = $0 }))
+        })
         .environment(\.pageImageLifecycle, coordinator.rootLifecycle)
         .environmentObject(NotificationManager(manager: service.fixtureManager))
         .environmentObject(coordinator)
@@ -1774,28 +1790,57 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
       previousWindow?.makeKey()
       coordinator.retire()
     }
+    let focus = try XCTUnwrap(UIFocusSystem.focusSystem(for: window))
     try await waitUntil(timeout: 10) {
-      guard host.appeared, let sheet = host.presentedViewController else { return false }
-      return sheet.transitionCoordinator == nil
+      guard host.appeared, let sheet = host.presentedViewController, let item = focus.focusedItem else { return false }
+      return sheet.transitionCoordinator == nil && sheet.contains(item)
     }
     let originalSheet = try XCTUnwrap(host.presentedViewController)
+    func readingView(in view: UIView) -> UIScrollView? {
+      if let scroll = view as? UIScrollView { return scroll }
+      for child in view.subviews {
+        if let scroll = readingView(in: child) { return scroll }
+      }
+      return nil
+    }
+    let reading = try XCTUnwrap(readingView(in: originalSheet.view))
+    func buttons(in container: any UIFocusItemContainer) -> [any UIFocusItem] {
+      container.focusItems(in: container.coordinateSpace.bounds).flatMap { item -> [any UIFocusItem] in
+        if let nested = item.focusItemContainer { return buttons(in: nested) }
+        return item.canBecomeFocused && !reading.contains(item) ? [item] : []
+      }
+    }
+    let container = try XCTUnwrap(originalSheet.view.focusItemContainer)
+    let placeholderHeight = reading.contentSize.height
+    XCTAssertGreaterThan(placeholderHeight, 0)
+    XCTAssertTrue(buttons(in: container).isEmpty)
+    XCTAssertNil(probe.press)
     await gate.open()
     await load.value
     XCTAssertEqual(model.hasSeasonLoadError, expected == nil)
     if let expected { XCTAssertEqual(model.seasonInfos.compactMap(\.season_number), expected) }
-    if let updatedName {
-      host.view.setNeedsLayout()
-      host.view.layoutIfNeeded()
+    if subscribe {
+      // 正文从一行占位变成多行简介。检查原面板的实际布局和获焦按钮，再按下它。
+      try await waitUntil(timeout: 3) {
+        reading.contentSize.height > placeholderHeight + 50 && buttons(in: container).count == 1
+      }
+      let button = try XCTUnwrap(buttons(in: container).first)
+      window.focus(button)
+      try await waitUntil(timeout: 3) { focus.focusedItem === button && probe.press != nil }
       XCTAssertTrue(host.presentedViewController === originalSheet)
       XCTAssertFalse(originalSheet.isBeingDismissed)
-      let updated = try XCTUnwrap(preview.current(in: model))
-      XCTAssertEqual(updated.season.name, updatedName)
-      XCTAssertEqual(SubscribeSeasonContentView(viewModel: model).seasonPanel(for: updated.season).action, .subscribe)
+      XCTAssertNil(model.sheetSubscribe)
+      try XCTUnwrap(probe.press)()
+      try await waitUntil(timeout: 3) { host.presentedViewController == nil && model.sheetSubscribe != nil }
+      let draft = try XCTUnwrap(model.sheetSubscribe)
+      XCTAssertEqual(draft.tmdbid, 987_668)
+      XCTAssertEqual(draft.season, 2)
+      XCTAssertEqual(draft.episode_group, group)
     } else {
       XCTAssertNil(preview.current(in: model))
       try await waitUntil(timeout: 3) { host.presentedViewController == nil }
+      XCTAssertNil(model.sheetSubscribe)
     }
-    XCTAssertNil(model.sheetSubscribe)
     XCTAssertNil(model.showUnsubscribeConfirm)
   }
 
@@ -1866,6 +1911,111 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
       XCTAssertTrue(surface.image === stills[group], "首帧不能是灰底或上一组的剧照")
       XCTAssertEqual(surface.lastInstallFadeDuration, 0)
     }
+  }
+
+  func testReturnToDefaultGroupUsesUpdatedResumeSeasonOnFirstLayout() async throws {
+    try await checkResumeOnReturnToDefaultGroup(season: 2, episode: 1)
+  }
+
+  func testReturnToDefaultGroupUsesUpdatedResumePageOnFirstLayout() async throws {
+    try await checkResumeOnReturnToDefaultGroup(season: 1, episode: 21)
+  }
+
+  private func checkResumeOnReturnToDefaultGroup(season: Int, episode: Int) async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "http://subscription-snapshot-tests.local"
+    configureSubscriptionSnapshotAccess(service)
+    let stub = SubscriptionSnapshotURLProtocol.stub
+    await stub.reset()
+    let group = "alternate"
+    let tmdbID = 987_669
+    let seasons = try [makeSeason(number: 1), makeSeason(number: 2)]
+    let media = MediaInfo(tmdb_id: tmdbID, title: "续播位置变更", type: "电视剧", season_info: seasons)
+    let model = SubscribeSeasonViewModel(mediaInfo: media, apiService: service)
+    await stub.setGroupSeasons(groupId: group, seasonNumber: 1)
+    try await model.episodeGroupCatalog.loadSeasons(groupID: group, apiService: service)
+
+    let cache = KingfisherManager.shared.cache
+    let processor = DownsamplingImageProcessor(size: EpisodeCardLayout.stillSize)
+    var keys: [String] = []
+    defer {
+      for key in keys { cache.removeImage(forKey: key, processorIdentifier: processor.identifier, fromDisk: false) }
+    }
+    func still(_ color: UIColor) async throws -> (path: String, image: UIImage) {
+      let path = "/\(UUID()).jpg"
+      let url = try XCTUnwrap(service.getSeasonPosterURL(posterPath: path, mediaPosterPath: nil))
+      let key = service.imageSource(for: url).cacheKey
+      let image = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 36)).image { context in
+        color.setFill()
+        context.fill(CGRect(x: 0, y: 0, width: 64, height: 36))
+      }
+      keys.append(key)
+      try await cache.store(image, forKey: key, processorIdentifier: processor.identifier, toDisk: false)
+      return (path, image)
+    }
+    let alternate = try await still(.blue)
+    let old = try await still(.red)
+    let secondPage = try await still(.green)
+    let secondSeason = try await still(.yellow)
+    let expected = season == 2 ? secondSeason.image : secondPage.image
+    func install(_ episodes: [TmdbEpisode], season: Int, group: String? = nil) throws {
+      let key = try service.tmdbEpisodesEndpoint(tmdbID: tmdbID, season: season, episodeGroup: group)
+      service.sessionScope.tmdbEpisodesCache.replace(episodes, for: key)
+    }
+    try install([TmdbEpisode(id: 301, episodeNumber: 1, stillPath: alternate.path)], season: 1, group: group)
+    // 27 集才会分两页。第 21 集为第二页首集，错误地回到第一页也有图可显示。
+    try install((1...27).map { number in
+      TmdbEpisode(id: 100 + number, episodeNumber: number, stillPath: number == 21 ? secondPage.path : old.path)
+    }, season: 1)
+    try install([TmdbEpisode(id: 201, episodeNumber: 1, stillPath: secondSeason.path)], season: 2)
+
+    var reportedSeason: Int?
+    let notifications = NotificationManager(manager: service.fixtureManager)
+    func shelf(_ hint: EpisodeRowHint) -> some View {
+      MediaDetailEpisodesView(
+        media: media, tmdbID: tmdbID, subscriptionSeasons: model, playback: nil,
+        rowHint: hint, defaultSeasons: seasons, allowsRequests: true, isContentVisible: true,
+        showsHeader: true, onExpand: { _ in }, onSeasonChange: { reportedSeason = $0 })
+        .environmentObject(service)
+        .environmentObject(notifications)
+    }
+    let host = CardHost(rootView: shelf(EpisodeRowHint(season: 1, episodeNumber: 1)))
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previousWindow = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previousWindow?.makeKey()
+    }
+    let focus = try XCTUnwrap(UIFocusSystem.focusSystem(for: window))
+    try await waitUntil(timeout: 5) {
+      host.appeared && reportedSeason == 1 && self.cardImage(in: window)?.image === old.image
+    }
+    model.selectedGroupId = group
+    try await waitUntil(timeout: 5) {
+      reportedSeason == nil && focus.focusedItem != nil && self.cardImage(in: window)?.image === alternate.image
+    }
+    // 用户在浏览自定义组时，外层传入新的续播位置。此时本行应继续停在原卡。
+    let focusedCard = try XCTUnwrap(focus.focusedItem)
+    host.rootView = shelf(EpisodeRowHint(season: season, episodeNumber: episode))
+    host.view.setNeedsLayout()
+    host.view.layoutIfNeeded()
+    XCTAssertTrue(focus.focusedItem === focusedCard)
+    XCTAssertTrue(cardImage(in: window)?.image === alternate.image)
+
+    model.selectedGroupId = ""
+    host.view.setNeedsLayout()
+    host.view.layoutIfNeeded()
+    let surface = try XCTUnwrap(cardImage(in: window))
+    XCTAssertTrue(surface.image === expected, "切回默认组的首帧应是新续播位置，不能先显示旧位置或灰底")
+    XCTAssertEqual(surface.lastInstallFadeDuration, 0)
+    try await waitUntil { reportedSeason == season }
+    XCTAssertTrue(cardImage(in: window)?.image === expected)
   }
 
   func testGroupSwitchDisplaysSharedPosterWhileAvailabilityIsPending() async throws {
@@ -4069,6 +4219,10 @@ private actor SubscriptionSnapshotURLProtocolStub {
       statusCode: 200,
       data: Data("[]".utf8)
     )
+  }
+
+  func setGroupSeasons(groupId: String, json: String, waitFor gate: SubscriptionSnapshotAsyncGate) {
+    groupSeasonResponses[groupId] = SubscriptionSnapshotStubResponse(statusCode: 200, data: Data(json.utf8), gate: gate)
   }
 
   func setGroupSeasons(

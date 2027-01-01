@@ -1,5 +1,6 @@
 import ImageIO
 import Kingfisher
+import SwiftUI
 import TVServices
 import UIKit
 import XCTest
@@ -20,12 +21,42 @@ final class TopShelfImageRequestTests: XCTestCase {
   }
 
   func testLocalCoverRechecksResourceCookieWithoutStoringMemberArtwork() async throws {
+    let (service, url) = try await memberCover()
+    try await assertMemberImageRequiresAuthorization(url, service: service)
+  }
+
+  func testCardRemountReauthorizesMemberCoverWithoutCachingThumbnail() async throws {
+    let (service, url) = try await memberCover()
+    let processor = MediaCard.posterProcessor(for: MediaCard.defaultPosterSize)
+    let key = service.imageSource(for: url).cacheKey
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+    for _ in 0..<2 {
+      TopShelfImageURLProtocol.reset()
+      let loaded = expectation(description: "成员封面已显示")
+      let card = PageManagedImage(
+        url: url, processor: processor, isEnabled: true, participatesInPageLifecycle: true,
+        onSuccess: { loaded.fulfill() }, onFailure: { XCTFail("成员封面加载失败") })
+      let window = UIWindow(windowScene: scene)
+      window.rootViewController = UIHostingController(rootView: card.environmentObject(service))
+      window.isHidden = false
+      defer {
+        window.isHidden = true
+        window.rootViewController = nil
+      }
+      await fulfillment(of: [loaded], timeout: 3)
+      let request = try XCTUnwrap(TopShelfImageURLProtocol.receivedRequest(named: "chapter"))
+      XCTAssertEqual(request.value(forHTTPHeaderField: "Cookie"), "resource_cookie=session-a")
+      XCTAssertFalse(ImageCache.default.isCached(forKey: key, processorIdentifier: processor.identifier))
+    }
+  }
+
+  private func memberCover() async throws -> (APIService, URL) {
     let service = makeService()
     service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0")
     _ = try await service.fetchRecommend(path: "seed-cookie")
     let raw = "/api/v1/mediaserver/chapter-image?server=MoviePilot+Local&itemid=0123456789abcdef0123456789abcdef&index=-4"
     let url = try XCTUnwrap(service.getMediaServerPosterImageURL(image: raw, useCookies: nil))
-    try await assertMemberImageRequiresAuthorization(url, service: service)
+    return (service, url)
   }
 
   func testLocalChapterRechecksAuthorizationWhileExternalChaptersKeepSharedKeys() async throws {

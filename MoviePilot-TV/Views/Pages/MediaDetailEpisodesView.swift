@@ -874,7 +874,6 @@ private struct EpisodeBrowser: View {
       onShowDetails: { presentEpisode(episode) },
       onFocus: onFocus
     )
-    .environment(\.cachesCardImagesInMemory, true)
     .focused($focus, equals: .episode(episode.id))
   }
 
