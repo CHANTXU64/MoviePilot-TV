@@ -766,7 +766,7 @@ final class AetherPlayer {
   var subtitleMode: TrackSettings.Mode { presentation.subtitleMode }
   var lastConfirmedSubtitleTrackID: Int? { active.subtitleIntent.confirmed?.id }
   var loadReturnedAt: ContinuousClock.Instant? { active.returnedAt }
-  var firstFrameAt: ContinuousClock.Instant? { active.firstFrameAt }
+  var firstFrameAt: ContinuousClock.Instant? { active.validatingOpen ? nil : active.firstFrameAt }
 
   /// 文件里内嵌的章节（Matroska、MP4），与进度条同一时间轴；空表示文件里没有章节。
   /// nil 表示还不知道：引擎还没定下解码方式（载入、重建中）。引擎定下解码方式时才把章节换算到那条时间轴上发出，
@@ -832,6 +832,7 @@ final class AetherPlayer {
   @ObservationIgnored var isBufferingForTesting: Bool?
   /// 分段测试由替身打开流，避免真实引擎访问测试地址。其余测试仍可只替换状态发布值。
   @ObservationIgnored private var openStreamForTesting: ((LoadOptions) async throws -> Void)?
+  @ObservationIgnored private var matchContentForTesting: Bool?
   @ObservationIgnored private var isSeekableForTesting: Bool?
 
   convenience init() {
@@ -842,11 +843,12 @@ final class AetherPlayer {
   convenience init(
     signalsForTesting signals: EngineSignals, canSeek: Bool? = nil, startupTimeout: Duration? = nil,
     upscaleSupported: Bool = UpscaleAvailability.isSupported,
-    openStream: ((LoadOptions) async throws -> Void)? = nil
+    matchContentEnabled: Bool? = nil, openStream: ((LoadOptions) async throws -> Void)? = nil
   ) {
     self.init(signals: signals, upscaleSupported: upscaleSupported)
     if let startupTimeout { self.startupTimeout = startupTimeout }
     isSeekableForTesting = canSeek
+    matchContentForTesting = matchContentEnabled
     openStreamForTesting = openStream
   }
 
@@ -970,7 +972,7 @@ final class AetherPlayer {
   /// 播放位置（秒），与进度条同一轴。
   var position: Double { engine.clock.currentTime }
   /// 首帧已经可以显示（每次载入重新计）。
-  var hasFirstFrame: Bool { active.hasFirstFrame }
+  var hasFirstFrame: Bool { !active.validatingOpen && active.hasFirstFrame }
   /// 起播正等电视切换显示模式（「匹配内容」或 SDR/HDR 切换）。
   var isAwaitingDisplaySwitch: Bool { engine.isAwaitingDisplaySwitch }
 
@@ -1099,7 +1101,7 @@ final class AetherPlayer {
     // 回前台重建会按当时的系统状态同步（见 `reloadVideo`）。
     var options = Self.makeLoadOptions(
       payload: payload, preferences: preferences,
-      matchContentEnabled: DisplayModeGate.matchContentEnabled, source: selection.source,
+      matchContentEnabled: matchContentForTesting ?? DisplayModeGate.matchContentEnabled, source: selection.source,
       usesEmbeddedSubtitleStyle: subtitleStyle.prefersEmbedded,
       recognizesBitmapSubtitleText: UIAccessibility.isVoiceOverRunning, upscaleSupported: upscaleSupported)
     if options.upscaleScaler == .lineArt, let selected = next.lineArtOverride {
@@ -1118,7 +1120,10 @@ final class AetherPlayer {
       do {
         guard !Task.isCancelled, self?.handToEngine(loadGeneration) == true else { return }
         options.httpHeaders = self?.active.payload?.headers ?? payload.headers
-        if let openStream = self?.openStreamForTesting {
+        let probe = reload == nil && self?.routeCredentials == nil && options.httpHeaders.isEmpty
+          ? PlaybackProbe(payload: payload, selection: selection, options: options, airPlayActive: engine.airPlayActive)
+          : nil
+        if let openStream = self?.openStreamForTesting, probe == nil {
           try await openStream(options)
         } else {
           switch payload.media {
@@ -1155,20 +1160,29 @@ final class AetherPlayer {
               options.httpHeaders = [:]
             }
             let reader = self?.active.videoReader
-            func open(_ settings: LoadOptions) async throws -> SourceProbe? {
-              try await engine.load(
+            @MainActor func open(_ settings: LoadOptions) async throws -> SourceProbe? {
+              if let mock = self?.openStreamForTesting {
+                try await mock(settings)
+                return nil
+              }
+              return try await engine.load(
                 source: reader.map { .custom($0) } ?? .url(url), startPosition: startTime, options: settings,
                 audioSourceStreamIndex: preferences.audioSourceStreamIndex, discTitleID: discTitleID,
                 discPlaylist: discPlaylist)
             }
-            if reload == nil, self?.active.videoReader == nil, let log = self?.diagnosticLog,
-              let probe = PlaybackProbe(payload: payload, selection: selection, options: options) {
+            if let probe, let log = self?.diagnosticLog {
               self?.active.validatingOpen = true
-              options.autoplay = false
               try await probe.open(options: options, audioIndex: preferences.audioSourceStreamIndex,
-                failure: { engine.errorInfo }, log: log, load: open)
+                failure: { engine.errorInfo }, log: log, sourceRate: { engine.sourceVideoFrameRate },
+                beforeReopen: { full in
+                  // 试开时暂停也可能出画面。丢掉它的首帧，正式打开沿用用户当前的播放意图。
+                  self?.active.firstFrameAt = nil
+                  self?.active.hasFirstFrame = false
+                  self?.active.validatingOpen = false
+                  full.autoplay = self?.wantsPlayback == true
+                }, load: open)
               guard !Task.isCancelled, self?.generation == loadGeneration else { return }
-              self?.finishValidatedOpen()
+              if self?.active.validatingOpen == true { self?.finishValidatedOpen() }
             } else {
               _ = try await open(options)
             }

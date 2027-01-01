@@ -1,4 +1,5 @@
 import AetherEngine
+import Combine
 import XCTest
 
 @testable import MoviePilot_TV
@@ -107,10 +108,10 @@ final class PlaybackPayloadTests: XCTestCase {
     }
   }
 
-  private func mkvProbe(
-    size: Int64? = 100_000_000, subtitle: String = "ass", fast: Bool = true, verified: String? = "main",
-    remote: Bool = false, link: Bool = false, sparse: Bool = false
-  ) throws -> PlaybackProbe? {
+  private func mkvFixture(
+    size: Int64? = 100_000_000, subtitle: String = "ass", verified: String? = "main",
+    remote: Bool = false, link: Bool = false, sparse: Bool = false, range: PlaybackVersionPolicy.DynamicRange? = .sdr
+  ) throws -> (PlaybackPayload, ServerMediaSource) {
     let payload = PlaybackPayload(media: .url(try url("https://example.com/stream.mkv"), verifiedMediaSourceID: verified))
     var source = ServerMediaSource(
       id: "main", container: "MKV", isRemote: remote, fileSize: size,
@@ -119,13 +120,23 @@ final class PlaybackPayloadTests: XCTestCase {
       }, droppedMediaStreams: sparse, tracks: [
         .init(kind: .audio, serverStreamIndex: 1, position: 1, codec: "aac", channels: 2),
         .init(kind: .subtitle, serverStreamIndex: 2, position: 2, codec: subtitle),
-      ], video: .init(codec: "h264", width: 1280, height: 720))
+      ], dynamicRange: range, video: .init(codec: "h264", width: 1280, height: 720))
     source.discHint.link = link
+    return (payload, source)
+  }
+
+  private func mkvProbe(
+    size: Int64? = 100_000_000, subtitle: String = "ass", fast: Bool = true, verified: String? = "main",
+    remote: Bool = false, link: Bool = false, sparse: Bool = false, range: PlaybackVersionPolicy.DynamicRange? = .sdr,
+    matching: Bool = false, airPlay: Bool = false
+  ) throws -> PlaybackProbe? {
+    let (payload, source) = try mkvFixture(size: size, subtitle: subtitle, verified: verified,
+      remote: remote, link: link, sparse: sparse, range: range)
     var tuning = PlaybackTuning()
     tuning.fastStart = fast
     let options = AetherPlayer.makeLoadOptions(
-      payload: payload, preferences: .init(), matchContentEnabled: false, source: source, tuning: tuning)
-    return PlaybackProbe(payload: payload, selection: .init(source: source), options: options)
+      payload: payload, preferences: .init(), matchContentEnabled: matching, source: source, tuning: tuning)
+    return PlaybackProbe(payload: payload, selection: .init(source: source), options: options, airPlayActive: airPlay)
   }
 
   func testFastProbeRequiresVerifiedLargeFileAndCheckableTracks() throws {
@@ -139,19 +150,56 @@ final class PlaybackPayloadTests: XCTestCase {
     XCTAssertNil(try mkvProbe(remote: true))
     XCTAssertNil(try mkvProbe(link: true))
     XCTAssertNil(try mkvProbe(sparse: true))
+    XCTAssertNil(try mkvProbe(range: nil))
+    XCTAssertNil(try mkvProbe(range: .hdr10))
+    XCTAssertNil(try mkvProbe(range: .dolbyVision))
+    XCTAssertNil(try mkvProbe(matching: true))
+    XCTAssertNil(try mkvProbe(airPlay: true))
+  }
+
+  func testProbeFrameIsNotPublishedWhenFullOpenFailsAndMatchingKeepsAutostart() async throws {
+    let (payload, source) = try mkvFixture()
+    for matching in [false, true] {
+      let signals = EngineSignalsStandIn()
+      var calls: [LoadOptions] = []
+      let player = AetherPlayer(signalsForTesting: signals.signals, matchContentEnabled: matching) { options in
+        calls.append(options)
+        if options.probesize != nil {
+          signals.hasFirstFrame = true
+          try await Task.sleep(for: .milliseconds(25))
+        } else {
+          throw URLError(.cannotConnectToHost)
+        }
+      }
+      defer { player.stop() }
+      var failed = false
+      var showedFrame = false
+      let observation = player.observe { event, _ in
+        if case .failed = event { failed = true }
+        if player.hasFirstFrame || player.firstFrameAt != nil { showedFrame = true }
+      }
+      defer { observation.cancel() }
+      player.load(payload, startTime: nil, selection: .init(source: source))
+      for _ in 0..<200 where !failed { try await Task.sleep(for: .milliseconds(10)) }
+      XCTAssertTrue(failed)
+      XCTAssertFalse(showedFrame)
+      XCTAssertEqual(calls.map(\.autoplay), matching ? [true] : [false, true])
+    }
   }
 
   func testFastProbeRestoresDefaultBudgetOnceForIncompleteMedia() async throws {
     let policy = try XCTUnwrap(mkvProbe())
     let media = try url("https://example.com/stream.mkv")
-    for missing in ["none", "video", "size", "fps", "duration", "audio", "channels", "rate", "selected", "subtitle", "header", "probe"] {
+    for missing in ["none", "video", "size", "fps", "nonstandard", "duration", "audio", "channels", "rate", "selected", "subtitle", "header", "probe"] {
       var calls: [LoadOptions] = []
-      try await policy.open(options: .init(), audioIndex: missing == "selected" ? 3 : 1, failure: { nil }, log: { _, _ in }) {
+      try await policy.open(options: .init(), audioIndex: missing == "selected" ? 3 : 1, failure: { nil }, log: { _, _ in },
+        sourceRate: { missing == "nonstandard" ? 20 : nil }) {
         calls.append($0)
         if missing == "probe" { return nil }
         return SourceProbe(url: media, durationSeconds: missing == "duration" ? 0 : 300, videoFormat: .sdr, videoCodecID: 27,
           videoCodecName: missing == "video" ? "hevc" : "h264", videoWidth: missing == "size" ? 0 : 1280,
-          videoHeight: 720, videoFrameRate: missing == "fps" ? nil : 24, isDolbyVision: false, audioTracks: missing == "audio" ? [] : [
+          videoHeight: 720, videoFrameRate: ["fps", "nonstandard"].contains(missing) ? nil : 24,
+          isDolbyVision: false, audioTracks: missing == "audio" ? [] : [
             .init(id: 1, name: "Main", codec: "aac", language: nil, channels: missing == "channels" ? 1 : 2,
               isDefault: true, sampleRate: missing == "rate" ? 0 : 48000)
           ], subtitleTracks: missing == "subtitle" ? [] : [
@@ -159,7 +207,7 @@ final class PlaybackPayloadTests: XCTestCase {
               assHeader: missing == "header" ? nil : "[Script Info]")
           ])
       }
-      XCTAssertEqual(calls.count, missing == "none" ? 1 : 2, missing)
+      XCTAssertEqual(calls.count, ["none", "nonstandard"].contains(missing) ? 1 : 2, missing)
       XCTAssertEqual(calls.first?.probesize, 16 * 1024 * 1024)
       XCTAssertEqual(calls.first?.maxAnalyzeDuration, 10_000_000)
       if calls.count == 2 {

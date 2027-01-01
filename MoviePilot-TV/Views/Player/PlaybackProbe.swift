@@ -21,13 +21,14 @@ struct PlaybackProbe {
   private let video: ServerMediaSource.Video
   private let tracks: [ServerTrack]
 
-  init?(payload: PlaybackPayload, selection: TrackSelectionPolicy, options: LoadOptions) {
+  init?(payload: PlaybackPayload, selection: TrackSelectionPolicy, options: LoadOptions, airPlayActive: Bool) {
+    // 切屏和 AirPlay 的原生起播恢复只在自动播放的 load 里执行，不能先暂停挂载再 play。
     guard options.vodStartsPromptly, !options.isLive, options.probesize == nil, options.maxAnalyzeDuration == nil,
-      !selection.probesDiscImage,
+      !options.matchContentEnabled, !airPlayActive, !selection.probesDiscImage,
       !payload.checksSTRMRedirects, payload.otherVersionSizes.isEmpty, payload.headers.isEmpty,
       let scheme = payload.url?.scheme?.lowercased(), ["http", "https"].contains(scheme),
       let source = payload.verifiedMKV(selection.source), !source.discHint.link, !source.isBluRayFolder,
-      source.supportsDirectPlay != false, (source.fileSize ?? 0) > 50 * 1024 * 1024,
+      source.dynamicRange == .sdr, source.supportsDirectPlay != false, (source.fileSize ?? 0) > 50 * 1024 * 1024,
       source.streams.count(where: { $0.type == "video" }) == 1,
       let video = source.video, let codec = video.codec?.lowercased(), ["h264", "hevc", "av1"].contains(codec),
       (video.width ?? 0) > 0, (video.height ?? 0) > 0 else { return nil }
@@ -44,9 +45,11 @@ struct PlaybackProbe {
     tracks = source.tracks
   }
 
-  private func complete(_ probe: SourceProbe?, audioIndex: Int32?) -> Bool {
-    guard let probe, !probe.isLive, probe.durationSeconds.isFinite, probe.durationSeconds > 0,
-      let fps = probe.videoFrameRate, fps.isFinite, fps > 0, probe.videoCodecID != 0,
+  private func complete(_ probe: SourceProbe?, audioIndex: Int32?, sourceRate: Double?) -> Bool {
+    // SourceProbe 只给出吸附到标准帧率的值，非标准声明还要看当前文件的原始或实测帧率。
+    guard let probe, !probe.isLive, probe.videoFormat == .sdr, !probe.isDolbyVision,
+      probe.durationSeconds.isFinite, probe.durationSeconds > 0,
+      let fps = probe.videoFrameRate ?? sourceRate, fps.isFinite, fps > 0, probe.videoCodecID != 0,
       probe.videoCodecName?.lowercased() == video.codec?.lowercased(),
       Int(probe.videoWidth) == video.width, Int(probe.videoHeight) == video.height,
       probe.audioTracks.count + probe.subtitleTracks.count == tracks.count,
@@ -64,22 +67,26 @@ struct PlaybackProbe {
   /// 两次打开共享同一载入任务、起点和选轨。只有通过核对或完整打开后才能放行播放。
   func open(
     options: LoadOptions, audioIndex: Int32?, failure: () -> PlaybackErrorInfo?, log: PlaybackDiagnostics.Log,
+    sourceRate: () -> Double? = { nil }, beforeReopen: (inout LoadOptions) -> Void = { _ in },
     load: (LoadOptions) async throws -> SourceProbe?
   ) async throws {
     var limited = options
+    limited.autoplay = false
     // 限制 FFmpeg 查找流信息时读的字节和媒体时长，不改变网络超时或缓冲策略。
     limited.probesize = 16 * 1024 * 1024
     limited.maxAnalyzeDuration = 10 * 1_000_000
     do {
       let result = try await load(limited)
       try Task.checkCancellation()
-      if complete(result, audioIndex: audioIndex) { return }
+      if complete(result, audioIndex: audioIndex, sourceRate: sourceRate()) { return }
     } catch {
       try Task.checkCancellation()
       guard !(error is CancellationError), let info = failure(), info.kind == .sourceOpenFailed,
         info.ffmpegErrorCode == -1 else { throw error }
     }
     log(.info, "[Playback] 快速探测未确认完整音视频和字幕轨，恢复默认探测范围")
-    _ = try await load(options)
+    var full = options
+    beforeReopen(&full)
+    _ = try await load(full)
   }
 }
