@@ -144,6 +144,14 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     try await checkOtherInfoEntry(.discussion, preloaded: true, lateCast: true)
   }
 
+  func testLastDiscussionRowDisappearingReturnsToHeroBeforeCreditsArrive() async throws {
+    try await checkOtherInfoEntry(.discussion, preloaded: true, lateCast: true, emptyDiscussion: true)
+  }
+
+  func testEmptyDiscussionKeepsContentPageWhenRecommendationsRemain() async throws {
+    try await checkOtherInfoEntry(.discussion, preloaded: true, emptyDiscussion: true)
+  }
+
   func testOtherInfoEntersDoubanCommentsWhenPreloadedMovieHasNoCredits() async throws {
     try await checkOtherInfoEntry(.discussion, preloaded: true)
   }
@@ -162,7 +170,9 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
 
   private enum FirstRow { case credits, recommendations, discussion, episodes }
 
-  private func checkOtherInfoEntry(_ row: FirstRow, preloaded: Bool = false, lateCast: Bool = false) async throws {
+  private func checkOtherInfoEntry(
+    _ row: FirstRow, preloaded: Bool = false, lateCast: Bool = false, emptyDiscussion: Bool = false
+  ) async throws {
     let service = makeService(version: "v3.3.10")
     service.currentUserForTesting = Token(
       access_token: "mp-token", token_type: "bearer", super_user: FlexibleBool(false),
@@ -175,6 +185,7 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     stub.configure {
       $0.holdCredits = true
       $0.hasRecommendation = row == .recommendations || (row == .discussion && !lateCast)
+      $0.holdEmptyDiscussion = emptyDiscussion
       $0.cardResponse = #"[{"item_id":null,"subscribed":false}]"#
     }
     let media = MediaInfo(
@@ -207,6 +218,7 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     window.rootViewController = host
     window.makeKeyAndVisible()
     defer {
+      stub.release(.comments)
       stub.release(.credits)
       task.cancel()
       coordinator.retire()
@@ -252,6 +264,29 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     if row != .credits {
       XCTAssertTrue(stub.isHeld(.credits))
       let selected = try XCTUnwrap(system.focusedItem)
+      if emptyDiscussion {
+        let scroll = try XCTUnwrap(window.detailScroll)
+        let paged = await waitUntil { scroll.contentOffset.y > window.bounds.height * 0.9 }
+        XCTAssertTrue(paged)
+        XCTAssertTrue(stub.isHeld(.comments))
+        stub.release(.comments)
+        let recovered = await waitUntil {
+          guard window.card(width: width) == nil, window.detailFocusIsVisible else { return false }
+          if lateCast { return system.focusedItem === button && abs(scroll.contentOffset.y) < 1 }
+          return system.focusedItem?.frame.width == MediaCard.defaultPosterSize.width && scroll.contentOffset.y > 0
+        }
+        XCTAssertTrue(recovered, "整行撤掉后，有推荐就留在第二页，否则回到首屏")
+        XCTAssertTrue(stub.requests().contains { $0.path.hasPrefix("/api/v1/douban/reviews/1234/") })
+        if lateCast {
+          stub.release(.credits)
+          let loaded = await waitUntil { window.card(width: PersonCard.imageSize.width) != nil }
+          XCTAssertTrue(loaded)
+          await settle()
+          XCTAssertTrue(system.focusedItem === button)
+          XCTAssertEqual(scroll.contentOffset.y, 0, accuracy: 1)
+        }
+        return
+      }
       stub.release(.credits)
       if lateCast {
         let inserted = await waitUntil { window.card(width: PersonCard.imageSize.width) != nil }
@@ -259,6 +294,10 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
       }
       await settle()
       XCTAssertTrue(system.focusedItem === selected, "演员请求完成不能抢走当前焦点")
+      if lateCast {
+        let visible = await waitUntil { window.detailFocusIsVisible && system.focusedItem === selected }
+        XCTAssertTrue(visible, "翻页中途迟到的演员行不能挤走短评")
+      }
     }
   }
 
@@ -402,11 +441,19 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
       window.focus(comment)
       let entered = await waitUntil { system.focusedItem === comment }
       XCTAssertTrue(entered, "演员请求未完成也能主动下移到短评")
+      // 在首轮翻页接近结束时插入演员行，原来的短评卡会从首行变为第二行。
+      let scroll = try XCTUnwrap(window.detailScroll)
+      let paged = await waitUntil { scroll.contentOffset.y > window.bounds.height * 0.93 }
+      XCTAssertTrue(paged)
       stub.release(.credits)
       let inserted = await waitUntil { window.card(width: PersonCard.imageSize.width) != nil }
       XCTAssertTrue(inserted)
       await settle()
       XCTAssertTrue(system.focusedItem === comment, "晚到的演员行不能抢走短评焦点")
+      let visible = await waitUntil {
+        window.detailFocusIsVisible && system.focusedItem === comment && scroll.contentOffset.y > window.bounds.height
+      }
+      XCTAssertTrue(visible, "短评应完整可见，实际偏移 \(scroll.contentOffset.y)")
       return
     }
     if entryPoint == .earlyDetail {
@@ -3087,6 +3134,7 @@ private final class DetailPlaceholderStub: @unchecked Sendable {
     var holdDetail = false
     var movieMapping = false
     var holdCredits = false
+    var holdEmptyDiscussion = false
     var hasRecommendation = false
     var holdExists = false
     var itemDetail: String?
@@ -3101,7 +3149,7 @@ private final class DetailPlaceholderStub: @unchecked Sendable {
   private var scenario = Scenario()
   private var recorded: [URL] = []
   private var cardBatches: [[[String: Any]]] = []
-  enum Pending { case card, credits, exists, subscription }
+  enum Pending { case card, credits, comments, exists, subscription }
   private var held: [Pending: () -> Void] = [:]
 
   func recordBatch(_ batch: [[String: Any]]) { lock.withLock { cardBatches.append(batch) } }
@@ -3163,6 +3211,17 @@ private final class DetailPlaceholderURLProtocol: URLProtocol {
       return
     }
     let scenario = Self.stub.record(url)
+    if scenario.holdEmptyDiscussion {
+      let empty = #"{"success":true,"data":{"start":0,"count":0,"total":0,"items":[]}}"#
+      if url.path.hasPrefix("/api/v1/douban/interests/1234/") {
+        Self.stub.hold(.comments) { self.respond(statusCode: 200, body: empty) }
+        return
+      }
+      if url.path.hasPrefix("/api/v1/douban/reviews/1234/") {
+        respond(statusCode: 200, body: empty)
+        return
+      }
+    }
     if url.path.hasPrefix("/api/v1/douban/interests/1234/") {
       respond(statusCode: 200, body: """
         {"success":true,"data":{"start":0,"count":1,"total":1,

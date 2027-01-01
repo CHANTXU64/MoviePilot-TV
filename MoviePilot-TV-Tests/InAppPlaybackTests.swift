@@ -22206,6 +22206,35 @@ extension PlaybackCoordinatorTests {
     XCTAssertNil(coordinator.session)
   }
 
+  func testLibraryStandaloneReturnsToHeroWhenEpisodeStatusIsTheLastRow() async throws {
+    try await checkStandaloneFocus(hasCast: false)
+  }
+
+  func testLibraryStandaloneKeepsContentFocusWhenCastReplacesEpisodeStatus() async throws {
+    try await checkStandaloneFocus(hasCast: true)
+  }
+
+  private func checkStandaloneFocus(hasCast: Bool) async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let (coordinator, api, _) = mpPlayback(version: "v3.4.0", canExplore: true)
+    _ = try await mpConnection(coordinator)
+    let server = try XCTUnwrap(coordinator.favoriteCatalog?.server(named: "mp"))
+    let origin = MediaLibraryServer(name: "mp", destination: server.destination)
+    let card = MediaServerPlayItem(id: "ep", title: "单集", type: "电视剧", server_type: .jellyfin,
+      item_id: FlexibleString("ep"), item_type: "Episode")
+    let gate = DispatchSemaphore(value: 0)
+    let cast = hasCast ? #"[{"name":"演员甲","type":"Actor"}]"# : "[]"
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|ep"] = """
+        {"item_id":"ep","server_type":"jellyfin","item_type":"Episode","title":"单集","series_name":"剧名",
+         "season_number":1,"episode_number":1,"people":\(cast),"can_play":true,"media_sources":[]}
+        """
+      $0.browseGates["mp|detail|ep"] = gate
+    }
+    try await checkLibraryHero(api: api, movie: .init(server: origin, itemID: "ep", card: card, library: nil),
+      gate: gate, standaloneHasCast: hasCast)
+  }
+
   func testLibrarySeriesCanFocusCastBeforeSeasonDirectoryLoads() async throws {
     enableInAppPlaybackPreferenceForTest()
     let (coordinator, api, _) = mpPlayback()
@@ -22245,7 +22274,8 @@ extension PlaybackCoordinatorTests {
 
   private func checkLibraryHero(
     api: APIService, movie: LibraryMovie, gate: DispatchSemaphore, expected: DetailHeaderButton = .play,
-    checkProgressRefresh: Bool = false, similarPath: String? = nil, enterCastBeforeSeasons: Bool = false
+    checkProgressRefresh: Bool = false, similarPath: String? = nil, enterCastBeforeSeasons: Bool = false,
+    standaloneHasCast: Bool? = nil
   ) async throws {
     final class FocusProbe { var button: DetailHeaderButton? }
     let focus = FocusProbe()
@@ -22276,6 +22306,24 @@ extension PlaybackCoordinatorTests {
     let system = try XCTUnwrap(UIFocusSystem.focusSystem(for: window))
     try await waitUntil { system.focusedItem != nil && focus.button == .play && !self.mpReads.isEmpty }
     let first = try XCTUnwrap(system.focusedItem)
+    if let standaloneHasCast {
+      let width = EpisodeCardLayout.stillSize.width
+      try await waitUntil { window.card(width: width) != nil }
+      let status = try XCTUnwrap(window.card(width: width))
+      let scroll = try XCTUnwrap(window.detailScroll)
+      window.focus(status)
+      try await waitUntil { system.focusedItem === status && scroll.contentOffset.y > window.bounds.height * 0.9 }
+      gate.signal()
+      try await waitUntil {
+        guard window.card(width: width) == nil, window.detailFocusIsVisible else { return false }
+        if standaloneHasCast {
+          return system.focusedItem?.frame.width == PersonCard.imageSize.width && scroll.contentOffset.y > 0
+        }
+        return focus.button == .play && abs(scroll.contentOffset.y) < 1
+      }
+      XCTAssertTrue(navigation.topEntryID == entry.id)
+      return
+    }
     if enterCastBeforeSeasons {
       try await waitUntil {
         self.mpReads.contains { $0.url.lastPathComponent == "seasons" } && window.card(width: PersonCard.imageSize.width) != nil
@@ -22289,6 +22337,7 @@ extension PlaybackCoordinatorTests {
       try await waitUntil { self.mpReads.contains { $0.url.lastPathComponent == "season-episodes" } }
       try await Task.sleep(for: .milliseconds(650))
       XCTAssertTrue(system.focusedItem === cast, "集目录返回不能抢走演员行焦点")
+      try await waitUntil { window.detailFocusIsVisible && system.focusedItem === cast }
       window.focus(first)
       try await waitUntil { system.focusedItem === first && focus.button == .play }
     }
