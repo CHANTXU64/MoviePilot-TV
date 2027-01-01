@@ -7,7 +7,7 @@ nonisolated enum MediaDetailPresentationStyle: Hashable {
   var usesLoadingTransition: Bool { self == .standard }
 }
 
-/// 头部可用后，第二页仍按首行准备情况开放焦点。
+/// 头部操作和指定目标的跳转按钮分别判断可用性。
 nonisolated enum MediaDetailLoadingCover {
   enum ContentEntry { case loading, ready, unavailable }
 
@@ -179,7 +179,7 @@ private struct MediaDetailContainerContent: View {
       initialValue: isAwaitingDetailTarget ? false : preloadTask.isDetailReady)
   }
 
-  /// 冷加载在首行准备好后开放第二页。
+  /// 预载命中时首帧就可揭示头部。下移由已经挂载的行接焦点。
   private var isReady: Bool {
     // 默认入口还在确认 TMDB 目标：保持来源海报和骨架，目标落定前不揭示任何一版详情。
     guard !isAwaitingDetailTarget else { return false }

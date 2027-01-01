@@ -22206,6 +22206,54 @@ extension PlaybackCoordinatorTests {
     XCTAssertNil(coordinator.session)
   }
 
+  func testLibraryStandaloneReturnsToHeroWhenEpisodeStatusIsTheLastRow() async throws {
+    try await checkStandaloneFocus(hasCast: false)
+  }
+
+  func testLibraryStandaloneKeepsContentFocusWhenCastReplacesEpisodeStatus() async throws {
+    try await checkStandaloneFocus(hasCast: true)
+  }
+
+  private func checkStandaloneFocus(hasCast: Bool) async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let (coordinator, api, _) = mpPlayback(version: "v3.4.0", canExplore: true)
+    _ = try await mpConnection(coordinator)
+    let server = try XCTUnwrap(coordinator.favoriteCatalog?.server(named: "mp"))
+    let origin = MediaLibraryServer(name: "mp", destination: server.destination)
+    let card = MediaServerPlayItem(id: "ep", title: "单集", type: "电视剧", server_type: .jellyfin,
+      item_id: FlexibleString("ep"), item_type: "Episode")
+    let gate = DispatchSemaphore(value: 0)
+    let cast = hasCast ? #"[{"name":"演员甲","type":"Actor"}]"# : "[]"
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|ep"] = """
+        {"item_id":"ep","server_type":"jellyfin","item_type":"Episode","title":"单集","series_name":"剧名",
+         "season_number":1,"episode_number":1,"people":\(cast),"can_play":true,"media_sources":[]}
+        """
+      $0.browseGates["mp|detail|ep"] = gate
+    }
+    try await checkLibraryHero(api: api, movie: .init(server: origin, itemID: "ep", card: card, library: nil),
+      gate: gate, standaloneHasCast: hasCast)
+  }
+
+  func testLibrarySeriesCanFocusCastBeforeSeasonDirectoryLoads() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let (coordinator, api, _) = mpPlayback()
+    _ = try await mpConnection(coordinator)
+    let server = try XCTUnwrap(coordinator.favoriteCatalog?.server(named: "mp"))
+    let origin = MediaLibraryServer(name: "mp", destination: server.destination)
+    let card = MediaServerPlayItem(id: "s1", title: "慢目录", type: "电视剧", server_type: .jellyfin,
+      item_id: FlexibleString("s1"), item_type: "Series")
+    let gate = DispatchSemaphore(value: 0)
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|s1"] = #"{"item_id":"s1","item_type":"Series","title":"慢目录","people":[{"name":"演员甲","type":"Actor"}]}"#
+      $0.browse["mp|seasons|s1"] = "[\(Self.mpSeason)]"
+      $0.browseGates["mp|seasons|s1"] = gate
+      $0.browse["mp|season-episodes|s1|season1"] = "[\(Self.mpEpisode)]"
+    }
+    try await checkLibraryHero(api: api, movie: .init(server: origin, itemID: "s1", card: card, library: nil),
+      gate: gate, enterCastBeforeSeasons: true)
+  }
+
   func testLibrarySeriesMovesFocusToInfoWhenNoEpisodeIsAvailable() async throws {
     enableInAppPlaybackPreferenceForTest()
     let (coordinator, api, _) = mpPlayback()
@@ -22226,7 +22274,8 @@ extension PlaybackCoordinatorTests {
 
   private func checkLibraryHero(
     api: APIService, movie: LibraryMovie, gate: DispatchSemaphore, expected: DetailHeaderButton = .play,
-    checkProgressRefresh: Bool = false, similarPath: String? = nil
+    checkProgressRefresh: Bool = false, similarPath: String? = nil, enterCastBeforeSeasons: Bool = false,
+    standaloneHasCast: Bool? = nil
   ) async throws {
     final class FocusProbe { var button: DetailHeaderButton? }
     let focus = FocusProbe()
@@ -22235,7 +22284,7 @@ extension PlaybackCoordinatorTests {
     navigation.setStackForeground(true)
     let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
     let previous = scene.windows.first(where: \.isKeyWindow)
-    let window = UIWindow(windowScene: scene)
+    let window = CardFocusWindow(windowScene: scene)
     let host = UIHostingController(rootView: NavigationStack {
       ImageNavigationDestination(entry: entry)
         .onPreferenceChange(LibraryHeroFocusKey.self) { focus.button = $0 }
@@ -22257,6 +22306,41 @@ extension PlaybackCoordinatorTests {
     let system = try XCTUnwrap(UIFocusSystem.focusSystem(for: window))
     try await waitUntil { system.focusedItem != nil && focus.button == .play && !self.mpReads.isEmpty }
     let first = try XCTUnwrap(system.focusedItem)
+    if let standaloneHasCast {
+      let width = EpisodeCardLayout.stillSize.width
+      try await waitUntil { window.card(width: width) != nil }
+      let status = try XCTUnwrap(window.card(width: width))
+      let scroll = try XCTUnwrap(window.detailScroll)
+      window.focus(status)
+      try await waitUntil { system.focusedItem === status && scroll.contentOffset.y > window.bounds.height * 0.9 }
+      gate.signal()
+      try await waitUntil {
+        guard window.card(width: width) == nil, window.detailFocusIsVisible else { return false }
+        if standaloneHasCast {
+          return system.focusedItem?.frame.width == PersonCard.imageSize.width && scroll.contentOffset.y > 0
+        }
+        return focus.button == .play && abs(scroll.contentOffset.y) < 1
+      }
+      XCTAssertTrue(navigation.topEntryID == entry.id)
+      return
+    }
+    if enterCastBeforeSeasons {
+      try await waitUntil {
+        self.mpReads.contains { $0.url.lastPathComponent == "seasons" } && window.card(width: PersonCard.imageSize.width) != nil
+      }
+      XCTAssertTrue(system.focusedItem === first, "演员行出现不能自动翻页")
+      let cast = try XCTUnwrap(window.card(width: PersonCard.imageSize.width))
+      window.focus(cast)
+      try await waitUntil { system.focusedItem === cast && focus.button == nil }
+      XCTAssertFalse(mpReads.contains { $0.url.lastPathComponent == "season-episodes" })
+      gate.signal()
+      try await waitUntil { self.mpReads.contains { $0.url.lastPathComponent == "season-episodes" } }
+      try await Task.sleep(for: .milliseconds(650))
+      XCTAssertTrue(system.focusedItem === cast, "集目录返回不能抢走演员行焦点")
+      try await waitUntil { window.detailFocusIsVisible && system.focusedItem === cast }
+      window.focus(first)
+      try await waitUntil { system.focusedItem === first && focus.button == .play }
+    }
     gate.signal()
     try await Task.sleep(for: .milliseconds(650))
     XCTAssertNotNil(system.focusedItem)

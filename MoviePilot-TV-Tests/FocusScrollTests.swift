@@ -426,17 +426,7 @@ final class FocusScrollTests: XCTestCase {
   }
 
   private func cardsInScroll(_ scroll: UIScrollView) -> [any UIFocusItem] {
-    @MainActor func leaves(_ container: any UIFocusItemContainer, bounds: CGRect) -> [any UIFocusItem] {
-      container.focusItems(in: bounds).flatMap { item -> [any UIFocusItem] in
-        if let nested = item.focusItemContainer {
-          let children = leaves(nested, bounds: nested.coordinateSpace.bounds)
-          if !children.isEmpty { return children }
-        }
-        return [item]
-      }
-    }
-    guard let container = scroll.focusItemContainer else { return [] }
-    return leaves(container, bounds: CGRect(origin: .zero, size: scroll.contentSize))
+    CardFocusWindow.cards(in: scroll)
   }
 
   private func checkMountedCards(_ window: UIWindow, width: CGFloat, count: Int) async throws {
@@ -1358,10 +1348,203 @@ final class FocusScrollTests: XCTestCase {
       XCTAssertTrue(model.isTabFocused)
 
       model.focusesTab = false
-      model.focusesAccessory = true
+      model.accessoryRequest = .favorite
       try await wait { model.accessory == .favorite }
       model.entry = DetailRowEntry(row: "first")
       try await wait("焦点在辅助按钮上时应能进第二页") { model.row == "first" && model.showsContentPage }
+    }
+  }
+
+  func testDetailShellReturnsAfterModalWhenAllRowsDisappear() async throws {
+    try await withEmptyDetailUnderModal { model, window, modal, scroll, _ in
+      try await Task.sleep(for: .milliseconds(250))
+      XCTAssertTrue(sheetOwnsFocus(in: window))
+      XCTAssertTrue(model.showsContentPage)
+      modal.dismiss(animated: false)
+      try await wait("关面板后回到首屏") {
+        model.button == .play && !model.showsContentPage && abs(scroll.contentOffset.y) < 1
+      }
+      model.request = .search
+      try await wait { model.button == .search }
+      try await Task.sleep(for: .milliseconds(250))
+      XCTAssertEqual(model.button, .search, "恢复完成后横移不应被拉回播放按钮")
+    }
+  }
+
+  func testDetailShellKeepsReplacementRowsOnScreenWhenModalCloses() async throws {
+    try await withEmptyDetailUnderModal { model, window, modal, scroll, probe in
+      model.visibleRows = ["replacement", "extra", "other"]
+      try await wait { model.rowCenters["replacement"] != nil && !probe.isCheckingPresentation }
+      XCTAssertTrue(sheetOwnsFocus(in: window))
+      modal.dismiss(animated: false)
+      try await wait { model.row == "replacement" }
+      // 焦点可以已经在新行上，而旧的返顶动画还在把这一行推到屏外。
+      try await Task.sleep(for: .milliseconds(1400))
+      XCTAssertTrue(model.showsContentPage)
+      XCTAssertEqual(model.row, "replacement")
+      XCTAssertEqual(scroll.contentOffset.y, window.bounds.height * 0.94, accuracy: 1)
+      XCTAssertTrue(window.bounds.contains(try XCTUnwrap(focusFrame(in: window))))
+    }
+  }
+
+  func testDetailShellRapidReplacementKeepsFocusVisible() async throws {
+    try await withDetailShell { model, window in
+      try await wait { model.button == .play }
+      let probe = try XCTUnwrap(presentationProbe(in: try XCTUnwrap(window.rootViewController)))
+      let scroll = try XCTUnwrap(pageScroll(in: window))
+      model.entry = DetailRowEntry(row: "first")
+      try await wait { model.row == "first" && scroll.contentOffset.y > window.bounds.height * 0.93 }
+      model.visibleRows = []
+      let deadline = ContinuousClock.now + .seconds(1)
+      while !probe.isCheckingPresentation && model.showsContentPage && ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(2))
+      }
+      XCTAssertTrue(probe.isCheckingPresentation || !model.showsContentPage)
+      model.visibleRows = ["replacement", "extra", "other"]
+      try await wait { model.rowCenters["replacement"] != nil }
+      try await Task.sleep(for: .milliseconds(1600))
+      XCTAssertFalse(probe.isCheckingPresentation)
+      XCTAssertTrue(window.bounds.contains(try XCTUnwrap(focusFrame(in: window))))
+      if model.showsContentPage {
+        XCTAssertNotNil(model.row)
+        XCTAssertEqual(scroll.contentOffset.y, window.bounds.height * 0.94, accuracy: 1)
+      } else {
+        XCTAssertNotNil(model.button)
+        XCTAssertEqual(scroll.contentOffset.y, 0, accuracy: 1)
+      }
+    }
+  }
+
+  func testDetailShellKeepsImmediateSidewaysMoveAfterLongModal() async throws {
+    try await withEmptyDetailUnderModal { model, window, modal, scroll, probe in
+      // 等遮挡检查降频，在播放首次获焦时立即横移，不等页顶滚动完成。
+      try await Task.sleep(for: .milliseconds(1500))
+      XCTAssertTrue(sheetOwnsFocus(in: window))
+      model.onPlayFocus = { [weak model] in model?.request = .search }
+      modal.dismiss(animated: false)
+      try await wait { model.button == .search }
+      try await wait { abs(scroll.contentOffset.y) < 1 && !probe.isCheckingPresentation }
+      XCTAssertEqual(model.button, .search)
+      XCTAssertFalse(model.showsContentPage)
+    }
+  }
+
+  func testDetailShellExpiredReturnDoesNotRestartOnActivation() async throws {
+    try await withEmptyDetailUnderModal { model, _, modal, _, probe in
+      // 故意让首选按钮持续不可达，直到实际重试上限耗尽。
+      model.disablesPlay = true
+      modal.dismiss(animated: false)
+      try await wait { !modal.isBeingDismissed && modal.presentingViewController == nil }
+      XCTAssertTrue(probe.isCheckingPresentation)
+      try await wait(timeout: .seconds(6)) { !probe.isCheckingPresentation }
+      model.disablesPlay = false
+      model.request = .search
+      try await wait { model.button == .search }
+      model.foreground = false
+      try await Task.sleep(for: .milliseconds(250))
+      model.foreground = true
+      try await Task.sleep(for: .milliseconds(500))
+      XCTAssertEqual(model.button, .search)
+      XCTAssertFalse(probe.isCheckingPresentation)
+    }
+  }
+
+  private func withEmptyDetailUnderModal(
+    _ run: (DetailShellFixture, UIWindow, UIViewController, UIScrollView, PresentationReadyAction.Controller)
+      async throws -> Void
+  ) async throws {
+    try await withDetailShell { model, window in
+      try await wait { model.button == .play }
+      let root = try XCTUnwrap(window.rootViewController)
+      let scroll = try XCTUnwrap(pageScroll(in: window))
+      let probe = try XCTUnwrap(presentationProbe(in: root))
+      model.entry = DetailRowEntry(row: "first")
+      try await wait { model.row == "first" && scroll.contentOffset.y > window.bounds.height * 0.93 }
+      let modal = UIHostingController(rootView: Button("面板") {})
+      modal.modalPresentationStyle = .overFullScreen
+      root.present(modal, animated: false)
+      try await wait { sheetOwnsFocus(in: window) }
+      model.visibleRows = []
+      try await wait { probe.isCheckingPresentation }
+      try await run(model, window, modal, scroll, probe)
+    }
+  }
+
+  func testDetailShellMovingToNextRowSupersedesPendingRealignment() async throws {
+    try await withDetailShell { model, window in
+      try await wait { model.button == .play }
+      let scroll = try XCTUnwrap(pageScroll(in: window))
+      model.entry = DetailRowEntry(row: "first")
+      try await wait { model.row == "first" && scroll.contentOffset.y > 1 && scroll.contentOffset.y < 850 }
+      model.visibleRows = ["new", "first", "second", "third", "last"]
+      try await wait { model.rowCenters["new"] != nil }
+      model.entry = DetailRowEntry(row: "second")
+      try await wait { model.row == "second" && abs((model.rowCenters["second"] ?? -1) - window.bounds.midY) < 1 }
+      try await Task.sleep(for: .milliseconds(500))
+      XCTAssertEqual(model.row, "second")
+      XCTAssertEqual(try XCTUnwrap(model.rowCenters["second"]), window.bounds.midY, accuracy: 1)
+    }
+  }
+
+  func testDetailPageMoveDropsOnlyDeferredAlignmentBeforeIdle() async {
+    let scroll = FocusRowScroll()
+    for phase in [ScrollPhase.animating, .decelerating] {
+      var calls: [String] = []
+      scroll.phaseChanged(phase)
+      scroll.schedulePageMove(waitForIdle: true) { calls.append("insert") }
+      XCTAssertTrue(scroll.isWaitingForIdle)
+      scroll.prepareMove(from: "old", to: "new", position: .top(120))
+      scroll.schedulePageMove(waitForIdle: false) { calls.append("user") }
+      await nextMainTurn()
+      XCTAssertEqual(calls, ["user"])
+      XCTAssertEqual(scroll.behavior.takeOffset(viewportHeight: 540, contentHeight: 2000), 120)
+      scroll.phaseChanged(.idle)
+      await nextMainTurn()
+      XCTAssertEqual(calls, ["user"], "停稳后不再执行旧的重排")
+    }
+  }
+
+  func testDetailShellAllowsDownFromPlayEvenWhenSearchIsPreferred() async throws {
+    try await withDetailShell { model, _ in
+      try await wait { model.button == .play }
+      model.preferred = .search
+      model.request = .search
+      try await wait { model.button == .search }
+      model.request = .play
+      try await wait { model.button == .play }
+      model.entry = DetailRowEntry(row: "first")
+      try await wait { model.row == "first" && model.showsContentPage }
+    }
+  }
+
+  func testDetailShellKeepsHeroWhenFocusedPlaybackOptionsDisappear() async throws {
+    try await withDetailShell { model, window in
+      try await wait { model.button == .play }
+      model.showsOptions = true
+      await nextMainTurn()
+      model.accessoryRequest = .playbackOptions
+      try await wait { model.accessory == .playbackOptions }
+      model.showsOptions = false
+      try await wait { model.button != nil || model.accessory == .favorite }
+      try await Task.sleep(for: .milliseconds(500))
+      XCTAssertFalse(model.showsContentPage)
+      XCTAssertEqual(try XCTUnwrap(pageScroll(in: window)).contentOffset.y, 0, accuracy: 1)
+    }
+  }
+
+  func testDetailShellReturningDuringRowInsertionCancelsRealignment() async throws {
+    try await withDetailShell { model, window in
+      try await wait { model.button == .play }
+      let scroll = try XCTUnwrap(pageScroll(in: window))
+      model.entry = DetailRowEntry(row: "first")
+      try await wait { model.row == "first" && scroll.contentOffset.y > 1 && scroll.contentOffset.y < 850 }
+      model.visibleRows = ["new", "first", "second", "third"]
+      try await wait { model.rowCenters["new"] != nil }
+      model.request = .search
+      try await wait { model.button == .search && !model.showsContentPage && abs(scroll.contentOffset.y) < 1 }
+      try await Task.sleep(for: .milliseconds(600))
+      XCTAssertEqual(scroll.contentOffset.y, 0, accuracy: 1)
+      XCTAssertEqual(model.button, .search)
     }
   }
 
@@ -1475,6 +1658,7 @@ final class FocusScrollTests: XCTestCase {
     let api = APIService.isolatedTestingInstance()
     let navigation = ImageNavigationCoordinator(apiService: api)
     // 外壳只给栈顶的页面写焦点。
+    navigation.setStackForeground(true)
     let entry = try navigation.push(JSONDecoder().decode(Person.self, from: Data(#"{"id":"1"}"#.utf8)))
     let model = DetailShellFixture(routeID: entry.id)
     let content = DetailShellHost(model: model, imageLifecycle: navigation.rootLifecycle, rowNames: rows, rowContent: row)
@@ -2261,13 +2445,67 @@ private final class FocusScrollHost<Content: View>: UIHostingController<Content>
   }
 }
 
-private final class CardFocusWindow: UIWindow {
+final class CardFocusWindow: UIWindow {
   nonisolated deinit {}
+
+  var detailScroll: UIScrollView? {
+    func find(in view: UIView) -> UIScrollView? {
+      if let scroll = view as? UIScrollView, scroll.contentSize.height > bounds.height * 1.5 { return scroll }
+      for child in view.subviews {
+        if let scroll = find(in: child) { return scroll }
+      }
+      return nil
+    }
+    return find(in: self)
+  }
+
+  var detailFocusIsVisible: Bool {
+    guard let scroll = detailScroll, let item = UIFocusSystem.focusSystem(for: self)?.focusedItem,
+      scroll.contains(item), let frame = HorizontalFocusVisibility.frame(of: item, in: scroll)
+    else { return false }
+    return scroll.bounds.contains(frame)
+  }
 
   weak var target: (any UIFocusItem)?
   override var preferredFocusEnvironments: [any UIFocusEnvironment] {
     if let target { return [target] }
     return super.preferredFocusEnvironments
+  }
+
+  static func cards(in scroll: UIScrollView) -> [any UIFocusItem] {
+    @MainActor func leaves(_ container: any UIFocusItemContainer, bounds: CGRect) -> [any UIFocusItem] {
+      container.focusItems(in: bounds).flatMap { item -> [any UIFocusItem] in
+        if let nested = item.focusItemContainer {
+          let children = leaves(nested, bounds: nested.coordinateSpace.bounds)
+          if !children.isEmpty { return children }
+        }
+        return [item]
+      }
+    }
+    guard let container = scroll.focusItemContainer else { return [] }
+    return leaves(container, bounds: CGRect(origin: .zero, size: scroll.contentSize))
+  }
+
+  func card(width: CGFloat) -> (any UIFocusItem)? {
+    func find(_ view: UIView) -> (any UIFocusItem)? {
+      if let scroll = view as? UIScrollView,
+        let item = Self.cards(in: scroll).first(where: { $0.canBecomeFocused && abs($0.frame.width - width) < 1 }) {
+        return item
+      }
+      for child in view.subviews {
+        if let item = find(child) { return item }
+      }
+      return nil
+    }
+    return find(self)
+  }
+
+  func focus(_ item: any UIFocusItem) {
+    target = item
+    let system = UIFocusSystem.focusSystem(for: self)
+    system?.requestFocusUpdate(to: self)
+    system?.updateFocusIfNeeded()
+    target = nil
   }
 }
 
@@ -2900,7 +3138,13 @@ private final class DetailShellFixture: ObservableObject {
   @Published var request: DetailHeaderButton?
   @Published var entry: DetailRowEntry?
   @Published var focusesTab = false
-  @Published var focusesAccessory = false
+  @Published var accessoryRequest: DetailHeaderAccessory?
+  @Published var preferred = DetailHeaderButton.play
+  @Published var showsOptions = false
+  @Published var visibleRows: [String]?
+  @Published var disablesPlay = false
+  @Published var foreground = true
+  var onPlayFocus: (() -> Void)?
   @Published var ended = 0
   @Published var creditKind = MediaDetailCreditKind.cast
   var focusedCast: Person.ID?
@@ -2929,6 +3173,7 @@ private struct DetailShellHost<Row: View>: View {
   @FocusState private var tab: Bool
 
   var body: some View {
+    let names = model.visibleRows ?? rowNames
     DetailPageShell(
       routeID: model.routeID, imageLifecycle: imageLifecycle,
       background: MediaDetailBackgroundRequest(
@@ -2936,17 +3181,22 @@ private struct DetailShellHost<Row: View>: View {
         detailFailed: false),
       allowsRequests: true, isHeaderLoading: false, isContentLoading: false, title: "测试影片",
       showsContentPage: $showsContentPage, focusedButton: $button, focusedAccessory: $accessory, focusedRow: $row,
-      rowEntry: model.entry, preferredButton: { .play }, canReturnToPlay: { model.canReturnToPlay },
-      contentLayout: { DetailContentLayout(rows: rowNames) },
+      rowEntry: model.entry, preferredButton: { model.preferred },
+      showsPlayButton: !model.disablesPlay, hasPlaybackOptions: model.showsOptions,
+      canReturnToPlay: { model.canReturnToPlay },
+      contentLayout: { DetailContentLayout(rows: names) },
       onHeroFocus: { model.heroFocusCount += 1 }
     ) {
       HStack {
         Button("搜索") {}.focused($button, equals: .search)
-        Button("播放") {}.focused($button, equals: .play)
+        Button("播放") {}.disabled(model.disablesPlay).focused($button, equals: .play)
+        if model.showsOptions {
+          Button("播放选项") {}.focused($accessory, equals: .playbackOptions)
+        }
         Button("收藏") {}.focused($accessory, equals: .favorite)
       }
     } rows: { page in
-      ForEach(rowNames, id: \.self) { name in
+      ForEach(names, id: \.self) { name in
         page.row(name) { rowContent(model, name, $0) }
         .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).midY } action: { model.rowCenters[name] = $0 }
       }
@@ -2956,8 +3206,12 @@ private struct DetailShellHost<Row: View>: View {
     .environment(\.playbackFocusHandoff, model.handoff)
     .onChange(of: model.request) { _, value in if let value { button = value } }
     .onChange(of: model.focusesTab) { _, value in tab = value }
-    .onChange(of: model.focusesAccessory) { _, value in if value { accessory = .favorite } }
-    .onChange(of: button, initial: true) { _, value in model.button = value }
+    .onChange(of: model.accessoryRequest) { _, value in accessory = value }
+    .environment(\.scenePhase, model.foreground ? .active : .inactive)
+    .onChange(of: button, initial: true) { _, value in
+      model.button = value
+      if value == .play { model.onPlayFocus?() }
+    }
     .onChange(of: accessory) { _, value in model.accessory = value }
     .onChange(of: row) { _, value in model.row = value }
     .onChange(of: tab) { _, value in model.isTabFocused = value }

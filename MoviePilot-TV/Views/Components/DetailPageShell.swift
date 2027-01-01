@@ -135,9 +135,9 @@ struct DetailPageShell<Hero: View, Rows: View>: View {
   var presentationStyle = MediaDetailPresentationStyle.standard
   /// 会话可用。普通推入的页面在这之前整页不可操作。
   let allowsRequests: Bool
-  /// 头部还是占位：第二页不开放焦点，播放结束也不写焦点。
+  /// 头部还在加载，播放结束时先不写焦点。
   let isHeaderLoading: Bool
-  /// 第二页首行还没准备好：头部可以操作，第二页不开放焦点。
+  /// 页面尚未允许操作内容。媒体库剧集目录和演员独立到达，不必等头部播放目标。
   let isContentLoading: Bool
   /// 第二页顶部居中的片名。
   let title: String
@@ -148,8 +148,10 @@ struct DetailPageShell<Hero: View, Rows: View>: View {
   let focusedRow: FocusState<String?>.Binding
   var rowEntry: DetailRowEntry?
 
-  /// 首焦点落到哪个按钮：第一个实际显示的主要按钮。
+  /// 首焦点落到哪个按钮。播放占位和播放选项能否接焦点由页面单独给出。
   let preferredButton: () -> DetailHeaderButton
+  let showsPlayButton: Bool
+  let hasPlaybackOptions: Bool
   /// 播放结束时「播放」是否还在，不在就把焦点交给系统。
   let canReturnToPlay: () -> Bool
   /// 第二页有哪些行。完整资料到达前给 nil，不挂载任何行。
@@ -168,15 +170,21 @@ struct DetailPageShell<Hero: View, Rows: View>: View {
   // 跟随当前导航条目的身份。返回同一条目时保留当前翻页行为。
   @State private var didReceiveInitialFocus = false
   @State private var hasAppeared = false
+  /// 当前内容页已经没有落点，等页面重新可交互时交回头部。
+  @State private var needsHeroReturn = false
   /// 播放结束后等着把焦点补写回「播放」（见 `playbackFocusReturn`）。
   @State private var playButtonRestore = PlaybackFocusRestore<DetailHeaderButton>()
   @FocusState private var isHeroFocused: Bool
   @FocusState private var isContentFocused: Bool
 
   private var isHeaderFocused: Bool {
-    focusedButton.wrappedValue != nil || focusedAccessory.wrappedValue != nil
+    // 播放占位或选项撤销时，旧焦点值可能还在。先让首屏剩余按钮接住焦点。
+    if focusedButton.wrappedValue == .play { return showsPlayButton }
+    if focusedAccessory.wrappedValue == .playbackOptions { return hasPlaybackOptions }
+    return focusedButton.wrappedValue != nil || focusedAccessory.wrappedValue != nil
   }
 
+  /// 请求头部按钮获焦时绑定已有值，等首屏实际接住焦点后才开放第二页。
   /// 第一页显示、焦点又不在头部按钮上（例如停在顶部 Tab 栏）时，第二页的行要退出焦点树。
   ///
   /// 从 Tab 栏下移时，落点是按几何在正下方找最近的可聚焦项：第二页的行横贯整宽，任何 x 都有东西接；
@@ -184,10 +192,26 @@ struct DetailPageShell<Hero: View, Rows: View>: View {
   /// 再被 `isContentFocused` 当成「要翻页」把整页翻走。挡住后下移只剩头部按钮可落。
   /// 不用 `isHeroFocused` 判：它挂在不可聚焦的容器上，焦点离开后是否回落没有源码保证。
   private var locksContentPage: Bool {
-    isContentLoading || (!showsContentPage && !isHeaderFocused)
+    isContentLoading || (!showsContentPage && (!didReceiveInitialFocus || !isHeaderFocused))
   }
 
   private var pageAnimation: Animation? { reduceMotion ? nil : DetailScrollDestination.pageAnimation }
+
+  private var shouldClaimFocus: Bool {
+    guard scenePhase == .active, !imageLifecycle.isRemoved, navigationCoordinator.isStackInteractive,
+      navigationCoordinator.topEntryID == routeID else { return false }
+    if needsHeroReturn { return allowsRequests }
+    return presentationStyle == .direct ? !hasAppeared : allowsRequests && !didReceiveInitialFocus
+  }
+
+  // 行消失时系统可能先选中正上方的辅助按钮。只在这次交接中核对首选按钮，
+  // 正常进入页面后，用户手动移到任何头部操作都算接住焦点。
+  private var hasClaimedFocus: Bool {
+    if needsHeroReturn {
+      return isHeroFocused && focusedButton.wrappedValue == preferredButton()
+    }
+    return isHeroFocused || isContentFocused
+  }
 
   var body: some View {
     ZStack {
@@ -205,7 +229,7 @@ struct DetailPageShell<Hero: View, Rows: View>: View {
         }
         // 头部按钮之间横移时仍停在页顶，换页和换行由本轮焦点的目标决定。
         .scrollTargetBehavior(MediaDetailEntryScrollTarget(
-          holdsHeroAtTop: (presentationStyle == .standard && !didReceiveInitialFocus)
+          holdsHeroAtTop: needsHeroReturn || (presentationStyle == .standard && !didReceiveInitialFocus)
             || (!showsContentPage && !isContentFocused),
           rows: rowScroll.behavior
         ))
@@ -249,18 +273,22 @@ struct DetailPageShell<Hero: View, Rows: View>: View {
       },
       match: { $0 == .detailHeader(routeID: routeID) ? .play : nil }
     )
+    // 首选按钮接住焦点就结束交接，不能等下一帧再确认，否则会覆盖用户紧接着的横移。
+    .onChange(of: needsHeroReturn && hasClaimedFocus) { _, returned in
+      if returned { needsHeroReturn = false }
+    }
     // 普通推入时先请求一次，转场中没接住才补写。直达时只在转场完成后交接。
     .background(InitialFocusAction(
-      isEnabled: (presentationStyle == .direct ? !hasAppeared : allowsRequests && !didReceiveInitialFocus)
-        && scenePhase == .active
-        && navigationCoordinator.isStackInteractive && navigationCoordinator.topEntryID == routeID,
-      contentFocusMatches: isHeroFocused || isContentFocused,
+      isEnabled: shouldClaimFocus,
+      contentFocusMatches: hasClaimedFocus,
       onContentFocus: {
         hasAppeared = true
         didReceiveInitialFocus = true
+        needsHeroReturn = false
       },
+      onAttemptsExhausted: { needsHeroReturn = false },
       action: {
-        guard focusedAccessory.wrappedValue == nil, !isContentFocused else { return }
+        guard !isContentFocused, needsHeroReturn || focusedAccessory.wrappedValue == nil else { return }
         focusedButton.wrappedValue = preferredButton()
       }
     ))
@@ -279,7 +307,8 @@ struct DetailPageShell<Hero: View, Rows: View>: View {
   }
 
   private func contentPage(proxy: ScrollViewProxy) -> some View {
-    VStack(alignment: .leading, spacing: 30) {
+    let layout = contentLayout() ?? DetailContentLayout(rows: [])
+    return VStack(alignment: .leading, spacing: 30) {
       if showsContentPage {
         Text(title)
           .font(.title2.bold())
@@ -290,23 +319,17 @@ struct DetailPageShell<Hero: View, Rows: View>: View {
 
       // 至少已有一行时再挂载行容器：第一行到达（例如冷加载电影的演员行）直接显示，
       // 避免第一页底部露出的那一截先空等前 40%；已有行后再晚到新行才触发让位和延迟淡入。
-      if let layout = contentLayout(), !layout.rows.isEmpty {
+      if !layout.rows.isEmpty {
         VStack(alignment: .leading, spacing: 30) {
           rows(DetailPageRows(
             firstRow: layout.firstVisibleRow, showsContentPage: showsContentPage,
             entry: rowEntry, focusedRow: focusedRow, scroll: rowScroll))
         }
-        .disabled(isHeaderLoading || locksContentPage)
-        .accessibilityHidden(isHeaderLoading || locksContentPage)
+        .disabled(locksContentPage)
+        .accessibilityHidden(locksContentPage)
         // 后到的行（豆瓣评论、演员、推荐等）插进来时让下面的行平滑让位。
         // 挂在行容器上：插入和让位在同一个子树里，也和外层 0.5s 翻页动画分层。
         .rowInsertionAnimation(RowInsertionKey(rows: Set(layout.rows)))
-        .onChange(of: layout) { old, new in
-          guard showsContentPage, isContentFocused,
-            let target = new.realignment(from: old, focusedRow: focusedRow.wrappedValue)
-          else { return }
-          scheduleScroll(target, proxy: proxy)
-        }
       }
     }
     // tvOS 会把聚焦控件保持在离滚动区顶部约 180pt 以外。60pt 时首行可聚焦标题（胶囊、
@@ -318,6 +341,23 @@ struct DetailPageShell<Hero: View, Rows: View>: View {
     .background { rowScroll.pageMarker(DetailScrollDestination.content) }
     .focused($isContentFocused)
     .animation(pageAnimation, value: showsContentPage)
+    .onChange(of: layout) { old, new in
+      guard showsContentPage, isContentFocused,
+        let target = new.realignment(from: old, focusedRow: focusedRow.wrappedValue)
+      else { return }
+      // 上方插入新行时，翻页的系统滚动可能还在减速，等停稳后按最新行框定位。
+      scheduleScroll(target, proxy: proxy, waitForIdle: true)
+    }
+    // 监听挂在常驻的页容器上。最后一行撤掉时，行容器和它的焦点可能都已经消失。
+    .onChange(of: showsContentPage && layout.firstVisibleRow.isEmpty) { _, empty in
+      // 回到首屏后仍需确认首选按钮。仍在第二页且有行补回时才取消这次返顶。
+      if empty {
+        rowScroll.cancel()
+        needsHeroReturn = true
+      } else if showsContentPage {
+        needsHeroReturn = false
+      }
+    }
     .onChange(of: isHeroFocused) { _, focused in
       guard focused else { return }
       didReceiveInitialFocus = true
@@ -326,9 +366,10 @@ struct DetailPageShell<Hero: View, Rows: View>: View {
       withAnimation(pageAnimation) {
         showsContentPage = false
       }
-      scheduleScroll(.hero, proxy: proxy)
+      scheduleScroll(.hero, proxy: proxy, waitForIdle: needsHeroReturn)
     }
     .onChange(of: isContentFocused) { _, focused in
+      if focused, !layout.firstVisibleRow.isEmpty { needsHeroReturn = false }
       guard focused, !showsContentPage else { return }
       didReceiveInitialFocus = true
       withAnimation(pageAnimation) {
@@ -345,8 +386,10 @@ struct DetailPageShell<Hero: View, Rows: View>: View {
   }
 
   /// 标题插入和分类条的焦点转交会触发系统滚动。等本轮提交后只执行最后一次定位。
-  private func scheduleScroll(_ destination: DetailScrollDestination, proxy: ScrollViewProxy) {
-    rowScroll.schedule {
+  private func scheduleScroll(
+    _ destination: DetailScrollDestination, proxy: ScrollViewProxy, waitForIdle: Bool = false
+  ) {
+    rowScroll.schedulePageMove(waitForIdle: waitForIdle) {
       guard !imageLifecycle.isRemoved, scenePhase == .active else { return }
       let firstRow = contentLayout()?.firstVisibleRow ?? ""
       var target = destination

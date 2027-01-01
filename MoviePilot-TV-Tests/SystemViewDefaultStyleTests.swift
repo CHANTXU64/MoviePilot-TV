@@ -690,7 +690,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertTrue(source.contains("guard allowsRequests, !isEntryLoading else { return }"))
     // 第二页内容在加载期、以及第一页显示时焦点不在头部按钮上（例如停在 Tab 栏）时退出焦点树。
     // 头部按钮有两个焦点来源，TMDB 和播放选项走 `focusedAuxiliaryHeader`，漏一个就会锁死第二页。
-    XCTAssertTrue(shell.contains("isContentLoading || (!showsContentPage && !isHeaderFocused)"))
+    XCTAssertTrue(shell.contains("isContentLoading || (!showsContentPage && (!didReceiveInitialFocus || !isHeaderFocused))"))
     XCTAssertTrue(shell.contains("focusedButton.wrappedValue != nil || focusedAccessory.wrappedValue != nil"))
     XCTAssertTrue(source.contains("focusedButton: $focusedButton,\n      focusedAccessory: $focusedAuxiliaryHeader,"))
     XCTAssertTrue(source.contains(".focused($focusedAuxiliaryHeader, equals: .tmdb)"))
@@ -711,7 +711,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
       Self.disabledArguments(in: shell).sorted(),
       [
         "!allowsRequests && presentationStyle == .standard",  // 会话可用之前，普通推入的整页
-        "isHeaderLoading || locksContentPage",  // 第二页内容
+        "locksContentPage",  // 第二页内容
       ],
       "外壳里新增 disabled 会影响所有详情页，先确认加载期头部按钮仍可聚焦，再登记到这里")
     let hero = try Self.source(at: "MoviePilot-TV/Views/Components/DetailHero.swift")
@@ -1264,8 +1264,9 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertTrue(view.contains(".transition(.opacity)"))
     XCTAssertTrue(view.contains("contentLayout: { viewModel.hasAppliedFullDetail ? contentLayout : nil }"))
     XCTAssertTrue(view.contains("isHeaderLoading: isEntryLoading,"))
-    XCTAssertTrue(shell.contains(".disabled(isHeaderLoading || locksContentPage)"))
-    XCTAssertTrue(shell.contains(".accessibilityHidden(isHeaderLoading || locksContentPage)"))
+    XCTAssertTrue(view.contains("isContentLoading: isEntryLoading,"))
+    XCTAssertTrue(shell.contains(".disabled(locksContentPage)"))
+    XCTAssertTrue(shell.contains(".accessibilityHidden(locksContentPage)"))
     XCTAssertTrue(view.contains("guard pageRequestsAllowed, presentationStyle == .direct, let detail else { return }"))
     XCTAssertTrue(view.contains("viewModel.applyFullDetail(detail)"))
     // 可变槽位就地占位，行高对齐真实 caption；加载感用占位上的斜向高光扫过，不用加载图标。
