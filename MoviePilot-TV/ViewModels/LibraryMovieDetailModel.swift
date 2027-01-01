@@ -263,7 +263,8 @@ final class LibraryMovieDetailModel: ObservableObject {
       let result = try await coordinator.libraryDirectory(
         ref, preferredSeason: number, anchor: kind == .season ? anchor : nil, refresh: refresh
       ) { [weak self] preview in
-        guard let self, directory == nil, isCurrent else { return }
+        guard let self, directory?.partial != false, isCurrent, !waitingForReports,
+          progressAtStart == progressRevision else { return }
         directory = preview
       }
       guard !Task.isCancelled, isCurrent, !waitingForReports, progressAtStart == progressRevision else { return }

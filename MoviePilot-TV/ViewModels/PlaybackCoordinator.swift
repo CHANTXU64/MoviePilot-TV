@@ -1092,8 +1092,8 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   func invalidateLibraryReads() {
     displayDetails.invalidateAll()
-    scope.items.works.invalidateAll()
-    scope.items.trailers.invalidateAll()
+    // 展示详情会从播放详情派生，两层须同时失效。
+    scope.items.invalidateDetails()
     scope.items.invalidateDirectories()
   }
 

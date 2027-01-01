@@ -559,19 +559,25 @@ struct MoviePilotMediaClient: Sendable {
     return .init(season: season, reason: "“\(server.name)”的\(region)未读全，\(reason)。请重新核对或手动选集", kind: kind)
   }
 
+  private func directorySeasonKey(
+    _ season: MoviePilotMediaItem, in key: PlaybackItemCache.DirectoryKey
+  ) throws -> PlaybackItemCache.DirectorySeason {
+    guard season.belongs(to: server), season.item_type.lowercased() == "season",
+      season.series_id == nil || season.series_id == key.series.itemID else { throw invalidEpisodes }
+    return .init(directory: key, id: season.seasonItemID, number: season.season_number,
+      count: season.child_count, title: season.title)
+  }
+
   private func directorySeason(
     _ season: MoviePilotMediaItem, key: PlaybackItemCache.DirectoryKey, hasOtherSeasons: Bool, refresh: Bool
   ) async throws -> ServerEpisodeRead {
-    let seriesID = key.series.itemID
     let cache = scope.items.directorySeasons
-    let entry = PlaybackItemCache.DirectorySeason(directory: key, id: season.seasonItemID,
-      number: season.season_number, count: season.child_count, title: season.title)
-    guard season.belongs(to: server), season.item_type.lowercased() == "season",
-      season.series_id == nil || season.series_id == seriesID else { throw invalidEpisodes }
-    if refresh { cache.removeCachedValue(forKey: entry) }
+    let entry = try directorySeasonKey(season, in: key)
+    // 空季或读取失败后不再预览上次的文件。普通重进可以合并并发请求，显式刷新仍取代旧请求。
+    cache.removeCachedValue(forKey: entry)
     return try await cache.value(for: entry, forceRefresh: refresh, validate: { try checkListing(key.browseOnly) }) {
-      try await readSeason(season, seriesID: seriesID, hasOtherSeasons: hasOtherSeasons,
-        refresh: refresh, browseOnly: key.browseOnly)
+      try await readSeason(season, seriesID: key.series.itemID, hasOtherSeasons: hasOtherSeasons,
+        refresh: true, browseOnly: key.browseOnly)
     }
   }
 
@@ -897,6 +903,15 @@ struct MoviePilotMediaClient: Sendable {
       let first = preferredSeason.flatMap { number in seasons.firstIndex { $0.season_number == number } }
         ?? seasons.firstIndex { $0.season_number != 0 } ?? order.first
       if preview != nil, let first { order.remove(at: first); order.insert(first, at: 0) }
+      if directory, !refresh, let first, let preview {
+        let season = normalizedSeasons[first]
+        let entry = try directorySeasonKey(season, in: key)
+        if var cached = scope.items.directorySeasons.cachedValue(for: entry) {
+          try checkListing(browseOnly)
+          recordSeason(season, files: cached.items, in: &cached)
+          preview(cached)
+        }
+      }
       @MainActor func accept(_ index: Int, _ read: ServerEpisodeRead) throws {
         try checkListing(browseOnly)
         lists[index] = read

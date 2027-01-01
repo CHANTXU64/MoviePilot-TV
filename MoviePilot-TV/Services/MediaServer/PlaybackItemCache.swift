@@ -126,7 +126,7 @@ final class PlaybackItemCache {
     let title: String
   }
 
-  // 每次打开仍核实季表。同一季还含远端进度，短于纯元数据，播放和手动标记会提前失效。
+  // 季表没有观看进度的修订号。跨页面只留分集预览，续播和选集用本轮本人清单。
   let seasonLists: CoalescingCache<DirectoryKey, [MoviePilotMediaItem]>
   let directorySeasons: CoalescingCache<DirectorySeason, ServerEpisodeRead>
   let moviePilotDetails: CoalescingCache<Key, MoviePilotMediaItem>
@@ -146,7 +146,8 @@ final class PlaybackItemCache {
     directDirectories = CoalescingCache(ttl: 0, capacity: 1, cancelsAbandonedLoads: true, ttlForValue: { _ in nil }, now: now)
     seasonLists = CoalescingCache(ttl: 0, capacity: 1, cancelsAbandonedLoads: true, ttlForValue: { _ in nil }, now: now)
     directorySeasons = CoalescingCache(ttl: 600, capacity: 80, renewsTTLOnAccess: false, cancelsAbandonedLoads: true,
-      ttlForValue: { $0.items.isEmpty || !$0.gaps.isEmpty || !$0.unreadSeasons.isEmpty ? nil : 600 }, now: now)
+      ttlForValue: { $0.items.isEmpty || !$0.gaps.isEmpty || !$0.unreadSeasons.isEmpty ? nil : 600 },
+      previewOnly: { ServerEpisodeRead(items: $0.items.map { $0.directoryPreview() }) }, now: now)
     moviePilotDetails = CoalescingCache(
       ttl: MoviePilotMediaClient.detailTTL, capacity: 32, renewsTTLOnAccess: false, now: now)
     let ttl = EpisodeResolver.episodeIndexTTL

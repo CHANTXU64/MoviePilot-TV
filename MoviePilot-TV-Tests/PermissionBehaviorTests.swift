@@ -538,6 +538,24 @@ final class PermissionDirectGuardTests: XCTestCase {
     }
   }
 
+  func testSourceRefreshChecksDiscoveryPermissionForOrdinaryAndForcedReads() async throws {
+    try await withPermissionBehaviorBackend { service in
+      for allowed in [false, true] {
+        configurePermissionBehaviorUser(service, granted: allowed ? [.discovery] : [.subscribe])
+        let recommend = RecommendViewModel(apiService: service)
+        let explore = ExploreViewModel(apiService: service)
+        for (index, refresh) in [false, true].enumerated() {
+          await explore.refreshSources(forceRefresh: refresh)
+          await recommend.refreshSources(forceRefresh: refresh)
+          for path in ["/api/v1/discover/source", "/api/v1/recommend/source"] {
+            let count = await PermissionBehaviorURLProtocol.stub.requestCount(method: "GET", path: path)
+            XCTAssertEqual(count, allowed ? index + 1 : 0, path)
+          }
+        }
+      }
+    }
+  }
+
   func testRecommendAndExploreDoNotLoadWhenDirectlyCreatedWithoutDiscoveryPermission()
     async throws
   {

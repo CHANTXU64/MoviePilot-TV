@@ -551,6 +551,17 @@ nonisolated struct ServerMediaItem: Equatable, Sendable {
     if kind == .episode && seriesID == nil { seriesID = id }
   }
 
+  /// 等待本人清单时只展示分集资料。不能从上次读取继承进度、可播性或文件核验时间。
+  func directoryPreview() -> Self {
+    var preview = Self(
+      id: id, kind: kind, name: name, seriesName: seriesName, seasonNumber: seasonNumber,
+      episodeNumber: episodeNumber, runtimeSeconds: runtimeSeconds, hasFile: false,
+      premiereDate: premiereDate, seriesID: seriesID, overview: overview,
+      communityRating: communityRating, officialRating: officialRating, thumbnailURL: thumbnailURL)
+    preview.episodeSeasonID = episodeSeasonID
+    return preview
+  }
+
   init(
     id: String, kind: Kind, name: String? = nil, seriesName: String? = nil, seasonNumber: Int? = nil,
     episodeNumber: Int? = nil, episodeNumberEnd: Int? = nil, runtimeSeconds: Double? = nil,

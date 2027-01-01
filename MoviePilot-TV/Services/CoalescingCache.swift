@@ -21,6 +21,7 @@ import Foundation
 ///   只有 `cachedValue(for:allowExpired: true)` 能读到它，供刷新期间不想让界面闪一下的调用方沿用上次的结果。
 /// - `ttlForValue`：按取到的值决定有效期，用于“查到的存多久、没查到的存多久”。返回 `nil` 表示这次结果不存，
 ///   也不会覆盖这个键已有的值；调用方照常拿到本次结果。不传时所有值都用 `ttl`。
+/// - `previewOnly`：只保存转换后的预览，供 `cachedValue` 展示。`value` 仍合并在途请求，但只返回本轮加载的原值。
 @MainActor
 final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
   /// 完成值按业务键共享。截止时间不同的调用只合并同组的在途请求，最后一位等待者退出时取消该组。
@@ -111,6 +112,7 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
 
   private let ttl: TimeInterval
   private let ttlForValue: ((Value) -> TimeInterval?)?
+  private let previewOnly: ((Value) -> Value)?
   private let capacity: Int
   private let renewsTTLOnAccess: Bool
   private let retainsExpiredValues: Bool
@@ -139,10 +141,12 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
     retainsExpiredValues: Bool = false,
     cancelsAbandonedLoads: Bool = false,
     ttlForValue: ((Value) -> TimeInterval?)? = nil,
+    previewOnly: ((Value) -> Value)? = nil,
     now: @escaping () -> Date = Date.init
   ) {
     self.ttl = ttl
     self.ttlForValue = ttlForValue
+    self.previewOnly = previewOnly
     self.capacity = max(1, capacity)
     self.renewsTTLOnAccess = renewsTTLOnAccess
     self.retainsExpiredValues = retainsExpiredValues
@@ -170,7 +174,7 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
       try validate()
       // 换票后普通读取仍可命中旧缓存。被失效的在途请求只能接收新代的值或加入新代加载。
       let startsNewLoad = firstLookup && forceRefresh
-      if !startsNewLoad, firstLookup || entries[key]?.generation == generation,
+      if previewOnly == nil, !startsNewLoad, firstLookup || entries[key]?.generation == generation,
         let cached = cachedValue(for: key), acceptsCachedValue(cached) {
         return cached
       }
@@ -423,7 +427,8 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
       }
     }
     entries[key] = Entry(
-      value: value, generation: generation, expiresAt: now().addingTimeInterval(lifetime), lifetime: lifetime)
+      value: previewOnly?(value) ?? value, generation: generation,
+      expiresAt: now().addingTimeInterval(lifetime), lifetime: lifetime)
     return true
   }
 }
