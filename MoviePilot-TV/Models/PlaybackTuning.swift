@@ -32,7 +32,19 @@ nonisolated struct PlaybackTuning: Equatable, Sendable {
   var animeMode: Animation = .off
   var modelSize: ModelSize = .small
   var preferAtmos = false
+  var convertsHDR10PlusToDolbyVision = false
+  var foldsDolbyVisionFEL = false
+  var nativeVideoFrameRecovery = false
   var fastStart = true
+
+  var dolbyVisionSummary: String {
+    switch (convertsHDR10PlusToDolbyVision, foldsDolbyVisionFEL) {
+    case (false, false): "默认"
+    case (true, false): "HDR10+ 转换"
+    case (false, true): "FEL 曲线增强"
+    case (true, true): "HDR10+ 转换和 FEL 增强"
+    }
+  }
 
   private static let key = "playbackTuning"
 
@@ -45,6 +57,9 @@ nonisolated struct PlaybackTuning: Equatable, Sendable {
       ?? (tuning.animeMode != .off || defaults.object(forKey: "upscalesFullHDVideo") as? Bool == true)
     tuning.modelSize = ModelSize(rawValue: values["size"] as? String ?? "") ?? .small
     tuning.preferAtmos = values["preferAtmos"] as? Bool ?? tuning.preferAtmos
+    tuning.convertsHDR10PlusToDolbyVision = values["convertsHDR10PlusToDolbyVision"] as? Bool ?? false
+    tuning.foldsDolbyVisionFEL = values["foldsDolbyVisionFEL"] as? Bool ?? false
+    tuning.nativeVideoFrameRecovery = values["nativeVideoFrameRecovery"] as? Bool ?? false
     tuning.fastStart = values["fastStart"] as? Bool ?? tuning.fastStart
     return tuning
   }
@@ -53,6 +68,9 @@ nonisolated struct PlaybackTuning: Equatable, Sendable {
     defaults.set([
       "upscaling": upscaling, "animation": animeMode.rawValue, "size": modelSize.rawValue,
       "preferAtmos": preferAtmos, "fastStart": fastStart,
+      "convertsHDR10PlusToDolbyVision": convertsHDR10PlusToDolbyVision,
+      "foldsDolbyVisionFEL": foldsDolbyVisionFEL,
+      "nativeVideoFrameRecovery": nativeVideoFrameRecovery,
     ] as [String: Any], forKey: Self.key)
   }
 }

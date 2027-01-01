@@ -395,7 +395,8 @@ class SystemViewModel: ObservableObject {
     case discSearchButton
     /// 媒体服务器和 MoviePilot 的目录对应关系。普通用户也列出，写明要管理员修改。
     case discMappings
-    case upscaling, upscaleMode, preferAtmos, fastStart
+    case upscaling, upscaleMode, preferAtmos, dolbyVision
+    case fastStart, nativeVideoFrameRecovery
     /// 无损环绕声。同样只作用于应用内播放器。
     case losslessSurroundAudio
     case skip(PlaybackSkipKind)
@@ -439,7 +440,8 @@ class SystemViewModel: ObservableObject {
     guard inAppPlaybackEnabled else { return [.init(title: nil, rows: [.inAppPlayback])] }
     return [
       .init(title: nil, rows: offersDiscSearch ? [.inAppPlayback, .discSearchButton] : [.inAppPlayback]),
-      .init(title: "画面", rows: upscaling ? [.upscaling, .upscaleMode, .preferAtmos] : [.upscaling]),
+      .init(title: "画面", rows: upscaling
+        ? [.upscaling, .upscaleMode, .preferAtmos, .dolbyVision] : [.upscaling, .dolbyVision]),
       .init(title: "声音", rows: [.losslessSurroundAudio]),
       .init(title: "播放记忆", rows: [.clearMemory]),
     ] + (offersDiscSearch ? [.init(title: nil, rows: [.discMappings])] : [])
@@ -471,7 +473,7 @@ class SystemViewModel: ObservableObject {
     availability: InAppPlaybackAvailability, inAppPlaybackEnabled: Bool
   ) -> [PlaybackSettingRow] {
     guard availability.isSupported, inAppPlaybackEnabled else { return [] }
-    var rows: [PlaybackSettingRow] = [.fastStart]
+    var rows: [PlaybackSettingRow] = [.fastStart, .nativeVideoFrameRecovery]
     if availability.backendVersion.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) {
       rows.append(.moviePilotOnly)
     }

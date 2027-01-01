@@ -358,7 +358,7 @@ final class EpisodePlaybackModelTests: XCTestCase {
     XCTAssertEqual(old.versionRequirementText(rawVersion: nil).summary, "需要 v3.3.2")
     let sections: [SystemViewModel.PlaybackSettingSection] = [
       .init(title: nil, rows: [.inAppPlayback, .discSearchButton]),
-      .init(title: "画面", rows: [.upscaling]),
+      .init(title: "画面", rows: [.upscaling, .dolbyVision]),
       .init(title: "声音", rows: [.losslessSurroundAudio]),
       .init(title: "播放记忆", rows: [.clearMemory]),
       .init(title: nil, rows: [.discMappings]),
@@ -366,7 +366,7 @@ final class EpisodePlaybackModelTests: XCTestCase {
     let expanded = SystemViewModel.playbackSettingSections(
       availability: playback(BackendVersion("v3.3.2")), inAppPlaybackEnabled: true, offersDiscSearch: true, upscaling: true)
     let picture = expanded.first { $0.title == "画面" }
-    XCTAssertEqual(picture?.rows, [.upscaling, .upscaleMode, .preferAtmos])
+    XCTAssertEqual(picture?.rows, [.upscaling, .upscaleMode, .preferAtmos, .dolbyVision])
     XCTAssertEqual(picture?.id, sections[1].id, "展开时保留总开关所在分组的焦点身份")
     let preferences: [SystemViewModel.PlaybackSettingSection] = [
       .init(title: "语言与字幕", rows: [.audioLanguage, .subtitleLanguage, .subtitleMode, .defaultTextStyle]),
@@ -390,7 +390,7 @@ final class EpisodePlaybackModelTests: XCTestCase {
         "关掉应用内播放后播放偏好都不起作用，入口也不显示")
       XCTAssertEqual(
         SystemViewModel.advancedSettingRows(availability: account, inAppPlaybackEnabled: true),
-        [.fastStart, .moviePilotOnly] + diagnostics,
+        [.fastStart, .nativeVideoFrameRecovery, .moviePilotOnly] + diagnostics,
         "支持经 MoviePilot 播放时所有账号都能看到「只使用 MoviePilot 播放」")
       XCTAssertEqual(
         SystemViewModel.playbackSettingRows(availability: account, inAppPlaybackEnabled: false, offersDiscSearch: true), [.inAppPlayback])
@@ -400,7 +400,7 @@ final class EpisodePlaybackModelTests: XCTestCase {
     }
     XCTAssertEqual(
       SystemViewModel.advancedSettingRows(availability: playback(BackendVersion("v3.3.1")), inAppPlaybackEnabled: true),
-      [.fastStart] + diagnostics, "管理员直连可用但后端不支持经 MoviePilot 播放时不显示「只使用 MoviePilot 播放」")
+      [.fastStart, .nativeVideoFrameRecovery] + diagnostics, "管理员直连可用但后端不支持经 MoviePilot 播放时不显示「只使用 MoviePilot 播放」")
     XCTAssertEqual(
       SystemViewModel.playbackSettingRows(availability: playback(BackendVersion("v3.2.5")), inAppPlaybackEnabled: true, offersDiscSearch: true), [.versionRequirement],
       "旧后端只有版本说明，开关打不开")
@@ -412,7 +412,7 @@ final class EpisodePlaybackModelTests: XCTestCase {
     XCTAssertEqual(
       SystemViewModel.playbackSettingRows(
         availability: playback(BackendVersion("v3.2.6")), inAppPlaybackEnabled: true, offersDiscSearch: false),
-      [.inAppPlayback, .upscaling, .losslessSurroundAudio, .clearMemory],
+      [.inAppPlayback, .upscaling, .dolbyVision, .losslessSurroundAudio, .clearMemory],
       "用不了蓝光查找时，查找按钮和目录映射都不列出")
     XCTAssertEqual(
       SystemViewModel.playbackSettingRows(availability: playback(BackendVersion("v3.2.6")), inAppPlaybackEnabled: false, offersDiscSearch: true),

@@ -525,6 +525,17 @@ final class MediaSession {
     session.rememberVideoScale(scale)
   }
 
+  var anime4K: AetherPlayer.Anime4K? {
+    canControlPlayback ? enginePlayer.anime4K : nil
+  }
+
+  func changeAnime4K(_ change: AetherPlayer.Anime4KChange, for entry: AetherPlayer.Anime4K) {
+    guard anime4K?.generation == entry.generation else { return }
+    if !enginePlayer.changeAnime4K(change) {
+      postNotice("当前无法调整 Anime4K")
+    }
+  }
+
   // MARK: 生命周期
 
   /// 界面出现时调用：开始收播放器事件，再交给 `PlaybackSession` 起播。

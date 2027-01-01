@@ -13,6 +13,28 @@ import os
 
 // MARK: - 与引擎无关的值
 
+private extension PlaybackTuning.Animation {
+  nonisolated var lineArtMode: LineArtSettings.Mode? {
+    switch self {
+    case .off: nil
+    case .restore: .restore
+    case .soft: .restoreSoft
+    case .denoise: .denoise
+    case .upscaleOnly: .upscaleOnly
+    }
+  }
+}
+
+private extension PlaybackTuning.ModelSize {
+  nonisolated var lineArtSize: LineArtSettings.Size {
+    switch self {
+    case .small: .small
+    case .medium: .medium
+    case .large: .large
+    }
+  }
+}
+
 extension DiscScanReport {
   nonisolated init(_ inventory: DiscPlaylistInventory) {
     stopReason = switch inventory.scanStop {
@@ -261,6 +283,7 @@ final class AetherPlayer {
     var videoRoute: AnyPublisher<VideoRoute, Never>
     var maxSupportedRate: AnyPublisher<Float, Never>
     var playbackRate: AnyPublisher<Float, Never>
+    var upscale: AnyPublisher<Upscale, Never>
     var activeAudioTrackIndex: AnyPublisher<Int?, Never>
     /// 引擎的 `mediaChapters`，逐条经 `AetherPlayer.fileChapter` 换好。
     var mediaChapters: AnyPublisher<[ServerChapter], Never>
@@ -286,6 +309,7 @@ final class AetherPlayer {
       duration: AnyPublisher<Double, Never>, hasFirstFrame: AnyPublisher<Bool, Never>,
       isSeeking: AnyPublisher<Bool, Never>, videoRoute: AnyPublisher<VideoRoute, Never>,
       maxSupportedRate: AnyPublisher<Float, Never>, playbackRate: AnyPublisher<Float, Never>,
+      upscale: AnyPublisher<Upscale, Never>,
       activeAudioTrackIndex: AnyPublisher<Int?, Never>,
       mediaChapters: AnyPublisher<[ServerChapter], Never>,
       discChapters: AnyPublisher<[ServerChapter], Never>, discTitles: AnyPublisher<[PlayerDiscTitle], Never>,
@@ -307,6 +331,7 @@ final class AetherPlayer {
       self.videoRoute = videoRoute
       self.maxSupportedRate = maxSupportedRate
       self.playbackRate = playbackRate
+      self.upscale = upscale
       self.activeAudioTrackIndex = activeAudioTrackIndex
       self.mediaChapters = mediaChapters
       self.discChapters = discChapters
@@ -334,6 +359,9 @@ final class AetherPlayer {
         isSeeking: engine.$isSeeking.eraseToAnyPublisher(), videoRoute: engine.$videoRoute.eraseToAnyPublisher(),
         maxSupportedRate: engine.$maxSupportedRate.eraseToAnyPublisher(),
         playbackRate: engine.$playbackRate.eraseToAnyPublisher(),
+        upscale: engine.$activeUpscale.map { status in
+          Upscale(lineArt: status?.lineArt, disabled: status?.disabledReason != nil, degraded: status?.degraded == true)
+        }.eraseToAnyPublisher(),
         activeAudioTrackIndex: engine.$activeAudioTrackIndex.eraseToAnyPublisher(),
         mediaChapters: engine.$mediaChapters
           .map { $0.map { AetherPlayer.fileChapter(name: $0.name, startSeconds: $0.startSeconds) } }
@@ -422,26 +450,19 @@ final class AetherPlayer {
     // 只在用户拖动时从缓存取帧，避免空闲时另开一路读取。
     options.generatesBackgroundScrubPreviews = false
     options.matchContentEnabled = matchContentEnabled
+    options.convertsHDR10PlusToDolbyVision = tuning.convertsHDR10PlusToDolbyVision
+    // 编入 DolbyVisionFelCurves 后引擎默认启用，应用仍由用户选择。
+    options.foldsDolbyVisionFEL = tuning.foldsDolbyVisionFEL
+    options.nativeVideoFrameRecovery = tuning.nativeVideoFrameRecovery
     options.recognizesBitmapSubtitleText = recognizesBitmapSubtitleText
     // 当前设备用不了时不传：存量偏好可能是 true，而引擎在这样的平台上仍会把它算成「要放大」并切到软件解码。
     let upscaling = UpscaleAvailability.resolved(preference: tuning.upscaling, isSupported: upscaleSupported)
     // 分辨率和缩放算法由引擎按实际画面判断，也覆盖播放中分辨率变化的情况。
     options.upscalesFullHDVideo = upscaling
     options.upscalesLowResolutionVideo = upscaling
-    if upscaling, tuning.animeMode != .off {
+    if upscaling, let mode = tuning.animeMode.lineArtMode {
       options.upscaleScaler = .lineArt
-      options.lineArt.mode = switch tuning.animeMode {
-      case .restore: .restore
-      case .soft: .restoreSoft
-      case .denoise: .denoise
-      case .upscaleOnly: .upscaleOnly
-      case .off: .restore
-      }
-      options.lineArt.size = switch tuning.modelSize {
-      case .small: .small
-      case .medium: .medium
-      case .large: .large
-      }
+      options.lineArt = LineArtSettings(mode: mode, size: tuning.modelSize.lineArtSize)
     } else if upscaling {
       options.ewaLanczos = EWALanczosSettings()
     }
@@ -526,6 +547,7 @@ final class AetherPlayer {
     let subtitle: SubtitleIntent
     let disabledSubtitleID: Int?
     let subtitleDelay: Double
+    let lineArtOverride: LineArtSettings?
   }
 
   /// 用户重试同一个文件时保留的选择。播放地址、请求头、字幕地址一律从新载荷取。
@@ -539,6 +561,7 @@ final class AetherPlayer {
     fileprivate let subtitleDelay: Double
     fileprivate let style: SubtitleStylePreference
     fileprivate let discTitle: DiscTitle?
+    fileprivate let lineArtOverride: LineArtSettings?
   }
 
   var restartSettings: RestartSettings {
@@ -553,7 +576,7 @@ final class AetherPlayer {
         active.payload?.externalSubtitles ?? [], source: active.selection.source),
       downloadedIDs: active.deferredSubtitles.compactMapValues(\.downloadID),
       subtitleDelay: active.reloadState?.subtitleDelay ?? subtitles.delay,
-      style: subtitleStyle, discTitle: active.payload?.discTitle)
+      style: subtitleStyle, discTitle: active.payload?.discTitle, lineArtOverride: active.lineArtOverride)
   }
 
   /// 只属于一次 TV 载入的状态。`load` 整份换新，换光盘标题时只沿用 `load` 里列出的几项；换条目交接和停止换成空的。
@@ -619,6 +642,9 @@ final class AetherPlayer {
     var hasVideoRoute: Bool { videoRoute != .none }
     /// 引擎放大跟不上帧率，自己关掉了超分。它关掉后会重载一次并清空 `activeUpscale`，所以记在这里。
     var isUpscaleDisabled = false
+    /// 同片重试只带用户选过的参数。引擎实际运行的档位随新画面重新确认。
+    var lineArtOverride: LineArtSettings?
+    var pendingLineArt: Set<LineArtSettings> = []
     var fileChapters: [ServerChapter] = []
     var discChapters: [ServerChapter] = []
     #if DEBUG || TESTING
@@ -638,6 +664,7 @@ final class AetherPlayer {
     /// 同片重载延续最近的播放意图，载入中、跳转和出错都不改变它。
     var wantsPlayback = true
     var startupStage: StartupStage?
+    var lineArt: LineArtSettings?
     var subtitleMode: TrackSettings.Mode = .off
     var selectedSubtitleTrackID: Int?
     var disabledSubtitleTrackID: Int?
@@ -731,6 +758,7 @@ final class AetherPlayer {
   /// 初始选轨已结束，包括指定轨道不可用、已回退的情况。
   var didConfirmInitialTracks: Bool { active.didConfirmInitialTracks }
   @ObservationIgnored private let engine = AetherEngine()
+  private let upscaleSupported: Bool
   @ObservationIgnored weak var routeCredentials: (any PlaybackRouteCredentials)?
   @ObservationIgnored var subtitleFiles: PlaybackSubtitleFiles?
   @ObservationIgnored private var subtitleDownload: Task<Void, Never>?
@@ -775,15 +803,17 @@ final class AetherPlayer {
   /// 测试用：状态、会话就绪、片长、首帧、跳转、解码方式、章节和缓冲读数改由 `signals` 发出，引擎的这几项不再跟随；其余照常读引擎。
   convenience init(
     signalsForTesting signals: EngineSignals, canSeek: Bool? = nil, startupTimeout: Duration? = nil,
+    upscaleSupported: Bool = UpscaleAvailability.isSupported,
     openStream: ((LoadOptions) async throws -> Void)? = nil
   ) {
-    self.init(signals: signals)
+    self.init(signals: signals, upscaleSupported: upscaleSupported)
     if let startupTimeout { self.startupTimeout = startupTimeout }
     isSeekableForTesting = canSeek
     openStreamForTesting = openStream
   }
 
-  private init(signals: EngineSignals?) {
+  private init(signals: EngineSignals?, upscaleSupported: Bool = UpscaleAvailability.isSupported) {
+    self.upscaleSupported = upscaleSupported
     // 应用自己不放别的声音：停止播放时交还音频会话，功放不会一直循环最后一帧 Atmos。
     engine.deactivatesAudioSessionOnStop = true
     // 播放界面是裸 `AVPlayerLayer`（`AetherPlayerSurface`），没有 AVKit 视图在 `play()` 时替我们激活会话。
@@ -967,7 +997,8 @@ final class AetherPlayer {
     }
     let state = ReloadState(
       subtitle: choice.map(SubtitleIntent.settled) ?? .automatic(excluding: []),
-      disabledSubtitleID: settings.disabledSubtitleID.flatMap(restoredID), subtitleDelay: settings.subtitleDelay)
+      disabledSubtitleID: settings.disabledSubtitleID.flatMap(restoredID), subtitleDelay: settings.subtitleDelay,
+      lineArtOverride: settings.lineArtOverride)
     load(payload, startTime: startTime, selection: selection, autoplay: autoplay,
       restoring: state, audioDelay: settings.audioDelay)
   }
@@ -996,6 +1027,7 @@ final class AetherPlayer {
       next.failedAudioTrackIDs = active.failedAudioTrackIDs
       next.previousAudioLanguage = active.previousAudioLanguage
       next.reloadState = reload
+      next.lineArtOverride = reload.lineArtOverride
       nextPresentation.subtitleMode = presentation.subtitleMode
       nextPresentation.disabledSubtitleTrackID = reload.disabledSubtitleID
       nextPresentation.hasDroppedAudio = presentation.hasDroppedAudio
@@ -1031,7 +1063,10 @@ final class AetherPlayer {
       payload: payload, preferences: preferences,
       matchContentEnabled: DisplayModeGate.matchContentEnabled, source: selection.source,
       usesEmbeddedSubtitleStyle: subtitleStyle.prefersEmbedded,
-      recognizesBitmapSubtitleText: UIAccessibility.isVoiceOverRunning)
+      recognizesBitmapSubtitleText: UIAccessibility.isVoiceOverRunning, upscaleSupported: upscaleSupported)
+    if options.upscaleScaler == .lineArt, let selected = next.lineArtOverride {
+      options.lineArt = selected
+    }
     options.audioDelaySeconds = next.audioDelay
     options.sourceDiagnosticsContext = next.diagnostics?.context
     options.autoplay = autoplay
@@ -1277,6 +1312,89 @@ final class AetherPlayer {
     }
   }
 
+  struct Upscale {
+    let lineArt: LineArtSettings?
+    let disabled: Bool
+    var degraded = false
+  }
+
+  struct Anime4K: Equatable {
+    let generation: UInt64
+    let mode: PlaybackTuning.Animation
+    let size: PlaybackTuning.ModelSize
+  }
+
+  /// 第一帧实际放大后才有菜单。模型过载降档时，勾选项也跟随真实画面。
+  var anime4K: Anime4K? {
+    guard let settings = presentation.lineArt,
+      let mode = PlaybackTuning.Animation.allCases.first(where: { $0.lineArtMode == settings.mode }),
+      let size = PlaybackTuning.ModelSize.allCases.first(where: { $0.lineArtSize == settings.size })
+    else { return nil }
+    return Anime4K(generation: generation, mode: mode, size: size)
+  }
+
+  enum Anime4KChange {
+    case mode(PlaybackTuning.Animation)
+    case size(PlaybackTuning.ModelSize)
+  }
+
+  #if TESTING
+    @ObservationIgnored var setLineArtForTesting: ((LineArtSettings) -> Bool)?
+  #endif
+
+  /// 暂停或模型还在编译时，连续调模式和大小要合并到上一次已受理的请求上。
+  func changeAnime4K(_ change: Anime4KChange) -> Bool {
+    guard let current = presentation.lineArt, isPlaybackReady else { return false }
+    var next = active.pendingLineArt.isEmpty ? current : active.lineArtOverride ?? current
+    switch change {
+    case .mode(let mode):
+      guard let value = mode.lineArtMode else { return false }
+      next.mode = value
+    case .size(let size):
+      next.size = size.lineArtSize
+    }
+    guard setLineArt(next) else { return false }
+    active.lineArtOverride = next
+    active.pendingLineArt.insert(next)
+    return true
+  }
+
+  private func setLineArt(_ settings: LineArtSettings) -> Bool {
+    #if TESTING
+      if let setLineArtForTesting { return setLineArtForTesting(settings) }
+    #endif
+    return engine.setLineArt(settings)
+  }
+
+  private func upscaleDidChange(_ status: Upscale) {
+    let previous = presentation.lineArt
+    if status.disabled { active.isUpscaleDisabled = true }
+    presentation.lineArt = active.isUpscaleDisabled ? nil : status.lineArt
+    guard let delivered = presentation.lineArt, let latest = active.lineArtOverride,
+      !active.pendingLineArt.isEmpty, delivered != latest
+    else {
+      active.pendingLineArt.removeAll()
+      return
+    }
+    // 编译中的旧模型仍能先出画。菜单跟着实际帧变，下一次调整仍要合并到最新选择。
+    guard status.degraded else {
+      active.pendingLineArt.remove(delivered)
+      return
+    }
+    // 引擎按同模式逐级缩小，修复模式还可能退到「仅放大·小」。
+    func canDegradeToDelivered(_ request: LineArtSettings) -> Bool {
+      if request.mode == delivered.mode { return request.size > delivered.size }
+      return delivered.mode == .upscaleOnly && delivered.size == .small
+        && (request.mode == .restore || request.mode == .restoreSoft)
+    }
+    guard canDegradeToDelivered(latest) else { return }
+    // 新模型编译时旧模型仍可自行降档。回报没有请求编号，来源不明时只再确认一次最新选择。
+    let ambiguous = previous.map(canDegradeToDelivered) == true
+      || active.pendingLineArt.contains { $0 != latest && canDegradeToDelivered($0) }
+    active.pendingLineArt.removeAll()
+    if ambiguous, setLineArt(latest) { active.pendingLineArt.insert(latest) }
+  }
+
   func setRate(_ rate: Double) {
     guard rate.isFinite else { return }
     requestedRate = min(max(rate, supportedRates.lowerBound), supportedRates.upperBound)
@@ -1389,7 +1507,7 @@ final class AetherPlayer {
     let state = active.reloadState ?? ReloadState(
       subtitle: active.isReturned ? active.subtitleIntent : .automatic(excluding: []),
       disabledSubtitleID: disabledSubtitleTrackID,
-      subtitleDelay: subtitles.delay)
+      subtitleDelay: subtitles.delay, lineArtOverride: active.lineArtOverride)
     load(payload, startTime: position > 0 ? position : nil, selection: selection, autoplay: wantsPlayback, restoring: state)
   }
 
@@ -2074,8 +2192,9 @@ final class AetherPlayer {
       player.refreshASSSubtitleRendering()
     }
     receive(engine.$audioDelivery) { $0.audioDeliveryDidChange($1) }
-    receive(engine.$activeUpscale) { player, status in
-      if status?.disabledReason != nil { player.active.isUpscaleDisabled = true }
+    receive(signals.upscale) { player, status in
+      guard player.active.isHandedToEngine else { return }
+      player.upscaleDidChange(status)
     }
     receive(engine.$audioTracks) { player, tracks in
       player.audioTracks = tracks.map(PlayerTrack.init)

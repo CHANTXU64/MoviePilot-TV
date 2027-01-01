@@ -43,7 +43,7 @@ def matching_checkouts(packages, *, allow_missing):
     return True
 
 
-def manifest(trait):
+def manifest(traits):
     # A binaryTarget cannot declare dependencies. Keep a source target in the
     # product so Xcode imports Dovi's headers and embeds FFmpeg's frameworks.
     return f"""// swift-tools-version: 6.1
@@ -53,7 +53,7 @@ let package = Package(
     name: "AetherEngine",
     platforms: [.tvOS("17.4")],
     products: [.library(name: "AetherEngine", targets: ["AetherEngine", "EngineLinkage"])],
-    traits: [{trait}],
+    traits: [{traits}],
     dependencies: [
         .package(url: "https://github.com/superuser404notfound/FFmpegBuild-SPM", exact: "4.5.0"),
         .package(url: "https://github.com/superuser404notfound/LibDovi", exact: "2.4.0"),
@@ -77,9 +77,12 @@ def prepare(repo, cache, configuration, swift_flags=()):
     project = repo / PROJECT
     project_text = (project / "project.pbxproj").read_text()
     spec = re.search(r'repositoryURL = "https://github.com/superuser404notfound/AetherEngine";'
-                     r'\s*(?:traits\s*=\s*\(\s*(DolbyVisionStillReshaping|BitstreamMediaClock),\s*\);)?\s*'
+                     r'\s*(?:traits\s*=\s*\(([^)]*)\);)?\s*'
                      r'requirement = \{\s*kind = exactVersion;\s*version = 8\.0\.0;', project_text)
     if not spec:
+        return None
+    traits = {name.strip() for name in (spec[1] or "").split(",") if name.strip()}
+    if not traits <= {"DolbyVisionStillReshaping", "DolbyVisionFelCurves", "BitstreamMediaClock"}:
         return None
     lock = project / "project.xcworkspace" / LOCKFILE
     mirror = lock.parent / "configuration/mirrors.json"
@@ -87,7 +90,7 @@ def prepare(repo, cache, configuration, swift_flags=()):
     revisions = {p["identity"]: p["state"].get("revision") for p in json.loads(resolved)["pins"]}
     if not REVISIONS.items() <= revisions.items():
         return None
-    package = manifest(f'.trait(name: "{spec[1]}")' if spec[1] else "")
+    package = manifest(", ".join(f'.trait(name: "{name}")' for name in sorted(traits)))
     # The compiled swiftmodule is only portable within an identical toolchain.
     inputs = [read_tool("git", "-C", str(repo), "rev-parse", "--path-format=absolute", "--git-common-dir"),
               read_tool("xcodebuild", "-version"), read_tool("xcrun", "--sdk", "appletvsimulator",

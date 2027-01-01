@@ -1992,6 +1992,17 @@ struct SystemView: View {
     .focused($focusedItem, equals: .upscaleMode)
   }
 
+  private var dolbyVisionMenu: some View {
+    Menu {
+      Toggle("HDR10+ 转杜比视界", isOn: $viewModel.playbackTuning.convertsHDR10PlusToDolbyVision)
+      Toggle("P7 FEL 曲线增强", isOn: $viewModel.playbackTuning.foldsDolbyVisionFEL)
+    } label: {
+      row("杜比视界", value: viewModel.playbackTuning.dolbyVisionSummary, isShared: isShared(.dolbyVision))
+    }
+    .menuOrder(.fixed)
+    .focused($focusedItem, equals: .dolbyVision)
+  }
+
   private var playbackPage: some View {
     VStack(spacing: 38) {
       playbackSections(viewModel.playbackSettingSections)
@@ -2076,6 +2087,11 @@ struct SystemView: View {
       }
       .menuOrder(.fixed)
       .focused($focusedItem, equals: .preferAtmos)
+    case .dolbyVision:
+      dolbyVisionMenu
+    case .nativeVideoFrameRecovery:
+      playbackToggle("画面冻结时自动恢复", isOn: $viewModel.playbackTuning.nativeVideoFrameRecovery,
+        focus: .nativeVideoFrameRecovery)
     case .fastStart:
       playbackToggle("快速起播和续播", isOn: $viewModel.playbackTuning.fastStart, focus: .fastStart)
     case .losslessSurroundAudio:
@@ -2582,11 +2598,15 @@ struct SystemView: View {
       return viewModel.inAppPlaybackDescription
     case .upscaling, .upscaleMode, .preferAtmos:
       return focusedItem.upscaleDescription(unavailableHint: UpscaleAvailability.isSupported ? nil : upscaleUnavailableHint)
+    case .dolbyVision:
+      return "电视支持杜比视界但不支持 HDR10+ 时，可尝试转换。P7 FEL 曲线增强可利用部分增强层亮度信息，起播和跳转可能变慢。下次播放生效。"
+    case .nativeVideoFrameRecovery:
+      return "原生播放时，若进度在走但画面无法显示，播放器会尝试在当前位置恢复。仅 SDR 视频会额外检测解码帧停顿。恢复可能短暂打断播放。下次播放生效。"
     case .fastStart:
       return "尝试缩短网络点播起播和跳转后的等待。部分服务器会多一次请求，变慢或出现卡顿时可关闭。"
     #if DEBUG || TESTING
     case .nativeVideoFrameDiagnostics:
-      return "下次播放时，对原生解码的 SDR 视频额外采样，记录解码帧输出停顿和恢复。不会自动重启播放。排查结束后建议关闭。"
+      return "下次播放时，对原生解码的 SDR 视频额外采样，记录解码帧输出停顿和恢复。此选项只记录日志，自动恢复需单独开启。"
     case .discScanDiagnostics:
       return "下次打开播放器时，若有蓝光扫描结果，在下方面板显示跳过的播放列表和扫描中止原因。"
     #endif
@@ -3047,7 +3067,8 @@ enum SystemSettingsFocus: Hashable {
     guard accountCount > 1 else { return false }
     switch self {
     case .selectAccountAtLaunch, .preloadTMDBDetails, .memoryOptimization, .logRecording, .losslessSurroundAudio,
-      .moviePilotOnly, .fastStart, .discSearchButton, .mediaServers, .defaultLibraryDetail, .showIndependentVideos, .libraryFolder:
+      .moviePilotOnly, .fastStart, .nativeVideoFrameRecovery, .dolbyVision, .discSearchButton, .mediaServers,
+      .defaultLibraryDetail, .showIndependentVideos, .libraryFolder:
       return true
     #if MPTV_YOUTUBE_IN_APP
     case .forceYouTubeApp:
@@ -3131,7 +3152,7 @@ enum SystemSettingsFocus: Hashable {
   case playbackPreferences
   case inAppPlayback
   case upscaling
-  case upscaleMode, preferAtmos, fastStart
+  case upscaleMode, preferAtmos, dolbyVision, fastStart, nativeVideoFrameRecovery
   #if DEBUG || TESTING
   case discScanDiagnostics, nativeVideoFrameDiagnostics
   #endif

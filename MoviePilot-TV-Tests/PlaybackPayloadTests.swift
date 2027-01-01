@@ -113,14 +113,19 @@ final class PlaybackPayloadTests: XCTestCase {
     let previous = defaults.object(forKey: key)
     defer { defaults.set(previous, forKey: key) }
     let payload = PlaybackPayload(media: .url(try url("https://example.com/video.mkv")))
-    func options() -> LoadOptions {
-      AetherPlayer.makeLoadOptions(payload: payload, preferences: .init(), matchContentEnabled: false)
+    func options(recovery: Bool = false) -> LoadOptions {
+      AetherPlayer.makeLoadOptions(payload: payload, preferences: .init(), matchContentEnabled: false,
+        tuning: .init(nativeVideoFrameRecovery: recovery))
     }
     defaults.removeObject(forKey: key)
     XCTAssertFalse(options().nativeVideoFrameDiagnostics)
+    XCTAssertTrue(options(recovery: true).nativeVideoFrameRecovery)
+    XCTAssertFalse(options(recovery: true).nativeVideoFrameDiagnostics)
     defaults.set(true, forKey: key)
     XCTAssertTrue(options().nativeVideoFrameDiagnostics)
     XCTAssertFalse(options().nativeVideoFrameRecovery)
+    XCTAssertTrue(options(recovery: true).nativeVideoFrameDiagnostics)
+    XCTAssertTrue(options(recovery: true).nativeVideoFrameRecovery)
   }
 
   func testDeferredSubtitleStaysOutOfInitialEngineOptions() throws {

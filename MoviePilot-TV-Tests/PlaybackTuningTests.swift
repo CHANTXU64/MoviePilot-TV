@@ -18,7 +18,46 @@ final class PlaybackTuningTests: XCTestCase {
 
   func testDolbyVisionStillDecoderIsLinkedWithoutBackgroundPreviewRequests() {
     XCTAssertTrue(AetherEngine.OptionalComponent.dolbyVisionStillReshaping.isBuiltIn)
+    XCTAssertTrue(AetherEngine.OptionalComponent.dolbyVisionFelCurves.isBuiltIn)
+    XCTAssertFalse(AetherEngine.OptionalComponent.dualLayerDolbyVision.isBuiltIn)
     XCTAssertFalse(options(.init()).generatesBackgroundScrubPreviews)
+  }
+
+  func testVideoOptionsAreIndependentAndExistingPreferencesStayOptedOut() {
+    let key = "playbackTuning"
+    let defaults = UserDefaults.standard
+    let previous = defaults.object(forKey: key)
+    defer { defaults.set(previous, forKey: key) }
+    defaults.set(["upscaling": true, "animation": "soft", "fastStart": false] as [String: Any], forKey: key)
+    let model = SystemViewModel(apiService: APIService.isolatedTestingInstance())
+    func check(_ conversion: Bool, _ fold: Bool, _ recovery: Bool, _ summary: String) {
+      let options = AetherPlayer.makeLoadOptions(payload: .init(media: .url(URL(string: "https://example.invalid/film.mkv")!)),
+        preferences: .init(), matchContentEnabled: true, upscaleSupported: false)
+      XCTAssertEqual(options.convertsHDR10PlusToDolbyVision, conversion)
+      XCTAssertEqual(options.foldsDolbyVisionFEL, fold)
+      XCTAssertEqual(options.nativeVideoFrameRecovery, recovery)
+      XCTAssertEqual(PlaybackTuning.read().dolbyVisionSummary, summary)
+      XCTAssertFalse(options.preferDualLayerDolbyVision)
+      XCTAssertFalse(options.forceDolbyVisionOnNonDVDisplay)
+      XCTAssertFalse(options.vodStartsPromptly)
+      XCTAssertEqual(PlaybackTuning.read().animeMode, .soft)
+    }
+    check(false, false, false, "默认")
+    model.playbackTuning.convertsHDR10PlusToDolbyVision = true
+    check(true, false, false, "HDR10+ 转换")
+    model.playbackTuning.foldsDolbyVisionFEL = true
+    check(true, true, false, "HDR10+ 转换和 FEL 增强")
+    model.playbackTuning.convertsHDR10PlusToDolbyVision = false
+    check(false, true, false, "FEL 曲线增强")
+    model.playbackTuning.nativeVideoFrameRecovery = true
+    check(false, true, true, "FEL 曲线增强")
+    let reopened = SystemViewModel(apiService: APIService.isolatedTestingInstance())
+    XCTAssertEqual(reopened.playbackTuning, model.playbackTuning)
+    reopened.playbackTuning.foldsDolbyVisionFEL = false
+    reopened.playbackTuning.nativeVideoFrameRecovery = false
+    model.reloadPlaybackSettings()
+    XCTAssertEqual(model.playbackTuning, reopened.playbackTuning)
+    check(false, false, false, "默认")
   }
 
   func testOnlyHTTPUsesPromptStartAndBoundedByteSharing() {
@@ -78,7 +117,8 @@ final class PlaybackTuningTests: XCTestCase {
         upscaleSupported: upscale)
     }
 
-    for item: SystemSettingsFocus in [.upscaling, .upscaleMode, .preferAtmos, .fastStart, .discSearchButton] {
+    for item: SystemSettingsFocus in [.upscaling, .upscaleMode, .preferAtmos, .fastStart, .discSearchButton,
+      .dolbyVision, .nativeVideoFrameRecovery] {
       XCTAssertTrue(marked(item), "\(item) 的变更会影响所有账号")
       XCTAssertFalse(marked(item, accounts: 1))
     }
@@ -86,6 +126,8 @@ final class PlaybackTuningTests: XCTestCase {
       XCTAssertFalse(marked(item, upscale: false), "设备不支持时只显示说明")
     }
     XCTAssertTrue(marked(.fastStart, upscale: false))
+    XCTAssertTrue(marked(.dolbyVision, upscale: false))
+    XCTAssertTrue(marked(.nativeVideoFrameRecovery, upscale: false))
     XCTAssertTrue(marked(.defaultOpenTMDBDetail))
     XCTAssertFalse(marked(.defaultOpenTMDBDetail, tmdbDetail: false), "服务器不支持时只显示版本说明")
     XCTAssertFalse(marked(.inAppPlayback, playback: false))

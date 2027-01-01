@@ -507,6 +507,7 @@
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/superuser404notfound/AetherEngine";
 			traits = (
+				DolbyVisionFelCurves,
 				DolbyVisionStillReshaping,
 			);
 			requirement = {

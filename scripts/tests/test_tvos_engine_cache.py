@@ -34,7 +34,7 @@ class EngineCacheTests(unittest.TestCase):
         ]}))
         self.pbx = self.project / "project.pbxproj"
         self.pbx.write_text('repositoryURL = "https://github.com/superuser404notfound/AetherEngine";\n'
-                            'traits = (DolbyVisionStillReshaping,);\n'
+                            'traits = (DolbyVisionFelCurves, DolbyVisionStillReshaping,);\n'
                             'requirement = {kind = exactVersion; version = 8.0.0;};')
         self.output = self.repo / "test build"
         self.products = self.output / "Build/Products/Testing-appletvsimulator"
@@ -175,12 +175,18 @@ class EngineCacheTests(unittest.TestCase):
         self.assertNotEqual(engine.prepare(self.repo, self.cache, "Testing").root, original.root)
         self.sdk = "sdk-1"
         self.assertIn('.trait(name: "DolbyVisionStillReshaping")', original.package)
+        self.assertIn('.trait(name: "DolbyVisionFelCurves")', original.package)
         spec = self.pbx.read_text()
+        self.pbx.write_text(spec.replace("DolbyVisionFelCurves, ", ""))
+        self.assertNotEqual(engine.prepare(self.repo, self.cache, "Testing").root, original.root)
+        self.pbx.write_text(spec.replace("DolbyVisionFelCurves, DolbyVisionStillReshaping",
+                                         "DolbyVisionStillReshaping,\n DolbyVisionFelCurves"))
+        self.assertEqual(engine.prepare(self.repo, self.cache, "Testing").root, original.root)
         self.pbx.write_text(spec.replace("DolbyVisionStillReshaping", "BitstreamMediaClock"))
         self.assertNotEqual(engine.prepare(self.repo, self.cache, "Testing").root, original.root)
         self.pbx.write_text(spec.replace("DolbyVisionStillReshaping", "UnknownTrait"))
         self.assertIsNone(engine.prepare(self.repo, self.cache, "Testing"))
-        self.pbx.write_text(spec.replace("traits = (DolbyVisionStillReshaping,);", ""))
+        self.pbx.write_text(spec.replace("traits = (DolbyVisionFelCurves, DolbyVisionStillReshaping,);", ""))
         self.assertNotEqual(engine.prepare(self.repo, self.cache, "Testing").root, original.root)
         self.pins.write_text(self.pins.read_text().replace(engine.REVISIONS["libdovi"], "changed"))
         self.assertIsNone(engine.prepare(self.repo, self.cache, "Testing"))
