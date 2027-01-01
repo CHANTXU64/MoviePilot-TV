@@ -668,12 +668,25 @@ enum PlaybackSwitch {
   ) async throws -> PreparedPlayback {
     let original = origin.playback
     let connection = original.connection
-    if connection.delegatedAuthorization != nil, !continues(original) {
-      return try await resolver.serverPool.withEpisodeConnection(from: connection, policy: .preparation) { _, current in
-        try await prepare(from: origin, read: read, resolver: resolver, connection: current)
+    do {
+      if connection.delegatedAuthorization != nil, !continues(original) {
+        return try await resolver.serverPool.withEpisodeConnection(from: connection, policy: .preparation) { _, current in
+          try await prepare(from: origin, read: read, resolver: resolver, connection: current)
+        }
       }
+      return try await prepare(from: origin, read: read, resolver: resolver, connection: connection)
+    } catch {
+      // 只回退由上一集、下一集补入的目标。明确点选的文件失败时不可代选另一集。
+      guard case .item(_, nil, _, let episode?, let skipping, nil) = self,
+        let direction = episode.fallbackDirection, let context = original.episode?.context else { throw error }
+      try PlaybackServerPool.rethrowIfInterrupted(error)
+      try read.scope.check()
+      guard case .play(let entry, _) = try await resolver.adjacentEpisode(
+        direction, from: original, refresh: false, includeAbsolute: false) else { throw error }
+      return try await PlaybackSwitch.item(
+        entry.item.id, sourceID: nil, position: 0, episode: entry.queued(in: context), skippingCredits: skipping
+      ).prepare(from: origin, read: read, resolver: resolver)
     }
-    return try await prepare(from: origin, read: read, resolver: resolver, connection: connection)
   }
 
   private func continues(_ original: PreparedPlayback) -> Bool {

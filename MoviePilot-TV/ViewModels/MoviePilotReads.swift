@@ -67,6 +67,20 @@ final class MoviePilotReads {
   private var nativeCatalog: CoalescingCache<SessionScope.SeasonQuery, [TmdbSeason]>.Observation?
   private var requestedHistory = Set<String>()
 
+  /// 所有缺集、所有服务器共用一个补查时限。只借用已经读到的表，补查失败不影响随后的原生查询。
+  private lazy var absoluteDeadline = ContinuousClock.now.advanced(by: PlaybackMetadataLookup.timeout)
+  var absoluteTimeRemaining: Duration { ContinuousClock.now.duration(to: absoluteDeadline) }
+
+  private lazy var supplement = MoviePilotReads(scope: scope, context: context, forced: forced)
+
+  func absoluteLookup() -> MoviePilotReads {
+    supplement.lists.merge(lists) { _, current in current }
+    supplement.catalogs.merge(catalogs) { _, current in current }
+    if let nativeCatalog { supplement.nativeCatalog = nativeCatalog }
+    supplement.groupRead = groupRead
+    return supplement
+  }
+
   /// 同一轮可能跨服务器或连续跳过缺集，只有第一次需要发起编排线索查询。
   func claimHistory(for key: String) -> Bool {
     requestedHistory.insert(key).inserted

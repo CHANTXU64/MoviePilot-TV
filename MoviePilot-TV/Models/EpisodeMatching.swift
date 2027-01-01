@@ -1803,7 +1803,7 @@ enum EpisodeMatchLoader {
     /// 每套编号的季列表只读一次（键是剧集组，默认顺序为空串）；读不到记为空集合。
     var seasonCatalogs: [String: Set<Int>] = [:]
     let request = await listRequest(episodes: episodes, history: history, listedSeriesIDs: listedSeriesIDs)
-    let reads = try await readLists(request.all.sorted(), using: sources.seasonList)
+    let reads = try await readBatch(request.all.sorted(), using: sources.seasonList)
     for key in request.comparisons {
       if case .success(let list)? = reads[key], !list.isEmpty { lists[key] = list }
     }
@@ -1874,15 +1874,14 @@ enum EpisodeMatchLoader {
   /// 同时读几份集列表。服务器上季很多时不一份读完再读下一份（几十次往返排队），也不一下子全部发出去。
   static let concurrentListReads = 4
 
-  /// 读这些集列表，最多同时读 `concurrentListReads` 份。读失败的记下错误（取消照常抛出），不影响别的。
-  /// 被取消时不再派发还没开始的。
-  static func readLists(
-    _ keys: [EpisodeListKey], using seasonList: @escaping @MainActor (EpisodeListKey) async throws -> [TmdbEpisode]
-  ) async throws -> [EpisodeListKey: Result<[TmdbEpisode], any Error>] {
-    typealias Read = (key: EpisodeListKey, result: Result<[TmdbEpisode], any Error>)
-    let read: @Sendable @MainActor (EpisodeListKey) async throws -> Read = { key in
+  /// 分集表和总集号候选详情共用并发上限，单份失败不丢弃其他结果。
+  static func readBatch<Key: Hashable & Sendable, Value: Sendable>(
+    _ keys: [Key], using load: @escaping @MainActor (Key) async throws -> Value
+  ) async throws -> [Key: Result<Value, any Error>] {
+    typealias Read = (key: Key, result: Result<Value, any Error>)
+    let read: @Sendable @MainActor (Key) async throws -> Read = { key in
       do {
-        return (key, .success(try await seasonList(key)))
+        return (key, .success(try await load(key)))
       } catch let error where !(error is CancellationError) {
         return (key, .failure(error))
       }
@@ -1893,7 +1892,7 @@ enum EpisodeMatchLoader {
         guard let key = waiting.popFirst() else { break }
         group.addTask { try await read(key) }
       }
-      var reads: [EpisodeListKey: Result<[TmdbEpisode], any Error>] = [:]
+      var reads: [Key: Result<Value, any Error>] = [:]
       while let finished = try await group.next() {
         reads[finished.key] = finished.result
         // 被取消（离开了页面）：不再派发下一份，已发出的照常收尾。

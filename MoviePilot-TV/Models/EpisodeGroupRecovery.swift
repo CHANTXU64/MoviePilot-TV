@@ -566,7 +566,7 @@ nonisolated struct EpisodeGroupRecovery: Sendable {
     guard !candidates.isEmpty else { return index }
     let seasons = Set(candidates.map(\.season))
     let keys = seasons.sorted().map { EpisodeListKey(episodeGroup: nil, season: $0) }
-    let tables = try await EpisodeMatchLoader.readLists(keys) { try await reads.seasonList($0) }
+    let tables = try await EpisodeMatchLoader.readBatch(keys) { try await reads.seasonList($0) }
     var verified: [Int: AbsoluteSeason] = [:]
     for (key, value) in tables {
       guard let list = try? value.get() else { continue }
