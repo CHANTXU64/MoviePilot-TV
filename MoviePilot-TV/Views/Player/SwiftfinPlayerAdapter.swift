@@ -664,9 +664,9 @@ final class MediaSession {
     case subscribe(TrialSubscribeReminder.Offer)
   }
 
-  /// 第一下按下时优先跳过片段，即使刚好落在订阅提示的宽限期内。
+  /// 只认屏幕上正提示的动作，提示收起后播放键照常立即暂停。第一下按下时优先跳过片段，即使刚好落在订阅提示的宽限期内。
   func playPauseShortcut(at now: ContinuousClock.Instant) -> PlayPauseShortcut? {
-    if let action = segments.action { return .segment(action) }
+    if let action = segments.action, segments.hint.accepts(action, at: now) { return .segment(action) }
     return trialReminder.offer(at: now).map(PlayPauseShortcut.subscribe)
   }
 

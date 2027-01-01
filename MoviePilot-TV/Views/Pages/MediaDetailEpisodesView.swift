@@ -691,7 +691,9 @@ private struct EpisodeBrowser: View {
   // MARK: 行头
 
   private var seasonMarkRequest: FavoriteChild? {
-    guard allowsRequests, !hasSeasonPanel || seasons.count == 1,
+    // 分季面板里有同样的按钮；只有一季时由首屏的按钮负责。
+    guard allowsRequests, !hasSeasonPanel,
+      groupID != nil || MediaDetailEpisodeSeasons.only(seasons, media: media) == nil,
       let number = seasonNumber, let season = seasons.first(where: { $0.season_number == number }),
       let series = seriesSource.target,
       apiService.sessionScope.watchMarks.bound(.init(item: series, kind: .series)) != nil else { return nil }
@@ -1364,6 +1366,11 @@ enum MediaDetailEpisodeSeasons {
     guard let expected = media.reportedSeasonCount else { return false }
     // 第 0 季是特别篇，不计入 TMDB 的常规季总数。
     return seasons.count(where: { ($0.season_number ?? 0) > 0 }) < expected
+  }
+
+  /// 整部剧只有这一季时返回它。季目录还不完整时不算。
+  static func only(_ seasons: [TmdbSeason], media: MediaInfo) -> TmdbSeason? {
+    seasons.count == 1 && !needsLookup(seasons, media: media) ? seasons.first : nil
   }
 
   static func fetch(

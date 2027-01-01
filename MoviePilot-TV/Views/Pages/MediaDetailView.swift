@@ -100,6 +100,7 @@ struct MediaDetailView: View {
   /// TMDB 按钮按下后的识别与跳转；离开页面时取消。
   @State private var tmdbJumpTask: Task<Void, Never>?
   @State private var hasRefreshedSubscriptionAfterFullDetail = false
+  @State private var heroSeason: (child: FavoriteChild, target: WatchMarkTarget?)?
   @State private var didReleaseAfterPop = false
 
   // 订阅相关 UI 状态（弹窗开关，纯 UI 逻辑）
@@ -1181,9 +1182,9 @@ struct MediaDetailView: View {
           if canSubscribeMedia { heroActionButton(play: false) }
         }
         favoriteButton
-        if let target = viewModel.watchMarkTarget {
+        if let (target, resolving) = heroWatchMark {
           WatchMarkButton(marks: apiService.sessionScope.watchMarks, target: target, compact: true,
-            disabled: !pageRequestsAllowed || isEntryLoading, unavailable: isEntryLoading && preloadTask.isDetailFailed,
+            disabled: !pageRequestsAllowed || isEntryLoading, resolving: resolving, unavailable: isEntryLoading && preloadTask.isDetailFailed,
             onSaved: { notificationManager.show(message: $0, type: .success) })
             .focused($focusedAuxiliaryHeader, equals: .watchMark)
             .transition(.opacity)
@@ -1225,10 +1226,32 @@ struct MediaDetailView: View {
       guard pageRequestsAllowed, scenePhase == .active else { return }
       await viewModel.prepareWatchMarkOwner()
     }
+    .task(id: heroSeasonRequest) {
+      guard let request = heroSeasonRequest, heroSeason?.child != request || heroSeason?.target == nil else { return }
+      let target = await SessionOperation.$isBackground.withValue(true) {
+        await apiService.sessionScope.watchMarks.resolveSeason(request)
+      }
+      guard !Task.isCancelled else { return }
+      heroSeason = (request, target)
+    }
     .task(id: favoriteRequest?.requestID) {
       guard let target = favoriteRequest else { return }
       await apiService.sessionScope.favorites.refresh(target)
     }
+  }
+
+  /// 首屏的已看按钮。只有一季时改的是这一季，媒体库里找不到这一季才改整部剧。
+  private var heroWatchMark: (target: WatchMarkTarget, resolving: Bool)? {
+    guard let series = viewModel.watchMarkTarget else { return nil }
+    guard let season = viewModel.onlySeason else { return (series, false) }
+    guard let heroSeason, heroSeason.child == season else { return (series, true) }
+    return (heroSeason.target ?? series, false)
+  }
+
+  private var heroSeasonRequest: FavoriteChild? {
+    guard pageRequestsAllowed, !isEntryLoading, scenePhase == .active, let season = viewModel.onlySeason,
+      apiService.sessionScope.watchMarks.bound(.init(item: season.series, kind: .series)) != nil else { return nil }
+    return season
   }
 
   /// 收藏按钮的内容；不能收藏，或入库查询得到的条目还没读到状态时为 nil。

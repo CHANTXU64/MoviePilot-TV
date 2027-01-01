@@ -70,12 +70,13 @@ final class MediaFavoritesTests: XCTestCase {
 
   /// 等按钮实际更新后再触发当前配置，避免把请求发出当成已完成加载。
   @MainActor private final class WatchButtonProbe {
-    var label: String?
+    var label: String? { labels.last ?? nil }
+    var labels: [String?] = []
     let presses = PassthroughSubject<Void, Never>()
 
     func observe(_ button: some View) -> some View {
       button.buttonStyle(SheetPress(presses: presses))
-        .onPreferenceChange(WatchMarkLabelKey.self) { self.label = $0 }
+        .onPreferenceChange(WatchMarkLabelKey.self) { self.labels.append($0) }
     }
   }
 
@@ -1007,16 +1008,122 @@ final class MediaFavoritesTests: XCTestCase {
     XCTAssertEqual(probe.label, "标为已看")
     XCTAssertEqual(backend.requests("/detail").count, 1)
     XCTAssertTrue(backend.requests("/played").isEmpty)
-    backend.detailOverride = #"{"item_id":"m1","item_type":"Movie","title":"电影","played":true}"#
-    let read = backend.holdNext("/detail")
+    let returning = backend.holdNext("/detail")
+    probe.labels = []
     host.rootView = button(.active)
-    try await waitUntil { self.backend.requests("/detail").count == 2 && probe.label == "正在读取观看状态" }
-    probe.presses.send()
-    read.signal()
+    try await waitUntil { self.backend.requests("/detail").count == 2 }
+    api.sessionScope.playbackCoordinator.watchStateUpdates.send(.unknown)
+    try await waitUntil { self.backend.requests("/detail").count == 3 }
+    returning.signal()
+    try await Task.sleep(for: .milliseconds(80))
+    XCTAssertEqual(probe.labels, [], "重新进入后状态没变，按钮不能闪")
+    backend.detailOverride = #"{"item_id":"m1","item_type":"Movie","title":"电影","played":true}"#
+    api.sessionScope.playbackCoordinator.watchStateUpdates.send(.unknown)
     try await waitUntil { probe.label == "标为未看" }
+    XCTAssertEqual(probe.labels, ["标为未看"], "在别处看完后直接换成新状态")
     XCTAssertTrue(backend.requests("/played").isEmpty)
     XCTAssertTrue(window.focus.focusedItem === focused)
     XCTAssertNil(host.presentedViewController)
+  }
+
+  func testWatchMarkPressedBeforeRecheckFinishesDoesNotWriteFromStaleState() async throws {
+    let api = makeService()
+    _ = try await makeModel(api)
+    let marks = api.sessionScope.watchMarks
+    let target = try XCTUnwrap(marks.bound(.init(item: local("m1"), kind: .movie)))
+    let state = WatchMarkInteraction()
+    backend.detailOverride = #"{"item_id":"m1","item_type":"Movie","title":"电影","played":false}"#
+    state.select(target)
+    await state.load(target, using: marks, revision: state.refresh)
+    state.select(target, active: false)
+    backend.detailOverride = #"{"item_id":"m1","item_type":"Movie","title":"电影","played":true}"#
+    state.select(target)
+    state.changed(.unknown)
+    let action = state.action(for: target, using: marks) { _ in XCTFail("状态已变，不能按旧状态保存") }
+    XCTAssertFalse(action.busy)
+    XCTAssertEqual(action.title, "标为已看")
+    action.perform()
+    try await waitUntil { state.problem != nil }
+    XCTAssertTrue(backend.requests("/played").isEmpty)
+    await state.load(target, using: marks, revision: state.refresh)
+    XCTAssertEqual(state.action(for: target, using: marks).title, "标为未看")
+  }
+
+  func testWatchMarkKeepsItsStateWhenRecheckFails() async throws {
+    let api = makeService()
+    _ = try await makeModel(api)
+    let marks = api.sessionScope.watchMarks
+    let target = try XCTUnwrap(marks.bound(.init(item: local("m1"), kind: .movie)))
+    let state = WatchMarkInteraction()
+    backend.detailOverride = #"{"item_id":"m1","item_type":"Movie","title":"电影","played":true}"#
+    state.select(target)
+    await state.load(target, using: marks, revision: state.refresh)
+    backend.failingPaths = ["/detail"]
+    state.changed(.unknown)
+    await state.load(target, using: marks, revision: state.refresh)
+    XCTAssertEqual(state.action(for: target, using: marks).title, "标为未看")
+    // 明确知道改过时不沿用旧状态，读不出来就让用户重试。
+    state.changed(.init(tmdbID: nil, itemIDs: ["m1"], serverName: target.item.server))
+    await state.load(target, using: marks, revision: state.refresh)
+    XCTAssertEqual(state.action(for: target, using: marks).title, "重新读取观看状态")
+  }
+
+  func testWatchMarkNoticeNamesTheScope() {
+    XCTAssertEqual(WatchMarkInteraction.savedMessage(.series, played: true), "整剧已标为已看")
+    XCTAssertEqual(WatchMarkInteraction.savedMessage(.season, played: true), "本季已标为已看")
+    XCTAssertEqual(WatchMarkInteraction.savedMessage(.season, played: false), "本季已标为未看")
+    XCTAssertEqual(WatchMarkInteraction.savedMessage(.movie, played: false), "已标为未看")
+  }
+
+  func testDetailHeroMarksTheOnlySeasonAndFallsBackToTheSeries() async throws {
+    // 一季、两季、只报出一季但总数是两季、一季但媒体库里没有这一季。
+    let cases: [(seasons: [Int], count: Int, library: String, label: String)] = [
+      ([1], 1, #"[{"item_id":"s1-1","item_type":"Season","season_number":1,"series_id":"s1"}]"#, "本季，标为已看"),
+      ([1, 2], 2, #"[{"item_id":"s1-1","item_type":"Season","season_number":1,"series_id":"s1"}]"#, "整剧，标为已看"),
+      ([1], 2, #"[{"item_id":"s1-1","item_type":"Season","season_number":1,"series_id":"s1"}]"#, "整剧，标为已看"),
+      ([1], 1, "[]", "整剧，标为已看"),
+    ]
+    for item in cases {
+      backend.reset()
+      backend.seasonsOverride = item.library
+      backend.detailOverride = item.label.hasPrefix("本季")
+        ? #"{"item_id":"s1-1","item_type":"Season","title":"第一季","series_id":"s1","season_number":1,"played":false}"#
+        : #"{"item_id":"s1","item_type":"Series","title":"测试","played":false}"#
+      let api = makeService(playback: false, subscribe: false)
+      _ = try await makeModel(api)
+      let list = item.seasons.map { #"{"season_number":\#($0)}"# }.joined(separator: ",")
+      let media = try JSONDecoder().decode(MediaInfo.self, from: Data("""
+        {"tmdb_id":10,"source":"themoviedb","title":"测试","type":"电视剧",
+         "number_of_seasons":\(item.count),"season_info":[\(list)]}
+        """.utf8))
+      let task = MediaPreloadTask(partialMedia: media, apiService: api)
+      task.fullDetail = media
+      task.isDetailReady = true
+      let card = LibraryJumpSnapshot(server: PlaybackServer.localName, serverType: .local, itemID: "s1",
+        appLink: nil, isConfirmedByNavigation: true)
+      let entry = ImageNavigationEntry(route: .media(media))
+      let navigation = ImageNavigationCoordinator(apiService: api, initialEntry: entry, startsInitialMediaLoad: false)
+      navigation.setStackForeground(true)
+      var labels: [String?] = []
+      let host = UIHostingController(rootView: MediaDetailView(
+        apiService: api, detail: media, libraryJumpSnapshot: card, preloadTask: task, isContentReady: .constant(true),
+        routeID: entry.id, pageMediaID: media.id, imageLifecycle: navigation.lifecycle(for: entry))
+        .onPreferenceChange(WatchMarkLabelKey.self) { labels.append($0) }
+        .environmentObject(navigation)
+        .environmentObject(NotificationManager(manager: api.fixtureManager))
+        .environmentObject(MediaActionHandler(apiService: api))
+        .environmentObject(api)
+        .environment(\.scenePhase, .active))
+      let window = try show(host)
+      defer {
+        task.cancel()
+        navigation.retire()
+        window.close()
+      }
+      try await waitUntil { labels.last == item.label }
+      try await Task.sleep(for: .milliseconds(200))
+      XCTAssertEqual(labels.last, item.label)
+    }
   }
 
   func testPartialSeriesButtonMarksWatchedThenUnwatchedWithoutPresentingAnAlert() async throws {

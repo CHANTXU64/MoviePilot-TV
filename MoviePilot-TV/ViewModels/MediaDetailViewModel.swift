@@ -3704,6 +3704,16 @@ class MediaDetailViewModel: ObservableObject {
     return work(item)
   }
 
+  /// 只有一季的剧，首屏的已看按钮改的是这一季。
+  var onlySeason: FavoriteChild? {
+    guard let target = watchMarkTarget, target.kind == .series, MediaDetailEpisodeSeasons.tmdbID(for: detail) != nil
+    else { return nil }
+    let seasons = episodeSeasons ?? MediaDetailEpisodeSeasons.selectable(detail.season_info ?? [])
+    return MediaDetailEpisodeSeasons.only(seasons, media: detail).flatMap {
+      .season($0, series: target.item, media: detail, group: nil, seasons: seasons)
+    }
+  }
+
   var showsFavoriteWhileLoading: Bool { libraryJumpSnapshot != nil }
 
   private var needsFavoriteLookup: Bool {

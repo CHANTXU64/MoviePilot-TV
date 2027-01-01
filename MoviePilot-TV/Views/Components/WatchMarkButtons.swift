@@ -39,17 +39,16 @@ final class WatchMarkInteraction {
     task = nil
     operation = nil
     current = selection
-    // 暂停时只保留同一条目的显示，恢复后需重新读取才能操作。
-    if active { loaded = nil }
     problem = nil
-    refreshing = selection?.fromCard == false
+    // 回到前台或返回本页时先沿用上次的状态，重读完再更新，不闪加载图标。写入前会重新核对，旧状态不会写错。
+    refreshing = selection?.fromCard == false && loaded == nil
   }
 
   func load(_ item: WatchMarkTarget, using marks: ManualWatchMarks, revision: Int) async {
     guard current == item, revision == refresh, !Task.isCancelled else { return }
     let preview = try? await SessionOperation.$isBackground.withValue(true) { try await marks.read(item) }
     guard !Task.isCancelled, current == item, revision == refresh, marks.bound(item) == item else { return }
-    loaded = preview
+    if let preview { loaded = preview }
     refreshing = false
   }
 
@@ -59,7 +58,11 @@ final class WatchMarkInteraction {
       .map { target.item.serverType?.playbackItemID($0) ?? $0 }
     guard change == .unknown || !change.itemIDs.isDisjoint(with: ids)
       || loaded.map({ !change.itemIDs.isDisjoint(with: $0.change.itemIDs) }) == true else { return }
-    reload()
+    guard change == .unknown else { return reload() }
+    // 从后台回来时不知道有没有变，留着原来的状态重读。正在保存的操作自己会核对，完成后也会重读。
+    guard operation == nil else { return }
+    refreshing = loaded == nil
+    refresh += 1
   }
 
   private func reload() {
@@ -78,7 +81,8 @@ final class WatchMarkInteraction {
       return WatchMarkAction(kind: item.kind, title: "正在读取观看状态", icon: AppSymbol.unwatched, busy: true) {}
     }
     let saving = marks.isSaving(item)
-    if active && (busy || saving || (!item.fromCard && current != item)) {
+    // 刚恢复的那一帧还没重新选中条目，已有状态就照常显示，不闪加载图标。
+    if active && (busy || saving || (!item.fromCard && current != item && preview == nil)) {
       let reading = !saving && !item.fromCard && (current != item || preview == nil)
       return WatchMarkAction(kind: item.kind, title: reading ? "正在读取观看状态" : "正在保存观看状态",
         icon: AppSymbol.unwatched, busy: true) {}
@@ -96,9 +100,14 @@ final class WatchMarkInteraction {
     }
   }
 
-  /// 图标看不出改的是整部剧还是一集，提示里说清范围。
+  /// 图标看不出改的是整部剧还是一季，提示里说清范围。
   static func savedMessage(_ kind: WatchMarkTarget.Kind, played: Bool) -> String {
-    (kind == .series ? "整剧" : "") + (played ? "已标为已看" : "已标为未看")
+    let scope = switch kind {
+    case .series: "整剧"
+    case .season: "本季"
+    default: ""
+    }
+    return scope + (played ? "已标为已看" : "已标为未看")
   }
 
   private func perform(
@@ -212,7 +221,7 @@ private struct WatchMarkControl<Content: View>: View {
       .preference(key: WatchMarkLabelKey.self, value: action?.accessibilityLabel)
       #endif
       .onChange(of: request, initial: true) { interaction.select(bound, active: enabled) }
-      .onDisappear { interaction.select(nil) }
+      .onDisappear { interaction.select(bound, active: false) }
       .task(id: request) {
         guard !Task.isCancelled, enabled, let bound else { return }
         // 首次显示或目录晚到时，读取不依赖 onChange 与 task 的执行顺序。
@@ -236,6 +245,8 @@ struct WatchMarkButton: View {
   let target: WatchMarkTarget
   var compact = false
   var disabled = false
+  /// 还在确认按钮对应哪一季，先转圈，不接受操作。
+  var resolving = false
   /// 详情加载失败，不会再读观看状态：留在原处灰着，不转圈。
   var unavailable = false
   /// 首屏按钮只有图标，看不出按下去做了什么，由页面提示结果。带文字的按钮成功后不提示。
@@ -243,11 +254,11 @@ struct WatchMarkButton: View {
   @Environment(\.dismiss) private var dismiss
 
   var body: some View {
-    WatchMarkControl(marks: marks, target: target, active: !disabled, didSave: { compact ? onSaved($0) : dismiss() }) { action in
+    WatchMarkControl(marks: marks, target: target, active: !disabled && !resolving, didSave: { compact ? onSaved($0) : dismiss() }) { action in
       if let action {
         if compact {
           Button(action: action.perform) {
-            LoadingIcon(systemImage: action.icon, isLoading: action.busy && !unavailable)
+            LoadingIcon(systemImage: action.icon, isLoading: (action.busy || resolving) && !unavailable)
               .foregroundStyle(.primary)
               .opacity(unavailable ? 0.35 : 1)
           }
