@@ -54,6 +54,7 @@ nonisolated enum AccountPreferenceID: String, Hashable, CaseIterable {
   case exploreVisibility
   case exploreOrder
   case exploreDefault
+  case mediaServerSelection
   case mediaLibraryVisibility
   case mediaLibraryOrder
   /// 每个库各自的排序和筛选，按库编号存。
@@ -611,6 +612,16 @@ final class AccountDataScope {
   func notifyPreferenceChange(_ id: AccountPreferenceID) {
     guard let profile = preferencePartitionID else { return }
     store.notify([id], for: profile)
+  }
+
+  /// nil 跟随 MoviePilot 的全部启用项，空集合表示这台 TV 上一台都不用。配置名是 MP 的寻址键。
+  var selectedMediaServers: Set<String>? {
+    decoded(Set<String>.self, for: .mediaServerSelection)
+  }
+
+  func setMediaServerSelection(_ names: Set<String>?) -> Bool {
+    if let names { return save(names, for: .mediaServerSelection) }
+    return setData(nil, for: .mediaServerSelection)
   }
 
   var focusEmphasisEnabled: Bool {

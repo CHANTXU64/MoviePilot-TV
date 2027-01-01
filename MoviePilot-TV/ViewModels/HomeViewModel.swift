@@ -75,6 +75,7 @@ class HomeViewModel: ObservableObject {
     scope.loadsCatalogOnly = !scope.canReadContinueWatching && !scope.canReadLatest
       && apiService.playbackAvailability.canBrowseLibraries
     scope.supportsLocalMediaServer = apiService.supportsLocalMediaServer
+    scope.selectedMediaServers = apiService.accountData.selectedMediaServers
     return scope
   }
   /// 能列出库和库里内容的服务器，按配置顺序；MoviePilot 版本不够时为空。
@@ -82,6 +83,11 @@ class HomeViewModel: ObservableObject {
     guard apiService.playbackAvailability.canBrowseLibraries, let mediaCatalog else { return [] }
     return mediaCatalog.browsableServers
   }
+  var noSelectedMediaServersAvailable: Bool {
+    guard let selected = apiService.accountData.selectedMediaServers else { return false }
+    return selected.isEmpty || mediaCatalog?.readableServerNames.isEmpty == true
+  }
+
   /// 当前目录中能在应用内播放的媒体服务器名称。
   var inAppPlayableServers: Set<String> { mediaCatalog?.playableNames ?? [] }
   private let cardResolver: LibraryCardResolver
@@ -173,8 +179,18 @@ class HomeViewModel: ObservableObject {
       .sink { [weak self] _ in self?.refreshLocalDiscs(keepingOrder: true) }
       .store(in: &cancellables)
 
-    service.localMediaServerAvailabilityChanges
-      .sink { [weak self] in self?.localMediaServerAvailabilityChanged() }
+    // 从设置直接回到收藏页时，播放目录可能先于首页轮询恢复已启用的服务器。
+    service.sessionScope.playbackCoordinator.libraryCatalogChanges
+      .sink { [weak self] in
+        guard let self, let old = self.mediaCatalog, old.hasExcludedServers,
+          let current = self.apiService.sessionScope.playbackCoordinator.favoriteCatalog,
+          current.readableServerNames.contains(where: { old.server(named: $0) == nil }) else { return }
+        self.updateCatalog(current)
+      }
+      .store(in: &cancellables)
+
+    service.mediaServerAvailabilityChanges
+      .sink { [weak self] in self?.mediaServerAvailabilityChanged() }
       .store(in: &cancellables)
 
     // 设置里的应用内播放开关变了：重绘卡片的点击方式和长按菜单（是否能在应用内播放每次都现读）。
@@ -291,13 +307,14 @@ class HomeViewModel: ObservableObject {
     rowLoads.removeAll()
   }
 
-  /// 即使首页藏在导航栈下，也不能继续展示已撤销的本地库。可见时由 mediaRowScope 触发重读。
-  private func localMediaServerAvailabilityChanged() {
+  /// 即使首页藏在导航栈下，也不能继续展示已停用的服务器。可见时由 mediaRowScope 触发重读。
+  private func mediaServerAvailabilityChanged() {
     cancelRowLoads()
     objectWillChange.send()
-    guard !apiService.supportsLocalMediaServer, let catalog = mediaCatalog,
-      catalog.servers.contains(where: \.isMoviePilotLocal) else { return }
-    let remaining = catalog.excludingLocalMediaServer
+    guard let catalog = mediaCatalog else { return }
+    var remaining = apiService.supportsLocalMediaServer ? catalog : catalog.excludingLocalMediaServer
+    if let selection = apiService.accountData.selectedMediaServers { remaining = remaining.restricted(to: selection) }
+    guard remaining != catalog else { return }
     updateCatalog(remaining)
     if mediaRowScope.canReadLatest {
       applyLatestMedia(ServerItemsRead(), catalog: remaining, session: apiService.sessionSnapshot())
@@ -1055,7 +1072,7 @@ class HomeViewModel: ObservableObject {
   func libraryJumpSnapshot(
     for item: MediaServerPlayItem, server: String, confirmedByNavigation: Bool
   ) -> LibraryJumpSnapshot? {
-    guard canReadMediaRows,
+    guard canReadMediaRows, apiService.usesMediaServer(server),
       let itemID = item.playbackItemID ?? trimmedNonEmpty([item.item_id?.value, item.raw_id?.value])
     else { return nil }
     var appLink: URL?
@@ -1205,16 +1222,17 @@ class HomeViewModel: ObservableObject {
     MediaLibraryAppLink.isSupported(serverType: serverType)
   }
 
-  func canOpenMediaLibrary(_ item: MediaServerPlayItem) -> Bool {
-    canReadMediaRows && Self.supportsMediaLibraryDeepLink(serverType: item.serverType)
+  func canOpenMediaLibrary(_ item: MediaServerPlayItem, server: String? = nil) -> Bool {
+    canReadMediaRows && (server ?? item.server).map(apiService.usesMediaServer) != false
+      && Self.supportsMediaLibraryDeepLink(serverType: item.serverType)
   }
 
   func openMediaItem(
-    _ item: MediaServerPlayItem,
+    _ item: MediaServerPlayItem, server: String? = nil,
     using openURL: OpenURLAction,
     onFailure: @escaping (String) -> Void
   ) {
-    guard canReadMediaRows else { return }
+    guard canReadMediaRows, (server ?? item.server).map(apiService.usesMediaServer) != false else { return }
     let outcome = MediaLibraryAppLink.resolve(
       serverType: item.serverType, link: item.link, itemID: item.item_id?.value,
       serverID: item.server_id?.value, rawID: item.raw_id?.value)

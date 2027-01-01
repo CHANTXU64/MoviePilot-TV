@@ -509,9 +509,10 @@ class APIService: ObservableObject {
   var loadedSettings: GlobalSettings? { baseSettings == nil ? nil : settings }
   var backendEdition: MoviePilotEdition { settings?.edition ?? .standard }
 
-  private let localMediaServerChanges = PassthroughSubject<Void, Never>()
-  var localMediaServerAvailabilityChanges: AnyPublisher<Void, Never> {
-    localMediaServerChanges.eraseToAnyPublisher()
+  private var mediaServerSelectionObservation: AnyCancellable?
+  private let mediaServerChanges = PassthroughSubject<Void, Never>()
+  var mediaServerAvailabilityChanges: AnyPublisher<Void, Never> {
+    mediaServerChanges.eraseToAnyPublisher()
   }
 
   /// 标准版内置本地媒体库的起始版本。Lite 没有本地库，不能只看版本号。
@@ -534,7 +535,7 @@ class APIService: ObservableObject {
       activeSessionScope?.invalidateCardStatuses()
       if !supportsLocalMediaServer { activeSessionScope?.retireLocalMediaServer() }
       else { activeSessionScope?.favorites.availabilityChanged() }
-      localMediaServerChanges.send()
+      mediaServerChanges.send()
     }
   }
   @Published var useImageCache: Bool = false
@@ -632,6 +633,12 @@ class APIService: ObservableObject {
     runtime = APIServiceSessionRuntime(
       identifier: state.imageNamespace, baseURL: state.baseURL, configuration: self.sessionConfiguration)
     runtime.imageDownloader.service = self
+    mediaServerSelectionObservation = self.accountData.changes(for: [.mediaServerSelection])
+      .sink { [weak self] _ in
+        guard let self else { return }
+        self.activeSessionScope?.mediaServerSelectionChanged(self.accountData.selectedMediaServers)
+        self.mediaServerChanges.send()
+      }
     mediaServerThumbnailSupported = MediaServerImageThumbnail.supports(backendVersion: state.backendVersion)
     if case .provisional(let version, _) = state.backendVersion {
       settings = GlobalSettings(BACKEND_VERSION: version.description)

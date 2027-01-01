@@ -50,7 +50,7 @@ final class MediaLibraryListModel: ObservableObject {
     LibraryMoviePreferences.shared.objectWillChange
       .sink { [weak self] in self?.objectWillChange.send() }
       .store(in: &cancellables)
-    apiService.localMediaServerAvailabilityChanges
+    apiService.mediaServerAvailabilityChanges
       .sink { [weak self] in
         guard let self else { return }
         self.updateServers(self.servers.filter { self.apiService.canBrowseLibrary(on: $0) })
@@ -260,9 +260,20 @@ final class MediaLibraryRowsModel: ObservableObject {
   private var loadedGenerations: [Key: Int] = [:]
   private var inFlight: [Key: InFlightLoad] = [:]
   private let apiService: APIService
+  private var removedServers: AnyCancellable?
 
   init(apiService: APIService) {
     self.apiService = apiService
+    removedServers = apiService.sessionScope.playbackCoordinator.libraryDestinationsRemoved
+      .sink { [weak self] removed in
+        guard let self else { return }
+        let retired = Set(removed)
+        for key in self.inFlight.keys where retired.contains(key.server) {
+          self.inFlight.removeValue(forKey: key)?.attempt.task.cancel()
+        }
+        self.loadedGenerations = self.loadedGenerations.filter { !retired.contains($0.key.server) }
+        self.rows = self.rows.filter { !retired.contains($0.key.server) }
+      }
   }
 
   func row(for library: MediaLibrary) -> Row { rows[Key(library)] ?? Row() }

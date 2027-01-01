@@ -7821,6 +7821,30 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertNil(neither, "两台都对不上就不显示播放")
   }
 
+  func testTVSelectionKeepsMovieIDChecksAndNeverConnectsToExcludedEpisodeOwner() async throws {
+    configureDefaultOrderLibrary()
+    let other = "wan.playback-tests.local"
+    configurePlaybackServers(Self.embyServer(name: "异地", host: other), Self.embyServer(name: "emby", host: Self.lan))
+    PlaybackURLProtocol.stub.configure {
+      $0.items["\(Self.lan)|7"] = Self.movie(id: "7")
+      $0.items["\(other)|7"] = Self.movie(id: "7", tmdb: "222")
+    }
+    let api = makeService()
+    defer { _ = api.accountData.setMediaServerSelection(nil) }
+    XCTAssertTrue(api.accountData.setMediaServerSelection(["emby"]))
+    let coordinator = makeCoordinator(api)
+    let catalog = try await coordinator.playbackServerCatalog()
+    XCTAssertEqual(catalog.playableNames, ["emby"])
+    XCTAssertTrue(catalog.requiresStrictMatch)
+    XCTAssertThrowsError(try catalog.serverForDirectItem(named: "异地"))
+    let target = await coordinator.locateLibraryItem("7", expected: expectation(tmdb: "222"))
+    XCTAssertNil(target, "筛剩一台也不能把没有来源的同号电影当成命中")
+    await run(coordinator, .episode(try queued(0, context(libraryServer: "异地")), accepting: .numberMatches))
+    XCTAssertEqual(coordinator.session?.item.id, "e-s2e3")
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.host == other })
+    coordinator.endCurrentSession()
+  }
+
   func testSeveralServersRequireExternalIDMatchNotJustType() async throws {
     configurePlaybackServers(
       Self.embyServer(name: "a", host: "lan.playback-tests.local"),
@@ -14562,6 +14586,52 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(progressEvents(after: before), ["Pause", "Unpause"])
   }
 
+  func testServerSelectionWaitsForQueuedStopAndProgress() async throws {
+    let api = makeService()
+    defer { _ = api.accountData.setMediaServerSelection(nil) }
+    api.makePlaybackCoordinatorForTesting = {
+      PlaybackCoordinator(apiService: $0, mediaServerSession: PlaybackURLProtocol.session,
+        isEnabledInSettings: { true }, tmdbDirectory: OfflineTmdbDirectory())
+    }
+    let coordinator = api.sessionScope.playbackCoordinator
+    let session = try await startEpisodeSessionWithUserData(coordinator)
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    PlaybackURLProtocol.stub.configure { $0.reportStartGate = gate }
+    let before = PlaybackURLProtocol.stub.requests().count
+    session.itemDidLoadForTesting()
+    coordinator.endSession(session)
+    try await waitUntilBlocked(on: "POST /Sessions/Playing", after: before)
+    let settings = SystemViewModel(apiService: api)
+    let load = Task { await settings.loadMediaServerOptions() }
+    try await waitUntil { settings.waitingForPlaybackFinish }
+    XCTAssertFalse(settings.selectMediaServers([]))
+    XCTAssertNil(settings.selectedMediaServers)
+    gate.signal()
+    await load.value
+    XCTAssertTrue(requestPaths(after: before).contains("POST /Sessions/Playing/Stopped"))
+    XCTAssertTrue(requestPaths(after: before).contains("POST /Users/u-admin/Items/e1/UserData"))
+    XCTAssertTrue(settings.selectMediaServers([]))
+  }
+
+  func testDeselectingServerKeepsStopReportForExistingPlayback() async throws {
+    let api = makeService()
+    defer { _ = api.accountData.setMediaServerSelection(nil) }
+    api.makePlaybackCoordinatorForTesting = {
+      PlaybackCoordinator(apiService: $0, mediaServerSession: PlaybackURLProtocol.session,
+        isEnabledInSettings: { true }, tmdbDirectory: OfflineTmdbDirectory())
+    }
+    let coordinator = api.sessionScope.playbackCoordinator
+    let session = try await startEpisodeSessionWithUserData(coordinator)
+    session.itemDidLoadForTesting()
+    await coordinator.reporterForTesting.waitForQueued()
+    let before = PlaybackURLProtocol.stub.requests().count
+    XCTAssertTrue(api.accountData.setMediaServerSelection([]))
+    coordinator.endSession(session)
+    await coordinator.reporterForTesting.waitForQueued()
+    XCTAssertTrue(requestPaths(after: before).contains("POST /Sessions/Playing/Stopped"))
+  }
+
   func testStopIsNotQueuedBehindStaleProgressWhileStartIsSlow() async throws {
     let coordinator = makeCoordinator(makeService())
     let reporter = coordinator.reporterForTesting
@@ -17682,6 +17752,31 @@ extension PlaybackCoordinatorTests {
     PlaybackURLProtocol.stub.requests().filter { $0.method == "POST" && $0.url.path.hasSuffix("Refresh") }.map {
       "\($0.url.host ?? "")\($0.url.path)" + ($0.url.query.map { "?\($0)" } ?? "")
     }
+  }
+
+  func testDeselectingServerDuringScanStopsFurtherDirectItemReads() async throws {
+    configureDefaultOrderLibrary()
+    PlaybackURLProtocol.stub.configure { $0.providerSearch = [:] }
+    let release = holdMovieSearch(Self.lan)
+    defer { release() }
+    let api = makeService()
+    defer { _ = api.accountData.setMediaServerSelection(nil) }
+    api.makePlaybackCoordinatorForTesting = {
+      PlaybackCoordinator(apiService: $0, mediaServerSession: PlaybackURLProtocol.session,
+        isEnabledInSettings: { true }, tmdbDirectory: OfflineTmdbDirectory())
+    }
+    let coordinator = api.sessionScope.playbackCoordinator
+    let scan = Task {
+      await coordinator.requestLibraryScan(context: self.context(libraryServer: "emby"), scope: .located(Self.organizedFile))
+    }
+    try await waitUntil {
+      PlaybackURLProtocol.stub.requests().contains { $0.url.host == Self.lan && $0.url.path.hasSuffix("/Items") }
+    }
+    XCTAssertTrue(api.accountData.setMediaServerSelection([]))
+    release()
+    await scan.value
+    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains { $0.url.path.hasSuffix("/Items/s1") })
+    XCTAssertTrue(refreshRequests().isEmpty)
   }
 
   func testLibraryScanRefreshesOnlyTheSeriesWhereItIsAlreadyOnTheServer() async throws {

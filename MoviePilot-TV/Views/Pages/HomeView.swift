@@ -55,7 +55,8 @@ struct HomeView: View {
                 // 整块撑满宽度当作焦点区域：上下按时不管从哪一列过来，都能进到唯一的「重试」。
                 .focusSection()
               } else {
-                Text("暂无内容")
+                Text(viewModel.noSelectedMediaServersAvailable
+                  ? "没有可用的已选服务器，请到「设置 → 媒体库 → 媒体服务器」重新选择" : "暂无内容")
                   .font(.headline)
                   .foregroundColor(.secondary)
                   .frame(maxWidth: .infinity, minHeight: 200)
@@ -144,7 +145,8 @@ struct HomeView: View {
         libraryRows.setNeedsReload()
         await viewModel.loadData()
 
-        guard !Task.isCancelled, viewModel.canReadMediaRows, viewModel.mediaRowScope.canReadLatest else { return }
+        guard !Task.isCancelled, viewModel.canReadMediaRows, viewModel.mediaRowScope.canReadLatest,
+          viewModel.mediaRowScope.selectedMediaServers?.isEmpty != true else { return }
         #if TESTING
           pollingChangedForTesting?(viewModel, true)
           defer { pollingChangedForTesting?(viewModel, false) }
@@ -1010,9 +1012,9 @@ private struct MediaSectionView: View {
           Label("详情", systemImage: AppSymbol.details)
         }
       }
-      if viewModel.canOpenMediaLibrary(item) {
+      if viewModel.canOpenMediaLibrary(item, server: server) {
         Button {
-          openMediaItem(item)
+          openMediaItem(item, server: server)
         } label: {
           Label("跳转媒体库", systemImage: AppSymbol.openInLibrary)
         }
@@ -1089,8 +1091,8 @@ private struct MediaSectionView: View {
     }
   }
 
-  private func openMediaItem(_ item: MediaServerPlayItem) {
-    viewModel.openMediaItem(item, using: openURL) { message in
+  private func openMediaItem(_ item: MediaServerPlayItem, server: String) {
+    viewModel.openMediaItem(item, server: server, using: openURL) { message in
       notificationManager.show(message: message, type: .error)
     }
   }

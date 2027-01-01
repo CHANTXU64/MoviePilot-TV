@@ -150,6 +150,64 @@ class SystemViewModel: ObservableObject {
     set { apiService.accountData.setBool(newValue, for: .focusEmphasis) }
   }
 
+  // MARK: - 当前账号在这台 Apple TV 上使用的媒体服务器
+
+  struct MediaServerOption: Identifiable, Equatable {
+    let name: String
+    let type: String
+    var id: String { name }
+  }
+
+  @Published private(set) var mediaServerOptions: [MediaServerOption] = []
+  @Published private(set) var mediaServerState: SourceCatalogState = .idle
+  @Published private(set) var waitingForPlaybackFinish = false
+
+  var selectedMediaServers: Set<String>? { apiService.accountData.selectedMediaServers }
+
+  var mediaServerSummary: String {
+    guard let selectedMediaServers else { return "全部" }
+    return selectedMediaServers.isEmpty ? "全部关闭" : "已选 \(selectedMediaServers.count) 台"
+  }
+
+  /// 只读名单，不经过连接池，打开选项时不会逐台探测连接或统计媒体库。
+  func loadMediaServerOptions() async {
+    let session = apiService.sessionSnapshot()
+    mediaServerState = .loading
+    do {
+      let playback = apiService.sessionScope.playbackCoordinator
+      waitingForPlaybackFinish = playback.isFinishingPlayback
+      if waitingForPlaybackFinish {
+        await playback.waitForPlaybackFinish()
+        try apiService.validateSessionSnapshot(session)
+        waitingForPlaybackFinish = false
+      }
+      let servers = try await apiService.playbackServers(forceRefresh: true, requireComplete: true)
+      try apiService.validateSessionSnapshot(session)
+      var seen = Set<String>()
+      mediaServerOptions = servers.compactMap { server in
+        guard server.isEnabled, server.type.nilIfBlank != nil, seen.insert(server.name).inserted else { return nil }
+        return MediaServerOption(name: server.name, type: server.type)
+      }
+      mediaServerState = .loaded
+    } catch {
+      guard !Task.isCancelled, apiService.isSessionUnchanged(from: session) else { return }
+      mediaServerState = .failed(APIError.readFailureReason(error) ?? "未能读取媒体服务器列表")
+    }
+  }
+
+  func selectMediaServers(_ selected: Set<String>?) -> Bool {
+    guard selected != selectedMediaServers else { return true }
+    guard selected == nil || !apiService.sessionScope.playbackCoordinator.isFinishingPlayback else { return false }
+    return apiService.accountData.setMediaServerSelection(selected)
+  }
+
+  func setMediaServer(_ name: String, enabled: Bool) -> Bool {
+    guard mediaServerState == .loaded else { return false }
+    var selected = selectedMediaServers ?? Set(mediaServerOptions.map(\.name))
+    if enabled { selected.insert(name) } else { selected.remove(name) }
+    return selectMediaServers(selected)
+  }
+
   var showContinueWatching: Bool {
     get { apiService.accountData.bool(for: .showContinueWatching) }
     set { apiService.accountData.setBool(newValue, for: .showContinueWatching) }
@@ -569,7 +627,7 @@ class SystemViewModel: ObservableObject {
 
     // 账号偏好通过仓库更新时同步刷新设置页展示。
     apiService.accountData.changes(for: [
-      .defaultSearchSites, .defaultSubtitleSearchSites, .defaultMediaSearchSource,
+      .defaultSearchSites, .defaultSubtitleSearchSites, .defaultMediaSearchSource, .mediaServerSelection,
       .hardFilterRuleID, .softFilterRuleID, .trackSettings, .skipIntro, .playNextAtCredits, .focusEmphasis,
       .simplifySingleSeason, .doubanComments, .doubanRecommendations, .autoSearchNewSubscriptions, .autoRecognizeLibraryItems, .showContinueWatching, .showLatestMedia,
     ])

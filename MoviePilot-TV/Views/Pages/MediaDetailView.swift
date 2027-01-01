@@ -73,6 +73,9 @@ struct MediaDetailView: View {
   /// 详情页接到首焦点后回调：目标交接期间由它撤掉跨子树存活的焦点宿主。
   let onEntryFocusReady: () -> Void
   private var pageRequestsAllowed: Bool { allowsRequests && allowsPageRequests }
+  private var libraryPageActive: Bool {
+    pageRequestsAllowed && navigationCoordinator.isStackInteractive && navigationCoordinator.topEntryID == routeID
+  }
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.openURL) private var openURL
   @State private var showContentPage = false
@@ -514,7 +517,9 @@ struct MediaDetailView: View {
             && (!preloadTask.preloadsEpisodeGroups || seasons.episodeGroupCatalog.loadRequest > 0))
       }
     }
+    .onChange(of: libraryPageActive) { _, active in viewModel.setLibraryPageActive(active) }
     .onDisappear {
+      viewModel.setLibraryPageActive(false)
       cancelHeaderSubscriptionActions()
       requestsSeasonFocus = false
       tmdbJumpTask?.cancel()
@@ -522,6 +527,7 @@ struct MediaDetailView: View {
     }
     .onAppear {
       handleRouteRemovalIfNeeded()
+      viewModel.setLibraryPageActive(libraryPageActive)
     }
     .onChange(of: imageLifecycle.keepsDetailBackdrop, initial: true) { _, keepsBackground in
       apiService.mediaPreloader.setHeroPresented(

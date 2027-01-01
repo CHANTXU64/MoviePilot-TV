@@ -2954,6 +2954,25 @@ extension AccountSwitchingTests {
     return (coordinator, server, connection)
   }
 
+  func testUnselectedDelegatedConnectionCannotRetryLegacyFoldersAfter404() async throws {
+    let manager = launch()
+    defer { manager.current.invalidate() }
+    let (_, _, connection) = try await memberPlayback(manager)
+    await stub.respond("/Library/VirtualFolders/Query", status: 404)
+    await stub.respond("/Library/VirtualFolders", json: "[]")
+    await stub.holdNext("/Library/VirtualFolders/Query")
+    let lookup = Task { try await connection.libraryProfiles() }
+    await stub.waitForRequest(path: "/api/v1/Library/VirtualFolders/Query")
+    XCTAssertTrue(manager.current.accountData.setMediaServerSelection([]))
+    await stub.resumeHeld()
+    do {
+      _ = try await lookup.value
+      XCTFail("服务器已停用")
+    } catch is PlaybackServerPool.CatalogChange {}
+    let requests = await stub.requestPaths()
+    XCTAssertFalse(requests.contains("/api/v1/Library/VirtualFolders"))
+  }
+
   func testAdministratorRemovalKeepsProgressOnlyWhileMemberVersionSupportsPlayback() async throws {
     let manager = launch()
     defer { manager.current.invalidate() }

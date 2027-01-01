@@ -236,7 +236,7 @@ struct PreparedPlayback {
   /// 仅交给播放器的这一份保留当前条目的读取和写回能力。目录、预热和待确认的条目仍须使用有效连接。
   func forPlayback() -> Self {
     stream.primary.payload.disc?.beginPlayback()
-    guard let emby = connection as? EmbyServerConnection, emby.delegatedAuthorization != nil else { return self }
+    guard let emby = connection as? EmbyServerConnection else { return self }
     var copy = self
     copy.connection = emby.forPlayback()
     return copy
@@ -896,6 +896,13 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     }
   }
 
+  /// 设置页撤下服务器之前，先让已经排队的停止上报按原账号和绑定完成。
+  var isFinishingPlayback: Bool { reporter.hasPendingFinish }
+
+  func waitForPlaybackFinish() async {
+    if reporter.hasPendingFinish { await reporter.waitForQueued() }
+  }
+
   /// 刚退出播放器时，迟到的 Stop 和自动完播不能覆盖用户手动选择的状态。
   func waitForReports(beforeMarking destination: PlaybackServer.Destination) async {
     if reporter.hasReports(for: destination) { await reporter.waitForQueued() }
@@ -956,6 +963,13 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   func recognitionNamespace(for server: MediaLibraryServer) -> String? {
     serverPool.recognitionNamespace(for: server)
+  }
+
+  func mediaServerSelectionChanged(_ selection: Set<String>?) {
+    cardFocus.cancel()
+    prewarm.invalidate()
+    episodeResolver.invalidateEpisodeIndexes()
+    serverPool.applyMediaServerSelection(selection)
   }
 
   func retireLocalMediaServer() -> PlaybackServer.Destination? {

@@ -29,6 +29,7 @@ struct SystemView: View {
   @StateObject private var mediaSources: MediaSourceOptionsModel
   @ObservedObject private var moviePreferences = LibraryMoviePreferences.shared
   @StateObject private var mediaLibraries: MediaLibraryListModel
+  @State private var mediaServerRetry = 0
   @ObservedObject private var apiService: APIService
   @ObservedObject private var searchHistory: SearchHistoryStore
   private var memoryOptimization: MemoryOptimizationSettings
@@ -617,6 +618,8 @@ struct SystemView: View {
                 if canConfigureExplore { exploreContentPage }
               case .libraryRecognition:
                 if canConfigureLibraryRecognition { libraryRecognitionPage }
+              case .mediaServers:
+                if canConfigureLibraryPage { mediaServersPage }
               case .mediaLibraries:
                 if canConfigureMediaLibraries { mediaLibrariesPage }
               case .playback:
@@ -754,6 +757,12 @@ struct SystemView: View {
             .font(.body.bold())
             .focused($focusedItem, equals: .showLatestMedia)
         }
+        Button {
+          push(.mediaServers)
+        } label: {
+          row("媒体服务器", value: viewModel.mediaServerSummary, showsDisclosure: true)
+        }
+        .focused($focusedItem, equals: .mediaServers)
         if canConfigureMediaLibraries {
           Toggle(isOn: $moviePreferences.showsIndependentVideos) {
             SettingTitle("显示独立视频", isShared: isShared(.showIndependentVideos))
@@ -1550,6 +1559,57 @@ struct SystemView: View {
     }
   }
 
+  private var mediaServersPage: some View {
+    let selection = viewModel.selectedMediaServers
+    return section("媒体服务器") {
+      Button { checkMediaServerSave(viewModel.selectMediaServers(nil)) } label: {
+        row("全部启用", value: selection == nil ? "已选择" : nil)
+      }
+      .focused($focusedItem, equals: .allMediaServers)
+      Button { checkMediaServerSave(viewModel.selectMediaServers([])) } label: {
+        row("全部关闭", value: selection?.isEmpty == true ? "已选择" : nil)
+      }
+      .disabled(viewModel.waitingForPlaybackFinish)
+      .focused($focusedItem, equals: .noMediaServers)
+
+      if viewModel.waitingForPlaybackFinish {
+        row("正在保存播放进度…").foregroundStyle(.secondary)
+      } else {
+        catalogStatusRow("媒体服务器列表", state: viewModel.mediaServerState) { mediaServerRetry += 1 }
+      }
+      if viewModel.mediaServerState == .loaded {
+        let options = viewModel.mediaServerOptions
+        if options.isEmpty {
+          row("MoviePilot 中没有可用的媒体服务器").foregroundStyle(.secondary)
+        }
+        ForEach(options) { server in
+          Toggle(isOn: Binding(
+            get: { selection?.contains(server.name) ?? true },
+            set: { checkMediaServerSave(viewModel.setMediaServer(server.name, enabled: $0)) }
+          )) {
+            Text("\(server.name) · \(server.type)")
+              .font(.body.bold())
+              .fixedSize(horizontal: false, vertical: true)
+          }
+          .focused($focusedItem, equals: .mediaServer(server.name))
+        }
+        let unavailable = (selection ?? []).subtracting(options.map(\.name)).sorted()
+        ForEach(unavailable, id: \.self) { name in
+          Button { checkMediaServerSave(viewModel.setMediaServer(name, enabled: false)) } label: {
+            row(name, value: "暂不可用 · 移除")
+          }
+          .focused($focusedItem, equals: .mediaServer(name))
+        }
+      }
+    }
+    .task(id: mediaServerRetry) { await viewModel.loadMediaServerOptions() }
+    .onChange(of: apiService.supportsLocalMediaServer) { mediaServerRetry += 1 }
+  }
+
+  private func checkMediaServerSave(_ saved: Bool) {
+    if !saved { notificationManager.show(message: "未能保存媒体服务器选择，请重试", type: .error) }
+  }
+
   private var mediaLibrariesPage: some View {
     section("媒体库与顺序") {
       catalogStatusRow("媒体库列表", state: mediaLibraries.settingsState) {
@@ -2329,7 +2389,7 @@ struct SystemView: View {
       } ?? .topShelfExploreSource
     case .root, .librarySettings, .displayAndPages, .detail, .search, .about, .advanced,
       .mediaSourceSelection, .siteSelection, .subtitleSiteSelection, .hardFilter, .softFilter,
-      .topShelfExplore, .recommendation, .exploreContent, .libraryRecognition, .mediaLibraries, .playback,
+      .topShelfExplore, .recommendation, .exploreContent, .libraryRecognition, .mediaServers, .mediaLibraries, .playback,
       .playbackPreferences, .logs:
       target = .accounts
     }
@@ -2344,7 +2404,7 @@ struct SystemView: View {
     case .root, .connection, .accounts, .librarySettings, .displayAndPages, .detail, .search, .about,
       .advanced, .changelog, .licenses, .logs, .mediaSourceSelection, .memoryOptimization,
       .siteSelection, .subtitleSiteSelection, .hardFilter, .playback, .playbackPreferences,
-      .recommendation, .exploreContent, .libraryRecognition, .mediaLibraries,
+      .recommendation, .exploreContent, .libraryRecognition, .mediaServers, .mediaLibraries,
       .topShelfSelection, .topShelfRecommendations, .topShelfExplore,
       .topShelfExploreSources, .topShelfExploreField, .none:
       return .hardFilterNone
@@ -2358,7 +2418,7 @@ struct SystemView: View {
     case .root, .connection, .accounts, .librarySettings, .displayAndPages, .detail, .search, .about,
       .advanced, .changelog, .licenses, .logs, .mediaSourceSelection, .memoryOptimization,
       .siteSelection, .subtitleSiteSelection, .hardFilter, .playback, .playbackPreferences,
-      .recommendation, .exploreContent, .libraryRecognition, .mediaLibraries,
+      .recommendation, .exploreContent, .libraryRecognition, .mediaServers, .mediaLibraries,
       .topShelfSelection, .topShelfRecommendations, .topShelfExplore,
       .topShelfExploreSources, .topShelfExploreField, .none:
       return .hardFilterRule(ruleId)
@@ -2459,6 +2519,10 @@ struct SystemView: View {
       return "按文件夹设置影视信息识别。关闭后，该库的电影和剧集直接进入媒体库详情，不自动匹配或补图。最近添加和继续观看不受文件夹设置影响。"
     case .showIndependentVideos:
       return "在 Emby 和 Jellyfin 的混合媒体库中显示独立视频。点按直接打开媒体库详情，不自动识别影视信息。"
+    case .mediaServers, .allMediaServers, .mediaServer:
+      return pageDescription(for: .mediaServers)
+    case .noMediaServers:
+      return "只用几台时，可以先全部关闭，再打开常用的服务器。"
     case .showContinueWatching:
       return "在媒体库页显示继续观看。关闭后仍会记录播放进度。"
     case .showLatestMedia:
@@ -2578,6 +2642,8 @@ struct SystemView: View {
       return "减少内存占用，往回翻时图片可能要重新加载。"
     case .logs:
       return "最长保留 7 天。"
+    case .mediaServers:
+      return "只影响当前账号在这台 Apple TV 上的媒体库和播放。选择「全部启用」会自动包含以后新增的服务器。"
     case .libraryRecognition:
       return "关闭后仍可在媒体库详情中手动选择 TMDB。"
     case .recommendation, .exploreContent, .mediaLibraries:
@@ -2666,6 +2732,7 @@ enum SystemSettingsPage: Hashable {
   case recommendation
   case exploreContent
   case libraryRecognition
+  case mediaServers
   case mediaLibraries
   case topShelfSelection
   case topShelfRecommendations
@@ -2755,6 +2822,8 @@ enum SystemSettingsNavigation {
     case .libraryRecognition:
       if availability.canConfigureMediaLibraries, let firstLibraryID { return .libraryFolder(firstLibraryID) }
       return .legacyRecognition
+    case .mediaServers:
+      return .allMediaServers
     case .mediaLibraries:
       return .mediaLibrariesOrdering
     case .playback:
@@ -2788,7 +2857,7 @@ enum SystemSettingsNavigation {
         return .playbackSettings
       case .playbackPreferences:
         return availability.hasPlaybackPreferences ? .playbackPreferences : .playbackSettings
-      case .librarySettings, .libraryRecognition, .mediaLibraries:
+      case .librarySettings, .libraryRecognition, .mediaServers, .mediaLibraries:
         return availability.canConfigureLibraryPage ? .librarySettings : firstFocus(on: .root, availability: availability)
       case .displayAndPages, .recommendation, .exploreContent:
         return .displayAndPages
@@ -2803,6 +2872,8 @@ enum SystemSettingsNavigation {
       switch poppedPage {
       case .libraryRecognition where availability.canConfigureLibraryRecognition:
         return .autoRecognizeLibraryItems
+      case .mediaServers where availability.canConfigureLibraryPage:
+        return .mediaServers
       case .mediaLibraries where availability.canConfigureMediaLibraries:
         return .mediaLibraries
       default:
@@ -2864,7 +2935,7 @@ enum SystemSettingsNavigation {
   ) -> String? {
     switch item {
     case .librarySettings:
-      var parts = ["页面内容"]
+      var parts = ["页面内容", "媒体服务器"]
       if availability.canConfigureMediaLibraries { parts.append("媒体库与顺序") }
       if availability.canConfigureLibraryRecognition { parts.append("详情与识别") }
       return joinedList(parts)
@@ -3082,6 +3153,10 @@ enum SystemSettingsFocus: Hashable {
   case exploreContent
   case exploreContentOrdering
   case exploreContentResetOrder
+  case mediaServers
+  case allMediaServers
+  case noMediaServers
+  case mediaServer(String)
   case mediaLibraries
   case mediaLibrariesOrdering
   case mediaLibrariesResetOrder

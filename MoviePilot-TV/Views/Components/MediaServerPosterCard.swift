@@ -79,7 +79,7 @@ struct MediaServerPosterCard: View {
       } else if !item.isCollection {
         MediaFavoriteMenuButton(card: LibraryCardFocus(item: item, server: server, origin: origin))
       }
-      if viewModel.canOpenMediaLibrary(item) {
+      if viewModel.canOpenMediaLibrary(item, server: server) {
         Button(action: openInServerApp) {
           Label("跳转媒体库", systemImage: AppSymbol.openInLibrary)
         }
@@ -135,7 +135,7 @@ struct MediaServerPosterCard: View {
   }
 
   private func openInServerApp() {
-    viewModel.openMediaItem(item, using: openURL) { message in
+    viewModel.openMediaItem(item, server: server, using: openURL) { message in
       notificationManager.show(message: message, type: .error)
     }
   }

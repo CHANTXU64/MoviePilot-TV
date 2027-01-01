@@ -139,7 +139,7 @@ final class SessionScope {
 
   let mediaSourceCatalogCache = CoalescingCache<String, [MediaSourceInfo]>(ttl: 300, capacity: 1)
   /// 只合并在途的播放目录读取。两份配置各自保留原来的缓存和有效期。
-  let playbackServerReads = CoalescingCache<String, [MediaServerConf]>(
+  let playbackServerReads = CoalescingCache<String, (servers: [MediaServerConf], clientsError: (any Error)?)>(
     ttl: 0, capacity: 1, cancelsAbandonedLoads: true, ttlForValue: { _ in nil })
   /// 各台媒体服务器上的库通常存 10 分钟，本地分库未就绪时缩短到 15 秒，便于重新进入时发现恢复。
   let mediaServerLibrariesCache = CoalescingCache<MediaLibraryServer, [MediaServerLibrary]>(
@@ -216,7 +216,7 @@ final class SessionScope {
     playbackCoordinator = playback
     episodeTrial = Self.makeTrial(apiService, playback: playback)
     watchMarkAvailability = playback.libraryCatalogChanges
-      .merge(with: apiService.localMediaServerAvailabilityChanges)
+      .merge(with: apiService.mediaServerAvailabilityChanges)
       .sink { [weak watchMarks] in watchMarks?.availabilityChanged() }
     destinationChanges = playback.libraryDestinationsRemoved.sink { [weak self] removed in
       guard let self else { return }
@@ -276,6 +276,12 @@ final class SessionScope {
     searchableSites.invalidateInFlight()
     subscriptionStatusCache.invalidateInFlight()
     mediaMappingCache.invalidateInFlight()
+  }
+
+  func mediaServerSelectionChanged(_ selection: Set<String>?) {
+    playbackCoordinator.mediaServerSelectionChanged(selection)
+    mediaServerLibrariesCache.invalidate { selection?.contains($0.name) == false }
+    favorites.discard { selection?.contains($0.server) == false }
   }
 
   func retireLocalMediaServer() {

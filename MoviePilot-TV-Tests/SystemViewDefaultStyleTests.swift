@@ -423,6 +423,8 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .about, to: .root, availability: full), .about)
 
     // 三级页返回二级分类页，焦点回到进入它的那一行。
+    XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .mediaServers, availability: full), .allMediaServers)
+    XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .mediaServers, to: .librarySettings, availability: full), .mediaServers)
     XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .mediaLibraries, to: .librarySettings, availability: full), .mediaLibraries)
     XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .recommendation, to: .displayAndPages, availability: full), .recommendation)
     XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .exploreContent, to: .displayAndPages, availability: full), .exploreContent)
@@ -442,7 +444,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
       var noLibrary = full
       noLibrary.canConfigureLibraryPage = false
       noLibrary.hasCurrentAccount = hasAccount
-      for page in [SystemSettingsPage.librarySettings, .mediaLibraries, .libraryRecognition] {
+      for page in [SystemSettingsPage.librarySettings, .mediaServers, .mediaLibraries, .libraryRecognition] {
         XCTAssertEqual(
           SystemSettingsNavigation.focusAfterPop(from: page, to: .root, availability: noLibrary),
           hasAccount ? .accounts : .connection)
@@ -502,7 +504,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
       SystemSettingsNavigation.rootCategorySummary(for: .displayAndPages, availability: full),
       "推荐、探索和聚焦增强显示。")
     XCTAssertEqual(SystemSettingsNavigation.rootCategorySummary(for: .librarySettings, availability: full),
-      "页面内容、媒体库与顺序和详情与识别。")
+      "页面内容、媒体服务器、媒体库与顺序和详情与识别。")
     XCTAssertEqual(
       SystemSettingsNavigation.rootCategorySummary(for: .detailSettings, availability: full),
       "TMDB 详情、单季订阅、豆瓣短评和豆瓣推荐。")
