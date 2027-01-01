@@ -872,6 +872,11 @@ class SubscribeSeasonViewModel: ObservableObject {
     }
   }
 
+  /// 已确认媒体库里至少有这一季的一部分。状态还没读到时为 false。
+  func isSeasonInLibrary(_ seasonNumber: Int) -> Bool {
+    isSeasonAvailabilityLoaded && seasonsNotExisted[seasonNumber] != 2
+  }
+
   func isSeasonSubscribed(_ seasonNumber: Int) -> Bool {
     seasonSubscriptions[seasonNumber] != nil
   }

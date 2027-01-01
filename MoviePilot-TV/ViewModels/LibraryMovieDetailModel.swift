@@ -373,6 +373,12 @@ final class LibraryMovieDetailModel: ObservableObject {
     return .libraryEpisode(item, file: file, versionItemID: id)
   }
 
+  /// 版本还没读完时，先按这份文件占住「标为已看」的位置。
+  func pendingEpisodeWatchMarkTarget(_ item: FavoriteTarget) -> WatchMarkTarget? {
+    guard let directory, !directory.partial, let file = directory.file(item.itemID) else { return nil }
+    return .libraryEpisode(item, file: file)
+  }
+
   var playbackTarget: PlaybackTarget? {
     if let standalone {
       guard canPlayEpisodes, standalone.hasFile else { return nil }

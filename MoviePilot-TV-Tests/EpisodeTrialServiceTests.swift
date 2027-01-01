@@ -1514,7 +1514,6 @@ final class EpisodeTrialServiceTests: XCTestCase {
       }
       XCTAssertTrue(entry().trial.isSubmissionUnconfirmed)
       XCTAssertNil(entry().cardStatus, "没人在跟，不显示一直不变的「正在确认进度」")
-      XCTAssertEqual(entry().menuActions, [.startTrial, .details])
       XCTAssertEqual(entry().panel.detail, EpisodeEntry.unconfirmedSubmissionMessage)
       XCTAssertEqual(entry().panel.buttons, [.startTrial(isRetry: true)])
 
@@ -2008,7 +2007,6 @@ final class EpisodeTrialServiceTests: XCTestCase {
       XCTAssertEqual(
         entry.cardStatus, .trialInProgress(EpisodeEntry.TrialIndicator(label: "试看中", percentage: nil, stage: nil)))
       XCTAssertFalse(entry.canStartTrial)
-      XCTAssertEqual(entry.menuActions, [.details])
       XCTAssertEqual(entry.panel.detail, "暂时无法确认试看进度")
       XCTAssertEqual(entry.panel.buttons, [])
 

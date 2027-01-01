@@ -14,6 +14,8 @@ struct SheetActionButton: View {
   var systemImage: String? = nil
   let loadingTitle: String
   let isLoading: Bool
+  /// 结果还没读到，先占住位置：显示最终的文字，不转圈，变暗并忽略点击。仍可聚焦，读到后焦点不跳。
+  var isWaiting = false
   var isDisabled = false
   /// 面板只能关掉时（登录失效、需要重新打开）传 true：按钮显示「关闭」、始终可用，按下关闭所在的 Sheet。
   /// 这时面板里的设置往往都被禁用，主按钮不能再禁用，否则 tvOS 上没有任何能聚焦的东西。
@@ -37,7 +39,7 @@ struct SheetActionButton: View {
       // 加载中保持按钮可聚焦：tvOS 上聚焦元素一旦被 disabled，
       // 焦点引擎会把焦点移走，ScrollView 随即滚回顶部（“保存后自动上滑”）。
       // 这里只忽略点击，不让焦点状态发生变化。
-      guard !isLoading else { return }
+      guard !isLoading, !isWaiting else { return }
       action()
     }) {
       HStack(spacing: 8) {
@@ -49,6 +51,7 @@ struct SheetActionButton: View {
       }
       .frame(maxWidth: .infinity)
     }
+    .opacity(isWaiting && !closesSheet ? 0.5 : 1)
     .disabled(isDisabled && !closesSheet)
     .focused(focus ?? $ownFocus)
   }

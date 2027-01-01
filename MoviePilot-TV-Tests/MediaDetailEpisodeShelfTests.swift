@@ -271,14 +271,14 @@ final class MediaDetailEpisodeShelfTests: XCTestCase {
     XCTAssertFalse(source.contains("$rowAnchor"), "行容器只读副本，不把锚点写回横排")
   }
 
-  func testMoreThanFourSeasonsOrLongGroupSeasonNamesUseMenuInsteadOfChips() {
-    let few = (1...4).map { "第 \($0) 季" }
-    XCTAssertTrue(MediaDetailEpisodeSeasons.fitsChips(titles: few))
-    XCTAssertTrue(MediaDetailEpisodeSeasons.fitsChips(titles: ["第 1 季", "第 2 季", "第 3 季", "特别篇"]))
-    XCTAssertFalse(MediaDetailEpisodeSeasons.fitsChips(titles: few + ["第 5 季"]))
-    XCTAssertFalse(MediaDetailEpisodeSeasons.fitsChips(titles: few + ["特别篇"]), "4 季加特别篇共 5 项，改用菜单")
-    let longNames = Array(repeating: "东海篇 · 罗格镇与颠倒山之前的故事", count: 3)
-    XCTAssertFalse(MediaDetailEpisodeSeasons.fitsChips(titles: longNames))
+  func testSeasonChipLimitFollowsWhatElseIsInTheHeader() {
+    func seasons(_ count: Int) -> [String] { (1..<count).map { "第 \($0) 季" } + ["特别篇"] }
+    for (limit, count) in [(SeasonChipLimit.standard, 7), (.grid, 5), (.crowdedShelf, 4)] {
+      XCTAssertTrue(limit.allows(seasons(count)), "\(limit)")
+      XCTAssertFalse(limit.allows(seasons(count + 1)), "\(limit)：特别篇也算一季")
+      let longNames = Array(repeating: "东海篇 · 罗格镇与颠倒山之前的故事", count: 3)
+      XCTAssertFalse(limit.allows(longNames), "\(limit)")
+    }
   }
 
   func testLargeSeasonMenuGroupsKeepSpecialsAndEverySeasonReachable() {
@@ -306,18 +306,34 @@ final class MediaDetailEpisodeShelfTests: XCTestCase {
   }
 
   func testEpisodePagesCoverAllEpisodesAndExpansionOpensTheContainingRange() {
+    for count in 0...130 {
+      let pages = DetailPageRanges.episodeShelf(count: count)
+      XCTAssertEqual(pages.flatMap { $0 }, Array(0..<count))
+    }
     let count = 226
-    let shelfPages = DetailPageRanges.ranges(count: count, size: 50)
+    let shelfPages = DetailPageRanges.episodeShelf(count: count)
     let gridPages = DetailPageRanges.ranges(count: count, size: 100)
 
-    XCTAssertEqual(shelfPages.flatMap { $0 }, Array(0..<count))
     XCTAssertEqual(gridPages.flatMap { $0 }, Array(0..<count))
-    XCTAssertEqual(shelfPages[3], 150..<200)
+    XCTAssertEqual(shelfPages[7], 140..<160)
     XCTAssertEqual(
-      DetailPageRanges.current(count: count, size: 100, offset: shelfPages[3].lowerBound),
+      DetailPageRanges.current(count: count, size: 100, offset: shelfPages[7].lowerBound),
       100..<200
     )
     XCTAssertEqual(DetailPageRanges.current(count: 51, size: 50, offset: 150), 50..<51)
+    XCTAssertEqual(DetailPageRanges.current(count: 0, size: 50, offset: 3), 0..<0)
+  }
+
+  /// 最后不到 7 集并进前一页，续播到最后几集也停在合并后的那一页。
+  func testEpisodeShelfMergesAShortLastPage() {
+    XCTAssertEqual(DetailPageRanges.episodeShelf(count: 6), [0..<6])
+    XCTAssertEqual(DetailPageRanges.episodeShelf(count: 26), [0..<26])
+    XCTAssertEqual(DetailPageRanges.episodeShelf(count: 27), [0..<20, 20..<27])
+    let pages = DetailPageRanges.episodeShelf(count: 45)
+    XCTAssertEqual(pages, [0..<20, 20..<45])
+    XCTAssertEqual(DetailPageRanges.page(containing: 44, in: pages), 20..<45)
+    XCTAssertEqual(DetailPageRanges.page(containing: 19, in: pages), 0..<20)
+    XCTAssertEqual(DetailPageRanges.page(containing: 90, in: pages), 20..<45)
   }
 
   func testPageTitleMatchesOriginalEpisodeNumbersOrUsesPositionsWhenUnordered() {

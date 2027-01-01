@@ -167,7 +167,7 @@ indirect enum PlaybackTarget: Equatable {
 /// 按集起播时可以试哪些文件，按用户按下时面板显示的说明给：说明之后情况变了（比如没冲突的那台服务器离线），
 /// 播放器报错，用户看到新的说明再决定，不替用户放宽。
 nonisolated enum EpisodeMatchAcceptance: Comparable, Sendable {
-  /// 卡片、播放键和长按菜单。默认只播确定的文件，缺少可靠单集编号时逐份核对能否按季集号起播。
+  /// 卡片和播放键。默认只播确定的文件，缺少可靠单集编号时逐份核对能否按季集号起播。
   case confirmedOnly
   /// 详情页「继续播放」也允许按季集号匹配，日期有偏差的副本排在后面。
   case consistentNumberMatches

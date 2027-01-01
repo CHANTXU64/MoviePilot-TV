@@ -72,19 +72,35 @@ enum PosterCardFocus {
 
 /// 图片类卡片的按钮样式：只把按下状态交给卡片内的 `posterCardFocusLift`。
 struct PosterCardButtonStyle: ButtonStyle {
+  /// 每次开始按下时调用。
+  var onPress: () -> Void = {}
+
   func makeBody(configuration: Configuration) -> some View {
-    PressBody(configuration: configuration)
+    PressBody(configuration: configuration, onPress: onPress)
   }
 
   private struct PressBody: View {
     let configuration: Configuration
+    let onPress: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
       configuration.label
         .environment(\.posterCardIsPressed, configuration.isPressed)
         .animation(reduceMotion ? nil : PosterCardFocus.pressAnimation, value: configuration.isPressed)
+        .onChange(of: configuration.isPressed) { _, isPressed in
+          if isPressed { onPress() }
+        }
     }
+  }
+}
+
+extension View {
+  /// 长按卡片直接打开面板，不弹菜单；按够时间就打开，不等松手。
+  /// 松手时卡片还会收到一次点击：点击和长按做的事不同时，卡片要忽略这一次（见 `EpisodeCard`）。
+  /// 不用高优先级手势：它会拦住按钮的按下状态，卡片按下时不再缩回、变暗。
+  func cardLongPress(perform action: @escaping () -> Void) -> some View {
+    simultaneousGesture(LongPressGesture(minimumDuration: 0.5).onEnded { _ in action() })
   }
 }
 

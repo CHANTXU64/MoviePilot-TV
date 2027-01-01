@@ -6,6 +6,8 @@ struct WatchMarkAction {
   let title: String
   let icon: String
   let busy: Bool
+  /// 自动读取还没有结果。用户按下后的重读和保存不算。
+  var isReading = false
   let perform: () -> Void
 
   var accessibilityLabel: String {
@@ -107,14 +109,14 @@ final class WatchMarkInteraction {
         return WatchMarkAction(kind: kind, title: "重新读取观看状态", icon: AppSymbol.retry, busy: false) {}
       }
       return WatchMarkAction(kind: kind, title: waitingForDetail ? "正在读取观看状态" : "观看状态不可用",
-        icon: AppSymbol.unwatched, busy: waitingForDetail) {}
+        icon: AppSymbol.unwatched, busy: waitingForDetail, isReading: waitingForDetail) {}
     }
     let saving = marks.isSaving(item)
     // 刚恢复的那一帧还没重新选中条目，已有状态就照常显示，不闪加载图标。
     if active && (busy || saving || (!item.fromCard && current != item && preview == nil)) {
       let reading = !saving && !item.fromCard && (current != item || preview == nil)
       return WatchMarkAction(kind: kind, title: reading ? "正在读取观看状态" : "正在保存观看状态",
-        icon: AppSymbol.unwatched, busy: true) {}
+        icon: AppSymbol.unwatched, busy: true, isReading: reading && operation == nil) {}
     }
     guard item.fromCard || preview != nil else {
       return WatchMarkAction(kind: kind, title: "重新读取观看状态", icon: AppSymbol.retry, busy: false) {
@@ -280,6 +282,7 @@ struct WatchMarkButton: View {
   let target: WatchMarkTarget
   var compact = false
   var disabled = false
+  /// 还不能确定要标记哪个条目：先占住位置，不读观看状态。
   var waitingForDetail = false
   /// 详情加载失败，不会再读观看状态：留在原处灰着，不转圈。
   var unavailable = false
@@ -289,7 +292,7 @@ struct WatchMarkButton: View {
   @Environment(\.dismiss) private var dismiss
 
   var body: some View {
-    WatchMarkControl(marks: marks, target: target, active: !disabled && !unavailable,
+    WatchMarkControl(marks: marks, target: target, active: !disabled && !unavailable && !waitingForDetail,
       waitingForDetail: waitingForDetail && !unavailable, sharedInteraction: sharedInteraction,
       prepareSave: { compact ? prepareSave() : { _ in dismiss() } }
     ) { action in
@@ -305,8 +308,11 @@ struct WatchMarkButton: View {
           .accessibilityLabel(unavailable ? "观看状态不可用" : action.accessibilityLabel)
           .accessibilityValue(target.item.server)
         } else {
-          SheetActionButton(title: action.title, systemImage: action.icon, loadingTitle: action.title,
-            isLoading: action.busy, isDisabled: disabled, action: action.perform)
+          // 面板里的按钮先占住位置，读到观看状态后再变亮。
+          let isWaiting = action.isReading || waitingForDetail
+          SheetActionButton(title: action.isReading ? "标为已看" : action.title, systemImage: action.icon,
+            loadingTitle: action.title, isLoading: action.busy && !isWaiting, isWaiting: isWaiting,
+            isDisabled: disabled, action: action.perform)
             .accessibilityLabel(action.accessibilityLabel)
         }
       }

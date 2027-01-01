@@ -40,7 +40,7 @@ enum EpisodeCardLayout {
   }
 }
 
-/// 单集卡片：按下、播放键和长按菜单做什么都由页面给，卡片不读播放状态的来源。
+/// 单集卡片：按下、播放键和长按做什么都由页面给，卡片不读播放状态的来源。
 struct EpisodeCard: View {
   let episode: MoviePilotEpisode
   let stillURL: URL?
@@ -50,76 +50,42 @@ struct EpisodeCard: View {
   /// 看过一部分时的已播放进度（0…1）。
   let watchProgress: Double?
   let accessibilityStatus: String?
-  /// 长按菜单，至少有「详情」。
-  let menuActions: [EpisodeEntry.MenuAction]
   let onSelect: () -> Void
   let onPlayPause: () -> Void
-  let onMenuAction: (EpisodeEntry.MenuAction) -> Void
+  /// 长按打开单集面板，播放、试看等操作都在面板里。
+  let onShowDetails: () -> Void
   let onFocus: ((Bool) -> Void)?
 
   @FocusState private var isFocused: Bool
+  /// 这次按下已经长按打开了面板，松手时的点击不算，否则能播的集会直接开播。
+  @State private var ignoresSelect = false
 
   var body: some View {
-    Button(action: onSelect) {
+    Button {
+      if ignoresSelect { ignoresSelect = false } else { onSelect() }
+    } label: {
       EpisodeCardContent(
         episode: episode, stillURL: stillURL, isFocused: isFocused,
         stillSize: stillSize, loadsImage: loadsImage, status: status, watchProgress: watchProgress
       )
       .contentShape(.rect)
     }
-    .buttonStyle(PosterCardButtonStyle())
+    .buttonStyle(PosterCardButtonStyle(onPress: { ignoresSelect = false }))
     .focusEffectDisabled()
     .focused($isFocused)
     // 放进页头上移的横排时自动参与，见 `FocusLiftRowHeader`。
     .focusLiftCard(isFocused: isFocused)
     .onChange(of: isFocused) { _, focused in onFocus?(focused) }
     .onPlayPauseCommand(perform: onPlayPause)
-    // 菜单一直挂着，只换里面的项：状态到了时卡片不重建，焦点不丢。
-    .contextMenu {
-      ForEach(menuActions, id: \.menuID) { action in
-        Button { onMenuAction(action) } label: {
-          Label(action.title, systemImage: action.systemImage)
-        }
-      }
+    .cardLongPress {
+      ignoresSelect = true
+      onShowDetails()
     }
     .accessibilityLabel(episode.cardTitle)
     .accessibilityValue(
       (episode.metadata + [accessibilityStatus, watchProgress.map { "已播放 \(Int(($0 * 100).rounded()))%" }]
         .compactMap { $0 }).joined(separator: "，"))
-    .accessibilityActions {
-      ForEach(menuActions, id: \.menuID) { action in
-        Button(action.title) { onMenuAction(action) }
-      }
-    }
-  }
-}
-
-extension EpisodeEntry.MenuAction {
-  fileprivate var title: String {
-    switch self {
-    case .play: "播放"
-    case .startTrial: "试看这一集"
-    case .cancelTrial: EpisodeTrialHoldNotice.cancelTitle
-    case .details: "详情"
-    }
-  }
-
-  fileprivate var systemImage: String {
-    switch self {
-    case .play: AppSymbol.play
-    case .startTrial: AppSymbol.subscriptionTrial
-    case .cancelTrial: AppSymbol.unsubscribe
-    case .details: AppSymbol.details
-    }
-  }
-
-  fileprivate var menuID: String {
-    switch self {
-    case .play: "play"
-    case .startTrial: "startTrial"
-    case .cancelTrial(let id): "cancelTrial-\(id)"
-    case .details: "details"
-    }
+    .accessibilityAction(named: "详情", onShowDetails)
   }
 }
 

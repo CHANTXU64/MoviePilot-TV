@@ -3196,6 +3196,13 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     XCTAssertEqual(view.seasonPanel(for: regular.season).action, .subscribe)
     let panel = view.seasonPanel(for: specials.season)
     XCTAssertEqual(panel.libraryStatus, "部分缺失")
+    XCTAssertTrue(panel.isInLibrary)
+    model.seasonsNotExisted = [0: 2]
+    XCTAssertFalse(view.seasonPanel(for: specials.season).isInLibrary, "整季都缺时没有可收藏的条目")
+    model.isSeasonAvailabilityLoaded = false
+    XCTAssertFalse(view.seasonPanel(for: specials.season).isInLibrary)
+    model.isSeasonAvailabilityLoaded = true
+    model.seasonsNotExisted = [0: 1, -1: 2]
     XCTAssertEqual(panel.subscriptionBadge, "已订阅")
     XCTAssertEqual(panel.action, .unsubscribe)
 

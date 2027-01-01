@@ -3841,6 +3841,126 @@ final class MediaFavoritesTests: XCTestCase {
     XCTAssertTrue(backend.favorites.isEmpty)
   }
 
+  @MainActor @Observable final class ChildProbe {
+    nonisolated deinit {}
+    var child: FavoriteChild
+    @ObservationIgnored var heights: [CGFloat] = []
+    @ObservationIgnored let presses = PassthroughSubject<Void, Never>()
+    init(_ child: FavoriteChild) { self.child = child }
+  }
+
+  private struct ChildProbeView: View {
+    let favorites: MediaFavorites
+    let probe: ChildProbe
+    var expected = false
+    var watchMarks: ManualWatchMarks?
+    var body: some View {
+      ChildFavoriteButton(favorites: favorites, child: probe.child, expected: expected, watchMarks: watchMarks)
+        .buttonStyle(SheetPress(presses: probe.presses))
+        .frame(width: 550).fixedSize(horizontal: false, vertical: true)
+        .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { probe.heights.append($0) }
+        .environment(\.scenePhase, .active)
+    }
+  }
+
+  private func selectedChild(
+    _ series: FavoriteTarget, on server: PlaybackServer, file: String = "s1-2-3", readAt time: TimeInterval = 1,
+    match: UncertainEpisodeMatch? = nil
+  ) -> FavoriteChild {
+    var item = ServerMediaItem(id: file, kind: .episode, seasonNumber: 2, episodeNumber: 3, seriesID: "s1")
+    item.episodeListingReadAt = Date(timeIntervalSince1970: time)
+    return episodeChild(series).selecting(EpisodeFileCandidate(
+      id: .init(server: server.name, itemID: item.id), destination: server.destination, series: 10, episode: 203,
+      item: item, coverage: [], match: match, remembered: false))
+  }
+
+  func testEpisodeFavoriteStaysWhenTheSameFileIsReadAgain() async throws {
+    let api = makeService()
+    let favorites = api.sessionScope.favorites
+    let catalog = try await api.sessionScope.playbackCoordinator.playbackServerCatalog()
+    let server = try XCTUnwrap(catalog.server(named: PlaybackServer.localName))
+    let series = try XCTUnwrap(local("s1").bound(to: server))
+    var match = UncertainEpisodeMatch(season: 2, episode: 3, episodeGroup: nil, airDate: .matches)
+    match.permitsNumberPlayback = true
+    let first = selectedChild(series, on: server, match: match)
+    XCTAssertTrue(favorites.expects(first))
+    XCTAssertFalse(favorites.expects(episodeChild(series)), "没有选中的文件，要联网才知道有没有条目")
+    let probe = ChildProbe(first)
+    let window = try show(UIHostingController(rootView: ChildProbeView(favorites: favorites, probe: probe)))
+    defer { window.close() }
+    try await waitUntil { favorites.status(of: self.local("s1-2-3")) != .unknown && (probe.heights.last ?? 0) > 0 }
+    try await Task.sleep(for: .milliseconds(200))
+    let before = probe.heights.count
+    probe.child = selectedChild(series, on: server, readAt: 2, match: match)
+    try await Task.sleep(for: .milliseconds(300))
+    XCTAssertEqual(probe.heights.count, before, "只重读清单时按钮不能撤下再出现")
+    probe.child = selectedChild(series, on: server, readAt: 3)
+    try await Task.sleep(for: .milliseconds(300))
+    XCTAssertEqual(probe.heights.count, before, "核对后确认是这一集，按钮也留在原位")
+  }
+
+  func testExpectedButtonsHoldTheirPlaceUntilTheLibraryAnswers() async throws {
+    let api = makeService()
+    _ = try await makeModel(api)
+    let favorites = api.sessionScope.favorites
+    backend.detailOverride = Self.seasonDetail
+      .replacingOccurrences(of: "s1-1", with: "s1-2").replacingOccurrences(of: #""season_number":1"#, with: #""season_number":2"#)
+    let gate = backend.holdNext("/seasons")
+    defer { gate.signal() }
+    let probe = ChildProbe(FavoriteChild(series: local("s1"), season: 2))
+    let window = try show(UIHostingController(rootView: ChildProbeView(
+      favorites: favorites, probe: probe, expected: true, watchMarks: api.sessionScope.watchMarks)))
+    defer { window.close() }
+    try await waitUntil { self.backend.requests("/seasons").count == 1 && window.focus.focusedItem != nil }
+    try await Task.sleep(for: .milliseconds(100))
+    let focused = try XCTUnwrap(window.focus.focusedItem)
+    XCTAssertEqual(probe.heights.count, 1)
+    XCTAssertGreaterThan(probe.heights.last ?? 0, 100, "收藏和标为已看都要先占住位置")
+    XCTAssertTrue(backend.requests("/detail").isEmpty, "占位按钮不能拿整剧去读观看状态")
+    probe.presses.send()
+    try await Task.sleep(for: .milliseconds(100))
+    XCTAssertTrue(backend.requests("/favorite").isEmpty, "占位时按下不能有动作")
+    XCTAssertTrue(backend.requests("/detail").isEmpty)
+    gate.signal()
+    try await waitUntil { favorites.status(of: self.local("s1-2")) == .known(false) && !self.backend.requests("/detail").isEmpty }
+    try await Task.sleep(for: .milliseconds(300))
+    XCTAssertEqual(probe.heights.count, 1, "读到结果后按钮不能移动")
+    XCTAssertTrue(window.focus.focusedItem === focused, "读到结果后焦点不跳")
+    XCTAssertTrue(backend.requests("/favorite").isEmpty, "占位时的按下不能留到读完再执行")
+    XCTAssertTrue(backend.requests("/played").isEmpty)
+    probe.presses.send()
+    try await waitUntil { self.backend.favorites == ["s1-2"] && !self.backend.requests("/played").isEmpty }
+  }
+
+  func testFavoriteFailureDoesNotFollowTheSelectionToAnotherFile() async throws {
+    let api = makeService()
+    let favorites = api.sessionScope.favorites
+    let catalog = try await api.sessionScope.playbackCoordinator.playbackServerCatalog()
+    let server = try XCTUnwrap(catalog.server(named: PlaybackServer.localName))
+    let series = try XCTUnwrap(local("s1").bound(to: server))
+    let probe = ChildProbe(selectedChild(series, on: server))
+    let window = try show(UIHostingController(rootView: ChildProbeView(favorites: favorites, probe: probe, expected: true)))
+    defer { window.close() }
+    try await waitUntil { favorites.status(of: self.local("s1-2-3")) == .known(false) && (probe.heights.last ?? 0) > 0 }
+    try await Task.sleep(for: .milliseconds(200))
+    let plain = try XCTUnwrap(probe.heights.last)
+    backend.failingPaths = ["/favorite"]
+    probe.presses.send()
+    try await waitUntil { (probe.heights.last ?? 0) > plain }
+    probe.child = selectedChild(series, on: server, file: "other")
+    try await waitUntil { probe.heights.last == plain }
+  }
+
+  func testExpectedButtonsLeaveWhenTheLibraryHasNoSuchSeason() async throws {
+    let api = makeService()
+    let favorites = api.sessionScope.favorites
+    backend.seasonsOverride = "[]"
+    let probe = ChildProbe(FavoriteChild(series: local("s1"), season: 2))
+    let window = try show(UIHostingController(rootView: ChildProbeView(favorites: favorites, probe: probe, expected: true)))
+    defer { window.close() }
+    try await waitUntil { probe.heights.contains { $0 > 0 } && probe.heights.last == 0 }
+  }
+
   func testMissingSeasonIsResolvedAgainInTheOpenSheet() async throws {
     let api = makeService(playback: false)
     let favorites = api.sessionScope.favorites
