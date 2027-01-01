@@ -25,8 +25,8 @@ nonisolated struct ThirdPartyNotice: Identifiable, Hashable, Sendable {
 /// AetherEngine 包里的 SMBClient 只在链接 `AetherEngineSMB` 时才编入，本应用不链接，不列出。
 nonisolated enum ThirdPartyNotices {
   /// 和 Package.resolved 里锁定的版本一致（有测试核对）：LGPL 要求指向构建时用的那一版源码。
-  static let aetherEngineVersion = "7.86.0"
-  static let ffmpegBuildVersion = "4.2.3"
+  static let aetherEngineVersion = "8.0.0"
+  static let ffmpegBuildVersion = "4.5.0"
   /// 字幕自带样式用的预编译包和它带进来的库；源码链接必须指向构建时用的那一版。
   static let swiftLibassVersion = "1.5.4"
   static let libassVersion = "0.17.5"
@@ -37,7 +37,7 @@ nonisolated enum ThirdPartyNotices {
   static let libpngVersion = "1.6.43"
 
   private static let ffmpegBuildSource =
-    "源码（FFmpegBuild \(ffmpegBuildVersion)）：https://github.com/CHANTXU64/FFmpegBuild/tree/\(ffmpegBuildVersion)"
+    "源码（FFmpegBuild \(ffmpegBuildVersion)）：https://github.com/superuser404notfound/FFmpegBuild/tree/\(ffmpegBuildVersion)"
 
   static let all: [ThirdPartyNotice] = [
     ThirdPartyNotice(

@@ -1,5 +1,6 @@
 import enum AetherEngine.AudioDelivery
 import enum AetherEngine.EngineLog
+import struct AetherEngine.LineArtSettings
 import enum AetherEngine.PlaybackState
 import struct AetherEngine.RebufferProgress
 import struct AetherEngine.SeekEvent
@@ -941,7 +942,7 @@ final class InAppPlaybackModelTests: XCTestCase {
       XCTAssertEqual(action(.init(kind: kind, message: "")), .keep, kind)
     }
     // 设备环境的问题换版本也没用：保留选择。
-    for kind in ["audioSessionFailed", "storageExhausted", PlaybackFailureMessage.initializationKind] {
+    for kind in ["audioSessionFailed", "storageExhausted", "airPlayReceiverRefused"] {
       XCTAssertEqual(action(.init(kind: kind, message: "")), .keep, kind)
     }
     for kind in [
@@ -986,7 +987,9 @@ final class InAppPlaybackModelTests: XCTestCase {
     for kind in ["audioSessionFailed", "storageExhausted", "audioTrackSwitchFailed", "reloadFailed"] {
       XCTAssertEqual(recovery(.init(kind: kind, message: "")), .fail, kind)
     }
-    XCTAssertEqual(recovery(.init(kind: PlaybackFailureMessage.initializationKind, message: "")), .fail)
+    let refused = PlaybackFailure(kind: "airPlayReceiverRefused", underlyingCode: -11870, message: "")
+    XCTAssertEqual(recovery(refused), .fail)
+    XCTAssertFalse(PlaybackFailureMessage.canTryNextRoute(refused, fromDirectSTRM: true))
     XCTAssertEqual(
       recovery(.init(kind: "sourceOpenFailed", underlyingDomain: NSURLErrorDomain, underlyingCode: -1004, message: "")),
       .fail, "网络断开不换版本")
@@ -2187,7 +2190,7 @@ final class InAppPlaybackModelTests: XCTestCase {
     XCTAssertEqual(message("liveReloadNeverReady"), M.liveReconnectFailed)
     XCTAssertEqual(message("demuxedAudioLiveUnsupported"), M.liveAudioUnsupported)
     XCTAssertEqual(message("audioSessionFailed"), M.audioPlaybackFailed)
-    XCTAssertEqual(message(M.initializationKind), M.playerInitializationFailed)
+    XCTAssertEqual(message("airPlayReceiverRefused"), M.airPlayReceiverRefused)
     XCTAssertEqual(message(nil), M.playbackFailedGeneric, "引擎没给类别时给通用提示")
     XCTAssertEqual(message("someKindAddedLater"), M.playbackFailedGeneric, "引擎以后新增的类别不会让提示出错")
 
@@ -2206,7 +2209,7 @@ final class InAppPlaybackModelTests: XCTestCase {
     for text in [
       M.dolbyVisionUnavailable, M.sourceUnreachable, M.sourceInterrupted, M.sourceRefused, M.sourceRateLimited,
       M.certificateRejected, M.unknownFormat, M.formatUnsupported, M.decodeFailed, M.audioUndecodable,
-      M.audioSwitchFailed, M.storageExhausted, M.loadFailedGeneric, M.playbackInterrupted, M.playerInitializationFailed,
+      M.audioSwitchFailed, M.storageExhausted, M.loadFailedGeneric, M.playbackInterrupted, M.airPlayReceiverRefused,
       M.playbackFailedGeneric, M.sourceRangesUnreliable, M.encryptedSource, M.decryptionFailed,
       M.liveFormatUnsupported, M.liveStreamFailed, M.liveSourceUnavailable, M.liveReconnectFailed,
       M.liveAudioUnsupported, M.audioPlaybackFailed,
@@ -2215,7 +2218,7 @@ final class InAppPlaybackModelTests: XCTestCase {
     }
   }
 
-  /// 引擎 7.86.0 的全部失败类别都有专门提示：只有 `sourceOpenFailed` 的通用分支和
+  /// 引擎 8.0.0 的全部失败类别都有专门提示：只有 `sourceOpenFailed` 的通用分支和
   /// `customSourceProbeFailed`（本应用不产生）复用「读取片源失败」。
   func testEveryEngineErrorKindHasItsOwnMessage() {
     typealias M = PlaybackFailureMessage
@@ -2237,6 +2240,7 @@ final class InAppPlaybackModelTests: XCTestCase {
       ("encryptedWithoutKey", M.encryptedSource),
       ("decryptionFailed", M.decryptionFailed),
       ("nativeItemFailed", M.formatUnsupported),
+      ("airPlayReceiverRefused", M.airPlayReceiverRefused),
       ("noPlayableTrackWithinBudget", M.formatUnsupported),
       ("masterPlaylistRejected", M.formatUnsupported),
       ("vodSourceFailed", M.playbackInterrupted),
@@ -4571,27 +4575,336 @@ final class PlaybackCoordinatorTests: XCTestCase {
       session: session, onExit: { _ in }, onSwitchItem: { _, completion in completion(.discarded) })
     defer { coordinator.endSession(session) }
 
-    let engineRange: ClosedRange<Double> = 0.5 ... 2
-    XCTAssertEqual(
-      VideoPlayerDefaults.playbackRates,
-      [0.5, 0.75, 1.0, 1.25, 1.5, 2.0],
-      "菜单固定六档；少一档或多一档都是产品行为变化")
-    XCTAssertTrue(
-      VideoPlayerDefaults.playbackRates.allSatisfy(engineRange.contains),
-      "菜单里的倍速都要在引擎范围内")
-
-    for rate in VideoPlayerDefaults.playbackRates {
+    let player = screen.enginePlayer
+    defer { player.stop() }
+    let nativeRates = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+    XCTAssertEqual(screen.availableRates, nativeRates)
+    for rate in nativeRates {
       screen.rate = rate
-      XCTAssertEqual(screen.effectiveRate, rate, "\(rate) 应原样生效")
-      XCTAssertEqual(screen.enginePlayer.rateForTesting, rate, "\(rate) 应送到播放器")
+      XCTAssertEqual(screen.effectiveRate, rate, "菜单勾选应跟随引擎实际倍速")
     }
+    screen.rate = 3
+    XCTAssertEqual(screen.effectiveRate, 2)
+    screen.rate = 0.1
+    XCTAssertEqual(screen.effectiveRate, 0.5)
+    screen.rate = 1
 
-    screen.rate = engineRange.upperBound + 1
-    XCTAssertEqual(screen.effectiveRate, engineRange.upperBound, "超过引擎上限时夹到上限")
-    XCTAssertEqual(screen.enginePlayer.rateForTesting, engineRange.upperBound, "播放器收到的是夹后的值")
-    screen.rate = engineRange.lowerBound - 0.4
-    XCTAssertEqual(screen.effectiveRate, engineRange.lowerBound, "低于引擎下限时夹到下限")
-    XCTAssertEqual(screen.enginePlayer.rateForTesting, engineRange.lowerBound, "播放器收到的是夹后的值")
+    // playback-rate-vp9.mkv 是 3 秒 64×64 的蓝色画面和静音 AAC，VP9 固定使用软件播放路径。
+    let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "playback-rate-vp9", withExtension: "mkv"))
+    player.load(.init(media: .url(url)), startTime: nil, selection: .init(), autoplay: false)
+    try await waitUntil { player.loadReturnedAt != nil && player.status == .paused }
+    XCTAssertEqual(screen.availableRates, nativeRates + [2.5, 3])
+    for rate in [2.5, 3.0] {
+      screen.rate = rate
+      XCTAssertEqual(screen.effectiveRate, rate)
+      XCTAssertEqual(player.status, .paused)
+    }
+    player.stop(keepsDisplayMode: true)
+    XCTAssertEqual(screen.availableRates, nativeRates)
+    XCTAssertEqual(screen.effectiveRate, 1)
+    player.load(.init(media: .url(url)), startTime: nil, selection: .init(), autoplay: false)
+    try await waitUntil { player.loadReturnedAt != nil && player.status == .paused }
+    XCTAssertEqual(screen.availableRates, nativeRates + [2.5, 3])
+    XCTAssertEqual(screen.effectiveRate, 3, "再次载入支持的片源时恢复用户选择")
+  }
+
+  func testPlaybackRateFollowsEngineWhenRebuildLowersRateLimit() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSessionWithUserData(coordinator)
+    let (screen, engine) = partScreen(coordinator, session)
+    defer { screen.stop() }
+    try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
+    engine.maxSupportedRate = 3
+    engine.becomeReadyPaused()
+    try await waitUntil { screen.enginePlayer.loadReturnedAt != nil }
+    screen.rate = 3
+    engine.playbackRate = 3
+    XCTAssertEqual(screen.availableRates.suffix(2), [2.5, 3])
+    XCTAssertEqual(screen.effectiveRate, 3)
+
+    engine.beginAudioReload()
+    engine.maxSupportedRate = 2
+    engine.playbackRate = 2
+    engine.finishReopen(chapters: [])
+    XCTAssertEqual(screen.availableRates, [0.5, 0.75, 1, 1.25, 1.5, 2])
+    XCTAssertEqual(screen.rate, 3, "保留用户选择，供下一条目恢复")
+    XCTAssertEqual(screen.effectiveRate, 2, "当前菜单和预计结束时间应跟随引擎")
+    engine.maxSupportedRate = 3
+    XCTAssertEqual(screen.effectiveRate, 2, "上限变化不等于当前速度已经变化")
+    engine.playbackRate = 2.5
+    XCTAssertEqual(screen.effectiveRate, 2.5)
+  }
+
+  func testPlaybackRateMenuHandlesInvalidEngineLimitsAndRecovers() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSessionWithUserData(coordinator)
+    let (screen, engine) = partScreen(coordinator, session)
+    defer { screen.stop() }
+    try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
+    engine.becomeReadyPaused()
+    try await waitUntil { screen.enginePlayer.loadReturnedAt != nil }
+    engine.playbackRate = 1.5
+
+    for limit in [Float.nan, .infinity, -.infinity, -1, 0, 0.25, 0.5] {
+      engine.maxSupportedRate = 3
+      XCTAssertEqual(screen.availableRates.suffix(2), [2.5, 3])
+      engine.maxSupportedRate = limit
+      let expected: [Double] = limit.isFinite ? [0.5] : [0.5, 0.75, 1, 1.25, 1.5, 2]
+      XCTAssertEqual(screen.availableRates, expected, "引擎上限 \(limit)")
+      screen.rate = 3
+      XCTAssertEqual(screen.rate, expected.last, "请求倍速应受菜单上限约束")
+      XCTAssertEqual(screen.effectiveRate, 1.5, "实际倍速只跟随引擎的播放回报")
+    }
+    engine.maxSupportedRate = 3
+    screen.rate = 3
+    XCTAssertEqual(screen.rate, 3)
+  }
+
+  func testAnime4KMenuShowsAcceptedChoicesUntilConfirmedDowngrade() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSessionWithUserData(coordinator)
+    let (screen, engine) = partScreen(coordinator, session)
+    defer { screen.stop() }
+    let player = screen.enginePlayer
+    let saved = PlaybackTuning.read()
+    try await engine.waitUntilEngineTakesOver(player)
+    engine.becomeReadyPaused()
+    try await waitUntil { screen.canControlPlayback && player.loadReturnedAt != nil }
+    XCTAssertNil(screen.anime4K)
+    var requests: [LineArtSettings] = []
+    player.setLineArtForTesting = { requests.append($0); return true }
+    engine.upscale = .init(lineArt: .init(mode: .restoreSoft, size: .small), disabled: false)
+    let menu = try XCTUnwrap(screen.anime4K)
+    XCTAssertEqual(menu.mode, .soft)
+    XCTAssertEqual(menu.size, .small)
+    let changed = expectation(description: "暂停时选择新模式会刷新菜单")
+    withObservationTracking {
+      _ = screen.anime4K?.mode
+    } onChange: {
+      changed.fulfill()
+    }
+    screen.changeAnime4K(.mode(.denoise), for: menu)
+    XCTAssertEqual(screen.anime4K?.mode, .denoise)
+    await fulfillment(of: [changed], timeout: 1)
+    screen.changeAnime4K(.size(.large), for: menu)
+    XCTAssertEqual(requests, [.init(mode: .denoise, size: .small), .init(mode: .denoise, size: .large)])
+    XCTAssertEqual(screen.anime4K?.mode, .denoise)
+    XCTAssertEqual(screen.anime4K?.size, .large)
+    XCTAssertEqual(player.generation, menu.generation)
+    XCTAssertEqual(player.status, .paused)
+    engine.upscale = .init(lineArt: .init(mode: .denoise, size: .medium), disabled: false, degraded: true)
+    XCTAssertEqual(screen.anime4K?.size, .medium, "模型自动降档时显示实际大小")
+    screen.changeAnime4K(.mode(.upscaleOnly), for: menu)
+    XCTAssertEqual(requests.last, .init(mode: .upscaleOnly, size: .medium))
+    engine.upscale = .init(lineArt: nil, disabled: false)
+    XCTAssertNil(screen.anime4K, "切到普通放大算法时收起入口")
+    screen.changeAnime4K(.size(.small), for: menu)
+    XCTAssertEqual(requests.count, 3)
+    XCTAssertEqual(PlaybackTuning.read(), saved)
+  }
+
+  func testAnime4KPausedMenuCanUndoBothChoicesBeforeAnotherFrame() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSessionWithUserData(coordinator)
+    let (screen, engine) = partScreen(coordinator, session)
+    defer { screen.stop() }
+    let player = screen.enginePlayer
+    try await engine.waitUntilEngineTakesOver(player)
+    engine.becomeReadyPaused()
+    try await waitUntil { screen.canControlPlayback && player.loadReturnedAt != nil }
+    var requests: [LineArtSettings] = []
+    player.setLineArtForTesting = { requests.append($0); return true }
+    let initial = LineArtSettings(mode: .restoreSoft, size: .small)
+    engine.upscale = .init(lineArt: initial, disabled: false)
+    let original = try XCTUnwrap(screen.anime4K)
+    screen.changeAnime4K(.mode(.denoise), for: original)
+    screen.changeAnime4K(.size(.large), for: original)
+    let edited = try XCTUnwrap(screen.anime4K)
+    XCTAssertEqual(edited.mode, .denoise)
+    XCTAssertEqual(edited.size, .large)
+    screen.changeAnime4K(.mode(original.mode), for: edited)
+    let partial = try XCTUnwrap(screen.anime4K)
+    XCTAssertEqual(partial.mode, .soft)
+    XCTAssertEqual(partial.size, .large)
+    screen.changeAnime4K(.size(original.size), for: partial)
+    XCTAssertEqual(screen.anime4K, original)
+    XCTAssertEqual(requests.suffix(2), [.init(mode: .restoreSoft, size: .large), initial])
+    XCTAssertEqual(player.status, .paused)
+    engine.publishTransport(.playing)
+    engine.upscale = .init(lineArt: .init(mode: .denoise, size: .large), disabled: false)
+    XCTAssertEqual(screen.anime4K, original, "已撤销的模型先出画不能改回菜单选择")
+    engine.upscale = .init(lineArt: initial, disabled: false)
+    XCTAssertEqual(screen.anime4K, original)
+    XCTAssertEqual(requests.count, 4)
+  }
+
+  func testAnime4KUndoDoesNotReapplyAnOverloadedRunningModel() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSessionWithUserData(coordinator)
+    let (screen, engine) = partScreen(coordinator, session)
+    defer { screen.stop() }
+    let player = screen.enginePlayer
+    try await engine.waitUntilEngineTakesOver(player)
+    engine.finishReading(chapters: [], route: .software)
+    try await waitUntil { screen.canControlPlayback && player.loadReturnedAt != nil }
+    var requests: [LineArtSettings] = []
+    player.setLineArtForTesting = { requests.append($0); return true }
+    let initial = LineArtSettings(mode: .restoreSoft, size: .large)
+    engine.upscale = .init(lineArt: initial, disabled: false)
+    let menu = try XCTUnwrap(screen.anime4K)
+    screen.changeAnime4K(.mode(.denoise), for: menu)
+    screen.changeAnime4K(.mode(.soft), for: menu)
+    engine.upscale = .init(lineArt: .init(mode: .restoreSoft, size: .medium), disabled: false, degraded: true)
+    XCTAssertEqual(requests, [.init(mode: .denoise, size: .large), initial])
+    XCTAssertEqual(screen.anime4K?.size, .medium)
+    screen.changeAnime4K(.mode(.restore), for: menu)
+    XCTAssertEqual(requests.last, .init(mode: .restore, size: .medium))
+  }
+
+  func testAnime4KOlderFrameDoesNotUndoNewerSizeWhenChangingMode() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSessionWithUserData(coordinator)
+    let (screen, engine) = partScreen(coordinator, session)
+    defer { screen.stop() }
+    let player = screen.enginePlayer
+    try await engine.waitUntilEngineTakesOver(player)
+    engine.finishReading(chapters: [], route: .software)
+    try await waitUntil { screen.canControlPlayback && player.loadReturnedAt != nil }
+    var requests: [LineArtSettings] = []
+    player.setLineArtForTesting = { requests.append($0); return true }
+    engine.upscale = .init(lineArt: .init(mode: .restoreSoft, size: .small), disabled: false)
+    let menu = try XCTUnwrap(screen.anime4K)
+    screen.changeAnime4K(.mode(.denoise), for: menu)
+    screen.changeAnime4K(.size(.large), for: menu)
+    engine.upscale = .init(lineArt: .init(mode: .denoise, size: .small), disabled: false)
+    let intermediate = try XCTUnwrap(screen.anime4K)
+    XCTAssertEqual(intermediate.mode, .denoise)
+    XCTAssertEqual(intermediate.size, .large)
+    screen.changeAnime4K(.mode(.upscaleOnly), for: intermediate)
+    XCTAssertEqual(requests.last, .init(mode: .upscaleOnly, size: .large))
+    engine.upscale = .init(lineArt: .init(mode: .denoise, size: .medium), disabled: false, degraded: true)
+    screen.changeAnime4K(.size(.medium), for: intermediate)
+    XCTAssertEqual(requests.last, .init(mode: .upscaleOnly, size: .medium))
+    let smaller = LineArtSettings(mode: .upscaleOnly, size: .small)
+    engine.upscale = .init(lineArt: smaller, disabled: false, degraded: true)
+    XCTAssertEqual(screen.anime4K?.size, .medium, "待确认的降档不能覆盖最新选择")
+    XCTAssertEqual(requests.count, 5, "中、大两档都可能降到小，需确认最新选择")
+    engine.upscale = .init(lineArt: smaller, disabled: false, degraded: true)
+    XCTAssertEqual(screen.anime4K?.size, .small)
+    XCTAssertEqual(requests.count, 5, "实际降档后不应反复请求")
+    screen.changeAnime4K(.mode(.restore), for: intermediate)
+    XCTAssertEqual(requests.last, .init(mode: .restore, size: .small))
+  }
+
+  func testAnime4KRunningModelCanStepDownWhileLargerModelIsBuilding() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSessionWithUserData(coordinator)
+    let (screen, engine) = partScreen(coordinator, session)
+    defer { screen.stop() }
+    let player = screen.enginePlayer
+    try await engine.waitUntilEngineTakesOver(player)
+    engine.finishReading(chapters: [], route: .software)
+    try await waitUntil { screen.canControlPlayback && player.loadReturnedAt != nil }
+    var requests: [LineArtSettings] = []
+    player.setLineArtForTesting = { requests.append($0); return true }
+    engine.upscale = .init(lineArt: .init(mode: .restoreSoft, size: .medium), disabled: false)
+    let menu = try XCTUnwrap(screen.anime4K)
+    screen.changeAnime4K(.size(.large), for: menu)
+    engine.upscale = .init(lineArt: .init(mode: .restoreSoft, size: .small), disabled: false, degraded: true)
+    XCTAssertEqual(screen.anime4K?.size, .large)
+    screen.changeAnime4K(.mode(.denoise), for: menu)
+    XCTAssertEqual(requests.last, .init(mode: .denoise, size: .large))
+  }
+
+  func testAnime4KRetryRestoresOnlySameFileAndWaitsForItsActualFrame() async throws {
+    let defaults = UserDefaults.standard
+    let previous = defaults.object(forKey: "playbackTuning")
+    defer { defaults.set(previous, forKey: "playbackTuning") }
+    let tuning = PlaybackTuning(upscaling: true, animeMode: .soft)
+    tuning.save()
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSession(coordinator, playbackInfo: #"""
+      {"PlaySessionId":"ps","MediaSources":[
+        {"Id":"main","Container":"mkv","RunTimeTicks":72000000000},
+        {"Id":"alt","Name":"备用","Container":"mp4","RunTimeTicks":72000000000}]}
+      """#)
+    let (screen, engine) = partScreen(coordinator, session, upscaleSupported: true)
+    defer { screen.stop() }
+    let player = screen.enginePlayer
+    let initial = LineArtSettings(mode: .restoreSoft, size: .small)
+    let selected = LineArtSettings(mode: .denoise, size: .large)
+    try await engine.waitUntilEngineTakesOver(player)
+    XCTAssertEqual(engine.requestedLineArt, initial)
+    engine.finishReading(chapters: [], route: .software)
+    engine.hasFirstFrame = true
+    try await waitUntil { screen.canControlPlayback && player.loadReturnedAt != nil }
+    engine.upscale = .init(lineArt: initial, disabled: false)
+    player.setLineArtForTesting = { _ in true }
+    let menu = try XCTUnwrap(screen.anime4K)
+    screen.changeAnime4K(.mode(.denoise), for: menu)
+    screen.changeAnime4K(.size(.large), for: menu)
+    engine.upscale = .init(lineArt: selected, disabled: false)
+    player.clockDidChange(95, status: .playing, hasFirstFrame: true, isSeeking: false, isBuffering: false)
+    let failure = PlaybackFailure(kind: "vodSourceFailed", message: "")
+    session.handleCurrent(.failed(failure))
+    XCTAssertEqual(screen.state, .error)
+    screen.retryPlayback()
+    await coordinator.switchTaskForTesting?.value
+    try await engine.waitUntilEngineTakesOver(player)
+    XCTAssertEqual(session.mediaSource.id, "main")
+    XCTAssertEqual(engine.requestedLineArt, selected)
+    XCTAssertNil(player.anime4K)
+    engine.hasFirstFrame = false
+    engine.finishReading(chapters: [], route: .software)
+    engine.hasFirstFrame = true
+    try await waitUntil { screen.canControlPlayback && player.loadReturnedAt != nil }
+    XCTAssertNil(screen.anime4K)
+    engine.upscale = .init(lineArt: selected, disabled: false)
+    XCTAssertEqual(screen.anime4K?.mode, .denoise)
+    XCTAssertEqual(screen.anime4K?.size, .large)
+    player.clockDidChange(115, status: .playing, hasFirstFrame: true, isSeeking: false, isBuffering: false)
+    session.handleCurrent(.failed(failure))
+    screen.retryPlayback(versionID: "alt")
+    await coordinator.switchTaskForTesting?.value
+    try await engine.waitUntilEngineTakesOver(player)
+    XCTAssertEqual(session.mediaSource.id, "alt")
+    XCTAssertEqual(engine.requestedLineArt, initial)
+    XCTAssertNil(player.anime4K)
+    XCTAssertEqual(PlaybackTuning.read(), tuning)
+  }
+
+  func testAnime4KRejectsStaleMenuAndDoesNotReloadWhenUnavailable() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSessionWithUserData(coordinator)
+    let (screen, engine) = partScreen(coordinator, session)
+    defer { screen.stop() }
+    let player = screen.enginePlayer
+    try await engine.waitUntilEngineTakesOver(player)
+    engine.finishReading(chapters: [])
+    try await waitUntil { screen.canControlPlayback && player.loadReturnedAt != nil }
+    engine.upscale = .init(lineArt: .init(), disabled: false)
+    let old = try XCTUnwrap(screen.anime4K)
+    var calls = 0
+    player.setLineArtForTesting = { _ in calls += 1; return false }
+    screen.changeAnime4K(.size(.large), for: old)
+    XCTAssertEqual(calls, 1)
+    XCTAssertEqual(screen.anime4K, old)
+    XCTAssertEqual(screen.consumePlaybackNotice(), "当前无法调整 Anime4K")
+    engine.upscale = .init(lineArt: .init(), disabled: true)
+    XCTAssertNil(screen.anime4K)
+    let payload = try XCTUnwrap(player.loadedPayload)
+    player.load(payload, startTime: nil, selection: .init())
+    engine.upscale = .init(lineArt: .init(), disabled: false)
+    XCTAssertNil(screen.anime4K)
+    try await engine.waitUntilEngineTakesOver(player)
+    engine.finishReading(chapters: [])
+    try await waitUntil { screen.canControlPlayback && player.loadReturnedAt != nil }
+    engine.upscale = .init(lineArt: .init(), disabled: false)
+    let current = try XCTUnwrap(screen.anime4K)
+    XCTAssertNotEqual(current.generation, old.generation)
+    screen.changeAnime4K(.mode(.soft), for: old)
+    XCTAssertEqual(calls, 1, "上一条目的菜单不能改动新画面")
+    XCTAssertNil(screen.consumePlaybackNotice())
   }
 
   func testMKVPlaysDirectlyWithoutTranscoding() async throws {
@@ -10543,7 +10856,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
       PlaybackFailure(kind: "storageExhausted", message: ""),
       PlaybackFailure(kind: "reloadFailed", message: ""),
       PlaybackFailure(kind: "audioTrackSwitchFailed", message: ""),
-      PlaybackFailure(kind: PlaybackFailureMessage.initializationKind, message: ""),
+      PlaybackFailure(kind: "airPlayReceiverRefused", underlyingCode: -11870, message: ""),
     ]
     let info = #"""
       {"PlaySessionId":"ps","MediaSources":[
@@ -31184,11 +31497,13 @@ extension PlaybackCoordinatorTests {
 
   private func partScreen(
     _ coordinator: PlaybackCoordinator, _ session: PlaybackSession, startupTimeout: Duration? = nil,
+    upscaleSupported: Bool = UpscaleAvailability.isSupported,
     signals: EngineSignalsStandIn? = nil, onSwitchItem: MediaSession.SwitchItem? = nil
   ) -> (MediaSession, EngineSignalsStandIn) {
     let engine = signals ?? EngineSignalsStandIn()
     session.usePlayerForTesting(AetherPlayer(
-      signalsForTesting: engine.signals, canSeek: true, startupTimeout: startupTimeout, openStream: engine.openStream))
+      signalsForTesting: engine.signals, canSeek: true, startupTimeout: startupTimeout,
+      upscaleSupported: upscaleSupported, openStream: engine.openStream))
     let screen = MediaSession(
       session: session, onExit: { coordinator.endSession(session, notice: $0) },
       onSwitchItem: onSwitchItem ?? { coordinator.switchItem($0, in: session, completion: $1) })

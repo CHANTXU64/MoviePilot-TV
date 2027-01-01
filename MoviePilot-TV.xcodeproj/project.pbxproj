@@ -506,9 +506,13 @@
 		D1A0B0C02FB0000100000001 /* XCRemoteSwiftPackageReference "AetherEngine" */ = {
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/superuser404notfound/AetherEngine";
+			traits = (
+				DolbyVisionFelCurves,
+				DolbyVisionStillReshaping,
+			);
 			requirement = {
 				kind = exactVersion;
-				version = 7.86.0;
+				version = 8.0.0;
 			};
 		};
 		D1A0B0C02FB0000100000004 /* XCRemoteSwiftPackageReference "MediaAccessibilityKit" */ = {

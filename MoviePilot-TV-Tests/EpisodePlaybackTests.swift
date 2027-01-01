@@ -358,11 +358,16 @@ final class EpisodePlaybackModelTests: XCTestCase {
     XCTAssertEqual(old.versionRequirementText(rawVersion: nil).summary, "需要 v3.3.2")
     let sections: [SystemViewModel.PlaybackSettingSection] = [
       .init(title: nil, rows: [.inAppPlayback, .discSearchButton]),
-      .init(title: "画面", rows: [.upscalesFullHDVideo, .anime4K, .preferAtmos]),
+      .init(title: "画面", rows: [.upscaling, .dolbyVision]),
       .init(title: "声音", rows: [.losslessSurroundAudio]),
       .init(title: "播放记忆", rows: [.clearMemory]),
       .init(title: nil, rows: [.discMappings]),
     ]
+    let expanded = SystemViewModel.playbackSettingSections(
+      availability: playback(BackendVersion("v3.3.2")), inAppPlaybackEnabled: true, offersDiscSearch: true, upscaling: true)
+    let picture = expanded.first { $0.title == "画面" }
+    XCTAssertEqual(picture?.rows, [.upscaling, .upscaleMode, .preferAtmos, .dolbyVision])
+    XCTAssertEqual(picture?.id, sections[1].id, "展开时保留总开关所在分组的焦点身份")
     let preferences: [SystemViewModel.PlaybackSettingSection] = [
       .init(title: "语言与字幕", rows: [.audioLanguage, .subtitleLanguage, .subtitleMode, .defaultTextStyle]),
       .init(title: "片头片尾", rows: [.skip(.intro), .skip(.credits)]),
@@ -385,7 +390,7 @@ final class EpisodePlaybackModelTests: XCTestCase {
         "关掉应用内播放后播放偏好都不起作用，入口也不显示")
       XCTAssertEqual(
         SystemViewModel.advancedSettingRows(availability: account, inAppPlaybackEnabled: true),
-        [.fastStart, .moviePilotOnly] + diagnostics,
+        [.fastStart, .nativeVideoFrameRecovery, .moviePilotOnly] + diagnostics,
         "支持经 MoviePilot 播放时所有账号都能看到「只使用 MoviePilot 播放」")
       XCTAssertEqual(
         SystemViewModel.playbackSettingRows(availability: account, inAppPlaybackEnabled: false, offersDiscSearch: true), [.inAppPlayback])
@@ -395,7 +400,7 @@ final class EpisodePlaybackModelTests: XCTestCase {
     }
     XCTAssertEqual(
       SystemViewModel.advancedSettingRows(availability: playback(BackendVersion("v3.3.1")), inAppPlaybackEnabled: true),
-      [.fastStart] + diagnostics, "管理员直连可用但后端不支持经 MoviePilot 播放时不显示「只使用 MoviePilot 播放」")
+      [.fastStart, .nativeVideoFrameRecovery] + diagnostics, "管理员直连可用但后端不支持经 MoviePilot 播放时不显示「只使用 MoviePilot 播放」")
     XCTAssertEqual(
       SystemViewModel.playbackSettingRows(availability: playback(BackendVersion("v3.2.5")), inAppPlaybackEnabled: true, offersDiscSearch: true), [.versionRequirement],
       "旧后端只有版本说明，开关打不开")
@@ -407,18 +412,18 @@ final class EpisodePlaybackModelTests: XCTestCase {
     XCTAssertEqual(
       SystemViewModel.playbackSettingRows(
         availability: playback(BackendVersion("v3.2.6")), inAppPlaybackEnabled: true, offersDiscSearch: false),
-      [.inAppPlayback, .upscalesFullHDVideo, .anime4K, .preferAtmos, .losslessSurroundAudio, .clearMemory],
+      [.inAppPlayback, .upscaling, .dolbyVision, .losslessSurroundAudio, .clearMemory],
       "用不了蓝光查找时，查找按钮和目录映射都不列出")
     XCTAssertEqual(
       SystemViewModel.playbackSettingRows(availability: playback(BackendVersion("v3.2.6")), inAppPlaybackEnabled: false, offersDiscSearch: true),
       [.inAppPlayback],
-      "关掉应用内播放后只留应用内播放开关：1080p 上采样和无损环绕声都只作用于应用内播放器")
+      "关掉应用内播放后只留应用内播放开关：超分辨率和无损环绕声都只作用于应用内播放器")
   }
 
   @MainActor
   func testUnavailableUpscalingStillExplainsEachSetting() throws {
     let hint = "系统升级到 tvOS 26 就能用。"
-    for (focus, purpose) in [(SystemSettingsFocus.upscalesFullHDVideo, "电视分辨率"), (.anime4K, "动画算法"), (.preferAtmos, "全景声")] {
+    for (focus, purpose) in [(SystemSettingsFocus.upscaling, "电视分辨率"), (.upscaleMode, "动画算法"), (.preferAtmos, "全景声")] {
       let summary = try XCTUnwrap(focus.upscaleDescription(unavailableHint: nil))
       XCTAssertTrue(summary.contains(purpose))
       XCTAssertEqual(focus.upscaleDescription(unavailableHint: hint), summary + hint)
@@ -447,7 +452,7 @@ final class EpisodePlaybackModelTests: XCTestCase {
   func testLoadOptionsCarryUpscalingOnlyWhereTheStageExists() {
     let options = AetherPlayer.makeLoadOptions(
       payload: emptyLoadPayload(), preferences: TrackSelectionPolicy().loadPreferences(),
-      matchContentEnabled: false, upscalePreference: true)
+      matchContentEnabled: false, tuning: .init(upscaling: true))
     #if targetEnvironment(simulator)
     XCTAssertFalse(options.upscalesFullHDVideo, "模拟器上引擎没有放大阶段，不能把偏好传下去")
     #else
@@ -465,22 +470,26 @@ final class EpisodePlaybackModelTests: XCTestCase {
 
     let off = AetherPlayer.makeLoadOptions(
       payload: emptyLoadPayload(), preferences: TrackSelectionPolicy().loadPreferences(),
-      matchContentEnabled: true, upscalePreference: false)
+      matchContentEnabled: true, upscaleSupported: true, tuning: .init())
     XCTAssertFalse(off.upscalesFullHDVideo)
+    XCTAssertFalse(off.upscalesLowResolutionVideo)
     XCTAssertNil(off.ewaLanczos, "关掉超分时不设 EWA：载入选项只带生效的意图")
     XCTAssertTrue(off.matchContentEnabled)
 
     // 设备支持与否由参数注入，模拟器上也能跑到「支持 + 开」这条正向分支。
     let supported = AetherPlayer.makeLoadOptions(
       payload: emptyLoadPayload(), preferences: TrackSelectionPolicy().loadPreferences(),
-      matchContentEnabled: false, upscalePreference: true, upscaleSupported: true)
+      matchContentEnabled: false, upscaleSupported: true, tuning: .init(upscaling: true))
     XCTAssertTrue(supported.upscalesFullHDVideo)
+    XCTAssertTrue(supported.upscalesLowResolutionVideo)
+    XCTAssertEqual(supported.upscaleScaler, .automatic)
     XCTAssertEqual(supported.ewaLanczos, EWALanczosSettings(), "超分传下去时按引擎默认档位用 EWA Lanczos")
 
     let unsupported = AetherPlayer.makeLoadOptions(
       payload: emptyLoadPayload(), preferences: TrackSelectionPolicy().loadPreferences(),
-      matchContentEnabled: false, upscalePreference: true, upscaleSupported: false)
+      matchContentEnabled: false, upscaleSupported: false, tuning: .init(upscaling: true))
     XCTAssertFalse(unsupported.upscalesFullHDVideo)
+    XCTAssertFalse(unsupported.upscalesLowResolutionVideo)
     XCTAssertNil(unsupported.ewaLanczos, "设备没有放大阶段时不设 EWA")
   }
 
@@ -534,51 +543,54 @@ final class EpisodePlaybackModelTests: XCTestCase {
     XCTAssertFalse(viewModel.losslessSurroundAudio, "重新进入设置页要读到别处改过的值")
   }
 
-  /// 重新进入「播放设置」时重读上采样偏好，不沿用创建视图模型时读到的旧值。
   @MainActor
-  func testReloadPlaybackSettingsPicksUpUpscalePreference() {
-    let key = PlaybackPreferences.upscalesFullHDVideoKey
-    let original = UserDefaults.standard.object(forKey: key)
+  func testUnifiedUpscalingInheritsOldPreferencesAndCanBeDisabledWithoutLosingTheMode() {
+    let defaults = UserDefaults.standard
+    let oldKey = "upscalesFullHDVideo"
+    let tuningKey = "playbackTuning"
+    let original = defaults.object(forKey: oldKey)
+    let originalTuning = defaults.object(forKey: tuningKey)
     defer {
-      if let original {
-        UserDefaults.standard.set(original, forKey: key)
-      } else {
-        UserDefaults.standard.removeObject(forKey: key)
-      }
+      defaults.set(original, forKey: oldKey)
+      defaults.set(originalTuning, forKey: tuningKey)
     }
+    defaults.removeObject(forKey: oldKey)
+    defaults.removeObject(forKey: tuningKey)
+    let model = SystemViewModel(apiService: APIService.isolatedTestingInstance())
+    XCTAssertFalse(model.playbackTuning.upscaling)
 
-    UserDefaults.standard.set(false, forKey: key)
-    let viewModel = SystemViewModel(apiService: APIService.isolatedTestingInstance())
-    XCTAssertFalse(viewModel.upscalesFullHDVideo)
-
-    // 偏好被别处改过：重新进入设置页要读到新值，不能展示陈旧状态。
-    UserDefaults.standard.set(true, forKey: key)
-    viewModel.reloadPlaybackSettings()
-    XCTAssertTrue(viewModel.upscalesFullHDVideo)
-
-    UserDefaults.standard.set(false, forKey: key)
-    viewModel.reloadPlaybackSettings()
-    XCTAssertFalse(viewModel.upscalesFullHDVideo)
-  }
-
-  /// 1080p 上采样开关的默认值与往返：默认关，写入后读得到，关回去也读得到。
-  func testUpscalesFullHDVideoPreferenceDefaultsOffAndRoundTrips() {
-    let key = PlaybackPreferences.upscalesFullHDVideoKey
-    let original = UserDefaults.standard.object(forKey: key)
-    defer {
-      if let original {
-        UserDefaults.standard.set(original, forKey: key)
-      } else {
-        UserDefaults.standard.removeObject(forKey: key)
-      }
+    func loadOptions() -> LoadOptions {
+      AetherPlayer.makeLoadOptions(
+        payload: emptyLoadPayload(), preferences: TrackSelectionPolicy().loadPreferences(),
+        matchContentEnabled: false, upscaleSupported: true)
     }
-    UserDefaults.standard.removeObject(forKey: key)
-    XCTAssertFalse(
-      PlaybackPreferences.upscalesFullHDVideo, "默认关闭，避免默默把 1080p 片源切到软件解码")
-    PlaybackPreferences.setUpscalesFullHDVideo(true)
-    XCTAssertTrue(PlaybackPreferences.upscalesFullHDVideo)
-    PlaybackPreferences.setUpscalesFullHDVideo(false)
-    XCTAssertFalse(PlaybackPreferences.upscalesFullHDVideo)
+    defaults.set(true, forKey: oldKey)
+    model.reloadPlaybackSettings()
+    XCTAssertTrue(model.playbackTuning.upscaling)
+    XCTAssertTrue(loadOptions().upscalesFullHDVideo)
+    XCTAssertTrue(loadOptions().upscalesLowResolutionVideo)
+    model.playbackTuning.upscaling = false
+    XCTAssertFalse(loadOptions().upscalesFullHDVideo, "已保存的关闭选择优先于旧开关")
+
+    defaults.set(false, forKey: oldKey)
+    defaults.set(["animation": "soft", "size": "large", "preferAtmos": true] as [String: Any], forKey: tuningKey)
+    model.reloadPlaybackSettings()
+    XCTAssertTrue(model.playbackTuning.upscaling, "旧版只开了 Anime4K 的用户应保留放大效果")
+    XCTAssertEqual(loadOptions().upscaleScaler, .lineArt)
+    model.playbackTuning.upscaling = false
+    let off = loadOptions()
+    XCTAssertFalse(off.upscalesFullHDVideo)
+    XCTAssertFalse(off.upscalesLowResolutionVideo)
+    XCTAssertFalse(off.upscaleYieldsToAtmos)
+    XCTAssertNil(off.ewaLanczos)
+    XCTAssertEqual(off.upscaleScaler, .automatic)
+    let reopened = SystemViewModel(apiService: APIService.isolatedTestingInstance())
+    XCTAssertFalse(reopened.playbackTuning.upscaling)
+    reopened.playbackTuning.upscaling = true
+    let restored = loadOptions()
+    XCTAssertEqual(restored.upscaleScaler, .lineArt)
+    XCTAssertEqual(restored.lineArt, .init(mode: .restoreSoft, size: .large))
+    XCTAssertTrue(restored.upscaleYieldsToAtmos)
   }
 
   func testBackendVersionGatePolarities() {

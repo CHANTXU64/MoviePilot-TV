@@ -281,11 +281,6 @@ class SystemViewModel: ObservableObject {
     didSet { PlaybackPreferences.setInAppPlaybackEnabled(inAppPlaybackEnabled) }
   }
 
-  /// 1080p 上采样到显示尺寸。引擎为此把会话切到软件解码路径（GPU 每帧多几毫秒），默认关。
-  @Published var upscalesFullHDVideo: Bool = PlaybackPreferences.upscalesFullHDVideo {
-    didSet { PlaybackPreferences.setUpscalesFullHDVideo(upscalesFullHDVideo) }
-  }
-
   /// 要转码的蓝光音轨（TrueHD、DTS-HD 等）用无损多声道输出，默认关（见 `PlaybackPreferences.losslessSurroundAudio`）。
   @Published var losslessSurroundAudio: Bool = PlaybackPreferences.losslessSurroundAudio {
     didSet { PlaybackPreferences.setLosslessSurroundAudio(losslessSurroundAudio) }
@@ -400,9 +395,8 @@ class SystemViewModel: ObservableObject {
     case discSearchButton
     /// 媒体服务器和 MoviePilot 的目录对应关系。普通用户也列出，写明要管理员修改。
     case discMappings
-    /// 1080p 上采样到显示尺寸。只在应用内播放可用时才列出：它只作用于应用内播放器。
-    case upscalesFullHDVideo
-    case anime4K, preferAtmos, fastStart
+    case upscaling, upscaleMode, preferAtmos, dolbyVision
+    case fastStart, nativeVideoFrameRecovery
     /// 无损环绕声。同样只作用于应用内播放器。
     case losslessSurroundAudio
     case skip(PlaybackSkipKind)
@@ -429,23 +423,25 @@ class SystemViewModel: ObservableObject {
   var playbackSettingSections: [PlaybackSettingSection] {
     Self.playbackSettingSections(
       availability: apiService.playbackAvailability, inAppPlaybackEnabled: inAppPlaybackEnabled,
-      offersDiscSearch: apiService.canOfferDiscSearch)
+      offersDiscSearch: apiService.canOfferDiscSearch,
+      upscaling: UpscaleAvailability.resolved(preference: playbackTuning.upscaling))
   }
 
   var playbackSettingRows: [PlaybackSettingRow] {
     playbackSettingSections.flatMap(\.rows)
   }
 
-  /// 当前账号的后端版本不满足要求时只有版本说明，开关打不开；开关关着时，「1080p 上采样」「无损环绕声」都不显示
+  /// 当前账号的后端版本不满足要求时只有版本说明，开关打不开；开关关着时，「超分辨率」「无损环绕声」都不显示
   /// ——它们都只作用于应用内播放器，功能没启用时摆出来没有意义。
   static func playbackSettingSections(
-    availability: InAppPlaybackAvailability, inAppPlaybackEnabled: Bool, offersDiscSearch: Bool
+    availability: InAppPlaybackAvailability, inAppPlaybackEnabled: Bool, offersDiscSearch: Bool, upscaling: Bool = false
   ) -> [PlaybackSettingSection] {
     guard availability.isSupported else { return [.init(title: nil, rows: [.versionRequirement])] }
     guard inAppPlaybackEnabled else { return [.init(title: nil, rows: [.inAppPlayback])] }
     return [
       .init(title: nil, rows: offersDiscSearch ? [.inAppPlayback, .discSearchButton] : [.inAppPlayback]),
-      .init(title: "画面", rows: [.upscalesFullHDVideo, .anime4K, .preferAtmos]),
+      .init(title: "画面", rows: upscaling
+        ? [.upscaling, .upscaleMode, .preferAtmos, .dolbyVision] : [.upscaling, .dolbyVision]),
       .init(title: "声音", rows: [.losslessSurroundAudio]),
       .init(title: "播放记忆", rows: [.clearMemory]),
     ] + (offersDiscSearch ? [.init(title: nil, rows: [.discMappings])] : [])
@@ -477,7 +473,7 @@ class SystemViewModel: ObservableObject {
     availability: InAppPlaybackAvailability, inAppPlaybackEnabled: Bool
   ) -> [PlaybackSettingRow] {
     guard availability.isSupported, inAppPlaybackEnabled else { return [] }
-    var rows: [PlaybackSettingRow] = [.fastStart]
+    var rows: [PlaybackSettingRow] = [.fastStart, .nativeVideoFrameRecovery]
     if availability.backendVersion.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) {
       rows.append(.moviePilotOnly)
     }
@@ -529,8 +525,6 @@ class SystemViewModel: ObservableObject {
     reloadPlaybackMemoryStatus()
     let enabled = PlaybackPreferences.isInAppPlaybackEnabled
     if inAppPlaybackEnabled != enabled { inAppPlaybackEnabled = enabled }
-    let upscales = PlaybackPreferences.upscalesFullHDVideo
-    if upscalesFullHDVideo != upscales { upscalesFullHDVideo = upscales }
     let lossless = PlaybackPreferences.losslessSurroundAudio
     if losslessSurroundAudio != lossless { losslessSurroundAudio = lossless }
     let moviePilotOnly = PlaybackPreferences.moviePilotOnly

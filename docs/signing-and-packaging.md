@@ -4,11 +4,11 @@
 
 ## 升级播放依赖
 
-目前 SwiftPM 通过 [mirrors.json](../MoviePilot-TV.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/configuration/mirrors.json) 将 FFmpegBuild 指向 [包含 libzvbi 0.2.47 的修复包](https://github.com/CHANTXU64/FFmpegBuild/tree/4.2.3)。镜像对之后的依赖解析也有效。
+从 AetherEngine 8.0.0 起，SwiftPM 通过 [FFmpegBuild-SPM](https://github.com/superuser404notfound/FFmpegBuild-SPM) 下载 [FFmpegBuild](https://github.com/superuser404notfound/FFmpegBuild) 发布的框架。4.5.0 的 [构建记录](https://github.com/superuser404notfound/FFmpegBuild/blob/4.5.0/BUILD-INFO.txt) 包含 libzvbi 0.2.47，直接使用上游包。
 
-- 升级 AetherEngine 前，核对其 `Package.swift` 允许的 FFmpegBuild 版本范围、默认特性以及目标包的 `BUILD-INFO.txt`。确认仍包含 [libzvbi 安全修复](https://github.com/zapping-vbi/zvbi/security/advisories/GHSA-v8jc-895h-pqxf)。
-- 上游在允许范围内已提供修复时，移除该条镜像并重新解析。否则先确认 fork 提供了兼容的已修复版本，避免仅更新锁文件。
-- 核对 Xcode 解析日志的实际仓库和 `Package.resolved` 中的版本、提交号。镜像生效时锁文件中的原始 URL 可能不变。同步更新 [第三方许可](../MoviePilot-TV/Models/ThirdPartyNotices.swift)、对应许可原文和 [ThirdPartyNoticesTests](../MoviePilot-TV-Tests/ThirdPartyNoticesTests.swift) 的源码链接检查。
+- 升级 AetherEngine 前，核对其 `Package.swift` 允许的 FFmpegBuild-SPM 版本范围、默认特性以及二进制对应的 `BUILD-INFO.txt`。确认仍包含 [libzvbi 安全修复](https://github.com/zapping-vbi/zvbi/security/advisories/GHSA-v8jc-895h-pqxf)。
+- 核对 Xcode 解析日志和 `Package.resolved` 中的版本、提交号，同步更新[模拟器引擎缓存](../scripts/tvos_engine_cache.py)的依赖和版本检查。
+- 核对[第三方许可](../MoviePilot-TV/Models/ThirdPartyNotices.swift)、许可原文和 [ThirdPartyNoticesTests](../MoviePilot-TV-Tests/ThirdPartyNoticesTests.swift)。FFmpeg 和 libzvbi 的源码链接指向构建框架的 FFmpegBuild 对应标签。
 
 ## YouTube 预告片构建选项
 

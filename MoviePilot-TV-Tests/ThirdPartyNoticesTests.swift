@@ -34,7 +34,7 @@ final class ThirdPartyNoticesTests: XCTestCase {
   /// Package.resolved 里的包 → 清单里的组件名。
   private static let packageNotices: [String: String] = [
     "aetherengine": "AetherEngine",
-    "ffmpegbuild": "FFmpeg",
+    "ffmpegbuild-spm": "FFmpeg",
     "libdovi": "libdovi",
     "kingfisher": "Kingfisher",
     "mediaaccessibilitykit": "MediaAccessibilityKit",
@@ -59,9 +59,13 @@ final class ThirdPartyNoticesTests: XCTestCase {
   func testSourceLinksPointAtTheResolvedPackageVersions() throws {
     let pins = try Self.resolvedPins()
     XCTAssertEqual(pins["aetherengine"], ThirdPartyNotices.aetherEngineVersion)
-    XCTAssertEqual(pins["ffmpegbuild"], ThirdPartyNotices.ffmpegBuildVersion)
-    let zvbi = try XCTUnwrap(ThirdPartyNotices.all.first { $0.name == "libzvbi" })
-    XCTAssertTrue(zvbi.details.contains { $0.contains("CHANTXU64/FFmpegBuild/tree/\(ThirdPartyNotices.ffmpegBuildVersion)") })
+    XCTAssertEqual(pins["ffmpegbuild-spm"], ThirdPartyNotices.ffmpegBuildVersion)
+    for name in ["FFmpeg", "libzvbi"] {
+      let notice = try XCTUnwrap(ThirdPartyNotices.all.first { $0.name == name })
+      XCTAssertTrue(notice.details.contains {
+        $0.contains("superuser404notfound/FFmpegBuild/tree/\(ThirdPartyNotices.ffmpegBuildVersion)")
+      })
+    }
     XCTAssertEqual(pins["swift-libass"], ThirdPartyNotices.swiftLibassVersion)
     let locations = try Self.resolvedLocations()
     let swiftLibassLocation = try XCTUnwrap(locations["swift-libass"])

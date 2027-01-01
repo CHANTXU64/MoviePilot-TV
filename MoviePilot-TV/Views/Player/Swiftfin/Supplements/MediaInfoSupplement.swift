@@ -97,7 +97,7 @@ extension MediaInfoSupplement: @MainActor VideoPlayerSupplement {
             }
             .onChange(of: mediaSession.timelineSeconds, initial: true) { updateEndsAtLabel() }
             .onChange(of: mediaSession.timelineRuntime) { updateEndsAtLabel() }
-            .onChange(of: mediaSession.rate) { updateEndsAtLabel() }
+            .onChange(of: mediaSession.effectiveRate) { updateEndsAtLabel() }
         }
 
         private var fromBeginningButton: some View {
@@ -246,11 +246,11 @@ extension MediaInfoSupplement: @MainActor VideoPlayerSupplement {
                   item.type != .recording,
                   let runtime = mediaSession.timelineRuntime,
                   runtime > .zero,
-                  mediaSession.rate > 0
+                  mediaSession.effectiveRate > 0
             else { return nil }
 
             let remaining = max(runtime - seconds, .zero)
-            let endDate = Date.now.addingTimeInterval(remaining.seconds / mediaSession.rate)
+            let endDate = Date.now.addingTimeInterval(remaining.seconds / mediaSession.effectiveRate)
 
             return L10n.endsAt(endDate.formatted(date: .omitted, time: .shortened))
         }

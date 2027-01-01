@@ -355,22 +355,6 @@ nonisolated enum PlaybackPreferences {
   static let nativeVideoFrameDiagnosticsKey = "playback.nativeVideoFrameDiagnostics"
   #endif
 
-  static let upscalesFullHDVideoKey = "upscalesFullHDVideo"
-  /// 1080p 上采样默认关：引擎为此把会话切到软件解码路径，GPU 每帧多几毫秒，让用户自己权衡。
-  static let defaultUpscalesFullHDVideo = false
-
-  /// 把 SDR 1080p 片源放大到显示尺寸（`LoadOptions.upscalesFullHDVideo`）：缩放比能重复时（到 4K 的 2x）走
-  /// libplacebo 的 EWA Lanczos（见 `AetherPlayer.makeLoadOptions`），其他比例和持续超帧预算回落走可分离 Lanczos-3。
-  /// 引擎按「任一轴大于 1280x720 且不超过 1920x1080」取片源，所以 720p 及以下才真的不受影响；
-  /// HDR、杜比视界、显示尺寸不大于片源、无线 AirPlay 的会话也由引擎另走原路。
-  static var upscalesFullHDVideo: Bool {
-    bool(forKey: upscalesFullHDVideoKey, default: defaultUpscalesFullHDVideo)
-  }
-
-  static func setUpscalesFullHDVideo(_ enabled: Bool) {
-    UserDefaults.standard.set(enabled, forKey: upscalesFullHDVideoKey)
-  }
-
   static let losslessSurroundAudioKey = "losslessSurroundAudio"
   /// 无损环绕声默认关：引擎看不出音响接的是 eARC 还是老 ARC（开着「连续音频连接」时 tvOS 对所有 HDMI 设备都报 32 声道），
   /// 老 ARC 收不了多声道 PCM，开了反而只剩立体声；默认的 E-AC-3 5.1 在任何音响上都有环绕声。

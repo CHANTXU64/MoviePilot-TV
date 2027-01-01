@@ -28,6 +28,9 @@ final class EngineSignalsStandIn {
   @Published var hasFirstFrame = false
   @Published var isSeeking = false
   @Published private(set) var videoRoute: VideoRoute = .none
+  @Published var maxSupportedRate: Float = 2
+  @Published var playbackRate: Float = 1
+  @Published var upscale = AetherPlayer.Upscale(lineArt: nil, disabled: false)
   @Published var activeAudioTrackIndex: Int?
   @Published private(set) var mediaChapters: [ServerChapter] = []
   @Published var discChapters: [ServerChapter] = []
@@ -43,10 +46,12 @@ final class EngineSignalsStandIn {
   @Published var activeSubtitleTrackIndex: Int?
 
   private(set) var requestedAutoplay: Bool?
+  private(set) var requestedLineArt: LineArtSettings?
 
   /// 只替代打开媒体文件这一步，就绪时机、片长和首帧仍由用例分别发布。
   func openStream(_ options: LoadOptions) async throws {
     requestedAutoplay = options.autoplay
+    requestedLineArt = options.upscaleScaler == .lineArt ? options.lineArt : nil
     // 上一段已经就绪也要等新一次发布，避免载入完成时提前确认新段的轨道。
     for await ready in $isSessionReady.dropFirst().values where ready { return }
     try Task.checkCancellation()
@@ -61,6 +66,8 @@ final class EngineSignalsStandIn {
       attachmentReadState: $attachmentReadState.eraseToAnyPublisher(),
       duration: $duration.eraseToAnyPublisher(), hasFirstFrame: $hasFirstFrame.eraseToAnyPublisher(),
       isSeeking: $isSeeking.eraseToAnyPublisher(), videoRoute: $videoRoute.eraseToAnyPublisher(),
+      maxSupportedRate: $maxSupportedRate.eraseToAnyPublisher(), playbackRate: $playbackRate.eraseToAnyPublisher(),
+      upscale: $upscale.eraseToAnyPublisher(),
       activeAudioTrackIndex: $activeAudioTrackIndex.eraseToAnyPublisher(),
       mediaChapters: $mediaChapters.eraseToAnyPublisher(),
       discChapters: $discChapters.eraseToAnyPublisher(), discTitles: $discTitles.eraseToAnyPublisher(),
@@ -72,8 +79,8 @@ final class EngineSignalsStandIn {
   }
 
   /// 首次起播（自动播放）：定下解码方式并发布换算好的章节，会话就绪，然后开始播放。
-  func finishReading(chapters: [ServerChapter]) {
-    settleRoute(chapters: chapters)
+  func finishReading(chapters: [ServerChapter], route: VideoRoute = .loopback) {
+    settleRoute(chapters: chapters, route: route)
     isSessionReady = true
     state = .playing
   }

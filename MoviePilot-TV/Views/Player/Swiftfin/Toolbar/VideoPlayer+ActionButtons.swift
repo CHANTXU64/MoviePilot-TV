@@ -137,6 +137,38 @@ extension VideoPlayer.PlaybackControls.Toolbar {
         }
 
         @ViewBuilder
+        private var anime4KMenu: some View {
+            if let current = mediaSession.anime4K {
+                Menu("Anime4K", systemImage: AppSymbol.anime) {
+                    Section("处理方式") {
+                        Picker("处理方式", selection: Binding(
+                            get: { mediaSession.anime4K?.mode ?? current.mode },
+                            set: { mediaSession.changeAnime4K(.mode($0), for: current) }
+                        )) {
+                            ForEach(PlaybackTuning.Animation.allCases.filter { $0 != .off }, id: \.self) { mode in
+                                Text(mode.title).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.inline)
+                        .labelsHidden()
+                    }
+                    Section("模型大小") {
+                        Picker("模型大小", selection: Binding(
+                            get: { mediaSession.anime4K?.size ?? current.size },
+                            set: { mediaSession.changeAnime4K(.size($0), for: current) }
+                        )) {
+                            ForEach(PlaybackTuning.ModelSize.allCases, id: \.self) { size in
+                                Text(size.title).tag(size)
+                            }
+                        }
+                        .pickerStyle(.inline)
+                        .labelsHidden()
+                    }
+                }
+            }
+        }
+
+        @ViewBuilder
         private var segmentMenuItems: some View {
             if let action = mediaSession.segments.introMenuAction {
                 Button {
@@ -170,6 +202,7 @@ extension VideoPlayer.PlaybackControls.Toolbar {
 
             Menu {
                 VideoScaleMenu()
+                anime4KMenu
                 segmentMenuItems
                 ForEach(
                     barButtons,
@@ -202,6 +235,7 @@ extension VideoPlayer.PlaybackControls.Toolbar {
                 if menuActionButtons.isNotEmpty || mediaSession.segments.hasMenuItems {
                     Menu {
                         VideoScaleMenu()
+                        anime4KMenu
                         segmentMenuItems
                         ForEach(
                             menuActionButtons.subtracting([.videoScale]),
