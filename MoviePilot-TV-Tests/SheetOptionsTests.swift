@@ -322,6 +322,61 @@ final class SheetOptionsTests: XCTestCase {
     XCTAssertEqual(calls, Array(repeating: "PATCH /api/v1" + path, count: 2))
   }
 
+  private func confirmCategoryMove(_ model: DownloadTaskSettingsViewModel, to newPath: String) async -> Bool {
+    _ = await model.save()
+    await stub.holdNext(path)
+    let save = Task { await model.confirm() }
+    await stub.waitForRequest(path: "/api/v1" + path)
+    await stub.respond("/download", json: #"[{"downloader":"A + B","hash":"\#(taskHash)","username":"tester","save_path":"\#(newPath)"}]"#)
+    await stub.resumeHeld()
+    return await save.value
+  }
+
+  func testCategoryMoveRefreshesPathAndKeepsRejectedChanges() async throws {
+    let model = try await makeTask(service())
+    await stub.respond("/download/paths", json: #"[{"download_path":"/tv","save_path":"nas:/tv"}]"#)
+    await model.loadDirectories()
+    model.draft.category = "电影"
+    model.draft.trackers = "udp://example.invalid/announce"
+    await stub.respond(path, json: #"{"success":false,"data":{"downloader":"A + B","hash":"\#(taskHash)","results":[{"operation":"category","success":true},{"operation":"trackers","success":false}]}}"#)
+    let closed = await confirmCategoryMove(model, to: "/movies")
+    XCTAssertFalse(closed)
+    XCTAssertEqual(model.draft.path, "/movies")
+    XCTAssertEqual(model.draft.trackers, "udp://example.invalid/announce")
+
+    model.draft.path = "nas:/tv"
+    _ = await model.save()
+    await stub.respond(path, json: #"{"success":true,"data":{"downloader":"A + B","hash":"\#(taskHash)","results":[{"operation":"save_path","success":true},{"operation":"trackers","success":true}]}}"#)
+    let saved = await model.confirm()
+    XCTAssertTrue(saved)
+    let retry = try await body(path, index: 1)
+    XCTAssertEqual(retry["save_path"] as? String, "nas:/tv")
+    XCTAssertNil(retry["category"])
+  }
+
+  func testCategoryMovePreservesRejectedPath() async throws {
+    let model = try await makeTask(service())
+    await stub.respond("/download/paths", json: #"[{"download_path":"/tv","save_path":"nas:/tv"}]"#)
+    await model.loadDirectories()
+    model.draft.path = "nas:/tv"
+    model.draft.category = "电影"
+    await stub.respond(path, json: #"{"success":false,"data":{"downloader":"A + B","hash":"\#(taskHash)","results":[{"operation":"category","success":true},{"operation":"save_path","success":false}]}}"#)
+    _ = await confirmCategoryMove(model, to: "/movies")
+    XCTAssertEqual(model.draft.path, "nas:/tv")
+    XCTAssertTrue(model.paths.contains { $0.value == "/movies" })
+  }
+
+  func testCategoryMoveRefreshesBeforeClassification() async throws {
+    let model = try await makeTask(service())
+    model.draft.category = "动画"
+    model.mediaCategory = "动画片"
+    await stub.respond(path, json: #"{"success":true,"data":{"downloader":"A + B","hash":"\#(taskHash)","results":[{"operation":"category","success":true}]}}"#)
+    let closed = await confirmCategoryMove(model, to: "/animation")
+    XCTAssertFalse(closed)
+    XCTAssertEqual(model.draft.path, "/animation")
+    XCTAssertEqual(model.mediaCategory, "动画片")
+  }
+
   func testPartialSaveReconcilesMappedPathAndQBLimitSideEffects() async throws {
     let api = service()
     let model = try await makeTask(api)
@@ -757,6 +812,20 @@ final class SheetOptionsTests: XCTestCase {
     XCTAssertNil(settings.message)
     let calls = await stub.calls(under: path)
     XCTAssertTrue(calls.isEmpty)
+  }
+
+  func testRedoWarnsAboutOtherTargetsEvenWithoutSelectedDestination() throws {
+    let history = try JSONDecoder().decode(TransferHistory.self, from: Data(
+      #"{"id":1,"status":false,"src_storage":"nas","src":"/in/a.mkv"}"#.utf8))
+    let model = ReorganizeViewModel(logIds: [1], fileItem: nil, apiService: service())
+    model.prepareSubmission()
+    let blocks = ReorganizeSheet.confirmationBlocks(forms: try XCTUnwrap(model.confirmation),
+      records: [history], sourceTitle: "TMDB", showsRules: false)
+    XCTAssertFalse(blocks.contains { $0.style == .field(label: "可能删除") })
+    let text = blocks.map { String($0.text.characters) }.joined()
+    XCTAssertTrue(text.contains("同一源文件"))
+    XCTAssertTrue(text.contains("目标文件"))
+    XCTAssertTrue(text.contains("不限于"))
   }
 
   func testRedoConfirmationListsOldDestinationsExceptSuccessfulMoves() throws {

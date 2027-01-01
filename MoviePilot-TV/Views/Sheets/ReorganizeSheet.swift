@@ -82,6 +82,9 @@ struct ReorganizeSheet: View {
     guard let form = forms.first else { return [] }
     let cleanup = form.reorganize == true ? "会" : "可能会"
     var blocks = [ReadingBlock("MoviePilot \(cleanup)在入队前清理命中的旧整理记录。")]
+    if form.reorganize == true {
+      blocks.append(ReadingBlock("同一源文件的其他整理记录及其目标文件也可能被删除，范围不限于下方列出的路径。"))
+    }
     if records.contains(where: { $0.redoCleanupPath != nil }) {
       blocks.append(ReadingBlock("即使改选新目录，MoviePilot 也可能在入队前删除旧目标文件，包括上次拒绝覆盖的同名文件。入队失败也不会恢复已删除的文件。"))
     }

@@ -160,25 +160,24 @@ final class DownloadTaskSettingsViewModel: ObservableObject {
           let accepted = Set(receipt.results.filter(\.success).map(\.operation))
           draft.accept(accepted, patch: patch, isQBittorrent: target.isQBittorrent, baseline: &baseline)
           let failed = receipt.results.filter { !$0.success }
-          if failed.isEmpty {
-            if hasClassificationOptions {
-              message = "任务设置已保存。请点「预览归类」核对文件位置。"
-              return false
-            }
-            return true
-          }
+          if failed.isEmpty && !hasClassificationOptions { return true }
           var pathWarning = ""
-          if accepted.contains("save_path") {
-            // 路径映射可能让下载器回传另一个表示。只有读到已变更的同一任务才替换基线。
+          let pathSaved = accepted.contains("save_path")
+          if pathSaved || accepted.contains("category") {
+            // 分类可能自动移动文件。手选路径保存失败时只更新实际位置，保留用户的选择。
             let refreshed = try? await api.fetchDownloading(clientName: target.client.name)
             guard api.isSessionUnchanged(from: session) else { return false }
             if let refreshed, let values = try? target.verify(refreshed, access: api.accessPolicy),
-              let path = values.save_path, !path.isEmpty, path != current.save_path {
+              let path = values.save_path, !path.isEmpty, !pathSaved || path != current.save_path {
               baseline.path = path
-              draft.path = path
+              if patch.save_path == nil || pathSaved { draft.path = path }
             } else {
               pathWarning = " 保存位置尚未核实，请刷新任务后再改路径。"
             }
+          }
+          if failed.isEmpty {
+            message = "任务设置已保存。请点「预览归类」核对文件位置。" + pathWarning
+            return false
           }
           let reason = failed.map { result in
             let name = Self.operationName(result.operation)
