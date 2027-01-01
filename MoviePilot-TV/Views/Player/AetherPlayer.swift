@@ -259,6 +259,8 @@ final class AetherPlayer {
     var hasFirstFrame: AnyPublisher<Bool, Never>
     var isSeeking: AnyPublisher<Bool, Never>
     var videoRoute: AnyPublisher<VideoRoute, Never>
+    var maxSupportedRate: AnyPublisher<Float, Never>
+    var playbackRate: AnyPublisher<Float, Never>
     var activeAudioTrackIndex: AnyPublisher<Int?, Never>
     /// 引擎的 `mediaChapters`，逐条经 `AetherPlayer.fileChapter` 换好。
     var mediaChapters: AnyPublisher<[ServerChapter], Never>
@@ -283,6 +285,7 @@ final class AetherPlayer {
       attachmentReadState: AnyPublisher<AttachmentReadState, Never>,
       duration: AnyPublisher<Double, Never>, hasFirstFrame: AnyPublisher<Bool, Never>,
       isSeeking: AnyPublisher<Bool, Never>, videoRoute: AnyPublisher<VideoRoute, Never>,
+      maxSupportedRate: AnyPublisher<Float, Never>, playbackRate: AnyPublisher<Float, Never>,
       activeAudioTrackIndex: AnyPublisher<Int?, Never>,
       mediaChapters: AnyPublisher<[ServerChapter], Never>,
       discChapters: AnyPublisher<[ServerChapter], Never>, discTitles: AnyPublisher<[PlayerDiscTitle], Never>,
@@ -302,6 +305,8 @@ final class AetherPlayer {
       self.hasFirstFrame = hasFirstFrame
       self.isSeeking = isSeeking
       self.videoRoute = videoRoute
+      self.maxSupportedRate = maxSupportedRate
+      self.playbackRate = playbackRate
       self.activeAudioTrackIndex = activeAudioTrackIndex
       self.mediaChapters = mediaChapters
       self.discChapters = discChapters
@@ -327,6 +332,8 @@ final class AetherPlayer {
         duration: engine.$duration.eraseToAnyPublisher(),
         hasFirstFrame: engine.$hasFirstFrameReadyForDisplay.eraseToAnyPublisher(),
         isSeeking: engine.$isSeeking.eraseToAnyPublisher(), videoRoute: engine.$videoRoute.eraseToAnyPublisher(),
+        maxSupportedRate: engine.$maxSupportedRate.eraseToAnyPublisher(),
+        playbackRate: engine.$playbackRate.eraseToAnyPublisher(),
         activeAudioTrackIndex: engine.$activeAudioTrackIndex.eraseToAnyPublisher(),
         mediaChapters: engine.$mediaChapters
           .map { $0.map { AetherPlayer.fileChapter(name: $0.name, startSeconds: $0.startSeconds) } }
@@ -389,7 +396,6 @@ final class AetherPlayer {
     source: ServerMediaSource? = nil,
     usesEmbeddedSubtitleStyle: Bool = false,
     recognizesBitmapSubtitleText: Bool = false,
-    upscalePreference: Bool = PlaybackPreferences.upscalesFullHDVideo,
     upscaleSupported: Bool = UpscaleAvailability.isSupported,
     losslessAudioPreference: Bool = PlaybackPreferences.losslessSurroundAudio,
     tuning: PlaybackTuning = .read()
@@ -418,11 +424,11 @@ final class AetherPlayer {
     options.matchContentEnabled = matchContentEnabled
     options.recognizesBitmapSubtitleText = recognizesBitmapSubtitleText
     // 当前设备用不了时不传：存量偏好可能是 true，而引擎在这样的平台上仍会把它算成「要放大」并切到软件解码。
-    options.upscalesFullHDVideo = UpscaleAvailability.resolved(
-      preference: upscalePreference, isSupported: upscaleSupported)
-    // Anime4K 覆盖普通的 1080P 放大。只有普通模式使用 EWA Lanczos。
-    if upscaleSupported, tuning.animeMode != .off {
-      options.upscalesLowResolutionVideo = true
+    let upscaling = UpscaleAvailability.resolved(preference: tuning.upscaling, isSupported: upscaleSupported)
+    // 分辨率和缩放算法由引擎按实际画面判断，也覆盖播放中分辨率变化的情况。
+    options.upscalesFullHDVideo = upscaling
+    options.upscalesLowResolutionVideo = upscaling
+    if upscaling, tuning.animeMode != .off {
       options.upscaleScaler = .lineArt
       options.lineArt.mode = switch tuning.animeMode {
       case .restore: .restore
@@ -436,11 +442,10 @@ final class AetherPlayer {
       case .medium: .medium
       case .large: .large
       }
-    } else if options.upscalesFullHDVideo {
+    } else if upscaling {
       options.ewaLanczos = EWALanczosSettings()
     }
-    options.upscaleYieldsToAtmos = tuning.preferAtmos
-      && (options.upscalesFullHDVideo || options.upscalesLowResolutionVideo)
+    options.upscaleYieldsToAtmos = upscaling && tuning.preferAtmos
     if let url = payload.url, let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme) {
       if payload.firstByteTimeout != nil || payload.sizeProbeTimeout != nil {
         let defaults = options.sourceOpenPolicy
@@ -744,7 +749,10 @@ final class AetherPlayer {
   @ObservationIgnored private var loadTask: Task<Void, Never>?
   @ObservationIgnored private var startupTimeout: Duration = .seconds(30)
   @ObservationIgnored private var isUpdateScheduled = false
-  @ObservationIgnored private var rate: Double = 1
+  /// 换集时沿用用户选择。实际速度和可选范围由引擎发布，暂停不重置。
+  private(set) var requestedRate: Double = 1
+  private(set) var playbackRate: Double = 1
+  private(set) var supportedRates: ClosedRange<Double> = 0.5...2
   private struct SeekWaiter {
     let continuation: CheckedContinuation<Bool, Never>
     let timeout: Task<Void, Never>
@@ -1270,8 +1278,13 @@ final class AetherPlayer {
   }
 
   func setRate(_ rate: Double) {
-    self.rate = rate
-    engine.setRate(Float(rate))
+    guard rate.isFinite else { return }
+    requestedRate = min(max(rate, supportedRates.lowerBound), supportedRates.upperBound)
+    applyRequestedRate()
+  }
+
+  private func applyRequestedRate() {
+    engine.setRate(Float(min(requestedRate, supportedRates.upperBound)))
   }
 
   /// 音频偏移（秒），正数让声音晚出。引擎在原生路径上为此原位重载一次。
@@ -1309,11 +1322,6 @@ final class AetherPlayer {
   /// 测试用：当前向引擎声明的字幕前向预读窗口（秒）。
   var subtitleAdvanceSecondsForTesting: Double {
     engine.maximumSubtitleAdvanceSeconds
-  }
-
-  /// 测试用：播放器当前记下的速度，用来确认界面设的倍速真的送到了这一层。
-  var rateForTesting: Double {
-    rate
   }
 
   /// 只有菜单走这个入口。换音轨需要异步重建，不能把请求编号直接当成已选。
@@ -1970,6 +1978,8 @@ final class AetherPlayer {
     }
     // `@Published` 在赋值前发出新值：这里只用传进来的值，或合并到下一轮主线程再读引擎。
     receive(signals.state) { $0.engineStateWillChange(to: $1) }
+    receive(signals.maxSupportedRate) { $0.supportedRates = 0.5...Double($1) }
+    receive(signals.playbackRate) { $0.playbackRate = Double($1) }
     receive(signals.startupProgress) { player, progress in
       player.presentation.startupStage = progress?.stage
       player.active.diagnostics?.record(progress)
@@ -2263,7 +2273,7 @@ final class AetherPlayer {
     #if DEBUG || TESTING
     presentation.discScan = active.discScan
     #endif
-    if rate != 1 { engine.setRate(Float(rate)) }
+    if requestedRate != 1 { applyRequestedRate() }
     if !active.deferredSubtitles.isEmpty { installSubtitleMenu(engine.subtitleTracks) }
     if let source = active.selection.source {
       active.trackMap = PlaybackTrackIndexMap(

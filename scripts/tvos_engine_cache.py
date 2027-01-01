@@ -77,7 +77,7 @@ def prepare(repo, cache, configuration, swift_flags=()):
     project = repo / PROJECT
     project_text = (project / "project.pbxproj").read_text()
     spec = re.search(r'repositoryURL = "https://github.com/superuser404notfound/AetherEngine";'
-                     r'\s*(traits\s*=\s*\(\s*BitstreamMediaClock,\s*\);)?\s*'
+                     r'\s*(?:traits\s*=\s*\(\s*(DolbyVisionStillReshaping|BitstreamMediaClock),\s*\);)?\s*'
                      r'requirement = \{\s*kind = exactVersion;\s*version = 8\.0\.0;', project_text)
     if not spec:
         return None
@@ -87,7 +87,7 @@ def prepare(repo, cache, configuration, swift_flags=()):
     revisions = {p["identity"]: p["state"].get("revision") for p in json.loads(resolved)["pins"]}
     if not REVISIONS.items() <= revisions.items():
         return None
-    package = manifest('.trait(name: "BitstreamMediaClock")' if spec[1] else "")
+    package = manifest(f'.trait(name: "{spec[1]}")' if spec[1] else "")
     # The compiled swiftmodule is only portable within an identical toolchain.
     inputs = [read_tool("git", "-C", str(repo), "rev-parse", "--path-format=absolute", "--git-common-dir"),
               read_tool("xcodebuild", "-version"), read_tool("xcrun", "--sdk", "appletvsimulator",

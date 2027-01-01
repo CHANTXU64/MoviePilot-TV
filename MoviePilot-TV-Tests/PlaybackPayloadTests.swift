@@ -139,7 +139,7 @@ final class PlaybackPayloadTests: XCTestCase {
     let options = AetherPlayer.makeLoadOptions(
       payload: PlaybackPayload(media: .url(try url("http://lan.playback-tests.local/Videos/m1/stream.mkv"))),
       preferences: TrackSelectionPolicy().loadPreferences(), matchContentEnabled: false,
-      upscalePreference: false, losslessAudioPreference: false)
+      losslessAudioPreference: false, tuning: .init())
 
     XCTAssertEqual(options.httpHeaders, [:])
     XCTAssertTrue(options.externalSubtitles.isEmpty)
@@ -149,6 +149,7 @@ final class PlaybackPayloadTests: XCTestCase {
     XCTAssertFalse(options.generatesBackgroundScrubPreviews)
     XCTAssertFalse(options.matchContentEnabled)
     XCTAssertFalse(options.upscalesFullHDVideo)
+    XCTAssertFalse(options.upscalesLowResolutionVideo)
     XCTAssertEqual(options.audioBridgeMode, .surroundCompat)
   }
 

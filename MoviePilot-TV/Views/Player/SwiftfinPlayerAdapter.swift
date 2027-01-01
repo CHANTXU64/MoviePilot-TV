@@ -126,7 +126,7 @@ enum VideoPlayerDefaults {
   static let menuDuplicateWindow: Duration = .milliseconds(80)
   /// 播中缓冲自动露出进度条与慢跳转显示加载转圈前的延迟，避免短暂抖动或本地短跳转闪烁。
   static let activityIndicatorDelay: Duration = .milliseconds(500)
-  static let playbackRates: [Double] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+  static let playbackRates: [Double] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0]
   /// 控制条收起后再按 Menu 是否先确认再退出。
   static let confirmClose = false
   static let supplements: [VideoPlayerSupplementType] = VideoPlayerSupplementType.supportedCases
@@ -177,8 +177,7 @@ final class AetherPlayerAdapter: VideoMediaPlayer, MediaPlayerOffsetProviding {
   }
 
   let displayTitle = "AetherEngine"
-  /// 引擎视频播放最快 2 倍速，不支持倒放。
-  var supportedRates: ClosedRange<Double> { 0.5...2 }
+  var supportedRates: ClosedRange<Double> { player.supportedRates }
 
   var videoState: VideoPlaybackState {
     VideoPlaybackState(videoSize: player.videoSize)
@@ -259,8 +258,9 @@ final class MediaSession {
   }
   var commandError: String?
 
-  var rate: Double = 1 {
-    didSet { enginePlayer.setRate(effectiveRate) }
+  var rate: Double {
+    get { enginePlayer.requestedRate }
+    set { enginePlayer.setRate(newValue) }
   }
 
   /// 就绪、可跳转、缓冲与时长，值变化时才更新。
@@ -378,10 +378,12 @@ final class MediaSession {
     return playbackNotice
   }
 
-  var effectiveRate: Double {
-    let range = playerAdapter.supportedRates
-    return min(max(rate, range.lowerBound), range.upperBound)
+  var availableRates: [Double] {
+    let supported = playerAdapter.supportedRates
+    return VideoPlayerDefaults.playbackRates.filter(supported.contains)
   }
+
+  var effectiveRate: Double { enginePlayer.playbackRate }
 
   /// 所播文件的片长（见 `PlaybackDuration`）：起播后以播放器读到的为准，之前用所选片源的。
   /// 片头片尾和引擎定位只用当前文件的时间。整片进度和章节卡片的时间由 timeline 换算。
@@ -554,7 +556,6 @@ final class MediaSession {
     playbackNotice = nil
     if sameSource { slowSource.update(.interrupted) } else { slowSource.reset() }
     prepareItem(previous: sameSource ? playbackItem : nil)
-    enginePlayer.setRate(effectiveRate)
     observedPosition = .seconds(session.startSeconds)
     session.start(autoplay: playbackRequestStatus == .playing) { [weak playbackItem] parts in
       playbackItem?.parts = parts

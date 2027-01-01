@@ -18,7 +18,7 @@ nonisolated struct PlaybackMediaInfo: Equatable {
     var decoding: String?
     /// 电视此刻显示的动态范围；电视还没确认时为 nil，不拿片源的格式充数。
     var output: String?
-    /// 「1080P 超分」正在放大到的尺寸；这部片没有放大时为 nil。
+    /// 「超分辨率」正在放大到的尺寸；这部片没有放大时为 nil。
     var upscale: String?
   }
 

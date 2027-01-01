@@ -28,6 +28,8 @@ final class EngineSignalsStandIn {
   @Published var hasFirstFrame = false
   @Published var isSeeking = false
   @Published private(set) var videoRoute: VideoRoute = .none
+  @Published var maxSupportedRate: Float = 2
+  @Published var playbackRate: Float = 1
   @Published var activeAudioTrackIndex: Int?
   @Published private(set) var mediaChapters: [ServerChapter] = []
   @Published var discChapters: [ServerChapter] = []
@@ -61,6 +63,7 @@ final class EngineSignalsStandIn {
       attachmentReadState: $attachmentReadState.eraseToAnyPublisher(),
       duration: $duration.eraseToAnyPublisher(), hasFirstFrame: $hasFirstFrame.eraseToAnyPublisher(),
       isSeeking: $isSeeking.eraseToAnyPublisher(), videoRoute: $videoRoute.eraseToAnyPublisher(),
+      maxSupportedRate: $maxSupportedRate.eraseToAnyPublisher(), playbackRate: $playbackRate.eraseToAnyPublisher(),
       activeAudioTrackIndex: $activeAudioTrackIndex.eraseToAnyPublisher(),
       mediaChapters: $mediaChapters.eraseToAnyPublisher(),
       discChapters: $discChapters.eraseToAnyPublisher(), discTitles: $discTitles.eraseToAnyPublisher(),

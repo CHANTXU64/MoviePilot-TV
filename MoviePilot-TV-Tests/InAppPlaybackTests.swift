@@ -4574,27 +4574,64 @@ final class PlaybackCoordinatorTests: XCTestCase {
       session: session, onExit: { _ in }, onSwitchItem: { _, completion in completion(.discarded) })
     defer { coordinator.endSession(session) }
 
-    let engineRange: ClosedRange<Double> = 0.5 ... 2
-    XCTAssertEqual(
-      VideoPlayerDefaults.playbackRates,
-      [0.5, 0.75, 1.0, 1.25, 1.5, 2.0],
-      "菜单固定六档；少一档或多一档都是产品行为变化")
-    XCTAssertTrue(
-      VideoPlayerDefaults.playbackRates.allSatisfy(engineRange.contains),
-      "菜单里的倍速都要在引擎范围内")
-
-    for rate in VideoPlayerDefaults.playbackRates {
+    let player = screen.enginePlayer
+    defer { player.stop() }
+    let nativeRates = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
+    XCTAssertEqual(screen.availableRates, nativeRates)
+    for rate in nativeRates {
       screen.rate = rate
-      XCTAssertEqual(screen.effectiveRate, rate, "\(rate) 应原样生效")
-      XCTAssertEqual(screen.enginePlayer.rateForTesting, rate, "\(rate) 应送到播放器")
+      XCTAssertEqual(screen.effectiveRate, rate, "菜单勾选应跟随引擎实际倍速")
     }
+    screen.rate = 3
+    XCTAssertEqual(screen.effectiveRate, 2)
+    screen.rate = 0.1
+    XCTAssertEqual(screen.effectiveRate, 0.5)
+    screen.rate = 1
 
-    screen.rate = engineRange.upperBound + 1
-    XCTAssertEqual(screen.effectiveRate, engineRange.upperBound, "超过引擎上限时夹到上限")
-    XCTAssertEqual(screen.enginePlayer.rateForTesting, engineRange.upperBound, "播放器收到的是夹后的值")
-    screen.rate = engineRange.lowerBound - 0.4
-    XCTAssertEqual(screen.effectiveRate, engineRange.lowerBound, "低于引擎下限时夹到下限")
-    XCTAssertEqual(screen.enginePlayer.rateForTesting, engineRange.lowerBound, "播放器收到的是夹后的值")
+    // playback-rate-vp9.mkv 是 3 秒 64×64 的蓝色画面和静音 AAC，VP9 固定使用软件播放路径。
+    let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "playback-rate-vp9", withExtension: "mkv"))
+    player.load(.init(media: .url(url)), startTime: nil, selection: .init(), autoplay: false)
+    try await waitUntil { player.loadReturnedAt != nil && player.status == .paused }
+    XCTAssertEqual(screen.availableRates, nativeRates + [2.5, 3])
+    for rate in [2.5, 3.0] {
+      screen.rate = rate
+      XCTAssertEqual(screen.effectiveRate, rate)
+      XCTAssertEqual(player.status, .paused)
+    }
+    player.stop(keepsDisplayMode: true)
+    XCTAssertEqual(screen.availableRates, nativeRates)
+    XCTAssertEqual(screen.effectiveRate, 1)
+    player.load(.init(media: .url(url)), startTime: nil, selection: .init(), autoplay: false)
+    try await waitUntil { player.loadReturnedAt != nil && player.status == .paused }
+    XCTAssertEqual(screen.availableRates, nativeRates + [2.5, 3])
+    XCTAssertEqual(screen.effectiveRate, 3, "再次载入支持的片源时恢复用户选择")
+  }
+
+  func testPlaybackRateFollowsEngineWhenRebuildLowersRateLimit() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let session = try await startEpisodeSessionWithUserData(coordinator)
+    let (screen, engine) = partScreen(coordinator, session)
+    defer { screen.stop() }
+    try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
+    engine.maxSupportedRate = 3
+    engine.becomeReadyPaused()
+    try await waitUntil { screen.enginePlayer.loadReturnedAt != nil }
+    screen.rate = 3
+    engine.playbackRate = 3
+    XCTAssertEqual(screen.availableRates.suffix(2), [2.5, 3])
+    XCTAssertEqual(screen.effectiveRate, 3)
+
+    engine.beginAudioReload()
+    engine.maxSupportedRate = 2
+    engine.playbackRate = 2
+    engine.finishReopen(chapters: [])
+    XCTAssertEqual(screen.availableRates, [0.5, 0.75, 1, 1.25, 1.5, 2])
+    XCTAssertEqual(screen.rate, 3, "保留用户选择，供下一条目恢复")
+    XCTAssertEqual(screen.effectiveRate, 2, "当前菜单和预计结束时间应跟随引擎")
+    engine.maxSupportedRate = 3
+    XCTAssertEqual(screen.effectiveRate, 2, "上限变化不等于当前速度已经变化")
+    engine.playbackRate = 2.5
+    XCTAssertEqual(screen.effectiveRate, 2.5)
   }
 
   func testMKVPlaysDirectlyWithoutTranscoding() async throws {

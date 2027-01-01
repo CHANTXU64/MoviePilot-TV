@@ -6,14 +6,19 @@ import XCTest
 @MainActor
 final class PlaybackTuningTests: XCTestCase {
   private func options(
-    _ tuning: PlaybackTuning, supported: Bool = true, upscale: Bool = false,
+    _ tuning: PlaybackTuning, supported: Bool = true,
     url: URL = URL(string: "https://example.invalid/movie.mkv")!
   ) -> LoadOptions {
     AetherPlayer.makeLoadOptions(
       payload: PlaybackPayload(media: .url(url), headers: ["X-Test": "value"]),
       preferences: TrackSelectionPolicy().loadPreferences(), matchContentEnabled: false,
-      upscalePreference: upscale, upscaleSupported: supported, losslessAudioPreference: true,
+      upscaleSupported: supported, losslessAudioPreference: true,
       tuning: tuning)
+  }
+
+  func testDolbyVisionStillDecoderIsLinkedWithoutBackgroundPreviewRequests() {
+    XCTAssertTrue(AetherEngine.OptionalComponent.dolbyVisionStillReshaping.isBuiltIn)
+    XCTAssertFalse(options(.init()).generatesBackgroundScrubPreviews)
   }
 
   func testOnlyHTTPUsesPromptStartAndBoundedByteSharing() {
@@ -42,24 +47,25 @@ final class PlaybackTuningTests: XCTestCase {
     let sizes: [PlaybackTuning.ModelSize: LineArtSettings.Size] = [.small: .small, .medium: .medium, .large: .large]
     for (mode, expectedMode) in modes {
       for (size, expectedSize) in sizes {
-        let tuning = PlaybackTuning(animeMode: mode, modelSize: size, preferAtmos: true)
-        let result = options(tuning, upscale: true)
+        let tuning = PlaybackTuning(upscaling: true, animeMode: mode, modelSize: size, preferAtmos: true)
+        let result = options(tuning)
+        XCTAssertTrue(result.upscalesFullHDVideo)
         XCTAssertTrue(result.upscalesLowResolutionVideo)
         XCTAssertEqual(result.upscaleScaler, .lineArt)
         XCTAssertEqual(result.lineArt, .init(mode: expectedMode, size: expectedSize))
         XCTAssertNil(result.ewaLanczos)
         XCTAssertTrue(result.upscaleYieldsToAtmos)
-        let unavailable = options(tuning, supported: false, upscale: true)
+        let unavailable = options(tuning, supported: false)
         XCTAssertFalse(unavailable.upscalesFullHDVideo)
         XCTAssertFalse(unavailable.upscalesLowResolutionVideo)
         XCTAssertFalse(unavailable.upscaleYieldsToAtmos)
       }
     }
-    let standard = options(.init(preferAtmos: true), upscale: true)
+    let standard = options(.init(upscaling: true, preferAtmos: true))
     XCTAssertNotNil(standard.ewaLanczos)
     XCTAssertTrue(standard.upscaleYieldsToAtmos)
     XCTAssertFalse(options(.init(preferAtmos: true)).upscaleYieldsToAtmos)
-    XCTAssertFalse(options(.init(), upscale: true).upscaleYieldsToAtmos)
+    XCTAssertFalse(options(.init(upscaling: true)).upscaleYieldsToAtmos)
   }
 
   func testSharedIndicatorsRespectAccountCountAndEditablePlaybackSettings() {
@@ -72,11 +78,11 @@ final class PlaybackTuningTests: XCTestCase {
         upscaleSupported: upscale)
     }
 
-    for item: SystemSettingsFocus in [.anime4K, .preferAtmos, .fastStart, .discSearchButton] {
+    for item: SystemSettingsFocus in [.upscaling, .upscaleMode, .preferAtmos, .fastStart, .discSearchButton] {
       XCTAssertTrue(marked(item), "\(item) 的变更会影响所有账号")
       XCTAssertFalse(marked(item, accounts: 1))
     }
-    for item: SystemSettingsFocus in [.upscalesFullHDVideo, .anime4K, .preferAtmos] {
+    for item: SystemSettingsFocus in [.upscaling, .upscaleMode, .preferAtmos] {
       XCTAssertFalse(marked(item, upscale: false), "设备不支持时只显示说明")
     }
     XCTAssertTrue(marked(.fastStart, upscale: false))
@@ -94,7 +100,12 @@ final class PlaybackTuningTests: XCTestCase {
     let defaults = UserDefaults.standard
     let key = "playbackTuning"
     let original = defaults.object(forKey: key)
-    defer { defaults.set(original, forKey: key) }
+    let previous = defaults.object(forKey: "upscalesFullHDVideo")
+    defer {
+      defaults.set(original, forKey: key)
+      defaults.set(previous, forKey: "upscalesFullHDVideo")
+    }
+    defaults.removeObject(forKey: "upscalesFullHDVideo")
     defaults.set(["animation": "unknown", "fastStart": "no", "shareSourceBytes": false] as [String: Any], forKey: key)
     let model = SystemViewModel(apiService: APIService.isolatedTestingInstance())
     XCTAssertEqual(model.playbackTuning, PlaybackTuning())
@@ -105,6 +116,7 @@ final class PlaybackTuningTests: XCTestCase {
     XCTAssertTrue(initial.vodStartsPromptly)
     XCTAssertTrue(initial.boundsResumedHeadFetch)
     XCTAssertTrue(initial.sharesSourceBytes, "过期的缓存偏好不能关闭同一次播放内的复用")
+    model.playbackTuning.upscaling = true
     model.playbackTuning.animeMode = .soft
     model.playbackTuning.modelSize = .large
     model.playbackTuning.fastStart = false

@@ -1967,12 +1967,12 @@ struct SystemView: View {
       .focused($focusedItem, equals: focus)
   }
 
-  private var animationMenu: some View {
+  private var upscaleModeMenu: some View {
     let tuning = viewModel.playbackTuning
     return Menu {
       Picker("处理方式", selection: $viewModel.playbackTuning.animeMode) {
         ForEach(PlaybackTuning.Animation.allCases, id: \.self) { mode in
-          Text(mode.title).tag(mode)
+          Text(mode == .off ? mode.title : "Anime4K · \(mode.title)").tag(mode)
         }
       }
       .pickerStyle(.inline)
@@ -1985,11 +1985,11 @@ struct SystemView: View {
         .pickerStyle(.menu)
       }
     } label: {
-      let value = tuning.animeMode == .off ? "关闭" : "\(tuning.animeMode.title) · \(tuning.modelSize.title)"
-      row("Anime4K 动画超分", value: value, isShared: isShared(.anime4K))
+      let value = tuning.animeMode == .off ? "标准" : "Anime4K · \(tuning.animeMode.title) · \(tuning.modelSize.title)"
+      row("超分模式", value: value, isShared: isShared(.upscaleMode))
     }
     .menuOrder(.fixed)
-    .focused($focusedItem, equals: .anime4K)
+    .focused($focusedItem, equals: .upscaleMode)
   }
 
   private var playbackPage: some View {
@@ -2055,33 +2055,27 @@ struct SystemView: View {
       } else {
         readOnlySettingRow("蓝光目录映射", value: "仅管理员可修改", focus: .discMappings)
       }
-    case .upscalesFullHDVideo:
+    case .upscaling:
       if UpscaleAvailability.isSupported {
-        Toggle(
-          isOn: Binding(
-            get: { viewModel.upscalesFullHDVideo },
-            set: { viewModel.upscalesFullHDVideo = $0 }
-          )
-        ) {
-          SettingTitle("1080P 超分", isShared: isShared(.upscalesFullHDVideo))
-        }
-        .font(.body.bold())
-        .focused($focusedItem, equals: .upscalesFullHDVideo)
+        playbackToggle("超分辨率", isOn: $viewModel.playbackTuning.upscaling, focus: .upscaling)
       } else {
-        unavailableUpscaleRow("1080P 超分", focus: .upscalesFullHDVideo)
+        unavailableUpscaleRow("超分辨率", focus: .upscaling)
       }
-    case .anime4K:
-      if UpscaleAvailability.isSupported {
-        animationMenu
-      } else {
-        unavailableUpscaleRow("Anime4K 动画超分", focus: .anime4K)
-      }
+    case .upscaleMode:
+      upscaleModeMenu
     case .preferAtmos:
-      if UpscaleAvailability.isSupported {
-        playbackToggle("超分时优先保留全景声", isOn: $viewModel.playbackTuning.preferAtmos, focus: .preferAtmos)
-      } else {
-        unavailableUpscaleRow("超分时优先保留全景声", focus: .preferAtmos)
+      Menu {
+        Picker("超分与全景声", selection: $viewModel.playbackTuning.preferAtmos) {
+          Text("优先超分").tag(false)
+          Text("优先全景声").tag(true)
+        }
+        .pickerStyle(.inline)
+      } label: {
+        row("超分与全景声", value: viewModel.playbackTuning.preferAtmos ? "优先全景声" : "优先超分",
+          isShared: isShared(.preferAtmos))
       }
+      .menuOrder(.fixed)
+      .focused($focusedItem, equals: .preferAtmos)
     case .fastStart:
       playbackToggle("快速起播和续播", isOn: $viewModel.playbackTuning.fastStart, focus: .fastStart)
     case .losslessSurroundAudio:
@@ -2586,7 +2580,7 @@ struct SystemView: View {
         return playbackVersionRequirement.detail + "按一下重新检查。"
       }
       return viewModel.inAppPlaybackDescription
-    case .upscalesFullHDVideo, .anime4K, .preferAtmos:
+    case .upscaling, .upscaleMode, .preferAtmos:
       return focusedItem.upscaleDescription(unavailableHint: UpscaleAvailability.isSupported ? nil : upscaleUnavailableHint)
     case .fastStart:
       return "尝试缩短网络点播起播和跳转后的等待。部分服务器会多一次请求，变慢或出现卡顿时可关闭。"
@@ -3067,7 +3061,7 @@ enum SystemSettingsFocus: Hashable {
       return tmdbDetailSupported
     case .inAppPlayback:
       return playbackSupported
-    case .upscalesFullHDVideo, .anime4K, .preferAtmos:
+    case .upscaling, .upscaleMode, .preferAtmos:
       return upscaleSupported
     default:
       return false
@@ -3077,12 +3071,12 @@ enum SystemSettingsFocus: Hashable {
   func upscaleDescription(unavailableHint: String?) -> String? {
     let summary: String
     switch self {
-    case .upscalesFullHDVideo:
-      summary = "把 1080P SDR 影片放大到电视分辨率。开启 Anime4K 时优先用动画算法。超分会增加功耗，也可能影响全景声。"
-    case .anime4K:
-      summary = "用动画算法放大 1080P 及以下的 SDR 影片，真人影片也会受影响。模型越大越耗电，处理不及时会自动降低档位。"
+    case .upscaling:
+      summary = "自动把适合的 SDR 影片放大到电视分辨率，下次播放时生效。超分会改变解码方式、增加功耗，也可能影响全景声。"
+    case .upscaleMode:
+      summary = "标准模式适合日常观看。Anime4K 使用动画算法，也会影响真人影片。模型越大越耗电，处理不及时会自动降低档位。"
     case .preferAtmos:
-      summary = "起播音轨含杜比数字增强版全景声时，若超分会损失全景声，就跳过超分。中途换轨不重新判断。"
+      summary = "当超分会让起播音轨失去杜比全景声时，选择要保留的效果。中途换轨不重新判断。"
     default:
       return nil
     }
@@ -3136,8 +3130,8 @@ enum SystemSettingsFocus: Hashable {
   case playbackSettings
   case playbackPreferences
   case inAppPlayback
-  case upscalesFullHDVideo
-  case anime4K, preferAtmos, fastStart
+  case upscaling
+  case upscaleMode, preferAtmos, fastStart
   #if DEBUG || TESTING
   case discScanDiagnostics, nativeVideoFrameDiagnostics
   #endif
