@@ -22,12 +22,11 @@ final class EpisodeEntryTests: XCTestCase {
       canCancelTrial: canCancel)
   }
 
-  // MARK: 按下与长按
+  // MARK: 按下与播放键
 
-  func testPlayableEpisodePlaysOnSelectAndOffersPlayInTheMenu() {
+  func testPlayableEpisodePlaysOnSelectAndOffersPlayInThePanel() {
     let playable = entry(.playable(server: "客厅"))
     XCTAssertEqual(playable.primaryAction, .play)
-    XCTAssertEqual(playable.menuActions, [.play, .details])
     XCTAssertEqual(playable.cardStatus, .playable)
     XCTAssertNil(playable.notPlayableMessage)
     XCTAssertEqual(playable.panel.buttons, [.play])
@@ -63,7 +62,6 @@ final class EpisodeEntryTests: XCTestCase {
   func testEpisodeNotOnServerOpensThePanelAndOffersTrial() {
     let missing = entry(.notOnServer)
     XCTAssertEqual(missing.primaryAction, .openPanel)
-    XCTAssertEqual(missing.menuActions, [.startTrial, .details])
     XCTAssertNil(missing.cardStatus, "不在库是常态，卡片上不标")
     XCTAssertEqual(missing.panel.buttons, [.startTrial(isRetry: false)])
     XCTAssertEqual(missing.panel.headline, "服务器上没有这一集")
@@ -76,7 +74,6 @@ final class EpisodeEntryTests: XCTestCase {
     for availability in [EpisodeAvailability.failed("连不上“客厅”"), .unidentifiable(.missingEpisodeID)] {
       let unsure = entry(availability)
       XCTAssertFalse(unsure.canStartTrial, "\(availability)")
-      XCTAssertEqual(unsure.menuActions, [.details], "\(availability)")
       XCTAssertEqual(unsure.panel.trialNote, "确认服务器上没有这一集后才能试看", "\(availability)")
       XCTAssertEqual(unsure.panel.message, availability.statusText?.joined, "\(availability)")
       XCTAssertEqual(unsure.panel.tone, .caution, "\(availability)")
@@ -96,12 +93,11 @@ final class EpisodeEntryTests: XCTestCase {
 
   func testUnidentifiedFilesOnTheServerStillAllowATrialAfterExplainingInThePanel() {
     // 服务器上有文件认不出是哪一集，这一集可能就在里面：角上照样提示，但不把这一集挡住；
-    // 先在面板里说明再给「试看」，长按菜单不放，免得绕过说明。
+    // 先在面板里说明再给「试看」。
     let unmatched = entry(.unmatched(server: "客厅"))
     XCTAssertEqual(unmatched.cardStatus, .attention)
     XCTAssertTrue(unmatched.canStartTrial)
     XCTAssertEqual(unmatched.primaryAction, .openPanel)
-    XCTAssertEqual(unmatched.menuActions, [.details])
     XCTAssertEqual(unmatched.panel.buttons, [.startTrial(isRetry: false), .recheck])
     XCTAssertEqual(unmatched.panel.headline, "这一集可能已经入库")
     XCTAssertEqual(unmatched.panel.detail, "有文件认不出是哪一集，刷新元数据后再检查")
@@ -131,7 +127,6 @@ final class EpisodeEntryTests: XCTestCase {
       ended.panel.message, note + "。没有找到符合试看规则的资源，可以在设置里调整试看订阅规则后重新试看",
       "上一次试看结束了，重新试看前也要先说明")
     XCTAssertEqual(ended.panel.buttons, [.startTrial(isRetry: true), .recheck])
-    XCTAssertEqual(ended.menuActions, [.details])
 
     let unsupported = entry(.unmatched(server: "客厅"), block: .unsupported("试看需要管理员账号"))
     XCTAssertFalse(unsupported.canStartTrial)
@@ -141,16 +136,14 @@ final class EpisodeEntryTests: XCTestCase {
   }
 
   func testUnsupportedOrUnairedEpisodesShowADisabledTrialWithTheReason() {
-    // 用不了也把「试看」灰着放在面板里，让用户知道有这个功能、缺的是什么；长按菜单只列能做的。
+    // 用不了也把「试看」灰着放在面板里，让用户知道有这个功能、缺的是什么。
     let unsupported = entry(.notOnServer, block: .unsupported("试看需要 MoviePilot v3.2.10 或更高版本"))
-    XCTAssertEqual(unsupported.menuActions, [.details])
     XCTAssertEqual(unsupported.panel.buttons, [.trialUnavailable(isRetry: false)])
     XCTAssertEqual(unsupported.panel.trialNote, "试看需要 MoviePilot v3.2.10 或更高版本")
     XCTAssertEqual(unsupported.panel.defaultButtonIndex, 0, "只有用不了的「试看」时焦点也给它，按下说明原因")
     XCTAssertEqual(unsupported.panel.message, EpisodeAvailability.notOnServerMessage)
 
     let unaired = entry(.notOnServer, block: .notAired("2099-01-01"))
-    XCTAssertEqual(unaired.menuActions, [.details])
     XCTAssertEqual(unaired.panel.buttons, [.trialUnavailable(isRetry: false)])
     XCTAssertNil(unaired.panel.trialNote, "说明里已经写了播出日期")
     XCTAssertEqual(unaired.panel.message, "服务器上没有这一集。这一集 2099-01-01 播出，播出后才能试看")
@@ -194,7 +187,6 @@ final class EpisodeEntryTests: XCTestCase {
     XCTAssertEqual(
       downloading.cardStatus,
       .trialInProgress(EpisodeEntry.TrialIndicator(label: "下载中", percentage: 42, stage: .download)))
-    XCTAssertEqual(downloading.menuActions, [.cancelTrial(subscriptionID: 81), .details])
     XCTAssertEqual(downloading.panel.buttons, [.cancelTrial(subscriptionID: 81)])
     XCTAssertEqual(downloading.panel.detail, "正在下载 42%，下完还要整理和入库才能播放")
     XCTAssertFalse(downloading.canStartTrial)
@@ -365,7 +357,7 @@ final class EpisodeEntryTests: XCTestCase {
     let restored = entry(.notOnServer, trial: trial(subscriptionID: 81))
     XCTAssertEqual(
       restored.cardStatus, .trialInProgress(EpisodeEntry.TrialIndicator(label: "试看中", percentage: nil, stage: nil)))
-    XCTAssertEqual(restored.menuActions, [.cancelTrial(subscriptionID: 81), .details])
+    XCTAssertEqual(restored.panel.buttons, [.cancelTrial(subscriptionID: 81)])
   }
 
   func testAQueryFailureWhileOnlyFollowingTheDownloadKeepsShowingTheTrialInProgress() {
@@ -375,7 +367,6 @@ final class EpisodeEntryTests: XCTestCase {
     XCTAssertEqual(
       following.cardStatus, .trialInProgress(EpisodeEntry.TrialIndicator(label: "试看中", percentage: nil, stage: nil)))
     XCTAssertFalse(following.canStartTrial)
-    XCTAssertEqual(following.menuActions, [.details])
     XCTAssertEqual(following.panel.detail, "暂时无法确认试看进度")
     XCTAssertEqual(following.panel.buttons, [], "订阅已经删了，没有可取消的")
   }
@@ -395,13 +386,12 @@ final class EpisodeEntryTests: XCTestCase {
     // 永久失败已经有了结局，删除订阅还没成功、后台接着收尾：不再提供取消。
     let cleaning = entry(.notOnServer, trial: trial(.concluded(.failed("集数对不上")), subscriptionID: 81))
     XCTAssertEqual(cleaning.cardStatus, .trialStopped(.failed("集数对不上")))
-    XCTAssertFalse(cleaning.menuActions.contains(.cancelTrial(subscriptionID: 81)))
+    XCTAssertFalse(cleaning.panel.buttons.contains(.cancelTrial(subscriptionID: 81)))
   }
 
   func testStartingKeepsTheTrialButtonInPlaceUntilTheResultArrives() {
     let starting = entry(.notOnServer, trial: trial(starting: true))
     XCTAssertEqual(starting.panel.buttons, [.startTrial(isRetry: false)], "按钮留在原位显示加载中")
-    XCTAssertEqual(starting.menuActions, [.details], "发起中不能再发起")
     XCTAssertEqual(
       starting.cardStatus,
       .trialInProgress(EpisodeEntry.TrialIndicator(label: "正在发起试看", percentage: nil, stage: nil)))
@@ -414,14 +404,12 @@ final class EpisodeEntryTests: XCTestCase {
       cancelling.cardStatus,
       .trialInProgress(EpisodeEntry.TrialIndicator(label: "正在取消试看", percentage: nil, stage: nil)))
     XCTAssertEqual(cancelling.notPlayableMessage, "正在取消试看")
-    XCTAssertEqual(cancelling.menuActions, [.details])
     XCTAssertEqual(cancelling.panel.detail, EpisodeTrialHoldNotice.cancellingMessage)
     XCTAssertEqual(cancelling.panel.buttons, [])
   }
 
   func testNonAdminCannotCancel() {
     let watching = entry(.notOnServer, trial: trial(.searching, subscriptionID: 81), canCancel: false)
-    XCTAssertEqual(watching.menuActions, [.details])
     XCTAssertEqual(watching.panel.buttons, [])
   }
 
@@ -479,7 +467,6 @@ final class EpisodeEntryTests: XCTestCase {
       XCTAssertNil(item.notPlayableMessage)
       XCTAssertEqual(item.primaryAction, .openPanel)
       XCTAssertEqual(item.playPauseAction, .openPanel)
-      XCTAssertEqual(item.menuActions, [.details])
       XCTAssertEqual(item.panel.buttons, [.recheck, .play])
       XCTAssertTrue(item.panel.proceedsDespiteWarning)
       XCTAssertEqual(item.panel.defaultButtonIndex, 0)
@@ -492,7 +479,6 @@ final class EpisodeEntryTests: XCTestCase {
     XCTAssertEqual(uncertain.cardStatus, .playable, "卡片上照样是播放角标")
     XCTAssertEqual(uncertain.primaryAction, .openPanel, "按下先看说明")
     XCTAssertEqual(uncertain.playPauseAction, .openPanel, "播放键也先看说明")
-    XCTAssertEqual(uncertain.menuActions, [.details], "长按不能绕过说明直接播")
     XCTAssertFalse(uncertain.canStartTrial)
     XCTAssertNil(uncertain.notPlayableMessage)
     XCTAssertEqual(uncertain.accessibilityStatus, "可以播放，可能不是这一集")
@@ -528,7 +514,6 @@ final class EpisodeEntryTests: XCTestCase {
   func testEndingsAreShownInTheMiddleOfTheCardExceptTheUsersOwnCancel() {
     let noResource = entry(.notOnServer, trial: trial(.concluded(.noEligibleResource)))
     XCTAssertEqual(noResource.cardStatus, .trialStopped(.noEligibleResource))
-    XCTAssertEqual(noResource.menuActions, [.startTrial, .details], "结束后可以重新试看")
     XCTAssertEqual(noResource.panel.buttons, [.startTrial(isRetry: true)])
     XCTAssertEqual(noResource.panel.detail, EpisodeTrialEnding.noEligibleResource.message)
 
@@ -561,7 +546,6 @@ final class EpisodeEntryTests: XCTestCase {
   func testAnotherEpisodeOnTrialInTheSameSeasonBlocksThisOne() {
     let blocked = entry(.notOnServer, trial: trial(otherEpisode: 3))
     XCTAssertFalse(blocked.canStartTrial)
-    XCTAssertEqual(blocked.menuActions, [.details])
     XCTAssertEqual(blocked.panel.detail, "这一季的第 3 集正在试看，结束后才能试看这一集")
     XCTAssertEqual(blocked.panel.buttons, [.trialUnavailable(isRetry: false)])
 

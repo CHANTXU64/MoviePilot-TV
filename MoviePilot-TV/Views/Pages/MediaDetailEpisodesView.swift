@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// 详情页「剧集」行：行头选季（和剧集组），下面是这一季的单集卡片。
-/// 应用内播放可用时，能播的集按下即播，其余的打开单集面板（试看在面板里）；长按有播放、试看、取消试看和详情。
+/// 应用内播放可用时，能播的集按下即播，其余的打开单集面板；长按总是打开单集面板，播放、试看和取消试看都在里面。
 struct MediaDetailEpisodesView: View {
   @EnvironmentObject private var apiService: APIService
   let media: MediaInfo
@@ -856,11 +856,9 @@ private struct EpisodeBrowser: View {
       status: canPlayDisc ? .playable : entry?.cardStatus,
       watchProgress: entry == nil ? nil : currentAvailability(season: episode.seasonNumber)?.watchProgress[episode.id],
       accessibilityStatus: canPlayDisc ? "可播放蓝光原盘" : entry?.accessibilityStatus,
-      // 没有应用内播放时长按只有「详情」，和有播放时一样都有长按菜单。
-      menuActions: canPlayDisc ? [.play, .details] : entry?.menuActions ?? [.details],
       onSelect: { select(episode) },
       onPlayPause: { playPause(episode) },
-      onMenuAction: { perform($0, on: episode) },
+      onShowDetails: { presentEpisode(episode) },
       onFocus: onFocus
     )
     .focused($focus, equals: .episode(episode.id))
@@ -946,7 +944,7 @@ private struct EpisodeBrowser: View {
       serverTarget: target)
   }
 
-  /// 一集的入口状态；没有应用内播放时为 nil（按下只看简介，长按只有详情）。
+  /// 一集的入口状态；没有应用内播放时为 nil（按下和长按都只看简介）。
   private func entry(for episode: MoviePilotEpisode) -> EpisodeEntry? {
     guard playback != nil else { return nil }
     let state = currentAvailability(season: episode.seasonNumber)
@@ -1000,15 +998,6 @@ private struct EpisodeBrowser: View {
     case .openPanel: presentEpisode(episode)
     case .explain(let message): notificationManager.show(message: message, type: .info)
     case nil: break
-    }
-  }
-
-  private func perform(_ action: EpisodeEntry.MenuAction, on episode: MoviePilotEpisode) {
-    switch action {
-    case .play: select(episode)
-    case .startTrial: startTrial(episode)
-    case .cancelTrial(let id): cancelTrial(id)
-    case .details: presentEpisode(episode)
     }
   }
 
@@ -1113,7 +1102,7 @@ private struct EpisodeBrowser: View {
     presentEpisode(episode)
   }
 
-  /// 发起试看（面板和长按菜单都从这里发起，面板已经关了）。结果显示在卡片上；卡片上看不出结果时（比如这一季已有订阅）
+  /// 发起试看（从面板发起，面板已经关了）。结果显示在卡片上；卡片上看不出结果时（比如这一季已有订阅）
   /// 另外提示，这时又打开了这一集的面板就由面板说明。
   private func startTrial(_ episode: MoviePilotEpisode) {
     guard let request = trialRequest(for: episode), startingTrials.insert(request.key).inserted else { return }

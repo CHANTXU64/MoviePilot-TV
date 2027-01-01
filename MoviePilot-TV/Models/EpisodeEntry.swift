@@ -1,6 +1,6 @@
 import Foundation
 
-// 详情页集列表里一集的入口：能不能播、试看到哪一步，决定卡片上显示什么、按下做什么、长按菜单和单集面板里有哪些操作。
+// 详情页集列表里一集的入口：能不能播、试看到哪一步，决定卡片上显示什么、按下做什么、单集面板里有哪些操作。
 // 只在应用内播放可用时（后端版本支持、设置里没关、有能播放的服务器）才有播放和试看；否则只能看单集简介。
 
 /// 试看服务里和这一集有关的部分，卡片和单集面板据此显示。卡片不刷新进度，只读服务已有的结果。
@@ -277,7 +277,7 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     }
   }
 
-  // MARK: 按下与长按
+  // MARK: 按下与播放键
 
   enum PrimaryAction: Equatable, Sendable {
     case play
@@ -306,28 +306,6 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     if uncertainMatch != nil { return .openPanel }
     if hasCachedCandidate { return .openPanel }
     return notPlayableMessage.map(PlayPauseAction.explain)
-  }
-
-  enum MenuAction: Equatable, Sendable {
-    case play
-    case startTrial
-    case cancelTrial(subscriptionID: Int)
-    case details
-  }
-
-  /// 长按菜单：只列现在能做的，最后是详情。菜单里的操作单集面板里都有。
-  /// 需要先看说明的集不放「播放」；有认不出是哪一集的文件时不放「试看」。
-  var menuActions: [MenuAction] {
-    var actions: [MenuAction] = []
-    if canPlayFromCard {
-      actions.append(.play)
-    } else if trial.isInProgress, let id = cancellableSubscriptionID {
-      actions.append(.cancelTrial(subscriptionID: id))
-    } else if canStartTrial, possiblyPresentNote == nil {
-      actions.append(.startTrial)
-    }
-    actions.append(.details)
-    return actions
   }
 
   // MARK: 单集面板

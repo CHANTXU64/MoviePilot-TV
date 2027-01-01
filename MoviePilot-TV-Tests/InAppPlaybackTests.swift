@@ -17412,7 +17412,6 @@ extension PlaybackCoordinatorTests {
       XCTAssertEqual(failed, [.unmatched(server: "emby")], "HTTP \(status) 后不能复用旧记录，也不能断言缺集")
       let entry = EpisodeEntry(availability: failed?.first, trialBlock: nil)
       XCTAssertTrue(entry.canStartTrial)
-      XCTAssertEqual(entry.menuActions, [.details])
       XCTAssertEqual(entry.panel.buttons, [.startTrial(isRetry: false), .recheck])
       XCTAssertTrue(entry.panel.proceedsDespiteWarning)
     }

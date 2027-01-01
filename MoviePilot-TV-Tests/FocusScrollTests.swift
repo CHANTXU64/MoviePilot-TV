@@ -2834,8 +2834,8 @@ private struct FirstEpisodeShelf: View {
     } card: { episode, _ in
       EpisodeCard(
         episode: episode, stillURL: nil, stillSize: EpisodeCardLayout.stillSize, loadsImage: false,
-        status: .playable, watchProgress: nil, accessibilityStatus: nil, menuActions: [.details],
-        onSelect: {}, onPlayPause: {}, onMenuAction: { _ in }, onFocus: nil)
+        status: .playable, watchProgress: nil, accessibilityStatus: nil,
+        onSelect: {}, onPlayPause: {}, onShowDetails: {}, onFocus: nil)
         .focused($focus, equals: .episode(episode.id))
     }
   }

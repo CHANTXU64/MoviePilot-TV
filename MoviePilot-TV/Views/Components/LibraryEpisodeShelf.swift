@@ -81,9 +81,8 @@ struct LibraryEpisodeShelf: View {
       episode: episode, stillURL: file.thumbnailURL, stillSize: EpisodeCardLayout.stillSize,
       loadsImage: loadsImage, status: target == nil ? nil : .playable, watchProgress: file.watchState.fraction,
       accessibilityStatus: file.watchState.completed ? "已看" : nil,
-      menuActions: target == nil ? [.details] : [.play, .details],
       onSelect: row.copies.filter(\.hasFile).count > 1 ? show : start, onPlayPause: start,
-      onMenuAction: { if $0 == .play { start() } else { show() } }, onFocus: nil)
+      onShowDetails: show, onFocus: nil)
       .focused($focus, equals: .episode(episode.id))
   }
 }
