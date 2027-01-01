@@ -36077,6 +36077,100 @@ extension PlaybackCoordinatorTests {
     }
   }
 
+  func testReopeningEmbyMovieSharesLiveSearchWithProgressAndKeepsAllCopies() async {
+    enableInAppPlaybackPreferenceForTest()
+    let api = makeService()
+    services.append(api)
+    api.makePlaybackCoordinatorForTesting = {
+      PlaybackCoordinator(
+        apiService: $0, mediaServerSession: PlaybackURLProtocol.session, isEnabledInSettings: { true },
+        tmdbDirectory: OfflineTmdbDirectory())
+    }
+    let stub = PlaybackURLProtocol.stub
+    let detail = MediaInfo(tmdb_id: 222, source: "themoviedb", title: "测试电影", type: "电影")
+    stub.configure {
+      $0.mediaServers = "[\(Self.embyServer(name: "emby", host: Self.lan))]"
+      $0.users = #"[{"Id":"u-admin","Name":"admin"}]"#
+      $0.mediaServerExists = #"{"success":true,"data":{"item":{"id":"a1","server":"emby"}}}"#
+      $0.providerSearch = ["\(Self.lan)|tmdb.222": Self.movieCopy("a1", position: 900)]
+    }
+    for id in ["a1", "a2"] {
+      let model = MediaDetailViewModel(detail: detail, apiService: api, allowsLibraryJump: false)
+      defer { model.cancelForPop() }
+      model.applyFullDetail(detail)
+      await model.waitForMediaServerCheckForTesting()
+      await model.waitForSeriesProgressForTesting()
+      XCTAssertEqual(movieFile(model.moviePlayDecision?.target)?.itemID, id)
+      stub.configure {
+        $0.providerSearch = ["\(Self.lan)|tmdb.222": Self.movieCopy("a1") + "," + Self.movieCopy("a2", position: 1800)]
+      }
+    }
+    let paths = stub.requests().map(\.url.path)
+    XCTAssertEqual(paths.filter { $0.hasSuffix("/mediaserver/exists") }.count, 1)
+    XCTAssertEqual(paths.filter { $0.hasSuffix("/Items") }.count, 2)
+    XCTAssertFalse(paths.contains { $0.hasSuffix("/Items/a1") })
+  }
+
+  func testReopeningEmbyShowUsesOneSearchPerVisitAndChecksEpisodesAgain() async throws {
+    let clock = DetailPlaybackClock()
+    let (first, api) = try makeContinueWatchingDetailViewModel(
+      Self.watchedEpisode("e1", episode: 1, tmdb: 11, position: 500), clock: clock)
+    await first.waitForMediaServerCheckForTesting()
+    await first.waitForSeriesProgressForTesting()
+    let detail = first.detail
+    XCTAssertEqual(first.episodePlayback?.libraryItem?.itemID, "s1")
+    first.cancelForPop()
+    clock.now.addTimeInterval(180)
+    let second = MediaDetailViewModel(detail: detail, apiService: api, allowsLibraryJump: false)
+    defer { second.cancelForPop() }
+    second.applyFullDetail(detail)
+    await second.waitForMediaServerCheckForTesting()
+    await second.waitForSeriesProgressForTesting()
+    XCTAssertEqual(second.episodePlayback?.libraryItem?.itemID, "s1")
+    let paths = PlaybackURLProtocol.stub.requests().map(\.url.path)
+    XCTAssertEqual(paths.filter { $0.hasSuffix("/mediaserver/exists") }.count, 1)
+    XCTAssertEqual(paths.filter { $0.hasSuffix("/Items") }.count, 2)
+    XCTAssertEqual(paths.filter { $0.hasSuffix("/Episodes") }.count, 2)
+  }
+
+  func testReopeningVerifiedMovieChecksCurrentFileWithoutRepeatingExistenceQuery() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    nonisolated(unsafe) var now = Date()
+    let (_, api, _) = mpPlayback(version: "v3.4.0", now: { now })
+    let stub = PlaybackURLProtocol.stub
+    let detail = MediaInfo(tmdb_id: 100, source: "themoviedb", title: "电影", type: "电影")
+    let movie = String(Self.mpMovie.dropLast()) + #","tmdb_id":"100"}"#
+    stub.configure {
+      $0.mediaServerExists = #"{"success":true,"data":{"item":{"id":"42","server":"mp"}}}"#
+      $0.browse["mp|detail|42"] = movie
+    }
+    func check(_ id: String, reads: Int) async {
+      let model = MediaDetailViewModel(detail: detail, apiService: api, allowsLibraryJump: false)
+      defer { model.cancelForPop() }
+      model.applyFullDetail(detail)
+      await model.waitForMediaServerCheckForTesting()
+      await model.waitForSeriesProgressForTesting()
+      XCTAssertEqual(model.inAppPlaybackTarget?.libraryItemRef?.itemID, id)
+      XCTAssertNotNil(model.moviePlayDecision)
+      XCTAssertEqual(stub.requests().filter { $0.url.path.hasSuffix("/mediaserver/exists") }.count, reads)
+    }
+    await check("42", reads: 1)
+    now.addTimeInterval(120)
+    api.sessionScope.libraryContentChanged(.work(type: "tv", identities: [try XCTUnwrap(detail.identity)]))
+    await check("42", reads: 1)
+    XCTAssertEqual(mpReads.count, 2, "编号核实和进度共享本次详情，不读取上次进度")
+    now.addTimeInterval(3481)
+    await check("42", reads: 2)  // 重进不延长原编号的有效期。
+    stub.configure {
+      $0.browse["mp|detail|42"] = String(Self.mpMovie.dropLast()) + #","tmdb_id":"999"}"#
+      $0.mediaServerExists = #"{"success":true,"data":{"item":{"id":"43","server":"mp"}}}"#
+      $0.browse["mp|detail|43"] = movie.replacingOccurrences(of: #""item_id":"42""#, with: #""item_id":"43""#)
+    }
+    await check("43", reads: 3)  // 同服复用旧编号，即使上次完整详情还没过期也必须补查。
+    api.sessionScope.libraryContentChanged(.files)
+    await check("43", reads: 4)
+  }
+
   func testOlderMovieProgressCannotUndoSubscriptionRefresh() async throws {
     enableInAppPlaybackPreferenceForTest()
     let (coordinator, api, _) = mpPlayback(version: "v3.4.0")

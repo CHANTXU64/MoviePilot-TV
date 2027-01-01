@@ -356,7 +356,7 @@ extension APIService {
     var params = spec.params
     if let sourceSeason { params["season"] = String(sourceSeason) }
     let endpoint = try buildEndpoint(path: spec.path, params: params)
-    return try await sessionCachedValue(sessionScope.reads.existence, key: endpoint) {
+    return try await sessionCachedValue(sessionScope.reads.existence, key: .init(endpoint, media: media)) {
       try await self.readMediaServerItemRef(media: media, sourceSeason: sourceSeason)
     }
   }

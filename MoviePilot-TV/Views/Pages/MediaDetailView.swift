@@ -624,10 +624,13 @@ struct MediaDetailView: View {
     }
     .onChange(of: scenePhase) { _, phase in
       guard pageRequestsAllowed else { return }
+      let retryingLibrary = phase == .active && viewModel.retryFailedLibraryLookup()
       Task { @MainActor in
         await Self.refreshActiveSubscriptionStatusOnSceneActivation(
           scenePhase: phase,
-          refreshUnsubscribedMovie: { viewModel.refreshMovieLibraryForSubscription() },
+          refreshUnsubscribedMovie: {
+            if !retryingLibrary { viewModel.refreshMovieLibraryOnActivation() }
+          },
           shouldRefresh: {
             Self.shouldRefreshActiveSubscriptionStatus(
               preloadTask: preloadTask,

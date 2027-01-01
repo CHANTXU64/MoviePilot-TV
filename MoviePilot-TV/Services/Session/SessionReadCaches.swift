@@ -41,10 +41,21 @@ final class SessionReadCaches {
   let storages = options(StorageConf.self)
   let sites = options(Site.self)
   let groups = options(FilterRuleGroup.self)
-  // 真实入库状态随时会变。只合并身份和请求内容都相同的在途展示读取。
-  let missing = CoalescingCache<Data, [NotExistMediaInfo]>(
+  /// 同时保留原始请求和作品身份，单部作品入库不打断其他页面的在途查询。
+  nonisolated struct LibraryRequest<Payload: Hashable & Sendable>: Hashable, Sendable {
+    let payload: Payload
+    let query: MediaStatusQuery?
+    let tmdbID: Int?
+
+    init(_ payload: Payload, media: MediaInfo) {
+      self.payload = payload
+      query = MediaStatusQuery(media)
+      tmdbID = media.tmdb_id
+    }
+  }
+  let missing = CoalescingCache<LibraryRequest<Data>, [NotExistMediaInfo]>(
     ttl: 0, capacity: 1, cancelsAbandonedLoads: true, ttlForValue: { _ in nil })
-  let existence = CoalescingCache<String, MediaServerItemRef?>(
+  let existence = CoalescingCache<LibraryRequest<String>, MediaServerItemRef?>(
     ttl: 0, capacity: 1, cancelsAbandonedLoads: true, ttlForValue: { _ in nil })
   let statistics = CoalescingCache<String, Statistic>(ttl: 120, capacity: 1, renewsTTLOnAccess: false)
   let space = CoalescingCache<String, Storage>(ttl: 60, capacity: 1, renewsTTLOnAccess: false)

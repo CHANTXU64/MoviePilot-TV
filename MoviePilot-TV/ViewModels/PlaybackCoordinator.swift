@@ -676,11 +676,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     cardFocus = LibraryCardFocusScheduler(timing: prewarmTiming)
     pool.activeConnection = { [weak self] in self?.session?.playback.connection }
     pool.reporter = reporter
-    pool.onAccessChange = { [weak self] in
-      self?.invalidateLibraryReads()
-      self?.prewarm.invalidate()
-      self?.episodeResolver.invalidateEpisodeIndexes()
-    }
+    pool.onAccessChange = { [weak self] in self?.invalidateLibraryReads() }
     prewarmCancellables = [
       watchStateUpdates.sink { [weak prewarmStore] in prewarmStore?.invalidate(for: $0) },
       episodeResolver.episodeIndexRefreshes.merge(with: episodeResolver.continuationInvalidations.map(\.series))
@@ -967,6 +963,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   }
 
   func mediaServerSelectionChanged(_ selection: MediaServerSelection) {
+    discardLibraryIDs()
     cardFocus.cancel()
     prewarm.invalidate()
     episodeResolver.invalidateEpisodeIndexes()
@@ -1090,11 +1087,93 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   var displayDetails: PlaybackItemCache.DisplayCache { scope.items.display }
 
-  func invalidateLibraryReads() {
+  func discardLibraryIDs(matching change: LibraryContentChange = .files) {
+    switch change {
+    case .files: scope.items.libraryIDs.invalidateAll()
+    case .work(let type, let identities):
+      let ids = scope.items.libraryIDs
+      ids.invalidate { query in
+        guard change.concerns(query) else { return false }
+        if let key = ids.cachedValue(for: query) { scope.items.invalidateLibraryItem(key) }
+        return true
+      }
+      for identity in identities where identity.source == "themoviedb" {
+        let work = WatchStateChange(tmdbID: Int(identity.mediaId), itemIDs: [])
+        prewarm.invalidate(for: work)
+        if type == "tv" { episodeResolver.invalidateEpisodeIndexes(for: [work]) }
+      }
+    }
+  }
+
+  func discardLibraryID(_ ref: MediaServerItemRef, for query: MediaStatusQuery) {
+    let ids = scope.items.libraryIDs
+    guard let key = ids.cachedValue(for: query), let owner = ref.server,
+      let server = serverPool.currentServer(named: owner), PlaybackItemCache.Key(server: server, itemID: ref.itemID) == key
+    else { return }
+    scope.items.invalidateLibraryItem(key)
+    ids.invalidate(query)
+  }
+
+  /// 多服仍由全局入库记录决定归属，季查询还须确认这一季已入库。
+  private func singleLibraryServer(in catalog: PlaybackServerCatalog) -> PlaybackServer? {
+    guard apiService?.accountData.mediaServerSelection == .all, catalog.servers.count == 1,
+      let server = catalog.playable.first else { return nil }
+    return server
+  }
+
+  func rememberLibraryID(_ ref: MediaServerItemRef?, for query: MediaStatusQuery, in catalog: PlaybackServerCatalog) {
+    let ids = scope.items.libraryIDs
+    guard let ref else { ids.invalidate(query); return }
+    guard query.season == nil, ref.origin == .current else { return }
+    guard let server = singleLibraryServer(in: catalog),
+      server.name == ref.server, serverPool.isCurrent(server) else { ids.invalidate(query); return }
+    let key = PlaybackItemCache.Key(server: server, itemID: ref.itemID)
+    if ids.cachedValue(for: query) != key { ids.replace(key, for: query) }
+  }
+
+  /// 同名服务器、复用的条目号和按标题猜中的候选都不能代替查库。只有主来源编号对得上才采用。
+  func verifyLibraryID(for query: MediaStatusQuery, expected: LibraryItemExpectation) async throws -> MediaServerItemRef? {
+    let ids = scope.items.libraryIDs
+    guard query.season == nil, let key = ids.cachedValue(for: query),
+      let source = expected.primarySource, expected.externalIDs[source] != nil else { return nil }
+    do {
+      let catalog = try await playbackServerCatalog()
+      guard let server = singleLibraryServer(in: catalog), key.server == server.identity,
+        ids.cachedValue(for: query) == key else { return nil }
+      let current = try await serverPool.withNamedConnection(to: server) { connection in
+        if connection.capabilities.contains(.externalIDSearch), let search = DetailLibrarySearch.current {
+          return try await search.verify(key.itemID, on: connection, expected: expected)
+        }
+        return try await self.serverPool.currentItem(key.itemID, on: connection)
+      }
+      try scope.check()
+      guard ids.cachedValue(for: query) == key, serverPool.isCurrent(server) else { return nil }
+      guard let current, current.id == key.itemID, expected.accepts(current, strict: false) else {
+        scope.items.invalidateLibraryItem(key)
+        ids.invalidate(query)
+        return nil
+      }
+      guard current.externalID(for: source) != nil, current.kind != .movie || current.hasFile else { return nil }
+      return MediaServerItemRef(itemID: key.itemID, server: server.name, origin: .server(server.destination))
+    } catch {
+      try PlaybackServerPool.rethrowIfInterrupted(error)
+      return nil
+    }
+  }
+
+  func invalidateLibraryReads(preservingPlaybackDetails: Bool = false) {
+    discardLibraryIDs()
     displayDetails.invalidateAll()
-    // 展示详情会从播放详情派生，两层须同时失效。
-    scope.items.invalidateDetails()
     scope.items.invalidateDirectories()
+    // 文件变更时同时清掉能回填展示层的播放详情。同账号换票保留已核实的短期播放详情。
+    if preservingPlaybackDetails {
+      scope.items.works.invalidateAll()
+      scope.items.trailers.invalidateAll()
+      return
+    }
+    scope.items.invalidateDetails()
+    prewarm.invalidate()
+    episodeResolver.invalidateEpisodeIndexes()
   }
 
   /// 电影和整剧与收藏共享纯展示信息。季、集和未知类型仍需用当前详情核对所属剧和文件。

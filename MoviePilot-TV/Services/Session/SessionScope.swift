@@ -93,6 +93,7 @@ final class SessionScope {
     ttl: 60, capacity: 1024, renewsTTLOnAccess: false,
     ttlForValue: { $0.item == nil ? 20 : 60 })
   let mediaStatusBatcher: MediaStatusBatcher
+  let libraryContentChanges = PassthroughSubject<LibraryContentChange, Never>()
   let cardStatusInvalidations = PassthroughSubject<(identity: MediaIdentity, type: String)?, Never>()
   private var destinationChanges: AnyCancellable?
   private var watchMarkAvailability: AnyCancellable?
@@ -109,6 +110,24 @@ final class SessionScope {
   func invalidateCardStatuses() {
     mediaCardStatuses.invalidateAll()
     mediaStatusBatcher.discardPending()
+    playbackCoordinator.discardLibraryIDs()
+  }
+
+  /// 先让写入前的在途结果失效，再通知可见卡片和详情。不可见页面回到前台再查。
+  func libraryContentChanged(_ change: LibraryContentChange) {
+    switch change {
+    case .files:
+      invalidateCardStatuses()
+      playbackCoordinator.invalidateLibraryReads()
+    case .work:
+      mediaCardStatuses.invalidate(where: change.concerns)
+      playbackCoordinator.discardLibraryIDs(matching: change)
+    }
+    reads.existence.invalidate { change.concerns($0.query, tmdbID: $0.tmdbID) }
+    reads.missing.invalidate { change.concerns($0.query, tmdbID: $0.tmdbID) }
+    reads.statistics.invalidateAll()
+    reads.space.invalidateAll()
+    libraryContentChanges.send(change)
   }
 
   nonisolated struct SubscriptionQuery: Hashable, Sendable {
@@ -306,7 +325,7 @@ final class SessionScope {
 
   /// 换票重验媒体库绑定。同账号且权限未变的表单请求仍有效，切账号或角色由整个作用域拆除。
   func credentialChanged() {
-    playbackCoordinator.invalidateLibraryReads()
+    playbackCoordinator.invalidateLibraryReads(preservingPlaybackDetails: true)
     reads.filters.invalidateAll()
     mediaCardStatuses.invalidateInFlight()
     mediaStatusBatcher.discardPending()

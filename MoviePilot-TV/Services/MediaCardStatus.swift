@@ -1,5 +1,31 @@
 import Foundation
 
+/// 整理和删除可能同时改变旧作品和新作品。试看则有明确的来源编号及 TMDB 别名。
+nonisolated enum LibraryContentChange: Sendable {
+  case files
+  case work(type: String, identities: Set<MediaIdentity>)
+
+  func concerns(_ query: MediaStatusQuery) -> Bool {
+    switch self {
+    case .files: return true
+    case .work(let type, let identities):
+      return identities.contains { query.matchesMapping($0, type: type) }
+    }
+  }
+
+  func concerns(_ media: MediaInfo) -> Bool {
+    concerns(MediaStatusQuery(media), tmdbID: media.tmdb_id)
+  }
+
+  func concerns(_ query: MediaStatusQuery?, tmdbID: Int?) -> Bool {
+    guard case .work(let type, let identities) = self else { return true }
+    guard let query, type == MediaIdentifier.normalizedTMDBType(query.mtype) else { return false }
+    if concerns(query) { return true }
+    guard let id = tmdbID else { return false }
+    return identities.contains(MediaIdentity(source: "themoviedb", mediaId: String(id)))
+  }
+}
+
 /// 与 Web 的 /media/status 查询和缓存键一致。标题和年份也参与后端的跨来源回查。
 nonisolated struct MediaStatusQuery: Hashable, Encodable, Sendable {
   let media_source: String?

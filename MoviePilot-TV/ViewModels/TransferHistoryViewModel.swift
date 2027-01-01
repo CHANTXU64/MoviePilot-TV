@@ -876,6 +876,7 @@ class TransferHistoryViewModel: ObservableObject {
         isAiRedoing = !aiRedoingIds.isEmpty
         guard !(error is CancellationError), !Task.isCancelled,
           apiService.isSessionUnchanged(from: sourceSession) else { return }
+        if APIError.WriteFailure(error) == .unknown { apiService.sessionScope.libraryContentChanged(.files) }
         errorMessage = Self.aiRedoSubmissionFailure(error)
         return
       }
@@ -890,6 +891,7 @@ class TransferHistoryViewModel: ObservableObject {
       let message = await followAiRedo(progressKey: result.progressKey, sourceSession: sourceSession)
       aiRedoingIds.subtract(result.acceptedIds)
       isAiRedoing = !aiRedoingIds.isEmpty
+      if apiService.isSessionUnchanged(from: sourceSession) { apiService.sessionScope.libraryContentChanged(.files) }
       guard !Task.isCancelled, apiService.isSessionUnchanged(from: sourceSession) else { return }
       await refresh()
       guard !Task.isCancelled, apiService.isSessionUnchanged(from: sourceSession) else { return }

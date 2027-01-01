@@ -86,6 +86,8 @@ final class PlaybackItemCache {
 
   typealias DisplayCache = CoalescingCache<DisplayKey, MoviePilotMediaItem>
   let display: DisplayCache
+  /// 仅用于再次核对原服务器上的编号，不保存入库结论、用户进度或播放地址。
+  let libraryIDs: CoalescingCache<MediaStatusQuery, Key>
 
   nonisolated struct TrailerKey: Hashable, Sendable {
     let item: Key
@@ -133,6 +135,7 @@ final class PlaybackItemCache {
   private let parts: CoalescingCache<PlaybackPartsKey, PartList>
 
   init(now: @escaping () -> Date) {
+    libraryIDs = CoalescingCache(ttl: 3600, capacity: 1024, renewsTTLOnAccess: false, now: now)
     display = DisplayCache(ttl: 12 * 3600, capacity: 512, renewsTTLOnAccess: false, cancelsAbandonedLoads: true,
       ttlForValue: { $0.title.nilIfBlank == nil ? nil : 12 * 3600 }, now: now)
     works = CoalescingCache(ttl: 3600, capacity: 256, renewsTTLOnAccess: false, cancelsAbandonedLoads: true,
@@ -187,6 +190,7 @@ final class PlaybackItemCache {
   }
 
   func invalidate(server: UUID) {
+    libraryIDs.invalidate { libraryIDs.cachedValue(for: $0)?.server == server }
     display.invalidate { $0.server == server }
     works.invalidate { $0.item.server == server }
     trailers.invalidate { $0.item.server == server }
@@ -208,6 +212,15 @@ final class PlaybackItemCache {
     parts.invalidate { $0.policy == .derivedFromItem }
   }
 
+  /// 编号已被替换，旧文件不能再从详情、目录预览或预告片入口读回。
+  func invalidateLibraryItem(_ key: Key) {
+    moviePilotDetails.invalidate(key)
+    works.invalidate { $0.item == key }
+    trailers.invalidate { $0.item == key }
+    display.invalidate { $0.server == key.server && $0.target.itemID == key.itemID }
+    invalidateDirectory(key)
+  }
+
   func invalidateParts() { parts.invalidateAll() }
 
   func invalidateWatchState(on destinations: Set<PlaybackServer.Destination>) {
@@ -227,6 +240,10 @@ final class PlaybackItemCache {
     let file = Key(server: server, itemID: id)
     moviePilotDetails.invalidate(file)
     combinedEpisodes[file] = nil
+    invalidateDirectory(series)
+  }
+
+  private func invalidateDirectory(_ series: Key) {
     episodeMaps.invalidate { $0.series == series }
     directDirectories.invalidate(series)
     seasonLists.invalidate { $0.series == series }
@@ -240,6 +257,7 @@ final class PlaybackItemCache {
   }
 
   func invalidateAll() {
+    libraryIDs.invalidateAll()
     display.invalidateAll()
     works.invalidateAll()
     trailers.invalidateAll()

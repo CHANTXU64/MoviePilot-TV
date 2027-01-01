@@ -1553,6 +1553,79 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
 
   // MARK: - 入库核对失败时保留已确认结果
 
+  func testLibraryChangeDiscardsOnlyMatchingPendingLookupIncludingTMDBAlias() async throws {
+    let stub = DetailPlaceholderURLProtocol.stub
+    let api = makeService(version: "v3.3.10")
+    let detail = MediaInfo(tmdb_id: 1, douban_id: "1234", source: "douban", title: "测试剧", type: "电视剧")
+    for type in ["movie", "tv"] {
+      stub.reset()
+      stub.configure {
+        $0.holdExists = true
+        $0.existsResponse = Self.existsJSON(itemID: "old", server: "Emby")
+      }
+      let pending = Task { try await api.fetchMediaServerItemRef(media: detail) }
+      let held = await waitUntil { stub.isHeld(.exists) }
+      XCTAssertTrue(held)
+      stub.configure {
+        $0.holdExists = false
+        $0.existsResponse = Self.existsJSON(itemID: "new", server: "Emby")
+      }
+      api.sessionScope.libraryContentChanged(.work(type: type, identities: [.init(source: "themoviedb", mediaId: "1")]))
+      stub.release(.exists)
+      let result = try await pending.value
+      XCTAssertEqual(result?.itemID, type == "tv" ? "new" : "old")
+      XCTAssertEqual(stub.requests().filter { $0.path.hasSuffix("/mediaserver/exists") }.count, type == "tv" ? 2 : 1)
+    }
+  }
+
+  func testFailedLibraryLookupRetriesOnceOnReturnAndOnlyRefreshesMatchingShow() async throws {
+    let stub = DetailPlaceholderURLProtocol.stub
+    stub.configure {
+      $0.mediaServers = Self.embyServerJSON
+      $0.existsStatus = 502
+    }
+    let api = makeService(version: "v3.3.10")
+    let detail = MediaInfo(tmdb_id: 1, source: "themoviedb", title: "测试剧", type: "电视剧")
+    let model = makeViewModel(detail: detail, apiService: api)
+    func reads() -> Int { stub.requests().filter { $0.path.hasSuffix("/mediaserver/exists") }.count }
+    model.applyFullDetail(detail)
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertNil(model.episodePlayback?.libraryItem)
+    model.setLibraryPageActive(true)
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertEqual(reads(), 1)
+    stub.configure {
+      $0.existsStatus = 200
+      $0.existsResponse = Self.existsJSON(itemID: "show", server: "Emby")
+    }
+    model.setLibraryPageActive(false)
+    model.setLibraryPageActive(true)
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertEqual(reads(), 2)
+    XCTAssertEqual(model.episodePlayback?.libraryItem?.itemID, "show")
+    XCTAssertFalse(model.retryFailedLibraryLookup())
+
+    let identity = try XCTUnwrap(detail.identity)
+    api.sessionScope.libraryContentChanged(.work(type: "movie", identities: [identity]))
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertEqual(reads(), 2, "同号电影不能刷新剧集")
+    model.setLibraryPageActive(false)
+    for _ in 0..<2 { api.sessionScope.libraryContentChanged(.work(type: "tv", identities: [identity])) }
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertEqual(reads(), 2)
+    stub.configure { $0.existsResponse = Self.existsJSON(itemID: "new", server: "Emby") }
+    model.setLibraryPageActive(true)
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertEqual(reads(), 3)
+    XCTAssertEqual(model.episodePlayback?.libraryItem?.itemID, "new")
+    stub.configure { $0.existsResponse = Self.existsJSON(itemID: nil) }
+    api.sessionScope.libraryContentChanged(.files)
+    await model.waitForMediaServerCheckForTesting()
+    XCTAssertEqual(reads(), 4)
+    XCTAssertNil(model.episodePlayback?.libraryItem)
+    XCTAssertNil(model.inAppPlaybackTarget)
+  }
+
   /// /exists 抛错不等于未入库：普通详情页已确认的跳转链接和剧集播放来源都要保留。
   func testExistsFailureKeepsConfirmedJumpAndEpisodeSource() async {
     DetailPlaceholderURLProtocol.stub.configure {
@@ -2656,6 +2729,37 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     stub.releaseCardStatus()
     await model.waitForMediaServerCheckForTesting()
     XCTAssertEqual(model.buildSubscribeRequest().best_version, 1)
+  }
+
+  func testSubscriptionEndAndForegroundDiscoveryPublishPlaybackWithoutDuplicateLookups() async throws {
+    for subscriptionEnded in [true, false] {
+      let stub = DetailPlaceholderURLProtocol.stub
+      let api = makeService(version: "v3.3.10")
+      let detail = movie(title: "刚入库")
+      let model = makeViewModel(detail: detail, apiService: api)
+      let preload = MediaPreloadTask(partialMedia: detail, apiService: api)
+      defer { preload.cancel() }
+      preload.isSubscribed = subscriptionEnded
+      model.preloadTask = preload
+      stub.configure {
+        $0.mediaServers = Self.embyServerJSON
+        $0.existsResponse = Self.existsJSON(itemID: nil)
+      }
+      model.applyFullDetail(detail)
+      await model.waitForMediaServerCheckForTesting()
+      XCTAssertNil(model.inAppPlaybackTarget)
+      let before = stub.requests().filter { $0.path.hasSuffix("/mediaserver/exists") }.count
+      stub.configure { $0.existsResponse = Self.existsJSON(itemID: "movie", server: "Emby") }
+      if subscriptionEnded {
+        preload.isSubscribed = false
+      } else {
+        model.refreshMovieLibraryOnActivation()
+      }
+      await model.waitForMediaServerCheckForTesting()
+      XCTAssertEqual(model.inAppPlaybackTarget?.libraryItemRef?.itemID, "movie")
+      XCTAssertTrue(model.offersMovieUpgrade)
+      XCTAssertEqual(stub.requests().filter { $0.path.hasSuffix("/mediaserver/exists") }.count, before + 1)
+    }
   }
 
   func testMovieSubscriptionCompletionAndForegroundRefreshUpdateUpgradeSilently() async throws {

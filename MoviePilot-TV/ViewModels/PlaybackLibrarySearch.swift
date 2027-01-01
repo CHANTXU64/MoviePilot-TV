@@ -1,5 +1,29 @@
 import Foundation
 
+/// 仅在本次详情查库和随后的进度读取间传递一次直连搜索页。保留全部副本，
+/// 不以缓存编号指定续播文件，也不让后续面板、起播或其他页面继承观看进度。
+@MainActor
+final class DetailLibrarySearch {
+  @TaskLocal static var current: DetailLibrarySearch?
+  nonisolated deinit {}
+
+  private var result: (connection: UUID, expected: LibraryItemExpectation, page: ServerItemSearch)?
+
+  func verify(_ id: String, on connection: any MediaServerConnection, expected: LibraryItemExpectation) async throws -> ServerMediaItem? {
+    let page = try await connection.searchItems(matching: expected, includingMediaSources: expected.kind == .movie)
+    result = (connection.cacheIdentity, expected, page)
+    return page.items.first { $0.id == id }
+  }
+
+  func take(on connection: any MediaServerConnection, matching expected: LibraryItemExpectation,
+    includingMediaSources: Bool) -> ServerItemSearch? {
+    guard let result, connection.panelRead == nil, result.connection == connection.cacheIdentity,
+      expected == result.expected, includingMediaSources == (expected.kind == .movie) else { return nil }
+    self.result = nil
+    return result.page
+  }
+}
+
 extension PlaybackServerPool {
   /// 按编号补读搜索页以外的副本，也要像搜索结果一样核对作品，不能接受服务器多返回的条目。
   func additionalCopies(
@@ -33,7 +57,9 @@ extension PlaybackServerPool {
     }
     if connection.capabilities.contains(.externalIDSearch) {
       switch try await recovering({
-        try await connection.searchItems(matching: expected, includingMediaSources: includingMediaSources)
+        if let page = DetailLibrarySearch.current?.take(
+          on: connection, matching: expected, includingMediaSources: includingMediaSources) { return page }
+        return try await connection.searchItems(matching: expected, includingMediaSources: includingMediaSources)
       }) {
       case .success(let page):
         result.hasMore = page.hasMore

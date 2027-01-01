@@ -2691,12 +2691,21 @@ class APIService: ObservableObject {
         "deletesrc": String(deleteSource),
         "deletedest": String(deleteDest),
       ])
-    let data = try await bearerRequest(
-      endpoint: endpoint,
-      semantics: .mutation(method: "DELETE"),
-      body: body
-    )
-    return try decodeStrictActionResponseSync(from: data)
+    let snapshot = sessionSnapshot()
+    do {
+      let data = try await bearerRequest(endpoint: endpoint, semantics: .mutation(method: "DELETE"), body: body)
+      let response = try JSONDecoder().decode(ActionResponse.self, from: data)
+      if response.success != false, deleteSource || deleteDest { invalidateTransferReads(from: snapshot) }
+      return (response.success ?? false, response.localizedMessage)
+    } catch where APIError.WriteFailure(error) == .unknown {
+      if deleteSource || deleteDest { invalidateTransferReads(from: snapshot) }
+      throw error
+    }
+  }
+
+  private func invalidateTransferReads(from snapshot: APIServiceSessionSnapshot) {
+    guard isSessionUnchanged(from: snapshot) else { return }
+    activeSessionScope?.libraryContentChanged(.files)
   }
 
   /// 单条 AI 重新整理历史记录
@@ -2774,21 +2783,15 @@ class APIService: ObservableObject {
     let endpoint = try buildEndpoint(
       path: "/transfer/manual", params: ["background": String(background)])
     let snapshot = sessionSnapshot()
-    func invalidateTransferReads() {
-      guard isSessionUnchanged(from: snapshot) else { return }
-      activeSessionScope?.reads.statistics.invalidateAll()
-      activeSessionScope?.reads.space.invalidateAll()
-      activeSessionScope?.playbackCoordinator.invalidateLibraryReads()
-    }
     do {
       let data = try await bearerRequest(endpoint: endpoint, semantics: .mutation(method: "POST"), body: body)
       let result = try decodeTransferSubmission(data, version: version, reorganize: form.reorganize == true)
       // 部分入队也要刷新。按历史重整时，后端可能已在入队前清理旧目标。
-      if result.accepted || form.logid > 0 { invalidateTransferReads() }
+      if result.accepted || form.logid > 0 { invalidateTransferReads(from: snapshot) }
       return result
     } catch where APIError.WriteFailure(error) == .unknown {
       // 写入可能已生效。下次读取重新核实，保留原错误供界面阻止重复提交。
-      invalidateTransferReads()
+      invalidateTransferReads(from: snapshot)
       throw error
     }
   }
@@ -4050,7 +4053,7 @@ class APIService: ObservableObject {
     encoder.outputFormatting = [.sortedKeys]
     let body = try encoder.encode(mediaInfo)
     guard forDisplay else { return try await readMissingSeasons(body) }
-    return try await sessionCachedValue(sessionScope.reads.missing, key: body) {
+    return try await sessionCachedValue(sessionScope.reads.missing, key: .init(body, media: mediaInfo)) {
       try await self.readMissingSeasons(body)
     }
   }

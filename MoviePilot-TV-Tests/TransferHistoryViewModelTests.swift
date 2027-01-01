@@ -1598,6 +1598,9 @@ final class TransferHistoryViewModelTests: XCTestCase {
       await stub.setHistoryResponseData(historyList)
       await stub.setAiRedoStatusCode(status)
       await stub.setAiRedoTransportFailure(transport)
+      var libraryChanges = 0
+      let observer = service.sessionScope.libraryContentChanges.sink { _ in libraryChanges += 1 }
+      defer { observer.cancel() }
       let viewModel = TransferHistoryViewModel(apiService: service)
       viewModel.errorMessage = "旧提示"
       await viewModel.triggerAiRedo(for: history, sourceSession: viewModel.captureMutationSession())
@@ -1606,6 +1609,7 @@ final class TransferHistoryViewModelTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(5))
       }
       XCTAssertEqual(viewModel.errorMessage, expected)
+      XCTAssertEqual(libraryChanges, expected.contains(APIError.unconfirmedWriteText) ? 1 : 0)
       XCTAssertFalse(viewModel.isAiRedoing)
       XCTAssertTrue(viewModel.aiRedoingIds.isEmpty)
       let paths = await stub.requestPaths()

@@ -619,6 +619,25 @@ final class SheetOptionsTests: XCTestCase {
     XCTAssertEqual(queries.map { $0["background"] }, ["true", "true"])
   }
 
+  func testDeletingFilesRefreshesCardStatusButDeletingOnlyHistoryDoesNot() async throws {
+    let item = try JSONDecoder().decode(TransferHistory.self, from: Data(#"{"id":1,"status":true}"#.utf8))
+    let api = service()
+    let query = try XCTUnwrap(MediaStatusQuery(MediaInfo(tmdb_id: 1, source: "themoviedb", title: "电影", type: "电影")))
+    await stub.respond("/media/status", json: #"[{"item_id":"m1","server":"Emby"}]"#)
+    let initial = try await api.mediaCardStatus(for: query)
+    XCTAssertEqual(initial.item?.itemID, "m1")
+    await stub.respond("/media/status", json: #"[{"subscribed":false}]"#)
+    for (delete, accepted) in [(false, true), (true, false), (true, true)] {
+      await stub.respond("/history/transfer", json: #"{"success":\#(accepted)}"#)
+      let result = try await api.deleteTransferHistory(item: item, deleteSource: false, deleteDest: delete)
+      XCTAssertEqual(result.success, accepted)
+      let after = try await api.mediaCardStatus(for: query)
+      XCTAssertEqual(after.item?.itemID, delete && accepted ? nil : "m1")
+    }
+    let reads = await stub.calls(under: "/media/status")
+    XCTAssertEqual(reads.count, 2)
+  }
+
   func testRedoRefreshesLibraryAndDashboardOnlyWhenFailureMayHaveChangedFiles() async throws {
     // 同样的超时发生在提交前核对时，不能当成整理结果未知。
     let cases: [(status: Int?, unknown: Bool)] = [
@@ -642,6 +661,9 @@ final class SheetOptionsTests: XCTestCase {
       XCTAssertEqual(dashboard.storage?.used_storage, 40)
       let original = try await api.sessionScope.favorites.detail(of: movie)
       XCTAssertEqual(original.title, "原影片")
+      let query = try XCTUnwrap(MediaStatusQuery(MediaInfo(tmdb_id: 1, source: "themoviedb", title: "电影", type: "电影")))
+      await stub.respond("/media/status", json: #"[{"item_id":"m1","server":"MoviePilot Local"}]"#)
+      _ = try await api.mediaCardStatus(for: query)
 
       var refreshes = 0
       let model = ReorganizeViewModel(logIds: [42], fileItem: nil, validateBeforeSubmit: {
@@ -671,7 +693,10 @@ final class SheetOptionsTests: XCTestCase {
       XCTAssertEqual(dashboard.storage?.used_storage, unknown ? 60 : 40)
       let current = try await api.sessionScope.favorites.detail(of: movie)
       XCTAssertEqual(current.title, unknown ? "新影片" : "原影片")
-      for path in ["/dashboard/statistic", "/dashboard/storage", "/mediaserver/detail"] {
+      await stub.respond("/media/status", json: #"[{"item_id":"m2","server":"MoviePilot Local"}]"#)
+      let refreshed = try await api.mediaCardStatus(for: query)
+      XCTAssertEqual(refreshed.item?.itemID, unknown ? "m2" : "m1")
+      for path in ["/dashboard/statistic", "/dashboard/storage", "/mediaserver/detail", "/media/status"] {
         let reads = await stub.calls(under: path)
         XCTAssertEqual(reads.count, unknown ? 2 : 1, path)
       }
