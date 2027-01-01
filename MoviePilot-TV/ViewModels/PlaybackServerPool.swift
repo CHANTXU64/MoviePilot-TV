@@ -96,6 +96,14 @@ final class PlaybackScope {
   let discRecords: CoalescingCache<DiscWorkKey, (rows: [DiscHistory], partial: Bool)>
   let discInventories: CoalescingCache<DiscWork, (checkedAt: Date, result: DiscInventory)>
 
+  /// 文件整理后，浏览提示、完整查找和盘内元数据都可能指向旧文件。手选目录与观看记录仍保留。
+  func invalidateDiscReads() {
+    discRecords.invalidateAll()
+    discHints.invalidateAll()
+    discMetadata.invalidateAll()
+    discInventories.invalidateAll()
+  }
+
   func libraryHints(for work: DiscWork) -> [DiscPath] {
     guard let api = apiService, let catalog else { return [] }
     return catalog.playable.flatMap { server -> [DiscPath] in
@@ -511,10 +519,7 @@ final class PlaybackServerPool {
   func tearDown() {
     adminProxyChanges = nil
     cancelConnectionChecks()
-    scope.discRecords.invalidateAll()
-    scope.discHints.invalidateAll()
-    scope.discMetadata.invalidateAll()
-    scope.discInventories.invalidateAll()
+    scope.invalidateDiscReads()
     scope.items.invalidateAll()
     scope.localStreams.cancelAll()
     scope.strmReachability.reset()

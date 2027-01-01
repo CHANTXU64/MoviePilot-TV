@@ -1172,6 +1172,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       return
     }
     scope.items.invalidateDetails()
+    scope.invalidateDiscReads()
     prewarm.invalidate()
     episodeResolver.invalidateEpisodeIndexes()
   }

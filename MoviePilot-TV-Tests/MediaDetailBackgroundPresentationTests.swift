@@ -940,11 +940,20 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
       "MoviePilot-TV/Views/Pages/HomeView.swift"), encoding: .utf8)
 
     XCTAssertTrue(contextMenu.contains("sourcePosterSources: MediaDetailPlaceholderImage.posterSources("))
-    XCTAssertEqual(
-      detailView.components(separatedBy: "sourcePosterSources: MediaDetailPlaceholderImage.posterSources(").count - 1,
-      3,
-      "详情页头部 TMDB、豆瓣、来源三个跨源跳转入口都应传递可重算的 sourcePosterSources"
-    )
+    let links = try XCTUnwrap(sourceBlock(startingWith: "private var heroLinks:", in: detailView))
+    let tmdb = try XCTUnwrap(sourceBlock(startingWith: "if canJumpToTMDB {", in: links))
+    let douban = try XCTUnwrap(sourceBlock(startingWith: "if douban != .hidden {", in: links))
+    let source = try XCTUnwrap(sourceBlock(startingWith: "if let target = viewModel.sourceJumpTarget,", in: links))
+    XCTAssertTrue(containsTokensInOrder(tmdb, ["id: .tmdb,", "open: openTMDB"]))
+    XCTAssertTrue(containsTokensInOrder(douban, ["id: .douban,", "viewModel.doubanJumpTarget", "openLinkedDetail(target)"]))
+    XCTAssertTrue(containsTokensInOrder(source, ["id: .source,", "openLinkedDetail(target)"]))
+    for name in ["openTMDB", "openLinkedDetail"] {
+      let action = try XCTUnwrap(sourceBlock(startingWith: "private func \(name)(", in: detailView))
+      XCTAssertTrue(containsTokensInOrder(action, [
+        "navigationCoordinator.push(", "sourcePosterSources: MediaDetailPlaceholderImage.posterSources(",
+        "for: viewModel.detail, using: apiService)",
+      ]), "\(name) 跳转时应从原详情重新计算海报来源")
+    }
     XCTAssertEqual(
       subscriptionsView.components(separatedBy: "sourcePosterSources:").count - 1,
       2,

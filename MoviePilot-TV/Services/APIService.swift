@@ -2299,6 +2299,18 @@ class APIService: ObservableObject {
     return try await decodeOrUnwrap([Person].self, from: data)
   }
 
+  /// 只复用详情页已知的推荐和相似列表，路径段数不同的自定义来源不套用详情有效期。
+  private static func isRelatedMediaEndpoint(_ endpoint: String) -> Bool {
+    let path = endpoint.prefix { $0 != "?" }.split(separator: "/")
+    guard path.count >= 3 else { return false }
+    switch (path[0], path[1], path.count) {
+    case ("tmdb", "recommend", 4), ("tmdb", "similar", 4), ("douban", "recommend", 4),
+      ("bangumi", "recommend", 3), ("anilist", "recommend", 3):
+      return true
+    default: return false
+    }
+  }
+
   /// 通用推荐/发现列表获取接口（底层支撑）
   /// - 对应前端:
   ///   1. MoviePilot-Frontend/src/pages/recommend.vue (apipath: recommend/* 系列)
@@ -2314,9 +2326,8 @@ class APIService: ObservableObject {
     let endpoint = try relativeBackendEndpoint(path: path, params: ["page": String(page)])
     guard accessPolicy.canReadRecommendation(path: endpoint) else { throw CancellationError() }
     // 自定义、随机和实时来源保留原读取方式。用实际请求路径区分来源、类型、筛选和分页。
-    let related = ["/tmdb/recommend/", "/tmdb/similar/", "/douban/recommend/", "/bangumi/recommend/", "/anilist/recommend/"]
     let cache: CoalescingCache<String, [MediaInfo]>?
-    if page == 1, related.contains(where: { endpoint.hasPrefix($0) }) {
+    if page == 1, Self.isRelatedMediaEndpoint(endpoint) {
       cache = sessionScope.reads.related
     } else if page == 1, RecommendViewModel.allShelves.contains(where: { $0.id == path }) {
       cache = sessionScope.reads.shelves

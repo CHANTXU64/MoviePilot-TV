@@ -104,7 +104,10 @@ final class MediaCacheTests: XCTestCase {
   }
 
   func testRecommendationRefreshFailureAndEmptyResultCannotReviveOldPage() async throws {
-    for path in ["recommend/tmdb_trending", "bangumi/recommend/15"] {
+    for path in [
+      "recommend/tmdb_trending", "bangumi/recommend/15", "anilist/recommend/15",
+      "tmdb/recommend/15/movie", "tmdb/similar/15/movie", "douban/recommend/15/movie",
+    ] {
       let endpoint = "/api/v1/" + path
       stubResponse(endpoint, #"[{"title":"旧推荐"}]"#)
       for _ in 0..<2 {
@@ -130,6 +133,18 @@ final class MediaCacheTests: XCTestCase {
         XCTAssertEqual(fresh.first?.title, "新推荐")
       }
       XCTAssertEqual(stub.requestCount(endpoint), 5)
+    }
+  }
+
+  func testCustomRecommendationAndLaterPagesRemainLive() async throws {
+    for (path, page) in [("tmdb/recommend/15/movie/custom", 1), ("anilist/recommend/15", 2)] {
+      let endpoint = "/api/v1/" + path
+      for name in ["原列表", "新列表"] {
+        stubResponse(endpoint, #"[{"title":"\#(name)"}]"#)
+        let items = try await service.fetchRecommend(path: path, page: page)
+        XCTAssertEqual(items.first?.title, name)
+      }
+      XCTAssertEqual(stub.requestCount(endpoint), 2)
     }
   }
 

@@ -74,18 +74,14 @@ final class PermissionVisibleEntryTests: XCTestCase {
       source.contains("apiService.accessPolicy.canSubscribe(to: viewModel.detail.subscriptionRequestType) && !viewModel.detail.isCollection"),
       "合集详情不应显示订阅入口。"
     )
-    XCTAssertTrue(
-      source.contains("if canSearchResources {"),
-      "详情页 Header 的搜索资源按钮必须在 search 权限门之后。"
-    )
-    // 站点选择在搜索菜单的二级菜单里，整个菜单在 search 权限门之后。
-    XCTAssertTrue(
-      containsTokensInOrder(source, [
-        "if canSearchResources {\n        // 搜索资源、搜索字幕收进一个圆形按钮的菜单",
-        "SearchSiteSelectionMenuItems(viewModel: viewModel.siteFilter)",
-      ]) && source.components(separatedBy: "SearchSiteSelectionMenuItems(").count == 3,
-      "详情页站点筛选必须跟随 search 权限。"
-    )
+    let buttons = try XCTUnwrap(sourceBlock(startingWith: "private var heroButtons:", in: source))
+    let search = try XCTUnwrap(sourceBlock(startingWith: "if canSearchResources {", in: buttons))
+    let subtitles = try XCTUnwrap(sourceBlock(startingWith: "if canSearchSubtitles {", in: search))
+    let sites = "SearchSiteSelectionMenuItems(viewModel: viewModel.siteFilter)"
+    XCTAssertTrue(containsTokensInOrder(search, ["submission(for: .resource)", sites, "if canSearchSubtitles {"]))
+    XCTAssertTrue(containsTokensInOrder(subtitles, ["submission(for: .subtitle)", sites]))
+    XCTAssertFalse(buttons.replacingOccurrences(of: search, with: "").contains("SearchSiteSelectionMenuItems("),
+      "详情页站点筛选必须跟随 search 权限。")
   }
 
   func testTvSeasonSubscriptionEntryDoesNotRequireTMDBInSource() throws {

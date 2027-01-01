@@ -28568,6 +28568,16 @@ extension PlaybackCoordinatorTests {
 
   private func checkResumeFileReplacedBySeries(warm: Bool, movie: Bool = false) async throws {
     if movie { configurePrewarmMovie() } else { configureResumableEpisode() }
+    // 共享 URLProtocol 还可能收到上一场播放的收尾请求。只观察本次连接上的全部查集和取流。
+    let host = "\(UUID().uuidString.lowercased()).playback-tests.local"
+    let stub = PlaybackURLProtocol.stub
+    stub.configure {
+      $0.mediaServers = "[\(Self.embyServer(name: "emby", host: host))]"
+      $0.items["\(host)|e1"] = $0.items["\(Self.lan)|e1"]
+      $0.items["\(host)|s1"] = $0.items["\(Self.lan)|s1"]
+      $0.episodes["\(host)|s1"] = $0.episodes["\(Self.lan)|s1"]
+      $0.providerSearch["\(host)|tmdb.100"] = Self.series()
+    }
     let coordinator = makeCoordinator(makeService(), prewarmTiming: .init(focusDelay: .milliseconds(5)))
     let target: PlaybackTarget = movie
       ? .serverItem(serverName: "emby", itemID: "e1", fileOnly: true)
@@ -28576,16 +28586,18 @@ extension PlaybackCoordinatorTests {
       coordinator.focusCard(target)
       try await waitForPrewarm(coordinator, target, .hit)
     }
-    PlaybackURLProtocol.stub.configure {
-      $0.items["\(Self.lan)|e1"] = Self.series(id: "e1", tmdb: "200")
-      $0.episodes["\(Self.lan)|e1"] = Self.embyEpisodes(Self.embyEpisode("other-file", season: 1, episode: 1, tmdb: 21))
+    stub.configure {
+      $0.items["\(host)|e1"] = Self.series(id: "e1", tmdb: "200")
+      $0.episodes["\(host)|e1"] = Self.embyEpisodes(Self.embyEpisode("other-file", season: 1, episode: 1, tmdb: 21))
     }
+    let before = stub.requests().count
     await run(coordinator, target, prewarm: true)
     XCTAssertNil(coordinator.session)
     XCTAssertNotNil(coordinator.failure)
-    XCTAssertFalse(PlaybackURLProtocol.stub.requests().contains {
-      $0.url.path.hasSuffix("/Episodes") || $0.url.path.hasSuffix("/PlaybackInfo")
-    }, "续播文件消失后，不能按整剧重选另一份文件")
+    let paths = stub.requests().dropFirst(before).filter { $0.url.host == host }.map(\.url.path)
+    XCTAssertTrue(paths.contains { $0.hasSuffix("/Items/e1") }, "起播必须复核原文件，实际请求 \(paths)")
+    XCTAssertFalse(paths.contains { $0.hasSuffix("/Episodes") || $0.hasSuffix("/PlaybackInfo") },
+      "续播文件消失后，不能按整剧重选另一份文件，实际请求 \(paths)")
     coordinator.endCurrentSession()
   }
 
@@ -39261,6 +39273,10 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(first.candidates(for: episode).first?.range?.numbers, [3, 4])
     XCTAssertNil(app.cachedDiscs(for: series, season: 3))
     now.addTimeInterval(301)
+    await app.loadDiscHints(for: series, season: 2)
+    XCTAssertEqual(transferHistoryQueries().count, 1, "完整命中按小时复用")
+    XCTAssertEqual(visible(), first)
+    now.addTimeInterval(3300)
     let gate = DispatchSemaphore(value: 0)
     defer { gate.signal() }
     PlaybackURLProtocol.stub.configure {
@@ -39306,9 +39322,12 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(model.displayedPlaybackTarget, first)
     PlaybackURLProtocol.stub.configure { $0.transferHistoryPages["Film|1"] = "invalid" }
     await app.loadDiscHints(for: media)
+    XCTAssertEqual(transferHistoryQueries().count, 3, "五分钟后只重查未命中的中文标题")
+    now.addTimeInterval(3300)
+    await app.loadDiscHints(for: media)
     model.refreshMovieDiscs()
     XCTAssertEqual(model.displayedPlaybackTarget, first)
-    XCTAssertEqual(transferHistoryQueries().count, 4)
+    XCTAssertEqual(transferHistoryQueries().count, 5, "一小时后原名重查失败，仍保留上次确认的入口")
     let other = MediaInfo(tmdb_id: 100, source: "themoviedb", media_id: "100", title: "Film", type: "电影")
     XCTAssertNil(app.cachedDiscs(for: other))
     XCTAssertEqual(episodeStorageReads, 0)
@@ -39353,7 +39372,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertNil(app.cachedDiscs(for: media))
     XCTAssertNil(DiscSearchStore().candidates(selected.work, api: api, hints: []))
     XCTAssertNotNil(app.cachedDiscs(for: another), "同名作品仍能查看自己的线索")
-    now.addTimeInterval(301)
+    now.addTimeInterval(3601)
     PlaybackURLProtocol.stub.configure { $0.transferHistoryStatus = 502 }
     await app.loadDiscHints(for: media)
     XCTAssertNil(app.cachedDiscs(for: media), "失败不能恢复上次手动查找已排除的旧盘")
@@ -39366,6 +39385,13 @@ extension PlaybackCoordinatorTests {
     }
     await app.loadDiscHints(for: media)
     XCTAssertEqual(app.cachedDiscs(for: media)?.entries.first?.root.name, "DISC2")
+    api.sessionScope.libraryContentChanged(.files)
+    XCTAssertNil(app.cachedDiscs(for: media), "整理和删除不能继续使用旧文件线索")
+    PlaybackURLProtocol.stub.configure {
+      $0.transferHistoryPages["电影|1"] = Self.transferPage([row.replacingOccurrences(of: "DISC1", with: "DISC3")], total: 1)
+    }
+    await app.loadDiscHints(for: media)
+    XCTAssertEqual(app.cachedDiscs(for: media)?.entries.first?.root.name, "DISC3")
   }
 
   func testBluRayIncompleteManualSearchKeepsLastResultOnStorageOrHistoryFailure() async throws {

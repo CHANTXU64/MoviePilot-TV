@@ -86,9 +86,11 @@ final class SystemViewDefaultStyleTests: XCTestCase {
       of: #"RecommendView\(\s*isSelected: selectedTab == \.recommend[,)]"#,
       options: .regularExpression
     ))
-    XCTAssertTrue(recommendSource.contains(".task(id: isSelected)"))
-    XCTAssertTrue(recommendSource.contains("guard isSelected else { return }"))
-    XCTAssertTrue(recommendSource.contains("await viewModel.refreshSources()"))
+    let activation = try XCTUnwrap(sourceBlock(startingWith: ".task(id: isSelected)", in: recommendSource))
+    XCTAssertTrue(containsTokensInOrder(activation, [
+      "viewModel.setPageActive(isSelected)", "guard isSelected else { return }",
+      "await viewModel.refreshSources(forceRefresh: false)",
+    ]))
   }
 
   func testTransferHistoryMutationIntentsCarryTheirSourceSession() throws {

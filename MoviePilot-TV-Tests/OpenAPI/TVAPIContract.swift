@@ -1200,7 +1200,7 @@ enum TVAPIContractCatalog {
       addBody.append(TVAPIFields.field("allow_unrecognized", .boolean))
       addDependedResponse.append(TVAPIFields.field("requires_confirmation", .boolean))
     }
-    return [
+    var items = [
       TVAPIOperationBuilder.get("/download/clients", coverage: read),
       TVAPIOperationBuilder.get(
         "/download/",
@@ -1268,10 +1268,60 @@ enum TVAPIContractCatalog {
         coverage: [.liveSideEffect, .unitDecoding]
       ),
     ]
+    if BackendVersion(backendVersion).supportsReading(DownloadTaskTarget.minimumVersion) {
+      let hash = [TVAPIParam.path("hashString")]
+      let downloader = TVAPIFields.field("downloader", .string, alwaysSent: true)
+      let identity = ["hash", "downloader"].map { TVAPIFields.field($0, .string, required: true) }
+      items.append(TVAPIOperationBuilder.mutation(
+        "PATCH", "/download/{hashString}", pathParams: hash,
+        body: [
+          downloader,
+          TVAPIFields.field("tags", .array, itemType: .string),
+          TVAPIFields.field("trackers", .array, itemType: .string),
+          TVAPIFields.field("save_path", .string), TVAPIFields.field("category", .string),
+          TVAPIFields.field("download_limit", .number), TVAPIFields.field("upload_limit", .number),
+          TVAPIFields.field("ratio_limit", .number), TVAPIFields.field("seeding_time_limit", .integer),
+        ],
+        requiredResponse: identity + [TVAPIFields.field("results", .array, required: true, itemType: .object)],
+        coverage: mutationUnit, notes: "按下载器和 hash 核对每项修改的 operation、success 与可选 message。"))
+      items.append(TVAPIOperationBuilder.mutation(
+        "POST", "/download/{hashString}/classify-source", pathParams: hash,
+        body: [
+          downloader, TVAPIFields.field("execute", .boolean, alwaysSent: true),
+          TVAPIFields.field("smart_rename", .boolean, alwaysSent: true),
+          TVAPIFields.field("media_category", .string), TVAPIFields.field("expected_current_path", .string),
+          TVAPIFields.field("expected_target_path", .string), TVAPIFields.field("expected_content_path", .string),
+          TVAPIFields.field("expected_root_name", .string),
+        ],
+        requiredResponse: identity + [
+          TVAPIFields.field("current_save_path", .string, required: true),
+          TVAPIFields.field("target_save_path", .string, required: true),
+        ] + ["rename_required", "changed", "executed", "relocated", "renamed"].map {
+          TVAPIFields.field($0, .boolean, required: true)
+        },
+        dependedResponse: ["title", "category", "current_content_path", "current_root_name", "proposed_root_name"]
+          .map { TVAPIFields.field($0, .string) },
+        coverage: mutationUnit, notes: "预览和执行共用此路径，只有 execute 为 true 时修改下载任务。"))
+    }
+    return items
   }
 
   private static func transferOperations(backendVersion: String?, edition: MoviePilotEdition) -> [TVAPIOperation] {
     var items: [TVAPIOperation] = []
+    if BackendVersion(backendVersion).supportsReading("v2.13.2") {
+      items.append(TVAPIOperationBuilder.mutation(
+        "POST", "/transfer/manual/target-path",
+        body: [
+          TVAPIFields.field("logids", .array, alwaysSent: true, itemType: .integer),
+          TVAPIFields.field("target_storage", .string),
+        ],
+        dependedResponse: [
+          TVAPIFields.field("target_storage", .string), TVAPIFields.field("target_path", .string),
+          TVAPIFields.field("transfer_type", .string), TVAPIFields.field("scrape", .boolean),
+          TVAPIFields.field("library_type_folder", .boolean), TVAPIFields.field("library_category_folder", .boolean),
+        ],
+        coverage: mutationUnit, notes: "只读匹配整理目录。管理员从 v2.13.2 可用，管理用户从 v2.14.2 可用。"))
+    }
     let readsDiscs = BackendVersion(backendVersion).confirmedSupports(InAppPlaybackAvailability.directMinimumVersion)
     if readsDiscs {
       let identity = ["storage", "path", "type", "name"].map { TVAPIFields.field($0, .string, required: true) }
