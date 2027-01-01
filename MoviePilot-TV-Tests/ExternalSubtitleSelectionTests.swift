@@ -222,6 +222,7 @@ final class ExternalSubtitleSelectionTests: XCTestCase {
     try await waitUntil { player.subtitleSelectionFailure != nil && item.selectedSubtitleStreamIndex == 1 }
     XCTAssertTrue(item.subtitlesEnabled)
     let firstFailure = player.subtitleSelectionFailure
+    XCTAssertEqual(firstFailure?.reason, .unavailable, "引擎直接请求的字幕返回 404，不能断定字幕文件损坏")
     XCTAssertTrue(manual.isEmpty, "手动外挂失败、恢复旧轨都不能记成新的手动选择")
 
     item.setSubtitleTrack(index: firstExternalID, secondary: false)

@@ -363,14 +363,14 @@ struct MoviePilotMediaClient: Sendable {
     else { throw PlaybackError.moviePilotTooOld(server.name) }
   }
 
-  func downloadSubtitle(_ track: ExternalSubtitle, limit: Int) async throws -> Data {
+  func downloadSubtitle(_ track: ExternalSubtitle, limit: Int) async throws -> BoundedFileDownload.File {
     try await scope.withAPI { api in
-      let data = try await api.playbackSubtitle(limit: limit) {
+      let file = try await api.playbackSubtitle(limit: limit) {
         try check()
         return track.url
       }
       try check()
-      return data
+      return file
     }
   }
 

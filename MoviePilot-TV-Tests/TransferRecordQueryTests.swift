@@ -50,6 +50,74 @@ final class TransferRecordQueryTests: XCTestCase {
     XCTAssertEqual(updated.total, 5)
   }
 
+  func testInsertionWhilePagingRechecksTheHeadAndIncludesEachRecordOnce() async throws {
+    let pages = Pages([[record(4), record(3)], [record(3), record(2)], [record(1)]], total: 4)
+    let batch = try await TransferRecordQuery.readBatch(
+      queries: ["show*"], tmdbID: 100, previous: [:], pageSize: 2, budget: .init(5)
+    ) { query, page in
+      if page == 2 {
+        pages.pages[0] = [self.record(5), self.record(4)]
+        pages.total = 5
+      }
+      return pages.fetch(query, page)
+    }
+    XCTAssertTrue(batch.complete)
+    XCTAssertEqual(batch.records.map(\.id), [5, 4, 3, 2, 1])
+    XCTAssertEqual(batch.queries["show*"]?.total, 5)
+  }
+
+  func testRecheckedHeadReplacesReorganizedRecordsAndDropsReassignedOnes() async throws {
+    for changed in [record(4, episode: 2), record(4, show: "200")] {
+      let pages = Pages([[record(4), record(3)], [record(3), record(2)], [record(1)]], total: 4)
+      let batch = try await TransferRecordQuery.readBatch(
+        queries: ["show*"], tmdbID: 100, previous: [:], pageSize: 2, budget: .init(4)
+      ) { query, page in
+        if page == 2 {
+          pages.pages[0] = [self.record(5), changed]
+          pages.total = 5
+        }
+        return pages.fetch(query, page)
+      }
+      XCTAssertTrue(batch.complete)
+      XCTAssertEqual(batch.queries["show*"]?.seenIDs, [1, 2, 3, 4, 5])
+      let head = changed.mediaID == "100" ? [record(5), changed] : [record(5)]
+      XCTAssertEqual(batch.records, head + [record(3), record(2), record(1)])
+    }
+  }
+
+  func testInconsistentPageStillRetiresEveryReassignedIDFromSnapshot() async throws {
+    let prior = TransferRecordQuery.Batch(
+      queries: ["Show": .init(records: [record(1), record(2, episode: 2)], seenIDs: [1, 2], total: 2)],
+      order: ["Show"])
+    for duplicate in [true, false] {
+      let fresh = try await TransferRecordQuery.readBatch(
+        queries: ["Show"], tmdbID: 100, previous: [:], pageSize: 2, budget: .init(2)
+      ) { _, page in
+        if page == 1 { return ([self.record(5, show: "200"), self.record(4, show: "200")], 5) }
+        return ([self.record(duplicate ? 4 : 3, show: "200"), self.record(1, show: "200")], duplicate ? 5 : 4)
+      }
+      XCTAssertFalse(fresh.complete)
+      XCTAssertEqual(fresh.retainingUncheckedRecords(from: prior).records, [record(2, episode: 2)])
+    }
+  }
+
+  func testGrowthWithoutMatchingOverlapOrVerifiedHeadIsIncomplete() async throws {
+    for (boundary, limit) in [(2, 5), (3, 3), (3, 5)] {
+      let pages = Pages([[record(4), record(3)], [record(boundary), record(2)], [record(1)]], total: 4)
+      let batch = try await TransferRecordQuery.readBatch(
+        queries: ["show*"], tmdbID: 100, previous: [:], pageSize: 2, budget: .init(limit)
+      ) { query, page in
+        if page == 2 {
+          pages.pages[0] = [self.record(5), self.record(6)]
+          pages.total = 5
+        }
+        return pages.fetch(query, page)
+      }
+      XCTAssertFalse(batch.complete)
+      XCTAssertEqual(batch.exhausted, limit == 3)
+    }
+  }
+
   func testIncrementalReadDoesNotFetchUnrelatedPagesOrConfirmAnUnreadFile() async throws {
     let old = try await read(Pages([[record(3, episode: 3), record(2, show: "200")], [record(1)]], total: 3), after: nil)
     let first = [record(3, episode: 3), record(2, show: "200")]

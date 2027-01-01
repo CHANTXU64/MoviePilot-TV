@@ -56,9 +56,9 @@ struct VideoPlayer: View {
             viewState.notices.present(message, type: .error)
         }
         .onChange(of: mediaSession.enginePlayer.subtitleSelectionFailure) { _, failure in
-            guard failure != nil else { return }
+            guard let failure else { return }
 
-            viewState.notices.present(L10n.subtitleLoadFailed, type: .warning)
+            viewState.notices.present(failure.reason.message, type: .warning)
         }
         .onChange(of: droppedAudioMessage, initial: true) { _, message in
             guard let message else { return }

@@ -119,7 +119,7 @@ protocol MediaServerConnection: Sendable {
   /// 该版本除第一段外的分段。多个版本共用条目时，须用已选首段的片源编号核对归属。
   func additionalParts(itemID: String, sourceID: String?) async throws -> [PlaybackPart]
   /// 只下载当前文件清单中需由应用交付的外挂字幕。连接负责在发送和认证重发前核对目标。
-  func downloadSubtitle(_ track: ExternalSubtitle, limit: Int) async throws -> Data
+  func downloadSubtitle(_ track: ExternalSubtitle, limit: Int) async throws -> BoundedFileDownload.File
   /// 一次读多个条目，不在这台服务器上的不返回。
   func items(ids: [String], includingMediaSources: Bool) async throws -> [ServerMediaItem]
   /// 按外部编号搜索的候选条目，调用方须再用 `LibraryItemExpectation.accepts` 核对。没有能搜的编号时返回空。
@@ -368,7 +368,7 @@ extension MediaServerConnection {
   var usesUserData: Bool { true }
   func validateForReading() throws {}
   var delegatedAuthorization: DelegatedPlaybackAuthorization? { nil }
-  func downloadSubtitle(_ track: ExternalSubtitle, limit: Int) async throws -> Data {
+  func downloadSubtitle(_ track: ExternalSubtitle, limit: Int) async throws -> BoundedFileDownload.File {
     throw PlaybackError.notFound
   }
 
@@ -540,6 +540,27 @@ extension PlaybackRouteCredentials {
 
 enum PlaybackRouteKind: Sendable {
   case strmDirect, mediaServer, moviePilotProxy
+
+  var diagnosticName: String {
+    switch self {
+    case .strmDirect: "STRM 直链"
+    case .mediaServer: "媒体服务器"
+    case .moviePilotProxy: "MoviePilot 中转"
+    }
+  }
+}
+
+/// 只记录取流决策，片源地址、签名和请求头均不进入诊断信息。
+nonisolated enum STRMOmission: String, Error, Sendable {
+  case notIdentified = "无法确认当前版本是 STRM"
+  case ambiguousVersion = "直链无法对应所选版本"
+  case requiredHeaders = "需要额外请求头或无法确认请求头"
+  case directPlayDisabled = "服务器不允许直接播放"
+  case invalidTarget = "没有可用的 HTTP 目标地址"
+  case playlist = "播放列表由服务器读取"
+  case credentials = "无法确认地址不携带服务器凭据"
+  case sameOrigin = "需要同源认证"
+  case noRoute = "MoviePilot 未提供 STRM 直链"
 }
 
 struct PlaybackRoute: Sendable {
@@ -635,6 +656,7 @@ struct PreparedStream: Sendable {
   /// 同一个文件、同一次会话的备用路由。
   let fallbacks: [PlaybackRoute]
   var routePolicy: RoutePolicy = .ordered
+  var strmOmission: STRMOmission? = nil
   /// 服务端在创建播放会话时返回的断点。明确的 0 表示已清除旧断点。
   var manifestResumeSeconds: Double?
   /// 取流时已经确定的限制。播放途中才发生的变化由同一条流的上报会话发布。

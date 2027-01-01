@@ -119,19 +119,20 @@ struct EmbyClient {
   }
 
   /// 只取本次已选版本的目标地址。服务器密钥既不能附加，也不能由片源带去第三方。
-  func strmURL(for version: PlaybackVersion, source: EmbyMediaSource) -> URL? {
-    guard version.uniqueSourceID == source.id,
-      source.isUnresolvedSTRM || (version.source.itemID == version.item.id
-        && version.item.path?.lowercased().hasSuffix(".strm") == true),
-      let url = source.directSTRMCandidate, !apiKey.isEmpty,
-      // 原生 HLS 不提供逐跳校验，已知播放列表直接交给 Emby 取流。
-      !["m3u8", "m3u", "hls"].contains(source.container?.lowercased() ?? ""),
-      !["m3u8", "m3u"].contains(url.pathExtension.lowercased()),
-      url.absoluteString.range(of: apiKey, options: .caseInsensitive) == nil,
+  func strmURL(for version: PlaybackVersion, source: EmbyMediaSource) -> Result<URL, STRMOmission>? {
+    let hasSTRMPath = version.item.path?.lowercased().hasSuffix(".strm") == true
+    guard source.isUnresolvedSTRM || (version.source.itemID == version.item.id && hasSTRMPath)
+    else { return source.isRemote || hasSTRMPath ? .failure(.notIdentified) : nil }
+    guard version.uniqueSourceID == source.id else { return .failure(.ambiguousVersion) }
+    guard case .success(let url) = source.directSTRMCandidate else { return source.directSTRMCandidate }
+    // 原生 HLS 不提供逐跳校验，已知播放列表直接交给 Emby 取流。
+    guard !["m3u8", "m3u", "hls"].contains(source.container?.lowercased() ?? ""),
+      !["m3u8", "m3u"].contains(url.pathExtension.lowercased()) else { return .failure(.playlist) }
+    guard !apiKey.isEmpty, url.absoluteString.range(of: apiKey, options: .caseInsensitive) == nil,
       let decoded = url.absoluteString.removingPercentEncoding,
       decoded.range(of: apiKey, options: .caseInsensitive) == nil
-    else { return nil }
-    return url
+    else { return .failure(.credentials) }
+    return .success(url)
   }
 
   /// 直接播放原文件的流地址。密钥放在 query 里，此地址不得写入日志。

@@ -3,7 +3,7 @@ import Foundation
 /// 单集对应按一种查法（剧名开头或包含剧名）读到的 MoviePilot 整理记录，下次接着增量读。
 /// MoviePilot 按整理时间从新到旧分页返回，新整理的记录总在最前面。
 nonisolated struct TransferRecordQuery: Codable, Equatable, Sendable {
-  typealias Page = (records: [EpisodeTransferRecord], total: Int?)
+  typealias Page = TransferRecordPages<EpisodeTransferRecord>.Page
 
   /// 这部剧的成功整理记录，按整理时间从新到旧。
   let records: [EpisodeTransferRecord]
@@ -27,58 +27,10 @@ nonisolated struct TransferRecordQuery: Codable, Equatable, Sendable {
     self.total = total
   }
 
-  /// 读到的各页：留下这部剧的记录。读页之间有新整理的记录时分页会后移，同一条可能读到两次，只留第一次的。
-  private init(rows: [EpisodeTransferRecord], tmdbID: Int, total: Int?) {
-    let ids = rows.compactMap(\.id)
-    var kept: Set<Int> = []
-    self.init(
-      records: rows.filter { $0.belongs(toSeries: tmdbID) && $0.id.map { kept.insert($0).inserted } ?? true },
-      seenIDs: ids.count == rows.count ? Set(ids) : nil, total: total)
-    if seenIDs == nil { mixedPageIDs = Set(ids) }
-  }
-
-  /// 缺页、截断或总数不符时，不能拿已读的编号当下一轮的停止条件。
-  private struct Cursor {
-    var previous: TransferRecordQuery?
-    var rows: [EpisodeTransferRecord] = []
-    var page = 1
-    var total: Int?
-    var completed = false
-
-    mutating func consume(
-      _ batch: Page, pageSize: Int, tmdbID: Int, targets: Set<Target>
-    ) -> TransferRecordQuery {
-      if page == 1 { total = batch.total }
-      rows += batch.records
-      let fresh = TransferRecordQuery(rows: rows, tmdbID: tmdbID, total: total)
-      if let old = previous, old.complete, let seen = old.seenIDs, let oldTotal = old.total,
-        batch.records.contains(where: { $0.id.map(seen.contains) == true }) {
-        if let total, let ids = fresh.seenIDs, total >= oldTotal,
-          total - oldTotal == ids.subtracting(seen).count {
-          let unread = old.records.filter { $0.id.map(ids.contains) == false }
-          if unread.isEmpty {
-            completed = true
-            return TransferRecordQuery(records: fresh.records, seenIDs: seen.union(ids), total: total)
-          }
-          // 后页可能仍有同编号、不同集号的记录。只有不涉及本轮待核对文件时才跳过。
-          // 未核对的旧记录只留作预览和反证，不给旧快照续期。
-          if Batch.canStop(after: fresh.records, targets: targets, unread: unread) {
-            completed = true
-            return fresh.partial
-          }
-        } else {
-          // 中间发生了删除、替换或总数丢失，重读第一页也计入本轮预算。
-          self = Cursor(previous: nil)
-          return fresh.partial
-        }
-      }
-      // 有些服务器按更小的每页上限返回。非空短页不能推翻已知总数。
-      let last = batch.records.isEmpty || (total.map { rows.count >= $0 } ?? (batch.records.count < pageSize))
-      page += 1
-      completed = last
-      if last, total == nil || total == (fresh.seenIDs?.count ?? rows.count) { return fresh }
-      return fresh.partial
-    }
+  private init(_ pages: TransferRecordPages<EpisodeTransferRecord>) {
+    self.init(records: pages.records, seenIDs: pages.identified ? pages.seenIDs : nil, total: pages.total)
+    if !pages.identified { mixedPageIDs = pages.seenIDs }
+    complete = pages.complete
   }
 
   private var partial: Self {
@@ -251,7 +203,8 @@ nonisolated struct TransferRecordQuery: Codable, Equatable, Sendable {
     var batch = Batch()
     let stoppingTargets = Batch.stoppingTargets(targets, previous: previous, checkedCoverage: checkedCoverage)
     search: for query in queries where batch.queries[query] == nil {
-      var cursor = Cursor(previous: previous[query])
+      var old = previous[query]
+      var pages = TransferRecordPages<EpisodeTransferRecord>(pageSize: pageSize)
       repeat {
         try Task.checkCancellation()
         guard await budget.take() else {
@@ -260,7 +213,7 @@ nonisolated struct TransferRecordQuery: Codable, Equatable, Sendable {
         }
         let page: Page
         do {
-          page = try await fetch(query, cursor.page)
+          page = try await fetch(query, pages.page)
         } catch {
           try Task.checkCancellation()
           guard !batch.queries.isEmpty else { throw error }
@@ -276,8 +229,33 @@ nonisolated struct TransferRecordQuery: Codable, Equatable, Sendable {
         }
         try Task.checkCancellation()
         if batch.queries[query] == nil { batch.order.append(query) }
-        batch.queries[query] = cursor.consume(page, pageSize: pageSize, tmdbID: tmdbID, targets: stoppingTargets)
-      } while !cursor.completed
+        pages.consume(page, id: { $0.id }, keeping: { $0.belongs(toSeries: tmdbID) })
+        let fresh = TransferRecordQuery(pages)
+        batch.queries[query] = fresh
+
+        // 只有上次完整查过，且本轮新增编号与总数相符，才考虑使用旧的单集对应结果。
+        guard pages.consistent, !pages.needsHeadCheck,
+          let prior = old, prior.complete, let seen = prior.seenIDs, let oldTotal = prior.total,
+          page.records.contains(where: { $0.id.map(seen.contains) == true }) else { continue }
+        guard let total = pages.total, let ids = fresh.seenIDs, total >= oldTotal,
+          total - oldTotal == ids.subtracting(seen).count else {
+          // 删除、替换或总数丢失时，从头重读也计入本轮预算。
+          old = nil
+          pages = .init(pageSize: pageSize)
+          batch.queries[query] = fresh.partial
+          continue
+        }
+        let unread = prior.records.filter { $0.id.map(ids.contains) == false }
+        if unread.isEmpty {
+          batch.queries[query] = TransferRecordQuery(records: fresh.records, seenIDs: seen.union(ids), total: total)
+          break
+        }
+        // 未核对的旧记录只留作预览和反证，不给旧快照续期。
+        if Batch.canStop(after: fresh.records, targets: stoppingTargets, unread: unread) {
+          batch.queries[query] = fresh.partial
+          break
+        }
+      } while pages.hasMore
       if !stoppingTargets.isEmpty, query.hasSuffix("*"), batch.complete,
         Batch.canStop(after: batch.records, targets: stoppingTargets) { break }
     }

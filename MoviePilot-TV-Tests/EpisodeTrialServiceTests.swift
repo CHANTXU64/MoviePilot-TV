@@ -938,6 +938,345 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }
   }
 
+  func testTransferBeyondFirstPageTriggersLocatedScanWithoutAnotherOrganization() async throws {
+    let scans = LibraryScanRecorder()
+    try await withService(libraryScan: { context, scope in scans.record(context, scope) }) { _, service, _, request in
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true)
+      _ = await service.refresh(request)
+      backend.organize("target-hash", succeeded: true)
+      backend.prependTransferRecords(100)
+      let state = await service.refresh(request)
+      XCTAssertEqual(state, .waitingForLibrary)
+      XCTAssertEqual(backend.transferPages, [1, 2])
+      guard state == .waitingForLibrary else { return }
+      try await waitUntil { scans.scopes.count == 1 }
+      XCTAssertEqual(scans.scopes, [.located(.init(path: FakeMoviePilot.organizedPath, category: "国产剧"))])
+      XCTAssertTrue(backend.scheduledJobs.isEmpty)
+    }
+  }
+
+  func testIncompleteTransferPagesKeepOrganizingUntilHistoryRecovers() async throws {
+    try await withService { _, service, _, request in
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true)
+      _ = await service.refresh(request)
+      backend.moveToQueue("target-hash")
+      let queued = await service.refresh(request)
+      XCTAssertEqual(queued, .organizing)
+      backend.organize("target-hash", succeeded: true)
+      backend.prependTransferRecords(100, failPage: 2)
+      let partial = await service.refresh(request)
+      XCTAssertEqual(partial, .organizing)
+      backend.prependTransferRecords(500)
+      let truncated = await service.refresh(request)
+      XCTAssertEqual(truncated, .organizing)
+      XCTAssertFalse(backend.transferPages.contains(6))
+      backend.prependTransferRecords(100, omitTotal: true)
+      let recovered = await service.refresh(request)
+      XCTAssertEqual(recovered, .waitingForLibrary)
+      XCTAssertTrue(backend.scheduledJobs.isEmpty)
+    }
+  }
+
+  func testTransferOnSixthPageIsFoundOnNextPollWhileOrganizing() async throws {
+    let scans = LibraryScanRecorder()
+    try await withService(libraryScan: { context, scope in scans.record(context, scope) }) { _, service, _, request in
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true)
+      backend.moveToQueue("target-hash")
+      let queued = await service.refresh(request)
+      XCTAssertEqual(queued, .organizing)
+      backend.organize("target-hash", succeeded: true)
+      backend.prependTransferRecords(500, omitTotal: true)
+      let partial = await service.refresh(request)
+      XCTAssertEqual(partial, .organizing)
+      XCTAssertFalse(backend.transferPages.contains(6))
+      let found = await service.refresh(request)
+      XCTAssertEqual(found, .waitingForLibrary)
+      XCTAssertTrue(backend.transferPages.contains(6))
+      guard found == .waitingForLibrary else { return }
+      try await waitUntil { scans.scopes.count == 1 }
+      XCTAssertEqual(scans.scopes, [.located(.init(path: FakeMoviePilot.organizedPath, category: "国产剧"))])
+      XCTAssertTrue(backend.scheduledJobs.isEmpty)
+    }
+  }
+
+  func testMissingDownloadExpiresAcrossLargeUnfilteredHistoryScans() async throws {
+    let clock = ClockBox()
+    try await withService(now: { clock.now }) { _, service, _, request in
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true)
+      _ = await service.refresh(request)
+      backend.finishDownload("target-hash")
+      backend.prependTransferRecords(501, unfilteredOnly: true)
+      let partial = await service.refresh(request)
+      XCTAssertEqual(partial, .submissionUnconfirmed)
+      XCTAssertTrue(backend.scheduledJobs.isEmpty)
+      let missing = await service.refresh(request)
+      XCTAssertEqual(missing, .waitingForOrganization)
+      clock.advance(by: EpisodeTrialService.missingDownloadLimit)
+      var current = await service.refresh(request)
+      if current != EpisodeTrialService.downloadGone { current = await service.refresh(request) }
+      XCTAssertEqual(current, EpisodeTrialService.downloadGone)
+      XCTAssertFalse(service.snapshot(key: request.key, seasonKey: request.seasonKey).isTracked)
+    }
+  }
+
+  func testDeletedTrialEndsAfterLargeUnfilteredHistoryIsRead() async throws {
+    try await withService { _, service, _, request in
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true)
+      _ = await service.refresh(request)
+      backend.finishDownload("target-hash")
+      backend.prependTransferRecords(501, unfilteredOnly: true)
+      await service.downloadTaskDeleted(hash: "target-hash", downloader: "fixture-client")
+      XCTAssertTrue(service.snapshot(key: request.key, seasonKey: request.seasonKey).isTracked)
+      let deleted = await service.refresh(request)
+      XCTAssertEqual(deleted, EpisodeTrialService.downloadDeleted)
+      XCTAssertFalse(service.snapshot(key: request.key, seasonKey: request.seasonKey).isTracked)
+      XCTAssertTrue(backend.scheduledJobs.isEmpty)
+    }
+  }
+
+  func testTransferMovesIntoAlreadyReadPagesWithoutTotal() async throws {
+    try await withService { _, service, _, request in
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true)
+      _ = await service.refresh(request)
+      backend.organize("target-hash", succeeded: true)
+      backend.prependTransferRecords(500, omitTotal: true, unfilteredOnly: true)
+      await service.downloadTaskDeleted(hash: "target-hash", downloader: "fixture-client")
+      XCTAssertTrue(service.snapshot(key: request.key, seasonKey: request.seasonKey).isTracked)
+
+      // 首页没变。删除中间两页后，目标从第六页移到了第三页，直接读第六页会误判用户删除。
+      backend.prependTransferRecords(300, omitTotal: true, unfilteredOnly: true)
+      var current = await service.refresh(request)
+      XCTAssertNotEqual(current, EpisodeTrialService.downloadDeleted)
+      if current != .waitingForLibrary { current = await service.refresh(request) }
+      XCTAssertEqual(current, .waitingForLibrary)
+      XCTAssertTrue(backend.scheduledJobs.isEmpty)
+    }
+  }
+
+  func testTransferFailureBeyondTwoPollsIsRecheckedAfterTheQueue() async throws {
+    try await withService { _, service, _, request in
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true)
+      _ = await service.refresh(request)
+      backend.organize("target-hash", succeeded: false)
+      backend.prependTransferRecords(900, unfilteredOnly: true)
+      for _ in 0..<2 {
+        let partial = await service.refresh(request)
+        XCTAssertEqual(partial, .submissionUnconfirmed)
+      }
+      let current = await service.refresh(request)
+      XCTAssertEqual(current, .concluded(.organizationFailed))
+      XCTAssertEqual(backend.transferPages.filter { $0 == 10 }.count, 2)
+      XCTAssertTrue(backend.scheduledJobs.isEmpty)
+    }
+  }
+
+  func testTransferFoundWhileNewerRecordsArriveBetweenPolls() async throws {
+    try await withService { _, service, _, request in
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true)
+      _ = await service.refresh(request)
+      backend.organize("target-hash", succeeded: true)
+      for newCount in 0...2 {
+        backend.prependTransferRecords(900, unfilteredOnly: true, newer: newCount)
+        let current = await service.refresh(request)
+        XCTAssertEqual(current, newCount == 2 ? .waitingForLibrary : .submissionUnconfirmed)
+      }
+      XCTAssertTrue(backend.transferPages.contains(10))
+      XCTAssertTrue(backend.scheduledJobs.isEmpty)
+    }
+  }
+
+  func testTransferInsertionDuringPagingDoesNotHideLaterSuccess() async throws {
+    try await withService { _, service, _, request in
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true)
+      _ = await service.refresh(request)
+      backend.organize("target-hash", succeeded: true)
+      backend.prependTransferRecords(700, unfilteredOnly: true, insertBeforeSecondPage: true)
+      var result = await service.refresh(request)
+      for _ in 0..<3 where result != .waitingForLibrary { result = await service.refresh(request) }
+      XCTAssertEqual(result, .waitingForLibrary)
+      XCTAssertTrue(backend.transferPages.contains(8))
+      XCTAssertTrue(backend.scheduledJobs.isEmpty)
+    }
+  }
+
+  func testTransferInsertionDuringPagingPreservesConfirmedMissingTime() async throws {
+    let clock = ClockBox()
+    try await withService(now: { clock.now }) { _, service, _, request in
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true)
+      _ = await service.refresh(request)
+      backend.finishDownload("target-hash")
+      let missing = await service.refresh(request)
+      XCTAssertEqual(missing, .waitingForOrganization)
+      clock.advance(by: EpisodeTrialService.missingDownloadLimit - 60)
+      backend.prependTransferRecords(250, unfilteredOnly: true, insertBeforeSecondPage: true)
+      _ = await service.refresh(request)
+      clock.advance(by: 60)
+      var result = await service.refresh(request)
+      for _ in 0..<2 where result != EpisodeTrialService.downloadGone { result = await service.refresh(request) }
+      XCTAssertEqual(result, EpisodeTrialService.downloadGone)
+    }
+  }
+
+  func testTransferFailureOnPartialLastPageIsRecheckedAfterBudgetRunsOut() async throws {
+    try await withService { _, service, _, request in
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true)
+      _ = await service.refresh(request)
+      backend.organize("target-hash", succeeded: false)
+      backend.prependTransferRecords(420, unfilteredOnly: true, insertBeforeSecondPage: true)
+      let partial = await service.refresh(request)
+      XCTAssertEqual(partial, .submissionUnconfirmed, "第 5 页读到了失败，还需要核实新增的首条记录")
+      let latest = await service.refresh(request)
+      XCTAssertEqual(latest, .concluded(.organizationFailed))
+      XCTAssertTrue(backend.scheduledJobs.isEmpty)
+    }
+  }
+
+  func testResumedFailureDoesNotDependOnTheOlderPageAfterTheBoundary() async throws {
+    try await withService { _, service, _, request in
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true)
+      _ = await service.refresh(request)
+      backend.organize("target-hash", succeeded: false)
+      backend.prependTransferRecords(420, unfilteredOnly: true, insertBeforeSecondPage: true, following: 100)
+      let partial = await service.refresh(request)
+      XCTAssertEqual(partial, .submissionUnconfirmed)
+
+      // 新增两条后，旧边界跨到第六页。第五页已经重新读到失败，后面只有更早的记录。
+      backend.prependTransferRecords(420, failPage: 6, unfilteredOnly: true, newer: 2, following: 100)
+      let latest = await service.refresh(request)
+      XCTAssertEqual(latest, .concluded(.organizationFailed))
+      XCTAssertFalse(backend.transferPages.contains(6))
+      XCTAssertTrue(backend.scheduledJobs.isEmpty)
+    }
+  }
+
+  func testOlderFailureOnSecondTitlePageDoesNotHideNewerSuccessUnderAlias() async throws {
+    let scans = LibraryScanRecorder()
+    try await withService(libraryScan: { context, scope in scans.record(context, scope) }) { _, service, _, request in
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true)
+      _ = await service.refresh(request)
+      backend.organize("target-hash", succeeded: false)
+      backend.prependTransferRecords(100)
+      backend.addSuccessUnderAlias("target-hash")
+      let result = await service.refresh(request)
+      XCTAssertEqual(result, .waitingForLibrary)
+      guard result == .waitingForLibrary else { return }
+      try await waitUntil { scans.scopes.count == 1 }
+      XCTAssertEqual(scans.scopes, [.located(.init(path: FakeMoviePilot.organizedPath, category: "国产剧"))])
+      XCTAssertTrue(backend.scheduledJobs.isEmpty)
+    }
+  }
+
+  func testGrowingHistoryStillConfirmsMissingDownloadAndExpires() async throws {
+    let clock = ClockBox()
+    try await withService(now: { clock.now }) { _, service, _, request in
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true)
+      _ = await service.refresh(request)
+      backend.finishDownload("target-hash")
+      for newCount in 0...3 {
+        backend.prependTransferRecords(501, unfilteredOnly: true, newer: newCount)
+        let current = await service.refresh(request)
+        switch newCount {
+        case 1:
+          XCTAssertEqual(current, .waitingForOrganization)
+          clock.advance(by: EpisodeTrialService.missingDownloadLimit)
+        case 3: XCTAssertEqual(current, EpisodeTrialService.downloadGone)
+        default: XCTAssertEqual(current, .submissionUnconfirmed)
+        }
+      }
+      XCTAssertFalse(service.snapshot(key: request.key, seasonKey: request.seasonKey).isTracked)
+    }
+  }
+
+  func testTransferScanRealignsAcrossFullAndPartialNewPagesWithoutTotal() async throws {
+    try await withService { _, service, _, request in
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true)
+      _ = await service.refresh(request)
+      backend.organize("target-hash", succeeded: true)
+      for newCount in [0, 101, 102] {
+        backend.prependTransferRecords(900, omitTotal: true, unfilteredOnly: true, newer: newCount)
+        let current = await service.refresh(request)
+        XCTAssertEqual(current, newCount == 102 ? .waitingForLibrary : .submissionUnconfirmed)
+      }
+      XCTAssertTrue(backend.scheduledJobs.isEmpty)
+    }
+  }
+
+  func testTransferCompletingAtMissingDeadlineWinsOverDownloadGone() async throws {
+    let clock = ClockBox()
+    try await withService(now: { clock.now }) { _, service, _, request in
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true)
+      _ = await service.refresh(request)
+      backend.finishDownload("target-hash")
+      let missing = await service.refresh(request)
+      XCTAssertEqual(missing, .waitingForOrganization)
+      clock.advance(by: EpisodeTrialService.missingDownloadLimit)
+      backend.prependTransferRecords(1, unfilteredOnly: true)
+      backend.moveToQueue("target-hash")
+      backend.organizeRightAfterNextHistoryRead("target-hash")
+      let result = await service.refresh(request)
+      XCTAssertEqual(result, .waitingForLibrary)
+      XCTAssertTrue(service.snapshot(key: request.key, seasonKey: request.seasonKey).isTracked)
+    }
+  }
+
+  func testVisibleTransferScanContinuesQuicklyUntilHistoryIsComplete() async throws {
+    let sleeper = ScriptedSleeper(polls: [
+      .run { FakeMoviePilot.shared.finishSearch(submitted: true) },
+      .run {
+        FakeMoviePilot.shared.finishDownload("target-hash")
+        FakeMoviePilot.shared.prependTransferRecords(1500, unfilteredOnly: true)
+      },
+      .proceed, .proceed, .proceed, .proceed, .suspend,
+    ])
+    try await withService(sleep: sleeper.sleep) { _, service, _, request in
+      let page = try await openPage(service, request)
+      defer { page.cancel() }
+      _ = await service.start(request)
+      try await waitUntil { sleeper.delays.count == 7 && backend.scheduledJobs == ["transfer"] }
+      XCTAssertEqual(Array(sleeper.delays.dropFirst(2)), Array(repeating: .seconds(5), count: 5))
+      XCTAssertEqual(service.progress[request.key], .waitingForOrganization)
+    }
+  }
+
+  func testTransferScanDoesNotSpeedUpAfterQueueFailureOrInBackground() async throws {
+    let sleeper = ScriptedSleeper(polls: [
+      .run { FakeMoviePilot.shared.finishSearch(submitted: true) },
+      .run {
+        FakeMoviePilot.shared.finishDownload("target-hash")
+        FakeMoviePilot.shared.prependTransferRecords(1500, unfilteredOnly: true)
+        FakeMoviePilot.shared.failTransferQueue(true)
+      },
+      .run { FakeMoviePilot.shared.failTransferQueue(false) }, .suspend, .suspend,
+    ])
+    try await withService(sleep: sleeper.sleep) { _, service, _, request in
+      let page = try await openPage(service, request)
+      _ = await service.start(request)
+      try await waitUntil { sleeper.delays.count == 4 }
+      XCTAssertEqual(service.progress[request.key], .submissionUnconfirmed)
+      XCTAssertTrue(backend.scheduledJobs.isEmpty)
+      page.cancel()
+      await page.value
+      try await waitUntil { sleeper.delays.count == 5 }
+      XCTAssertEqual(Array(sleeper.delays.dropFirst(2)), [.seconds(60), .seconds(5), .seconds(60)])
+    }
+  }
+
   func testDownloadRecordBeyondTheFirstHistoryPageIsFound() async throws {
     try await withService { _, service, _, request in
       _ = await service.start(request)
@@ -3360,11 +3699,14 @@ final class EpisodeTrialServiceTests: XCTestCase {
 
       // 上一次整理失败留下了记录；这一轮读完整理历史后，MoviePilot 重试成功、移出队列，再读队列是空的。
       backend.organize("target-hash", succeeded: false)
+      backend.prependTransferRecords(1, unfilteredOnly: true)
       backend.organizeRightAfterNextHistoryRead("target-hash")
       let before = backend.requestLog.count
       let current = await service.refresh(request)
-      let historyReads = backend.requestLog.dropFirst(before).filter { $0 == "GET history/transfer" }.count
-      XCTAssertEqual(historyReads, 2, "写整理失败前，按读完队列后的整理记录再看一次")
+      let reads = backend.requestLog.dropFirst(before)
+      let queue = try XCTUnwrap(reads.firstIndex(of: "GET transfer/queue"))
+      XCTAssertTrue(reads[..<queue].contains("GET history/transfer"))
+      XCTAssertTrue(reads[queue...].contains("GET history/transfer"), "写整理失败前，按读完队列后的整理记录再看一次")
       XCTAssertEqual(current, .waitingForLibrary, "重试已经成功，不能写“整理失败”")
       XCTAssertTrue(service.snapshot(key: request.key, seasonKey: request.seasonKey).isTracked)
     }
@@ -4723,6 +5065,37 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   private var transfers: [String: (succeeded: Bool, date: String)] = [:]
   /// 整理历史接口暂时不可读。
   private var transferHistoryFails = false
+  private var precedingTransfers = 0
+  private var followingTransfers = 0
+  private var newerTransfers = 0
+  private var insertBeforeSecondPage = false
+  private var aliasSuccessHash: String?
+  private var failedTransferPage: Int?
+  private var omitTransferTotal = false
+  private var unfilteredTransfersOnly = false
+  private var requestedTransferPages: [Int] = []
+  var transferPages: [Int] { lock.withLock { requestedTransferPages } }
+
+  func prependTransferRecords(
+    _ count: Int, failPage: Int? = nil, omitTotal: Bool = false, unfilteredOnly: Bool = false, newer: Int = 0,
+    insertBeforeSecondPage: Bool = false, following: Int = 0
+  ) {
+    lock.withLock {
+      precedingTransfers = count
+      followingTransfers = following
+      newerTransfers = newer
+      self.insertBeforeSecondPage = insertBeforeSecondPage
+      unfilteredTransfersOnly = unfilteredOnly
+      failedTransferPage = failPage
+      omitTransferTotal = omitTotal
+      requestedTransferPages = []
+    }
+  }
+
+  func addSuccessUnderAlias(_ hash: String) {
+    lock.withLock { aliasSuccessHash = hash }
+  }
+
   private var organizesAfterHistoryRead: (hash: String, keepsDownloading: Bool)?
   private var downloadClientsFail = false
   private var transferQueueFails = false
@@ -4848,6 +5221,15 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       queue = [:]
       transfers = [:]
       transferHistoryFails = false
+      precedingTransfers = 0
+      followingTransfers = 0
+      newerTransfers = 0
+      insertBeforeSecondPage = false
+      aliasSuccessHash = nil
+      failedTransferPage = nil
+      omitTransferTotal = false
+      unfilteredTransfersOnly = false
+      requestedTransferPages = []
       organizesAfterHistoryRead = nil
       downloadClientsFail = false
       transferQueueFails = false
@@ -5325,7 +5707,14 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
         ]
       }
     case ("GET", "history/transfer"):
-      if transferHistoryFails { throw URLError(.networkConnectionLost) }
+      let page = Int(query["page"] ?? "") ?? 1
+      let size = Int(query["count"] ?? "") ?? 30
+      requestedTransferPages.append(page)
+      if unfilteredTransfersOnly, query["title"] != nil {
+        return ["success": true, "data": ["list": [], "total": 0]] as [String: Any]
+      }
+      if transferHistoryFails || failedTransferPage == page { throw URLError(.networkConnectionLost) }
+      if insertBeforeSecondPage, page == 2, query["title"] == nil { newerTransfers += 1 }
       let list = transfers.map { hash, entry -> [String: Any] in
         [
           "id": 9, "title": "MP 识别标题", "media_source": "tmdb", "media_id": "91", "seasons": "S02",
@@ -5338,6 +5727,27 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
         if !keepsDownloading { downloading.removeValue(forKey: hash) }
         queue.removeValue(forKey: hash)
         transfers[hash] = (true, "2026-11-21 12:05:00")
+      }
+      if precedingTransfers > 0 || newerTransfers > 0 {
+        let prefix: [[String: Any]] = (-newerTransfers..<precedingTransfers).map {
+          ["id": 1000 + $0, "date": $0 < 0 ? "2026-11-21 12:06:00" : "2026-11-21 12:05:00", "download_hash": "other"]
+        }
+        var rows = prefix + list
+        for index in 0..<followingTransfers {
+          rows.append(["id": 10000 + index, "date": "2026-11-21 12:04:00", "download_hash": "other"])
+        }
+        if let hash = aliasSuccessHash {
+          if query["title"] == nil {
+            rows.insert([
+              "id": 10, "title": "另一剧名", "media_source": "tmdb", "media_id": "91", "seasons": "S02",
+              "episodes": "E05", "download_hash": hash, "status": true, "date": "2026-11-21 12:07:00",
+              "src": "/alternate/E05.mkv", "dest": Self.organizedPath, "category": "国产剧",
+            ], at: 0)
+          } else if query["title"] != "MP 识别标题" { rows = [] }
+        }
+        var data: [String: Any] = ["list": Array(rows.dropFirst((page - 1) * size).prefix(size))]
+        if !omitTransferTotal { data["total"] = rows.count }
+        return ["success": true, "data": data] as [String: Any]
       }
       return ["success": true, "data": ["list": list]] as [String: Any]
     default:

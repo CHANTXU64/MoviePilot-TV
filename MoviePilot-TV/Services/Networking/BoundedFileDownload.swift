@@ -2,14 +2,28 @@ import Foundation
 
 /// 使用会话现有的传输和跳转策略。每个任务独占一个接收器，响应和数据由 URLSession 串行交付。
 nonisolated final class BoundedFileDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-  private typealias ResultStream = AsyncThrowingStream<(Data, URLResponse), Error>
+  /// 只有校验通过并移入本次播放目录的文件才会保留。取消、换票、会话作废都释放本次临时文件。
+  nonisolated final class File: Sendable {
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    deinit { try? FileManager.default.removeItem(at: url) }
+  }
+
+  nonisolated enum Body: Sendable {
+    case file(File)
+    case error(Data)
+  }
+
+  private typealias ResultStream = AsyncThrowingStream<(Body, URLResponse), Error>
   private let result: ResultStream.Continuation
   private let redirect: RequestRedirectDelegate
   private let limit: Int
-  private var data = Data()
+  private var file: File?
+  private var handle: FileHandle?
+  private var received = 0
+  private var errorBody = Data()
   private var response: URLResponse?
   private var isErrorResponse = false
-  private var exceeded = false
+  private var failure: Error?
   private static let errorLimit = 8192
 
   private init(limit: Int, redirect: RequestRedirectDelegate, result: ResultStream.Continuation) {
@@ -18,9 +32,10 @@ nonisolated final class BoundedFileDownload: NSObject, URLSessionDataDelegate, @
     self.result = result
   }
 
-  @MainActor static func data(
-    for request: URLRequest, in session: URLSession, redirect: RequestRedirectDelegate, limit: Int
-  ) async throws -> (Data, URLResponse) {
+  @MainActor static func download(
+    for request: URLRequest, in session: URLSession, redirect: RequestRedirectDelegate,
+    limit: Int
+  ) async throws -> (Body, URLResponse) {
     try Task.checkCancellation()
     let (stream, result) = ResultStream.makeStream()
     let task = session.dataTask(with: request)
@@ -52,33 +67,59 @@ nonisolated final class BoundedFileDownload: NSObject, URLSessionDataDelegate, @
       if status == 401 || redirect.failure(for: response) != nil { completionHandler(.cancel); return }
       DispatchQueue.global().asyncAfter(deadline: .now() + 2) { [weak dataTask] in dataTask?.cancel() }
     } else {
-      exceeded = response.expectedContentLength > limit
-      if exceeded { completionHandler(.cancel); return }
-      if response.expectedContentLength > 0 { data.reserveCapacity(Int(response.expectedContentLength)) }
+      guard response.expectedContentLength <= limit else {
+        failure = URLError(.dataLengthExceedsMaximum)
+        completionHandler(.cancel)
+        return
+      }
+      do {
+        let file = File()
+        try Data().write(to: file.url, options: .withoutOverwriting)
+        handle = try FileHandle(forWritingTo: file.url)
+        self.file = file
+      } catch {
+        failure = error
+        completionHandler(.cancel)
+        return
+      }
     }
     completionHandler(.allow)
   }
 
   func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
+    guard failure == nil else { return }
     if isErrorResponse {
-      data.append(chunk.prefix(Self.errorLimit - data.count))
-      if data.count == Self.errorLimit { dataTask.cancel() }
-    } else if !exceeded, chunk.count <= limit - data.count {
-      data.append(chunk)
-    } else {
-      exceeded = true
+      errorBody.append(chunk.prefix(Self.errorLimit - errorBody.count))
+      if errorBody.count == Self.errorLimit { dataTask.cancel() }
+      return
+    }
+    do {
+      guard chunk.count <= limit - received else { throw URLError(.dataLengthExceedsMaximum) }
+      guard let handle else { throw URLError(.cannotWriteToFile) }
+      try handle.write(contentsOf: chunk)
+      received += chunk.count
+    } catch {
+      failure = error
       dataTask.cancel()
     }
   }
 
   func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-    if exceeded {
-      result.finish(throwing: URLError(.dataLengthExceedsMaximum))
-    } else if let response, isErrorResponse || error == nil {
-      result.yield((data, response))
+    defer { file = nil }
+    do {
+      try handle?.close()
+      if let failure { throw failure }
+      if isErrorResponse, let response {
+        result.yield((.error(errorBody), response))
+      } else {
+        if let error { throw error }
+        guard let file, let response else { throw URLError(.badServerResponse) }
+        guard received > 0 else { throw URLError(.zeroByteResource) }
+        result.yield((.file(file), response))
+      }
       result.finish()
-    } else {
-      result.finish(throwing: error ?? URLError(.badServerResponse))
+    } catch {
+      result.finish(throwing: error)
     }
   }
 }

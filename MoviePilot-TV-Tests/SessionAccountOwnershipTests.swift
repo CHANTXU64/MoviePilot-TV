@@ -6070,6 +6070,57 @@ extension SessionAccountOwnershipTests {
 extension SessionAccountOwnershipTests {
   private static let subtitlePath = "/mediaserver/stream-subtitle"
 
+  func testPlaybackSubtitleDeadlineCancelsHeldRequestAndNextDownloadStillWorks() async throws {
+    let manager = try await login()
+    let api = manager.current
+    let url = try XCTUnwrap(URL(string: server + "/api/v1" + Self.subtitlePath + "?subtitle_id=film.srt"))
+    await stub.respond(Self.subtitlePath, json: "字幕")
+    await stub.holdNext(Self.subtitlePath)
+    do {
+      _ = try await api.playbackSubtitle(limit: 1024, deadline: .now.advanced(by: .milliseconds(250))) { url }
+      XCTFail("超过总等待期限不能交付文件")
+    } catch let error as APIError {
+      XCTAssertEqual(error.temporaryFailure, .timeout)
+      XCTAssertEqual(SubtitleLoadFailure(error), .timeout)
+    }
+    await stub.resumeHeld()
+    let file = try await api.playbackSubtitle(limit: 1024) { url }
+    XCTAssertEqual(try Data(contentsOf: file.url), Data("字幕".utf8))
+  }
+
+  func testPlaybackSubtitleDeadlineDetachesFromSharedBearerRecovery() async throws {
+    let manager = try await login()
+    let api = manager.current
+    let url = try XCTUnwrap(URL(string: server + "/api/v1" + Self.subtitlePath + "?subtitle_id=film.srt"))
+    await expireBearer()
+    await stub.respond(Self.subtitlePath, status: 401)
+    await stub.holdNext("/user/current")
+    let finished = expectation(description: "字幕到期后单独退出，认证探测仍在等待")
+    let load = Task {
+      defer { finished.fulfill() }
+      do {
+        _ = try await api.playbackSubtitle(limit: 1024, deadline: .now.advanced(by: .milliseconds(400))) { url }
+        XCTFail("已超时的字幕不能重新下载")
+      } catch {
+        XCTAssertEqual(SubtitleLoadFailure(error), .timeout)
+      }
+    }
+    await stub.waitForRequest(path: "/api/v1/user/current")
+    await waitForRecoveryCallers(1, on: api)
+    let other = Task { try await api.authRecovery.run(.challenge) }
+    await waitForRecoveryCallers(2, on: api)
+    await fulfillment(of: [finished], timeout: 1.5)
+    XCTAssertTrue(api.authRecovery.isRecovering)
+    await stub.resumeHeld()
+    await load.value
+    _ = try await other.value
+    XCTAssertEqual(api.token, "rotated")
+    let probes = await count("/user/current")
+    let reads = await count(Self.subtitlePath)
+    XCTAssertEqual(probes, 1)
+    XCTAssertEqual(reads, 1)
+  }
+
   func testSubtitleRejectsOversizedDeclaredLengthAndCancelsHeldBody() async throws {
     let manager = try await login()
     let api = manager.current
@@ -6327,7 +6378,10 @@ extension SessionAccountOwnershipTests {
     do {
       _ = try await files.localFile(for: track)
       XCTFail("只有资源 Cookie 变化，不应重发被拒的 Bearer 请求")
-    } catch APIError.unauthorized {}
+    } catch let error as APIError {
+      guard case .unauthorized = error else { throw error }
+      XCTAssertEqual(SubtitleLoadFailure(error), .denied)
+    }
     let reads = await count(Self.subtitlePath)
     XCTAssertEqual(reads, 1)
     XCTAssertEqual(api.requestCookieVault.cookieHeader(for: track.url), resourceCookie("new"))

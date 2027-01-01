@@ -2574,12 +2574,15 @@ class APIService: ObservableObject {
 
   /// 试看按下载 hash 找整理记录：只解码试看用到的字段，和整理历史页各自按自己的记录类型解码，
   /// 一方需要的字段缺失不会让另一方整批失败。
-  func fetchEpisodeTrialTransferHistory(title: String?) async throws -> [EpisodeTrialHistoryRecord] {
+  func fetchEpisodeTrialTransferHistory(title: String?, page: Int) async throws
+    -> (records: [EpisodeTrialHistoryRecord], total: Int?)
+  {
     struct Page: Decodable {
       let list: [EpisodeTrialHistoryRecord]
+      let total: Int?
     }
-    // 一次整理一整季长篇时，同一部剧的记录会把要找的那一集挤到后面：按标题查时多取一些。
-    return try await transferHistoryPage(Page.self, page: 1, count: 100, title: title).list
+    let result = try await transferHistoryPage(Page.self, page: page, count: Self.episodeTrialHistoryPageSize, title: title)
+    return (result.list, result.total)
   }
 
   func fetchEpisodeTrialTransferQueue() async throws -> [EpisodeTrialTransferJob] {
@@ -2894,8 +2897,30 @@ class APIService: ObservableObject {
     return bytes
   }
 
+  /// 下载、等待共享认证恢复和重发共用一个期限。超时只取消本次读取。
+  func playbackSubtitle(
+    limit: Int, deadline: ContinuousClock.Instant = .now.advanced(by: .seconds(300)),
+    address: @escaping @MainActor () throws -> URL
+  ) async throws -> BoundedFileDownload.File {
+    try Task.checkCancellation()
+    let remaining = ContinuousClock.now.duration(to: deadline)
+    guard remaining > .zero else { throw APIError.networkError(URLError(.timedOut)) }
+    let result: Result<BoundedFileDownload.File, Error>? = await PlaybackMetadataLookup.withinTimeout(remaining) { [self] in
+      do {
+        let file = try await downloadSubtitle(limit: limit) {
+          guard ContinuousClock.now < deadline else { throw APIError.networkError(URLError(.timedOut)) }
+          return try address()
+        }
+        return .success(file)
+      } catch { return .failure(error) }
+    }
+    try Task.checkCancellation()
+    guard let result, ContinuousClock.now < deadline else { throw APIError.networkError(URLError(.timedOut)) }
+    return try result.get()
+  }
+
   /// 每次发送前由连接复核原目标。请求通道只允许向本实例字幕端点发送 Bearer。
-  func playbackSubtitle(limit: Int, address: () throws -> URL) async throws -> Data {
+  private func downloadSubtitle(limit: Int, address: () throws -> URL) async throws -> BoundedFileDownload.File {
     let body = try await openStream(.file(limit), authentication: .bearer, cookies: .omit) {
       let url = try address()
       guard let server = URL(string: baseURL), MediaServerBaseURL.Origin(server) == MediaServerBaseURL.Origin(url),
@@ -2905,12 +2930,12 @@ class APIService: ObservableObject {
       else { throw APIError.invalidURL }
       return "/mediaserver/stream-subtitle?" + query
     }
-    guard case .file(let data) = body, !data.isEmpty else { throw URLError(.zeroByteResource) }
-    return data
+    guard case .download(.file(let file)) = body else { throw URLError(.zeroByteResource) }
+    return file
   }
 
   private enum StreamKind { case events, file(Int) }
-  private enum StreamBody { case events(URLSession.AsyncBytes), file(Data) }
+  private enum StreamBody { case events(URLSession.AsyncBytes), download(BoundedFileDownload.Body) }
 
   private func openStream(
     _ kind: StreamKind, authentication: MPRequestAuthentication, cookies: ResourceCookiePolicy,
@@ -2956,10 +2981,10 @@ class APIService: ObservableObject {
         (bytes, response) = try await lease.runtime.transport.bytes(for: request, delegate: redirect)
         body = .events(bytes)
       case .file(let limit):
-        let data: Data
-        (data, response) = try await BoundedFileDownload.data(
+        let file: BoundedFileDownload.Body
+        (file, response) = try await BoundedFileDownload.download(
           for: request, in: lease.runtime.transport, redirect: redirect, limit: limit)
-        body = .file(data)
+        body = .download(file)
       }
     } catch {
       try Task.checkCancellation()
@@ -2986,7 +3011,8 @@ class APIService: ObservableObject {
         try validate(lease)
         let data: Data = switch body {
         case .events(let bytes): await Self.readErrorBody(from: bytes)
-        case .file(let data): data
+        case .download(.error(let data)): data
+        case .download(.file): Data()
         }
         if status == 403 {
           try Task.checkCancellation()

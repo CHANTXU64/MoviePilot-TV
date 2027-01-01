@@ -915,6 +915,9 @@ final class InAppPlaybackModelTests: XCTestCase {
     let limited = PlaybackFailure(kind: "sourceRateLimited", underlyingCode: 503, message: "")
     XCTAssertEqual(PlaybackFailureMessage.message(for: limited, source: ServerMediaSource(id: "s", container: "strm", isRemote: true)),
       PlaybackFailureMessage.sourceRateLimited)
+    XCTAssertEqual(PlaybackFailureMessage.routeFailureReason(limited), "请求受限（503）")
+    XCTAssertEqual(PlaybackFailureMessage.routeFailureReason(.init(kind: "sourceCertificateRejected", message: "secret")),
+      "证书不受信任")
 
     func action(_ failure: PlaybackFailure) -> PlaybackFailureMessage.RememberedVersionAction {
       PlaybackFailureMessage.rememberedVersionAction(for: failure)
@@ -5011,12 +5014,20 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(backup.payload.firstByteTimeout, 10)
     let signals = EngineSignalsStandIn()
     let player = AetherPlayer(signalsForTesting: signals.signals, openStream: signals.openStream)
+    var diagnostics: [String] = []
+    player.diagnosticLog = { _, line in diagnostics.append(line) }
     session.usePlayerForTesting(player)
     session.start()
     try await signals.waitUntilEngineTakesOver(player)
     let first = player.generation
     XCTAssertEqual(player.loadedStartTime, 600)
-    session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: status, message: "")))
+    session.handleCurrent(.failed(.init(kind: "sourceRefused", underlyingCode: status, message: "https://private.invalid/sig=hidden")))
+    XCTAssertTrue(diagnostics.contains { $0.contains("取流顺序 STRM 直链 → 媒体服务器") })
+    let fallback = try XCTUnwrap(diagnostics.first { $0.contains("首帧前切换") })
+    XCTAssertTrue(fallback.contains("STRM 直链 → 媒体服务器"))
+    XCTAssertTrue(fallback.contains("HTTP \(status)"))
+    XCTAssertFalse(fallback.contains("媒体服务器拒绝"), "此时只尝试过第三方直链")
+    XCTAssertFalse(diagnostics.contains { $0.contains("sig=") || $0.contains("media.example.com") || $0.contains("private.invalid") })
     try await signals.waitUntilEngineTakesOver(player)
     XCTAssertNotEqual(player.generation, first)
     XCTAssertEqual(session.sourceDescription, "直连 Emby")
@@ -5182,6 +5193,8 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(resolved.primary.payload.url?.host, "media.example.com")
     let hidden = try await connection.prepareStream(for: ServerMediaItem(id: "m1", kind: .movie), version: .automatic)
     XCTAssertEqual(hidden.primary.payload.url?.host, Self.lan)
+    XCTAssertEqual(hidden.strmOmission, .notIdentified)
+    XCTAssertNil(resolved.strmOmission)
 
     PlaybackURLProtocol.stub.configure {
       $0.playbackInfo = #"""
@@ -5219,9 +5232,12 @@ final class PlaybackCoordinatorTests: XCTestCase {
       Self.strmPlaybackInfo.replacingOccurrences(of: #""Http""#, with: #""File""#),
       Self.strmPlaybackInfo.replacingOccurrences(of: #""SupportsDirectPlay":true"#, with: #""SupportsDirectPlay":false"#),
     ]
-    for info in invalid {
+    for (index, info) in invalid.enumerated() {
       PlaybackURLProtocol.stub.configure { $0.playbackInfo = info }
       let server = try await connection.prepareStream(for: item, version: .automatic)
+      XCTAssertNotNil(server.strmOmission)
+      if index == 0 { XCTAssertEqual(server.strmOmission, .playlist) }
+      if index == unsafe.count { XCTAssertEqual(server.strmOmission, .requiredHeaders) }
       XCTAssertEqual(server.primary.kind, .mediaServer)
       XCTAssertEqual(server.primary.payload.url?.host, "lan.playback-tests.local")
       XCTAssertTrue(server.primary.payload.headers.isEmpty)
@@ -49719,6 +49735,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertTrue(bindingRequests.isEmpty)
     let proxied = try await prepare([direct, proxy], ["ms:A:3.srt"])
     XCTAssertEqual(proxied.allRoutes.map(\.kind), [.moviePilotProxy])
+    XCTAssertEqual(proxied.strmOmission, .ambiguousVersion)
     XCTAssertTrue(proxied.primary.payload.externalSubtitles.isEmpty)
     let verified = try await prepare([direct, proxy, wrong, right], ["local.srt","ms:A:3.srt","ms:B:4.srt"])
     XCTAssertEqual(verified.allRoutes.compactMap { $0.payload.url?.host }, ["wan"])
@@ -50597,6 +50614,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(player.reportedTracks.subtitle, 17)
     XCTAssertEqual(player.subtitles.delay, -0.25)
     XCTAssertEqual(player.generation, generation)
+    XCTAssertEqual(player.subtitleSelectionFailure?.reason, .invalid)
     let previous = player.subtitleSelectionFailure
     let memory = store.memory(for: session.trackKey)
     XCTAssertNotNil(memory.subtitle)
@@ -50604,6 +50622,7 @@ extension PlaybackCoordinatorTests {
     player.selectSubtitleTrack(try XCTUnwrap(tracks.last).id)
     try await waitUntil { player.loadingSubtitleTrackID == nil && downloads().count == 3 }
     XCTAssertNotEqual(player.subtitleSelectionFailure, previous)
+    XCTAssertEqual(player.subtitleSelectionFailure?.reason, .invalid)
     XCTAssertEqual(player.selectedSubtitleTrackID, second.id)
     XCTAssertEqual(player.reportedTracks.subtitle, 17)
     XCTAssertEqual(player.subtitles.snapshot?.text, "车站")
@@ -50625,6 +50644,7 @@ extension PlaybackCoordinatorTests {
     try await waitUntil {
       player.subtitleSelectionFailure != failedText && player.selectedSubtitleTrackID == second.id
     }
+    XCTAssertEqual(player.subtitleSelectionFailure?.reason, .invalid, "成功下载的本地文本没有解出字幕")
     XCTAssertEqual(player.reportedTracks.subtitle, 17)
     XCTAssertEqual(store.memory(for: session.trackKey), memory)
     PlaybackURLProtocol.stub.configure { $0.subtitleBytes = Data("1\n00:00:00,000 --> 00:01:00,000\n重试成功\n".utf8) }
@@ -50824,12 +50844,20 @@ extension PlaybackCoordinatorTests {
     var expected = Data(repeating: 0x50, count: 20 * 1024 * 1024)
     expected.append(0x47)
     PlaybackURLProtocol.stub.configure { $0.subtitleBytes = expected }
-    let data = try await api.playbackSubtitle(limit: expected.count, address: { url })
-    XCTAssertEqual(data, expected)
+    let temporary: URL
+    do {
+      let file = try await api.playbackSubtitle(limit: expected.count, address: { url })
+      temporary = file.url
+      XCTAssertEqual(try Data(contentsOf: file.url), expected)
+    }
+    try await waitUntil { !FileManager.default.fileExists(atPath: temporary.path) }
     do {
       _ = try await api.playbackSubtitle(limit: expected.count - 1, address: { url })
       XCTFail("最后一块超出限制时不能交付部分字幕")
-    } catch let error as URLError { XCTAssertEqual(error.code, .dataLengthExceedsMaximum) }
+    } catch let error as URLError {
+      XCTAssertEqual(error.code, .dataLengthExceedsMaximum)
+      XCTAssertEqual(SubtitleLoadFailure(error), .tooLarge)
+    }
   }
 
   func testMPDownloadedSubtitleResumesWhenOnlyPlaybackStateChanges() async throws {
@@ -50962,6 +50990,34 @@ extension PlaybackCoordinatorTests {
       "UEcAAAAAAAAAABYAEweABDgQAAGAAAABAAEAAAMAAgBQRwAAAAAAAAAAFwAKAQADAAIAAAQABFBHAAAAAAAAAAAUAAcAAAHrgID/"
       + "UEcAAAAAAAAAABUAIwABAMAAABwABAAEAQEBAQAAAQEBAQAAAQEBAQAAAQEBAQAAUEcAAAAAAAAAAIAAAFBHAA27oAAAAAAW"
       + "AAsHgAQ4EAACAAAAAFBHAA27oAAAAACAAAA=")
+  }
+
+  func testMPLargeSUPExceedsTextLimitAndStillChecksLastSegment() async throws {
+    let (coordinator, api) = mpStreaming()
+    let connection = try await mpConnection(coordinator)
+    let url = try XCTUnwrap(URL(string: api.baseURL + "/api/v1/mediaserver/stream-subtitle?subtitle_id=large.sup"))
+    let sup = ExternalSubtitle(url: url, formatHint: "sup", delivery: .download(id: "large.sup"))
+    let files = PlaybackSubtitleFiles(connection: connection, tracks: [sup])
+    defer { files.close() }
+    // 第一幅图用可解码样本，后续只测试大段的长度、结束标记和文件交接。
+    var bytes = try XCTUnwrap(Self.pgsSample)
+    var segment = Data([0x50, 0x47, 0, 0, 0, 0, 0, 0, 0, 0, 0x15, 0xff, 0xff])
+    segment.append(Data(repeating: 0, count: 65535))
+    for _ in 0..<1024 { bytes.append(segment) }
+    XCTAssertGreaterThan(bytes.count, 64 * 1024 * 1024)
+    PlaybackURLProtocol.stub.configure { $0.subtitleBytes = bytes }
+    do {
+      _ = try await files.localFile(for: sup)
+      XCTFail("没有结束标记的图片字幕不能交付")
+    } catch let error as URLError {
+      XCTAssertEqual(error.code, .cannotDecodeContentData)
+    }
+    PlaybackURLProtocol.stub.configure { $0.subtitleBytes = nil }
+    bytes.append(contentsOf: [0x50, 0x47, 0, 0, 0, 0, 0, 0, 0, 0, 0x80, 0, 0])
+    PlaybackURLProtocol.stub.configure { $0.subtitleBytes = bytes }
+    let local = try await files.localFile(for: sup)
+    XCTAssertEqual(try local.resourceValues(forKeys: [.fileSizeKey]).fileSize, bytes.count)
+    XCTAssertEqual(local.pathExtension, "sup")
   }
 
   func testMPPGSSidecarDeliversBitmapThroughLocalSUP() async throws {
