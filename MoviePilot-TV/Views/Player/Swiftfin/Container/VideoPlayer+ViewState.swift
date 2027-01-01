@@ -219,7 +219,7 @@ extension VideoPlayer {
                 return [guestSupplement]
             }
 
-            guard let mediaSession, let item = mediaSession.playbackItem else { return [] }
+            guard let mediaSession, mediaSession.trial == nil, let item = mediaSession.playbackItem else { return [] }
 
             let chapters = mediaSession.chapters
             let selected = VideoPlayerDefaults.supplements.compactMap {

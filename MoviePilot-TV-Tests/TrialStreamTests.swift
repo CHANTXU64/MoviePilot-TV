@@ -1008,6 +1008,33 @@ extension TrialStreamTests {
     XCTAssertEqual(playback.budget.count, 0)
   }
 
+  func testSingleWaitAcrossPauseExcludesOnlyPausedTime() {
+    var trace = TrialPlaybackQuality()
+    let start = ContinuousClock.now
+    trace.picture(5, now: start)
+    trace.pause(true, now: start.advanced(by: .seconds(6)))
+    trace.pause(false, now: start.advanced(by: .seconds(186)))
+    trace.picture(5, now: start.advanced(by: .seconds(187)))
+    trace.picture(6, now: start.advanced(by: .seconds(192)))
+    XCTAssertEqual(trace.longest, .seconds(12))
+    XCTAssertEqual(trace.total, .seconds(12))
+    XCTAssertFalse(trace.withinBudget)
+  }
+
+  func testWholeEpisodeQualityCountsRepeatedWaitsButNotPauses() {
+    var trace = TrialPlaybackQuality()
+    let start = ContinuousClock.now
+    trace.picture(5, now: start)
+    trace.pause(true, now: start.advanced(by: .seconds(1)))
+    trace.pause(false, now: start.advanced(by: .seconds(181)))
+    trace.picture(6, now: start.advanced(by: .seconds(182)))
+    XCTAssertEqual(trace.total, .seconds(2))
+    for i in 1...3 { trace.picture(Double(6+i), now: start.advanced(by: .seconds(182+i*10))) }
+    XCTAssertEqual(trace.longest, .seconds(10))
+    XCTAssertEqual(trace.total, .seconds(32))
+    XCTAssertFalse(trace.withinBudget)
+  }
+
   func testPausedLoopbackUsesOnlyContinuousOverlapAtSameOffset() {
     typealias Wait = ProtectedVideoReader.TrialWait
     let start = ContinuousClock.now
@@ -1270,9 +1297,85 @@ extension TrialStreamTests {
     }
   }
 
-  private struct TrialSurface: View {
-    let playback: TrialPlayback
-    var body: some View { playback.surface }
+  func testTrialControlsShowRuntimeButNeverSeekOrCreateLibraryPlayback() async throws {
+    let (_, data) = try XCTUnwrap(samples().first { $0.0.name == "head.mp4" })
+    let fixture = TrialFixture(data, missing: data.count..<(data.count + 1), resumeMS: nil)
+    let server = try await PlaybackHTTPFixture.start(responseForRequest: fixture.respond)
+    defer { server.cancel() }
+    let playback = try TrialPlayback(stream: source(server, size: Int64(data.count)))
+    var exits = 0
+    let screen = MediaSession(trial: playback, title: "试看") { _ in exits += 1 }
+    let close = try presentTrial(playback, screen: screen)
+    defer { close() }
+    let deadline = ContinuousClock.now.advanced(by: .seconds(15))
+    while screen.seconds < .seconds(1), ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(100))
+    }
+    XCTAssertTrue(screen.canControlPlayback)
+    XCTAssertFalse(screen.isPlayerCovered)
+    XCTAssertGreaterThan(screen.timelineSeconds, .zero)
+    XCTAssertGreaterThan(try XCTUnwrap(screen.timelineRuntime), .seconds(20))
+    XCTAssertNil(screen.librarySession)
+    XCTAssertNil(screen.queue)
+    XCTAssertTrue(screen.chapters.loaded.isEmpty)
+    XCTAssertTrue(screen.availableRates.isEmpty)
+    XCTAssertFalse(screen.canSeek)
+    XCTAssertFalse(screen.seek(by: .seconds(10)))
+    func controller(_ vc: UIViewController?) -> VideoPlayer.UIContainerViewController? {
+      if let container = vc as? VideoPlayer.UIContainerViewController { return container }
+      for child in vc?.children ?? [] {
+        if let found = controller(child) { return found }
+      }
+      return nil
+    }
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let window = try XCTUnwrap(scene.windows.first(where: \.isKeyWindow))
+    let container = try XCTUnwrap(controller(window.rootViewController))
+    let state = container.viewState
+    let focus = UIFocusSystem.focusSystem(for: window)
+    let until = ContinuousClock.now.advanced(by: .seconds(3))
+    while !state.isProgressBarFocused, ContinuousClock.now < until {
+      try await Task.sleep(for: .milliseconds(50))
+    }
+    XCTAssertTrue(state.isProgressBarFocused)
+    XCTAssertTrue(focus?.focusedItem is UISliderContainer<Double>)
+    XCTAssertTrue(state.supplements.isEmpty)
+    XCTAssertTrue(screen.playbackState.showsAudioButton)
+    XCTAssertTrue(screen.playbackState.showsSubtitleButton)
+    XCTAssertEqual(screen.playbackItem?.audioStreams.count, 2)
+    XCTAssertEqual(screen.playbackItem?.subtitleStreams.count, 1)
+    container.handlePlayPauseBegan()
+    container.handlePlayPauseEnded()
+    XCTAssertTrue(playback.paused)
+    XCTAssertFalse(screen.seek(to: .zero))
+    XCTAssertFalse(screen.seekOnTimeline(to: .seconds(15), using: nil))
+    let before = screen.seconds
+    for direction in [UIPress.PressType.leftArrow, .rightArrow] {
+      container.onPressEvent.send(.testing(direction, .began))
+      container.onPressEvent.send(.testing(direction, .ended))
+    }
+    state.beginScrub()
+    state.moveScrub(by: .seconds(10))
+    state.beginScan(.forward)
+    state.beginScan(.backward)
+    XCTAssertFalse(state.isScrubbing)
+    XCTAssertNil(state.scan)
+    XCTAssertEqual(before, screen.seconds)
+    XCTAssertTrue(state.isProgressBarFocused)
+    container.handlePlayPauseBegan()
+    container.handlePlayPauseEnded()
+    XCTAssertFalse(playback.paused)
+    let now = ContinuousClock.now
+    XCTAssertTrue(container.handleMenuBegan(from: .responder, at: now))
+    container.handleMenuEnded(from: .responder, at: now)
+    XCTAssertEqual(exits, 0)
+    XCTAssertEqual(state.presentation, .hidden)
+    let next = now.advanced(by: .seconds(2))
+    XCTAssertTrue(container.handleMenuBegan(from: .responder, at: next))
+    container.handleMenuEnded(from: .responder, at: next)
+    XCTAssertEqual(exits, 1)
+    screen.stop()
+    XCTAssertEqual(exits, 1)
   }
 
   private func exercise(_ movie: Movie, data: Data, hold: Int?, checkPause: Bool = false) async throws {
@@ -1329,11 +1432,13 @@ extension TrialStreamTests {
     }
   #endif
 
-  private func presentTrial(_ playback: TrialPlayback) throws -> @MainActor () -> Void {
+  private func presentTrial(_ playback: TrialPlayback, screen: MediaSession? = nil) throws -> @MainActor () -> Void {
     let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
     let previous = scene.windows.first(where: \.isKeyWindow)
     let window = UIWindow(windowScene: scene)
-    window.rootViewController = UIHostingController(rootView: TrialSurface(playback: playback))
+    let controls = screen ?? MediaSession(trial: playback, title: "试看") { _ in }
+    window.rootViewController = UIHostingController(rootView:
+      TrialPlaybackScreen(api: APIService.isolatedTestingInstance(), controls: controls, cancel: { controls.stop() }))
     window.makeKeyAndVisible()
     let task = Task { await playback.run() }
     return {
@@ -1351,7 +1456,8 @@ extension TrialStreamTests {
     organized: ProtectedVideoReader.TrialRead? = nil) async throws {
     let playback = TrialPlayback(stream: stream, trackStore: trackStore ?? .disabled)
     playback.player.trialRead = organized
-    let close = try presentTrial(playback)
+    let screen = MediaSession(trial: playback, title: "缺块恢复") { _ in }
+    let close = try presentTrial(playback, screen: screen)
     defer { close() }
     let began = ContinuousClock.now
     var stalled: ContinuousClock.Instant?
@@ -1396,6 +1502,10 @@ extension TrialStreamTests {
       }
       if let hold, let stalled, !filled, stalled.duration(to: .now) >= .seconds(hold) {
         XCTAssertEqual(playback.state, .waiting)
+        XCTAssertGreaterThan(screen.seconds, .seconds(4), "等待期间保留上次画面位置")
+        XCTAssertGreaterThan(screen.runtime ?? .zero, .seconds(20))
+        XCTAssertFalse(screen.isWaitingForFirstFrame)
+        XCTAssertFalse(screen.canSeek)
         XCTAssertLessThanOrEqual(player.position, 10.75, "断供时不能让时钟继续空走")
         if checkPause { playback.setPaused(true) }
         let fixture = try XCTUnwrap(fixture)

@@ -371,6 +371,11 @@ struct MainContentView: View {
     }
     .onDisappear { checkTask?.cancel() }
     .mediaActionAlerts()
+    .background {
+      if allowsRequests, scenePhase == .active {
+        TrialStreamDetection(api: apiService, inSettings: selectedTab == .system)
+      }
+    }
     .playbackPresentation(apiService.sessionScope.playbackCoordinator)
     .environmentObject(mediaActionHandler)
   }
@@ -388,6 +393,30 @@ private struct SessionMemoryPolicy: View {
       .onChange(of: settings.isEnabled(using: apiService), initial: true) { _, enabled in
         KingfisherCachePolicy.apply(memoryOptimizationEnabled: enabled)
         DetailBackdropReturnPolicy.waitsForRemovedPageBackdrop = enabled
+      }
+  }
+}
+
+/// 随主界面的会话重建，回到前台时重新挂载。等待账号和版本确认后再检测。
+struct TrialStreamDetection: View {
+  @ObservedObject var api: APIService
+  let inSettings: Bool
+
+  private struct Key: Equatable {
+    let credential: UUID
+    let restriction: TrialStreamClient.Detection?
+  }
+
+  var body: some View {
+    Color.clear
+      .allowsHitTesting(false)
+      .accessibilityHidden(true)
+      .task(id: Key(credential: api.session.credentialID, restriction: TrialStreamClient.restriction(api))) {
+        guard !Task.isCancelled else { return }
+        await api.sessionScope.episodeTrial.detectStreaming()
+      }
+      .onChange(of: inSettings) { _, selected in
+        if selected { Task { await api.sessionScope.episodeTrial.detectStreaming() } }
       }
   }
 }

@@ -7,6 +7,7 @@ import SwiftUI
 /// 查询媒体库链接期间已有的操作立即可用，链接查到后再补上「跳转媒体库」。
 struct PlaybackInterruptionView: View {
   let mediaSession: MediaSession
+  let session: PlaybackSession
   @Environment(\.openURL) private var openURL
   /// 重试成功时 Sheet 收起要播一段动画，这期间会话里的原因已清空，保留最后一次的原因，内容不闪空。
   @State private var message = ""
@@ -15,7 +16,6 @@ struct PlaybackInterruptionView: View {
 
   static let width: CGFloat = 800
 
-  private var session: PlaybackSession { mediaSession.session }
   private var openingLibrary: Bool { mediaSession.interruptionAction == .openLibrary }
 
   /// 笼统的「意外中断」不单独写原因，下面直接说能从哪里接着播。

@@ -11,63 +11,18 @@ struct TrialPlayerView: View {
   @State private var exited = false
   @State private var renewal: Task<Void, Never>?
   @State private var tickets: TrialTicketSession?
+  @State private var controls: MediaSession?
 
   var body: some View {
-    Button(action: toggle) {
-      ZStack {
-        Color.black
-        if let playback { playback.surface }
-        if playback?.paused == true {
-          Image(systemName: AppSymbol.playbackPaused)
-            .font(.system(size: 90)).foregroundStyle(.white).shadow(radius: 10)
-        } else if let playback, playback.state != .playing, playback.relocation != nil {
-          ProgressView("正在等待文件整理").foregroundStyle(.white)
-        } else if playback?.state == .waiting {
-          ProgressView(playback?.waitingForNetwork == true ? "正在等待网络恢复" : "正在等待下载").foregroundStyle(.white)
-        } else if playback?.state != .playing {
-          ProgressView("正在准备试看").foregroundStyle(.white)
-        }
-      }
-      .frame(maxWidth: .infinity, maxHeight: .infinity)
-      .contentShape(Rectangle())
+    ZStack {
+      if !exited { TrialPlaybackScreen(api: api, controls: controls) { end() } }
     }
-    .buttonStyle(.plain)
-    .focusEffectDisabled()
-    .ignoresSafeArea()
-    .accessibilityLabel(playback?.paused == true ? "继续试看" : "暂停试看")
-    .accessibilityHint("长按选择音轨和字幕，按返回键退出")
-    .contextMenu {
-      if let playback, playback.state == .playing {
-        let player = playback.player
-        if player.audioTracks.count > 1 {
-          Menu("音轨") {
-            ForEach(player.audioTracks) { track in
-              Button(trackTitle(track, selected: player.selectedAudioTrackID)) {
-                if playback.state == .playing { _ = player.selectAudioTrack(track.id) }
-              }
-            }
-          }
-        }
-        if !player.subtitleTracks.isEmpty {
-          Menu("字幕") {
-            Button("关闭字幕") { player.selectSubtitleTrack(nil) }
-            ForEach(player.subtitleTracks) { track in
-              Button(trackTitle(track, selected: player.selectedSubtitleTrackID)) {
-                if playback.state == .playing { player.selectSubtitleTrack(track.id) }
-              }
-            }
-          }
-        }
-      }
-    }
-    .onPlayPauseCommand(perform: toggle)
-    .onExitCommand { end() }
     .onChange(of: playback?.state) { _, state in
       if state == .playing { service.timing.mark(offer.key, .streamFirstFrame) }
     }
     .onChange(of: phase) { _, next in
       if next == .background { end() }
-      else if next == .inactive { playback?.setPaused(true) }
+      else if next == .inactive { controls?.setPlaybackRequestStatus(status: .paused) }
     }
     .onReceive(api.sessionInvalidationPublisher(for: offer.snapshot)) { end() }
     .onReceive(api.navigationResets) { _ in end() }
@@ -75,22 +30,14 @@ struct TrialPlayerView: View {
     .task { await start() }
   }
 
-  private func trackTitle(_ track: PlayerTrack, selected: Int?) -> String {
-    let name = track.title ?? track.language ?? track.codec
-    return "\(selected == track.id ? "✓ " : "")\(track.id) · \(name)"
-  }
-
-  private func toggle() {
-    guard let playback, !exited else { return }
-    playback.setPaused(!playback.paused)
-  }
-
   private func end(failed: Bool = false) {
     guard !exited else { return }
     exited = true
     renewal?.cancel()
     tickets?.cancel()
-    playback?.stop()
+    playback?.stop(failed: failed)
+    controls?.stop()
+    controls = nil
     service.endStreaming(offer, failed: failed)
     finish(failed)
   }
@@ -100,9 +47,10 @@ struct TrialPlayerView: View {
     do {
       let first = try await TrialStreamClient.open(api, offer: offer)
       try Task.checkCancellation()
-      guard !exited, service.streamOffer(offer.key) == offer, phase == .active else { end(); return }
+      guard !exited, service.isOpening(offer), phase == .active else { end(); return }
       let current = TrialPlayback(stream: first.stream, trackStore: TrackMemoryStore(accountData: api.accountData))
       playback = current
+      controls = MediaSession(trial: current, title: "第 \(offer.target.episode) 集 · 边下边播") { _ in end() }
       let session = TrialTicketSession(api: api, offer: offer, lease: first)
       tickets = session
       current.player.trialRenewal = { [weak current, weak session] sent in
@@ -113,7 +61,7 @@ struct TrialPlayerView: View {
         do {
           while !Task.isCancelled, !exited {
             try await Task.sleep(for: .seconds(1))
-            guard service.streamingEnabled, TrialStreamClient.eligible(api),
+            guard TrialStreamClient.eligible(api),
               api.session.credentialID == offer.credential else { end(); return }
             try await session.maintain(current)
           }
@@ -125,6 +73,34 @@ struct TrialPlayerView: View {
       end(failed: current.state == .failed)
     } catch {
       end(failed: !Task.isCancelled)
+    }
+  }
+}
+
+/// 和正式播放一样只在首次出画前盖住控制层，重载期间保留同一个焦点树。
+struct TrialPlaybackScreen: View {
+  let api: APIService
+  let controls: MediaSession?
+  let cancel: () -> Void
+  @FocusState private var loadingFocused: Bool
+
+  var body: some View {
+    ZStack {
+      Color.black.ignoresSafeArea()
+      if let controls {
+        VideoPlayer(mediaSession: controls)
+          .environmentObject(api)
+          .disabled(controls.isPlayerCovered)
+          .accessibilityHidden(controls.isPlayerCovered)
+      }
+      if controls?.isWaitingForFirstFrame != false {
+        PlaybackLoadingScreen(showsIndicator: true, message: "正在准备试看", failureMessage: nil)
+          .focusable()
+          .focusEffectDisabled()
+          .focused($loadingFocused)
+          .onAppear { loadingFocused = true }
+          .onExitCommand(perform: cancel)
+      }
     }
   }
 }

@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import UIKit
 
@@ -990,12 +991,6 @@ struct SystemView: View {
               }
             }
             .focused($focusedItem, equals: .episodeTrialRule)
-            if TrialStreamClient.eligible(apiService) {
-              TrialStreamSetting(service: apiService.sessionScope.episodeTrial) {
-                row("边下边播", value: $0)
-              }
-              .focused($focusedItem, equals: .trialStreaming)
-            }
           }
         }
       }
@@ -2009,9 +2004,23 @@ struct SystemView: View {
     .focused($focusedItem, equals: .dolbyVision)
   }
 
+  @State private var streamDetection = TrialStreamClient.Detection.unknown
+
   private var playbackPage: some View {
     VStack(spacing: 38) {
       playbackSections(viewModel.playbackSettingSections)
+      section("试看") {
+        Button {
+          Task {
+            await apiService.sessionScope.episodeTrial.detectStreaming(refreshVersion: true)
+          }
+        } label: {
+          row("边下边播", value: streamDetection.title, isShared: isShared(.trialStreaming))
+        }
+        .accessibilityHint("重新检测边下边播")
+        .focused($focusedItem, equals: .trialStreaming)
+        .onReceive(apiService.sessionScope.episodeTrial.$streamDetection.removeDuplicates()) { streamDetection = $0 }
+      }
     }
   }
 
@@ -2587,7 +2596,7 @@ struct SystemView: View {
     case .episodeTrialRule:
       return "试看一集时使用的站点、规则组和下载设置。"
     case .trialStreaming:
-      return "需要在 MoviePilot 安装「边下边播」插件。仅支持自己新发起、用 qBittorrent 下载的单集试看。小段缺失会自动跳过，缺失较多时等待下载。开启后可长按重新检查。"
+      return streamDetection.detail
     case .mediaSourceSelection:
       return pageDescription(for: .mediaSourceSelection)
     case .siteSelection:
@@ -3089,7 +3098,7 @@ enum SystemSettingsFocus: Hashable {
   ) -> Bool {
     guard accountCount > 1 else { return false }
     switch self {
-    case .selectAccountAtLaunch, .preloadTMDBDetails, .memoryOptimization, .logRecording, .losslessSurroundAudio,
+    case .trialStreaming, .selectAccountAtLaunch, .preloadTMDBDetails, .memoryOptimization, .logRecording, .losslessSurroundAudio,
       .moviePilotOnly, .readAhead, .fastStart, .nativeVideoFrameRecovery, .dolbyVision, .discSearchButton, .mediaServers,
       .defaultLibraryDetail, .showIndependentVideos, .libraryFolder:
       return true
@@ -3379,30 +3388,6 @@ enum SystemFilterRulePreview {
       return nil
     }
     return trimmed
-  }
-}
-
-private struct TrialStreamSetting<Label: View>: View {
-  @ObservedObject var service: EpisodeTrialService
-  @ViewBuilder let label: (String) -> Label
-  @State private var checking = false
-
-  var body: some View {
-    Button { configure(!service.streamingEnabled) } label: {
-      label(checking ? "正在检查" : service.streamHint ?? (service.streamingEnabled ? "已开启" : "已关闭"))
-    }
-    .contextMenu {
-      if service.streamingEnabled { Button("重新检查插件") { configure(true) } }
-    }
-  }
-
-  private func configure(_ enabled: Bool) {
-    guard !checking else { return }
-    checking = true
-    Task {
-      await service.configureStreaming(enabled)
-      checking = false
-    }
   }
 }
 

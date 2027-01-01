@@ -1025,7 +1025,7 @@ class APIService: ObservableObject {
       semantics: route.semantics, body: body, timeoutInterval: timeout, lease: lease, requireCurrentLease: true)
     guard TrialStreamClient.eligible(self), session.credentialID == credential else { throw CancellationError() }
     // 整理交接至多带 100 万个 BT v1 分片的 Base64 摘要。
-    let limit = route == .handoff ? 27 * 1024 * 1024 : 64 * 1024
+    let limit = route == .handoff ? 27 * 1024 * 1024 : (route == .installed ? 4 * 1024 * 1024 : 64 * 1024)
     guard case .body(let data) = result, data.count <= limit else {
       throw APIError.authenticationChallenge(statusCode: 403, message: nil)
     }

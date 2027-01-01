@@ -427,7 +427,7 @@ extension MediaSession {
     info.container = PlaybackMediaInfo.container(playbackItem?.mediaSource.container, opened: info.container)
     // 起播时随片源一起读到的，这里不再向服务器要。
     info.fileSize = PlaybackMediaInfo.fileSize(playbackItem?.mediaSource.fileSize)
-    info.source = session.sourceDescription
+    info.source = librarySession?.sourceDescription
     if let captions = overlayCaptions {
       info.subtitle = captions.label.map { captions.enabled ? .init(name: $0) : .off }
       info.subtitleTrackCount = info.subtitle == nil ? 0 : 1

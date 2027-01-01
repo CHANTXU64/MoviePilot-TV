@@ -10,12 +10,14 @@ final class TrialPlayback {
   }
 
   let player = AetherPlayer()
+  @ObservationIgnored var onPresentationChange: (() -> Void)?
   private var stream: TrialStream
   private let selection: TrackSelectionPolicy
   private var reopening: (anchor: Int64, settings: AetherPlayer.RestartSettings)?
   private var lastResumeMS: Int64?
   private var prebufferSeconds = 3
   private var duration: Double = 0
+  private var quality = TrialPlaybackQuality()
   private var registeredSecrets: [String] = []
   private(set) var state = State.opening
   private var pausedSince: ContinuousClock.Instant?
@@ -65,13 +67,6 @@ final class TrialPlayback {
     return state == .waiting || (state == .opening && !player.hasFirstFrame && player.trialWait != nil)
   }
 
-  var surface: some View {
-    GeometryReader { [self] geometry in
-      AetherVideoPlayerView(player: player, layout: .init(videoSize: player.videoSize, viewportSize: geometry.size))
-        .opacity(state == .playing || state == .waiting ? 1 : 0)
-    }
-  }
-
   func renew(_ next: TrialStream) throws {
     guard !stopped, player.trialRead == nil, next.size == stream.size, next.sourceID == stream.sourceID,
       next.endpoint == stream.endpoint, next.videoStreamIndex == stream.videoStreamIndex else {
@@ -93,14 +88,17 @@ final class TrialPlayback {
 
   func setPaused(_ value: Bool) {
     guard value != paused, !stopped else { return }
+    quality.pause(value)
     pausedSince = value ? .now : nil
+    onPresentationChange?()
     lastPicture = nil
     if value { player.pause() }
     else if state != .verifying, !heldForGap, probeWait == nil { player.play() }
   }
 
-  func stop() {
+  func stop(failed: Bool = false) {
     guard !stopped else { return }
+    if failed { state = .failed }
     stopped = true
     player.trialRenewal = nil
     player.stop()
@@ -113,12 +111,14 @@ final class TrialPlayback {
     registeredSecrets += PlaybackEngineLog.register(secretsIn: stream.payload, routeKind: .moviePilotProxy)
     defer {
       if !stopped { stop() }
+      quality.finish(ended: state == .ended, failed: state == .failed, duration: duration, budget: budget)
       PlaybackEngineLog.unregister(registeredSecrets)
       registeredSecrets.removeAll()
     }
     player.load(stream.payload, startTime: nil, selection: selection, autoplay: !paused)
     do {
       while !stopped {
+        onPresentationChange?()
         try await Task.sleep(for: .milliseconds(100))
         guard !stopped else { break }
         if player.status == .failed { state = .failed; return }
@@ -145,6 +145,7 @@ final class TrialPlayback {
         guard !player.isSeeking else { lastPicture = nil; continue }
         guard let clock = player.trialClock else { continue }
         let picture = Int64((clock.picture * 1000).rounded(.down))
+        if !paused { quality.picture(clock.picture) }
         if let pausedSince {
           // 暂停不会取消 AVPlayer 的回环分段请求。缺口处及时退役旧载入，保留暂停和音轨选择。
           if player.trialVideoRoute == .loopback, let wait = player.trialWait,
@@ -221,6 +222,7 @@ final class TrialPlayback {
     attempts += 1
     heldForGap = false
     state = .verifying
+    onPresentationChange?()
     player.setTrialMuted(true)
     player.load(stream.payload, startTime: Double(target) / 1000, selection: selection, restarting: settings)
     let started = ContinuousClock.now
@@ -289,6 +291,7 @@ final class TrialPlayback {
     probeWait = player.trialWait
     player.stop(keepsDisplayMode: true)
     state = .waiting
+    onPresentationChange?()
     lastPicture = nil
     defer { probeWait = nil }
     while !stopped {
@@ -319,5 +322,53 @@ final class TrialPlayback {
         autoplay: !paused, restarting: settings)
       return
     }
+  }
+}
+
+/// 局部测量实际出画中断，包含退出引擎等待、验证跳过和重开。用户暂停期间停止计时。
+/// 不记录集名、路径或播放位置，不上传，不写入媒体库。
+nonisolated struct TrialPlaybackQuality {
+  private var last: ContinuousClock.Instant?
+  private var position: Double = 0
+  private var paused = false
+  private var waitBeforePause = Duration.zero
+  private(set) var longest = Duration.zero
+  private(set) var total = Duration.zero
+
+  mutating func picture(_ seconds: Double, now: ContinuousClock.Instant = .now) {
+    guard !paused, seconds > position else { return }
+    record(until: now)
+    last = now
+    position = seconds
+  }
+
+  mutating func pause(_ value: Bool, now: ContinuousClock.Instant = .now) {
+    guard value != paused else { return }
+    // 新画面出现前仍是同一次等待，只扣除用户主动暂停的时间。
+    if value, let last { waitBeforePause += last.duration(to: now) }
+    paused = value
+    last = !value && position > 0 ? now : nil
+  }
+
+  private mutating func record(until now: ContinuousClock.Instant) {
+    let delay = waitBeforePause + (last?.duration(to: now) ?? .zero)
+    waitBeforePause = .zero
+    // 忽略正常出画和采样间隔。
+    guard delay >= .seconds(1) else { return }
+    total += delay
+    longest = max(longest, delay)
+  }
+
+  var withinBudget: Bool { longest <= .seconds(10) && total <= .seconds(30) }
+
+  @MainActor mutating func finish(ended: Bool, failed: Bool, duration: Double, budget: TrialSkipBudget) {
+    record(until: .now)
+    let result: String
+    if failed { result = "失败" }
+    else if !withinBudget { result = "卡顿超限" }
+    else if !ended { result = "提前退出" }
+    else if duration <= 0 || position < duration - 2 { result = "未确认播完" }
+    else { result = "播完" }
+    Logger.info("[试看质量] \(result) 最长等待=\(longest) 累计等待=\(total) 跳过=\(budget.count)次/\(budget.totalMS)ms")
   }
 }

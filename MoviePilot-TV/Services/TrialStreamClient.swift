@@ -4,13 +4,15 @@ import Foundation
 @MainActor
 final class TrialStreamClient {
   enum Route: String {
-    case capabilities, status, open, handoff
+    case capabilities, installed, status, open, handoff
 
-    var endpoint: String { "/plugin/TrialStream/\(rawValue)" }
+    var endpoint: String {
+      self == .installed ? "/plugin/?state=installed" : "/plugin/TrialStream/\(rawValue)"
+    }
 
     var semantics: RequestSemantics {
       switch self {
-      case .capabilities: .read
+      case .capabilities, .installed: .read
       case .status, .handoff: .queryPost
       case .open: .mutation(method: "POST")
       }
@@ -37,6 +39,7 @@ final class TrialStreamClient {
     let size: Int64
     let credential: UUID
     let snapshot: APIServiceSessionSnapshot
+    var durationLimit: Int? = nil
   }
 
   struct Lease {
@@ -47,6 +50,8 @@ final class TrialStreamClient {
   }
 
   private struct Capabilities: Decodable {
+    let plugin_version: String?
+    let reason: String?
     let protocol_version: Int
     let enabled: Bool
     let eligible: Bool
@@ -54,11 +59,23 @@ final class TrialStreamClient {
     let containers: [String]
   }
 
-  private struct Status: Decodable {
+  struct Status: Decodable {
     let state: String
     let retry_after_s: Int
     let source_id: String?
     let size_bytes: Int64?
+    let minimum_duration_s: Int?
+
+    static func durationLimit(_ episodeMinutes: Int?) -> Int? {
+      guard let episodeMinutes, (1...1440).contains(episodeMinutes) else { return nil }
+      return episodeMinutes * 60
+    }
+
+    func fits(episodeMinutes: Int?) -> Bool {
+      guard let minimum_duration_s, minimum_duration_s >= 0 else { return false }
+      // 单集资料可能四舍五入。只能让插件的预测更保守，不能用元数据提前放行。
+      return minimum_duration_s <= (Self.durationLimit(episodeMinutes) ?? Int.max)
+    }
   }
 
   private struct Open: Encodable {
@@ -66,6 +83,7 @@ final class TrialStreamClient {
     let source_id: String
     let request_id: String
     let session_id: String?
+    let duration_limit_s: Int?
   }
 
   private struct Receipt: Decodable {
@@ -78,62 +96,92 @@ final class TrialStreamClient {
     let ticket: String
   }
 
-  private var credential: UUID?
-  private var probe: Task<[String], Error>?
+  enum Detection: Equatable {
+    case checking, unknown, oldServer, administrator, unsupported, install, upgrade, configuration
+    case available([String])
+
+    var title: String {
+      switch self {
+      case .checking: "正在检测"
+      case .available: "已开启"
+      case .unknown: "暂时没检测到"
+      default: "未开启"
+      }
+    }
+
+    var detail: String {
+      switch self {
+      case .checking: "正在检测 MoviePilot 和「边下边播」插件。"
+      case .unknown: "暂时没检测到，请检查网络后按一下重试。"
+      case .oldServer: "需要将 MoviePilot 升级到 3.4.1 或更高版本。"
+      case .administrator: "需要使用 MoviePilot 管理员账号。"
+      case .unsupported: "请使用「边下边播」插件支持的 MoviePilot 标准版。"
+      case .install: "请在 MoviePilot 安装并启用「边下边播」插件。"
+      case .upgrade: "请将 MoviePilot 的「边下边播」插件升级到 0.1.9 或更高版本。"
+      case .configuration: "请打开 MoviePilot 的「边下边播」插件，按提示设置 qBittorrent 和目录映射。"
+      case .available: "仅限自己新发起的 qBittorrent 单集试看。预计下载跟得上时可提前播放。小段缺失会自动跳过，缺失较多时等待下载。"
+      }
+    }
+  }
+
+  private struct Installed: Decodable {
+    let id: String
+    let is_enabled: Bool?
+    let plugin_version: String?
+  }
+
   private var retryAfter: [Target: Date] = [:]
-  private var probeAfter = Date.distantPast
   private var requests: [String: Task<Void, Never>] = [:]
   private var generation = UUID()
 
-  static func eligible(_ api: APIService) -> Bool {
-    api.isValid && api.session.canMaintainAccount && api.canRequestSuperUserEndpoints
-      && api.settings?.edition == .standard && api.backendVersion == BackendVersion("v3.4.1")
+  static func restriction(_ api: APIService) -> Detection? {
+    guard api.isValid, api.session.canMaintainAccount, api.backendVersion.lastConfirmedForCredential != nil,
+      let settings = api.settings else { return .unknown }
+    guard api.backendVersion.supportsReadScope(since: "3.4.1") else { return .oldServer }
+    guard api.canRequestSuperUserEndpoints else { return .administrator }
+    return settings.edition == .standard ? nil : .unsupported
   }
+
+  static func eligible(_ api: APIService) -> Bool { restriction(api) == nil }
 
   func reset() {
     generation = UUID()
-    credential = nil
-    probe?.cancel()
-    probe = nil
-    probeAfter = .distantPast
     retryAfter.removeAll()
     for task in requests.values { task.cancel() }
     requests.removeAll()
   }
 
-  func check(_ api: APIService) async throws -> [String] {
-    guard Self.eligible(api) else { throw CancellationError() }
-    let current = api.session.credentialID
-    if credential != current { reset(); credential = current }
-    guard probeAfter <= Date() else { throw CancellationError() }
-    let epoch = generation
-    if probe == nil {
-      probe = Task {
-        do {
-          let data = try await api.trialPluginRequest(.capabilities, credential: current)
-          let caps = try JSONDecoder().decode(Capabilities.self, from: data)
-          guard caps.enabled, caps.eligible, caps.protocol_version == 1,
-            !Set(caps.containers).isDisjoint(with: ["mp4", "mkv"]) else { return [] }
-          return caps.downloaders
-        } catch APIError.httpStatus(let code, _, _) where [401, 403, 404].contains(code) {
-          return []
-        } catch APIError.authenticationChallenge { return [] }
-        catch is DecodingError { return [] }
-      }
-    }
-    do {
-      guard let probe else { throw CancellationError() }
-      let result = try await probe.value
-      guard epoch == generation, current == api.session.credentialID else { throw CancellationError() }
-      return result
-    } catch {
-      if epoch == generation { probe = nil; probeAfter = Date().addingTimeInterval(15) }
-      throw error
-    }
+  static func capability(_ data: Data) throws -> Detection {
+    let caps = try JSONDecoder().decode(Capabilities.self, from: data)
+    guard BackendVersion(caps.plugin_version).confirmedSupports("0.1.9") else { return .upgrade }
+    guard caps.protocol_version == 1 else { return .unknown }
+    if caps.reason == "unsupported" { return .unsupported }
+    if caps.reason == "configuration" { return .configuration }
+    guard caps.enabled else { return .install }
+    guard caps.eligible, !caps.downloaders.isEmpty,
+      !Set(caps.containers).isDisjoint(with: ["mp4", "mkv"]) else { return .unknown }
+    return .available(caps.downloaders)
   }
 
-  func poll(_ api: APIService, key: String, target: Target, update: @escaping @MainActor (Offer?) -> Void) {
-    if credential != api.session.credentialID { reset(); credential = api.session.credentialID }
+  static func detect(_ api: APIService, credential: UUID) async -> Detection {
+    if let reason = restriction(api) { return reason }
+    do {
+      do {
+        return try capability(await api.trialPluginRequest(.capabilities, credential: credential))
+      } catch APIError.httpStatus(404, _, _) {
+        // 反代或插件加载异常也可能返回 404。只在实时安装清单能佐证时提示安装。
+        let data = try await api.trialPluginRequest(.installed, credential: credential)
+        let plugins = try JSONDecoder().decode([Installed].self, from: data)
+        guard let plugin = plugins.first(where: { $0.id == "TrialStream" }),
+          plugin.is_enabled != false else { return .install }
+        let version = BackendVersion(plugin.plugin_version)
+        if version.confirmed != nil, !version.confirmedSupports("0.1.9") { return .upgrade }
+        return .unknown
+      }
+    } catch { return .unknown }
+  }
+
+  func poll(_ api: APIService, key: String, target: Target, episodeMinutes: Int?, update: @escaping @MainActor (Offer?) -> Void) {
     guard requests[key] == nil, retryAfter[target] ?? .distantPast <= Date() else { return }
     let current = api.session.credentialID
     let epoch = generation
@@ -141,18 +189,16 @@ final class TrialStreamClient {
       guard let self else { return }
       defer { if generation == epoch { requests[key] = nil } }
       do {
-        let names = try await check(api)
-        guard generation == epoch, !Task.isCancelled else { return }
-        guard names.contains(target.downloader) else { update(nil); return }
         let data = try await api.trialPluginRequest(.status, body: JSONEncoder().encode(target), credential: current)
         guard generation == epoch, !Task.isCancelled else { return }
         let status = try JSONDecoder().decode(Status.self, from: data)
         retryAfter[target] = ["gone", "unsupported"].contains(status.state) ? .distantFuture
           : Date().addingTimeInterval(Double(max(1, status.retry_after_s)))
-        guard status.state == "startable", let source = status.source_id, !source.isEmpty,
+        guard status.state == "startable", status.fits(episodeMinutes: episodeMinutes),
+          let source = status.source_id, !source.isEmpty,
           let size = status.size_bytes, size > 0 else { update(nil); return }
         update(Offer(key: key, target: target, source: source, size: size,
-          credential: current, snapshot: api.sessionSnapshot()))
+          credential: current, snapshot: api.sessionSnapshot(), durationLimit: Status.durationLimit(episodeMinutes)))
       } catch {
         guard generation == epoch, !Task.isCancelled else { return }
         retryAfter[target] = Date().addingTimeInterval(10)
@@ -164,7 +210,7 @@ final class TrialStreamClient {
   static func open(_ api: APIService, offer: Offer, renewing previous: Lease? = nil) async throws -> Lease {
     guard api.isSessionUnchanged(from: offer.snapshot) else { throw CancellationError() }
     let request = Open(target: offer.target, source_id: offer.source, request_id: UUID().uuidString,
-      session_id: previous?.sessionID)
+      session_id: previous?.sessionID, duration_limit_s: previous == nil ? offer.durationLimit : nil)
     // 响应丢失时服务端可能已换票。整轮重试复用同一请求编号和会话，不再生成新票。
     let body = try JSONEncoder().encode(request)
     let data: Data

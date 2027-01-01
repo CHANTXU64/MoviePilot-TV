@@ -240,36 +240,31 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     if trial.isStarting { return TrialIndicator(label: "正在发起试看", percentage: nil, stage: nil) }
     if trial.isCancelRequested { return TrialIndicator(label: "正在取消试看", percentage: nil, stage: nil) }
     if trial.streamID != nil {
-      let percentage: Double? = if case .downloading(let value, _, _) = trial.progress { value } else { nil }
-      var indicator = TrialIndicator(label: "边下边播", percentage: percentage, stage: .download,
+      let percentage: Double? = switch trial.progress {
+      case .downloading(let value, _, _): value
+      case .waitingForOrganization, .organizing, .waitingForLibrary: 100
+      default: nil
+      }
+      var indicator = TrialIndicator(label: "边下边播", percentage: percentage, stage: trial.progress?.stage,
         accessibilityLabel: "可以边下边播，按下播放")
       indicator.canStream = true
       return indicator
     }
     switch trial.progress {
     case .searching: return TrialIndicator(label: "搜索资源中", percentage: nil, stage: .search)
-    case .downloading(let progress, let remaining, let speed):
-      return TrialIndicator(
-        label: downloadLabel(remaining: remaining, speed: speed), percentage: progress, stage: .download)
-    case .downloadingResource(let progress, let remaining, let speed):
-      // 卡片上放不下长字，和单集写法一样；「资源包」写进朗读和详情。
-      let label = downloadLabel(remaining: remaining, speed: speed)
-      return TrialIndicator(label: label, percentage: progress, stage: .download, accessibilityLabel: "资源包\(label)")
-    case .waitingForOrganization: return TrialIndicator(label: "等待整理", percentage: nil, stage: .organize)
-    case .organizing: return TrialIndicator(label: "整理中", percentage: nil, stage: .organize)
-    case .waitingForLibrary: return TrialIndicator(label: "等待入库", percentage: nil, stage: .library)
+    case .downloading(let progress, _, _):
+      return TrialIndicator(label: "下载中", percentage: progress, stage: .download)
+    case .downloadingResource(let progress, _, _):
+      return TrialIndicator(label: "下载中", percentage: progress, stage: .download, accessibilityLabel: "资源包下载中")
+    case .waitingForOrganization: return TrialIndicator(label: "等待整理", percentage: 100, stage: .organize)
+    case .organizing: return TrialIndicator(label: "整理中", percentage: 100, stage: .organize)
+    case .waitingForLibrary: return TrialIndicator(label: "等待入库", percentage: 100, stage: .library)
     case .cancelling: return TrialIndicator(label: "正在取消试看", percentage: nil, stage: nil)
     case .submissionUnconfirmed: return TrialIndicator(label: "正在确认进度", percentage: nil, stage: nil)
     case nil, .notStarted, .unavailable:
       return trial.isTracked ? TrialIndicator(label: "试看中", percentage: nil, stage: nil) : nil
     default: return nil
     }
-  }
-
-  /// 写「下载还需」：剩余时间只算下载，下完还要整理和入库。
-  private static func downloadLabel(remaining: Int?, speed: String?) -> String {
-    remaining.map { "下载还需\(EpisodeTrialDownloadETA.text(seconds: $0))" }
-      ?? speed.map { "下载中 · \($0)" } ?? "下载中"
   }
 
   /// 读屏读到的状态，跟在单集信息后面。
@@ -554,16 +549,12 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     switch trial.progress {
     case .searching:
       return "正在搜索资源，找到后还要下载、整理和入库才能播放"
-    case .downloading(_, let remaining, let speed):
+    case .downloading:
       let percent = trialIndicator(trial)?.percentageText.map { " \($0)" } ?? ""
-      let estimate = remaining.map { "，还需\(EpisodeTrialDownloadETA.text(seconds: $0))" }
-        ?? speed.map { "，当前 \($0)" } ?? ""
-      return "正在下载\(percent)\(estimate)，下完还要整理和入库才能播放"
-    case .downloadingResource(_, let remaining, let speed):
+      return "正在下载\(percent)，可提前播放时会显示「边下边播」"
+    case .downloadingResource:
       let percent = trialIndicator(trial)?.percentageText.map { "已下载 \($0)" } ?? "正在下载"
-      let estimate = remaining.map { "，还需\(EpisodeTrialDownloadETA.text(seconds: $0))" }
-        ?? speed.map { "，当前 \($0)" } ?? ""
-      return "资源包\(percent)\(estimate)，下完还要整理和入库才能播放"
+      return "资源包\(percent)，下完还要整理和入库才能播放"
     case .waitingForOrganization:
       return "等 MoviePilot 整理，整理完还要入库才能播放"
     case .organizing:

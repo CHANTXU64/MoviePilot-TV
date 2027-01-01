@@ -161,6 +161,8 @@ final class PlaybackTuningTests: XCTestCase {
         upscaleSupported: upscale)
     }
 
+    XCTAssertTrue(marked(.trialStreaming))
+    XCTAssertFalse(marked(.trialStreaming, accounts: 1))
     for item: SystemSettingsFocus in [.upscaling, .upscaleMode, .preferAtmos, .readAhead, .fastStart, .discSearchButton,
       .dolbyVision, .nativeVideoFrameRecovery] {
       XCTAssertTrue(marked(item), "\(item) 的变更会影响所有账号")

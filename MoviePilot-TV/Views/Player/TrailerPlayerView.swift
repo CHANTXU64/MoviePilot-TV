@@ -19,7 +19,7 @@ struct TrailerPlayerView: View {
       if let mediaSession {
         VideoPlayer(mediaSession: mediaSession)
           .environmentObject(api)
-          .id(mediaSession.session.id)
+          .id(mediaSession.librarySession?.id)
           .disabled(mediaSession.isPlayerCovered)
           .accessibilityHidden(mediaSession.isPlayerCovered)
       }
@@ -50,7 +50,7 @@ struct TrailerPlayerView: View {
   private func stop() {
     mediaSession?.trailerCaptions?.stop()
     mediaSession?.stop()
-    mediaSession?.session.stop()
+    mediaSession?.librarySession?.stop()
     mediaSession = nil
   }
 

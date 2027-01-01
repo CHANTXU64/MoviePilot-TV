@@ -17,6 +17,14 @@ import XCTest
 
 @testable import MoviePilot_TV
 
+// 本套件专测媒体库播放。拿到试看控制器属于测试搭建错误。
+private extension MediaSession {
+  var session: PlaybackSession {
+    guard let librarySession else { preconditionFailure("需要媒体库播放会话") }
+    return librarySession
+  }
+}
+
 private extension PreparedStream {
   init(
     version: PlaybackVersion, playSessionID: String?, primary: PlaybackRoute,
@@ -11593,7 +11601,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
     let coordinator = makeCoordinator(makeService())
     let screen = try await interruptedPartLoadingAlternate(coordinator)
     let session = screen.session
-    let panel = PlaybackInterruptionView(mediaSession: screen)
+    let panel = PlaybackInterruptionView(mediaSession: screen, session: screen.session)
     let hint = panel.resumeHint
     let original = try XCTUnwrap(screen.interruptedItem)
     let failedLoad = screen.enginePlayer.generation
@@ -33073,7 +33081,7 @@ extension PlaybackCoordinatorTests {
     let coordinator = makeCoordinator(makeService())
     let (screen, _) = try await readyPartScreen(coordinator)
     defer { screen.stop() }
-    let panel = PlaybackInterruptionView(mediaSession: screen)
+    let panel = PlaybackInterruptionView(mediaSession: screen, session: screen.session)
     let session = screen.session
     session.handleCurrent(.positionConfirmed(0.5, isPlaying: true))
     session.handleCurrent(.failed(.init(kind: "vodSourceFailed", message: "")))
@@ -41564,7 +41572,7 @@ extension PlaybackCoordinatorTests {
     typealias Versions = VideoPlayer.PlaybackControls.Toolbar.ActionButtons.Versions
     let playing = try XCTUnwrap(screen.playbackItem)
     XCTAssertNil(playing.versionID)
-    XCTAssertEqual(PlaybackInterruptionView(mediaSession: screen).versionTitle, "蓝光原盘")
+    XCTAssertEqual(PlaybackInterruptionView(mediaSession: screen, session: screen.session).versionTitle, "蓝光原盘")
     var intent = playing.resumingIntent(at: .seconds(420))
     intent.configuration.selectMediaSource(id: "regular")
     screen.playNewItem(intent: intent)

@@ -133,7 +133,7 @@ extension VideoPlayer.PlaybackControls.Toolbar.ActionButtons {
                         title: L10n.textStyle, selection: menu.selection, supportsEmbedded: menu.supportsEmbedded,
                         select: { style in
                             guard mediaSession.canControlPlayback, mediaSession.playbackItem === playbackItem else { return }
-                            if !mediaSession.session.selectTextStyle(style, trackID: menu.trackID) {
+                            if !mediaSession.selectTextStyle(style, trackID: menu.trackID) {
                                 mediaSession.commandError = "无法切换文本样式，请重新选择。"
                             }
                         }

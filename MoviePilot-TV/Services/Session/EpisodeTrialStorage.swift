@@ -9,7 +9,8 @@ enum EpisodeTrialStorage {
     case rule = ".rule"
     case endings = ".endings"
     case reminders = ".reminders"
-    case streaming = ".streaming"
+    // 仅用于识别旧分区和完成未结束的迁移，检测结果不落盘。
+    case legacyStreaming = ".streaming"
     // 迁移按「最后两个是标记」读取，新增的数据项要放在它们前面。
     case filterGroupSeen = ".filterGroupSeen"
     case filterGroupDeletedNotified = ".filterGroupDeletedNotified"

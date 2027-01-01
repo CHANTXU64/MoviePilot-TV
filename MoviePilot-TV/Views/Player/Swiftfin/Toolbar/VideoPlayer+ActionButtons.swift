@@ -84,7 +84,7 @@ extension VideoPlayer.PlaybackControls.Toolbar {
                 filteredButtons.removeAll { $0 == .previousChapter }
             }
 
-            if mediaSession.item.isLiveStream {
+            if mediaSession.trial != nil || mediaSession.item.isLiveStream {
                 filteredButtons.removeAll { $0 == .playbackSpeed }
                 filteredButtons.removeAll { $0 == .parts }
             }
