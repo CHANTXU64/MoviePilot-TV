@@ -495,19 +495,30 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
     do {
       try await perform(.saveProgress) {
         // 首次读取失败时没有可比较的基准。只有写请求未建连，才重读并核对观看状态。
-        guard let original = try await client.item(id: progress.itemID, userID: userID)?.userData else {
-          Logger.warning("[Playback] 读不到条目的用户数据，未保存观看进度")
-          return
+        func snapshot() async throws -> (EmbyItem, [String: JSONValue])? {
+          guard let item = try await client.checkedItem(id: progress.itemID, userID: userID) else {
+            Logger.warning("[Playback] Emby 返回的条目编号不符，未保存观看进度")
+            return nil
+          }
+          guard let data = item.userData else {
+            Logger.warning("[Playback] Emby 条目缺少用户数据，未保存观看进度")
+            return nil
+          }
+          return (item, data)
         }
+        guard let (_, original) = try await snapshot() else { return }
         try await PlaybackEnd.write(ending: ending) { retry in
           var data = original
           if retry {
             try validateForReading()
-            guard let item = try await client.item(id: progress.itemID, userID: userID),
-              let latest = item.userData, ending?.canRetry() == true,
-              item.lastPlayedAt.map({ $0 <= progress.playedAt }) ?? true,
+            guard let (item, latest) = try await snapshot() else { return }
+            try ending?.checkRetry()
+            guard item.lastPlayedAt.map({ $0 <= progress.playedAt }) ?? true,
               ["PlaybackPositionTicks", "Played", "LastPlayedDate", "PlayCount"].allSatisfy({ original[$0] == latest[$0] })
-            else { return }
+            else {
+              Logger.info("[Playback] Emby 观看状态已更新，跳过进度补发")
+              return
+            }
             data = latest
           }
           try Task.checkCancellation()
@@ -521,7 +532,17 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
     } catch is CancellationError {
       return
     } catch {
-      Logger.warning("[Playback] Emby 观看进度保存未确认")
+      let reason: String
+      if let failure = error as? MediaServerError {
+        switch failure.reason {
+        case .unauthorized: reason = "认证失败（HTTP 401）"
+        case .untrustedRedirect: reason = "重定向已拒绝"
+        default: reason = failure.reason.text
+        }
+      } else {
+        reason = APIError.diagnosticCategory(error)
+      }
+      Logger.warning("[Playback] Emby 观看进度保存未确认（\(reason)）")
     }
   }
 

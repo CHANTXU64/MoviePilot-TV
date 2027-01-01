@@ -179,6 +179,14 @@ struct PlaybackEnd: Sendable {
   let tracks: PlaybackTrackIndices
   var canRetry: @MainActor @Sendable () -> Bool = { true }
 
+  @MainActor func checkRetry() throws {
+    try Task.checkCancellation()
+    guard canRetry() else {
+      Logger.info("[Playback] 退出上报已失效，跳过进度补发")
+      throw CancellationError()
+    }
+  }
+
   /// 仅退出时给未建连的进度请求一次机会。超时、断流和服务端回执都不能证明写入未生效。
   @MainActor static func write<T>(
     ending: Self?, _ send: @MainActor (_ retry: Bool) async throws -> T
@@ -186,12 +194,10 @@ struct PlaybackEnd: Sendable {
     do {
       return try await send(false)
     } catch APIError.networkError(let cause) {
-      guard let ending, APIError.failedBeforeSending(cause), ending.canRetry() else {
-        throw APIError.networkError(cause)
-      }
-      try Task.checkCancellation()
+      guard let ending, APIError.failedBeforeSending(cause) else { throw APIError.networkError(cause) }
+      try ending.checkRetry()
       try await Task.sleep(for: .milliseconds(500))
-      guard ending.canRetry() else { throw CancellationError() }
+      try ending.checkRetry()
       return try await send(true)
     }
   }

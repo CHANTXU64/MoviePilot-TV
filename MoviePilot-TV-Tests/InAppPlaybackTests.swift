@@ -8729,6 +8729,46 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(body["PlaybackPositionTicks"] as? Int, 600_000_000)
   }
 
+  func testEmbyProgressLogsSafeFailureReasonsAndSupersededRetry() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let store = PersistentLogStore(directory: directory)
+    Logger.bootstrap(handler: PersistentLogHandler(store: store))
+    defer {
+      Logger.bootstrap(handler: PrintLogHandler())
+      try? FileManager.default.removeItem(at: directory)
+    }
+    let path = "/Users/u-admin/Items/e1"
+    let item = "\(Self.lan)|e1"
+    for status in [401, 404, 503] {
+      PlaybackURLProtocol.stub.configure { $0.itemStatus[item] = status }
+      await stubEmbyConnection.finish(stoppedItem())
+    }
+    PlaybackURLProtocol.stub.configure {
+      $0.itemStatus[item] = nil
+      $0.transportFailures[path] = [.cannotConnectToHost]
+    }
+    await stubEmbyConnection.finish(stoppedItem())
+    PlaybackURLProtocol.stub.configure {
+      $0.items[item] = #"{"Id":"e1","Type":"Episode","UserData":{"Played":false}}"#
+      $0.transportFailures[path + "/UserData"] = [.cannotConnectToHost]
+    }
+    let write = Task { await self.stubEmbyConnection.finish(self.stoppedItem()) }
+    try await waitUntil { PlaybackURLProtocol.stub.requests().contains { $0.url.path == path + "/UserData" } }
+    PlaybackURLProtocol.stub.configure {
+      $0.items[item] = #"{"Id":"e1","Type":"Episode","UserData":{"Played":true}}"#
+    }
+    await write.value
+    XCTAssertEqual(PlaybackURLProtocol.stub.requests().filter { $0.url.path == path + "/UserData" }.count, 1)
+    let records = await store.records(matching: LogQuery())
+    let log = records.records.map(\.message).joined(separator: "\n")
+    for reason in ["HTTP 401", "HTTP 404", "HTTP 503", "连不上服务器", "观看状态已更新"] {
+      XCTAssertTrue(log.contains(reason), reason)
+    }
+    for secret in [Self.lan, "emby-key", "u-admin", "/Items/"] {
+      XCTAssertFalse(log.contains(secret))
+    }
+  }
+
   func testExitNeverReplacesSameSecondProgressWithoutInitialEmbySnapshot() async throws {
     let path = "/Users/u-admin/Items/e1"
     PlaybackURLProtocol.stub.configure {

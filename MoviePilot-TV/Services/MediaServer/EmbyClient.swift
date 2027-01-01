@@ -208,12 +208,17 @@ struct EmbyClient {
   /// 404 或返回了其他条目时，所请求的条目不可用。播放和进度写回都不能借用其他条目的数据。
   func item(id: String, userID: String, timeout: TimeInterval? = nil) async throws -> EmbyItem? {
     do {
-      let data = try await send(url(["Users", userID, "Items", id]), timeout: lookupTimeout(timeout))
-      let item = try await Self.decode(EmbyItem.self, from: data)
-      return item.id == id ? item : nil
+      return try await checkedItem(id: id, userID: userID, timeout: timeout)
     } catch EmbyClientError.http(404) {
       return nil
     }
+  }
+
+  /// 进度写回需区分 HTTP 404、响应条目不符和缺少用户数据。
+  func checkedItem(id: String, userID: String, timeout: TimeInterval? = nil) async throws -> EmbyItem? {
+    let data = try await send(url(["Users", userID, "Items", id]), timeout: lookupTimeout(timeout))
+    let item = try await Self.decode(EmbyItem.self, from: data)
+    return item.id == id ? item : nil
   }
 
   func localTrailers(itemID: String, userID: String) async throws -> [EmbyItem] {
