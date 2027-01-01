@@ -53095,18 +53095,22 @@ extension PlaybackCoordinatorTests {
     XCTAssertFalse(mpWrites.contains { $0.url.lastPathComponent == "played" })
   }
 
-  func testMPExitDoesNotRetryAfterPersonalBindingChanged() async throws {
-    let (coordinator, _, session) = try await mpProgressSession()
+  func testMPLocalExitDoesNotRetryStopAfterCredentialRotation() async throws {
+    let (coordinator, api, session) = try await mpLocalSession(admin: true)
     session.itemDidLoadForTesting()
-    session.handleCurrent(.positionConfirmed(7000, isPlaying: true))
-    await coordinator.reporterForTesting.waitForQueued()
+    session.handleCurrent(.positionConfirmed(980, isPlaying: true))
+    let reporter = coordinator.reporterForTesting
+    await reporter.waitForQueued()
     PlaybackURLProtocol.stub.configure {
       $0.transportFailures["/api/v1/mediaserver/progress"] = [.cannotConnectToHost]
     }
     coordinator.endCurrentSession()
     try await waitUntil { self.mpEventNames.last == "Stop" }
-    PlaybackURLProtocol.stub.configure { $0.bindings = "[]" }
-    await coordinator.reporterForTesting.waitForQueued()
+    let original = api.session
+    replacePlaybackAccount(on: api, switchingUser: false)
+    XCTAssertNotEqual(api.session.credentialID, original.credentialID)
+    XCTAssertEqual(api.session.instanceID, original.instanceID)
+    await reporter.waitForQueued()
     XCTAssertEqual(mpEventNames, ["Start", "Stop"])
     XCTAssertFalse(mpWrites.contains { $0.url.lastPathComponent == "played" })
   }

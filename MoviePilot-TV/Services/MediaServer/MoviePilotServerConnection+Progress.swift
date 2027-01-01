@@ -115,7 +115,6 @@ extension MoviePilotServerConnection {
         let receipt: ApiResponse<ProgressReceipt> = try await PlaybackEnd.write(ending: retryable) { retry in
           if retry {
             guard writeAuthorization == authorization,
-              await verifyBinding(for: event, authorization: authorization),
               credential == client.scope.apiService?.session.credentialID, ending?.canRetry() == true
             else { throw CancellationError() }
           }
