@@ -1052,6 +1052,8 @@ final class AetherPlayer {
     subtitleStyle =
       selection.memory.subtitleStyle?.adoptingSystemStyle(from: defaultStyle) ?? defaultStyle
     let preferences = selection.loadPreferences()
+    // 只有首次起播有遮罩。原位换片必须让一次完整的 load 消费引擎的画面交接。
+    let initialLoad = active.generation == 0
     var next = ActiveLoad(generation: active.generation &+ 1)
     next.payload = payload
     next.diagnostics = PlaybackDiagnostics(playbackID: playbackID, log: diagnosticLog)
@@ -1120,7 +1122,7 @@ final class AetherPlayer {
       do {
         guard !Task.isCancelled, self?.handToEngine(loadGeneration) == true else { return }
         options.httpHeaders = self?.active.payload?.headers ?? payload.headers
-        let probe = reload == nil && self?.routeCredentials == nil && options.httpHeaders.isEmpty
+        let probe = initialLoad && reload == nil && self?.routeCredentials == nil && options.httpHeaders.isEmpty
           ? PlaybackProbe(payload: payload, selection: selection, options: options, airPlayActive: engine.airPlayActive)
           : nil
         if let openStream = self?.openStreamForTesting, probe == nil {

@@ -233,6 +233,60 @@ final class PlaybackPayloadTests: XCTestCase {
     }
   }
 
+  func testFastProbeUsesDefaultBudgetForNativeIncompleteOpenOnly() async throws {
+    typealias NativeError = HLSVideoEngine.HLSVideoEngineError
+    let policy = try XCTUnwrap(mkvProbe())
+    let cases: [(NativeError, PlaybackErrorKind, Bool)] = [
+      (.zeroDuration, .sourceOpenFailed, true), (.noVideoStream, .sourceOpenFailed, true),
+      (.openFailed(reason: "Demuxer: stream info failed (Operation not permitted (-1))"), .sourceOpenFailed, true),
+      (.openFailed(reason: "Demuxer: stream info failed (-1)"), .sourceOpenFailed, true),
+      (.openFailed(reason: "Demuxer: open failed (Operation not permitted (-1))"), .sourceOpenFailed, false),
+      (.openFailed(reason: "Demuxer: stream info failed (Input/output error (-5))"), .sourceOpenFailed, false),
+      (.zeroDuration, .sourceRefused, false), (.zeroDuration, .sourceRateLimited, false),
+    ]
+    for (error, kind, retry) in cases {
+      var calls: [LoadOptions] = []
+      let info = PlaybackErrorInfo(kind: kind, message: "")
+      do {
+        try await policy.open(options: .init(), audioIndex: nil, failure: { info }, log: { _, _ in }) { options in
+          calls.append(options)
+          if options.probesize != nil { throw error }
+          return nil
+        }
+        XCTAssertTrue(retry)
+      } catch is NativeError {
+        XCTAssertFalse(retry, "\(error)")
+      }
+      XCTAssertEqual(calls.count, retry ? 2 : 1)
+      if retry {
+        XCTAssertNil(calls.last?.probesize)
+        XCTAssertNil(calls.last?.maxAnalyzeDuration)
+      }
+    }
+  }
+
+  func testItemHandoverUsesOneFullOpenEvenForEligibleMKV() async throws {
+    let (payload, source) = try mkvFixture()
+    let signals = EngineSignalsStandIn()
+    var calls: [LoadOptions] = []
+    let player = AetherPlayer(signalsForTesting: signals.signals, matchContentEnabled: false) { options in
+      calls.append(options)
+    }
+    defer { player.stop() }
+    player.load(payload, startTime: nil, selection: .init(source: source))
+    for _ in 0..<200 where calls.count < 2 { try await Task.sleep(for: .milliseconds(10)) }
+    XCTAssertEqual(calls.count, 2)
+    XCTAssertNotNil(calls.first?.probesize)
+    player.handOverForItemReplacement()
+    calls.removeAll()
+    player.load(payload, startTime: 60, selection: .init(source: source))
+    for _ in 0..<200 where calls.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+    XCTAssertEqual(calls.count, 1)
+    XCTAssertNil(calls.first?.probesize)
+    XCTAssertNil(calls.first?.maxAnalyzeDuration)
+    XCTAssertEqual(calls.first?.autoplay, true)
+  }
+
   func testNativeFrameDiagnosticsRequireOptInAndNeverEnableRecovery() throws {
     let key = PlaybackPreferences.nativeVideoFrameDiagnosticsKey
     let defaults = UserDefaults.standard

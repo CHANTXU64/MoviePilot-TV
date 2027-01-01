@@ -64,6 +64,20 @@ struct PlaybackProbe {
     }
   }
 
+  private func incompleteOpen(_ error: Error, info: PlaybackErrorInfo?) -> Bool {
+    guard let info, info.kind == .sourceOpenFailed else { return false }
+    guard let native = error as? HLSVideoEngine.HLSVideoEngineError else { return info.ffmpegErrorCode == -1 }
+    switch native {
+    case .zeroDuration, .noVideoStream: return true
+    case .openFailed(let reason):
+      // AetherEngine 8.0 的 URL 二次打开只保留 DemuxerError.description。
+      // 仅匹配流信息探测的 -1，不能重试打开地址或读取数据的错误。
+      return reason == "Demuxer: stream info failed (-1)"
+        || (reason.hasPrefix("Demuxer: stream info failed (") && reason.hasSuffix(" (-1))"))
+    default: return false
+    }
+  }
+
   /// 两次打开共享同一载入任务、起点和选轨。只有通过核对或完整打开后才能放行播放。
   func open(
     options: LoadOptions, audioIndex: Int32?, failure: () -> PlaybackErrorInfo?, log: PlaybackDiagnostics.Log,
@@ -81,8 +95,7 @@ struct PlaybackProbe {
       if complete(result, audioIndex: audioIndex, sourceRate: sourceRate()) { return }
     } catch {
       try Task.checkCancellation()
-      guard !(error is CancellationError), let info = failure(), info.kind == .sourceOpenFailed,
-        info.ffmpegErrorCode == -1 else { throw error }
+      guard !(error is CancellationError), incompleteOpen(error, info: failure()) else { throw error }
     }
     log(.info, "[Playback] 快速探测未确认完整音视频和字幕轨，恢复默认探测范围")
     var full = options
