@@ -1,0 +1,316 @@
+import Foundation
+
+/// 只保留当前会话可用的资格和临时片源，不把播放票据写入下载回执。
+@MainActor
+final class TrialStreamClient {
+  enum Route: String {
+    case capabilities, status, open, handoff
+
+    var semantics: RequestSemantics {
+      switch self {
+      case .capabilities: .read
+      case .status, .handoff: .queryPost
+      case .open: .mutation(method: "POST")
+      }
+    }
+  }
+
+  struct Target: Encodable, Hashable {
+    let history_id: Int
+    let subscription_id: Int
+    let created_at: String
+    let media_source: String
+    let media_id: String
+    let season: Int
+    let episode: Int
+    let episode_group: String?
+    let downloader: String
+  }
+
+  struct Offer: Identifiable, Equatable {
+    let id = UUID()
+    let key: String
+    let target: Target
+    let source: String
+    let size: Int64
+    let credential: UUID
+    let snapshot: APIServiceSessionSnapshot
+  }
+
+  struct Lease {
+    let stream: TrialStream
+    let sessionID: String
+    let expires: Date
+    let supportsHandoff: Bool
+  }
+
+  private struct Capabilities: Decodable {
+    let protocol_version: Int
+    let enabled: Bool
+    let eligible: Bool
+    let downloaders: [String]
+    let containers: [String]
+  }
+
+  private struct Status: Decodable {
+    let state: String
+    let retry_after_s: Int
+    let source_id: String?
+    let size_bytes: Int64?
+  }
+
+  private struct Open: Encodable {
+    let target: Target
+    let source_id: String
+    let request_id: String
+    let session_id: String?
+  }
+
+  private struct Receipt: Decodable {
+    let handoff: Bool?
+    let source_id: String
+    let session_id: String
+    let size_bytes: Int64
+    let video_stream_index: Int?
+    let expires_at: Int64
+    let ticket: String
+  }
+
+  private var credential: UUID?
+  private var probe: Task<[String], Error>?
+  private var retryAfter: [Target: Date] = [:]
+  private var probeAfter = Date.distantPast
+  private var requests: [String: Task<Void, Never>] = [:]
+  private var generation = UUID()
+
+  static func eligible(_ api: APIService) -> Bool {
+    api.isValid && api.session.canMaintainAccount && api.canRequestSuperUserEndpoints
+      && api.settings?.edition == .standard && api.backendVersion == BackendVersion("v3.4.1")
+  }
+
+  func reset() {
+    generation = UUID()
+    credential = nil
+    probe?.cancel()
+    probe = nil
+    probeAfter = .distantPast
+    retryAfter.removeAll()
+    for task in requests.values { task.cancel() }
+    requests.removeAll()
+  }
+
+  func check(_ api: APIService) async throws -> [String] {
+    guard Self.eligible(api) else { throw CancellationError() }
+    let current = api.session.credentialID
+    if credential != current { reset(); credential = current }
+    guard probeAfter <= Date() else { throw CancellationError() }
+    let epoch = generation
+    if probe == nil {
+      probe = Task {
+        do {
+          let data = try await api.trialPluginRequest(.capabilities, credential: current)
+          let caps = try JSONDecoder().decode(Capabilities.self, from: data)
+          guard caps.enabled, caps.eligible, caps.protocol_version == 1,
+            !Set(caps.containers).isDisjoint(with: ["mp4", "mkv"]) else { return [] }
+          return caps.downloaders
+        } catch APIError.httpStatus(let code, _, _) where [401, 403, 404].contains(code) {
+          return []
+        } catch APIError.authenticationChallenge { return [] }
+        catch is DecodingError { return [] }
+      }
+    }
+    do {
+      guard let probe else { throw CancellationError() }
+      let result = try await probe.value
+      guard epoch == generation, current == api.session.credentialID else { throw CancellationError() }
+      return result
+    } catch {
+      if epoch == generation { probe = nil; probeAfter = Date().addingTimeInterval(15) }
+      throw error
+    }
+  }
+
+  func poll(_ api: APIService, key: String, target: Target, update: @escaping @MainActor (Offer?) -> Void) {
+    if credential != api.session.credentialID { reset(); credential = api.session.credentialID }
+    guard requests[key] == nil, retryAfter[target] ?? .distantPast <= Date() else { return }
+    let current = api.session.credentialID
+    let epoch = generation
+    requests[key] = Task { [weak self] in
+      guard let self else { return }
+      defer { if generation == epoch { requests[key] = nil } }
+      do {
+        let names = try await check(api)
+        guard generation == epoch, !Task.isCancelled else { return }
+        guard names.contains(target.downloader) else { update(nil); return }
+        let data = try await api.trialPluginRequest(.status, body: JSONEncoder().encode(target), credential: current)
+        guard generation == epoch, !Task.isCancelled else { return }
+        let status = try JSONDecoder().decode(Status.self, from: data)
+        retryAfter[target] = ["gone", "unsupported"].contains(status.state) ? .distantFuture
+          : Date().addingTimeInterval(Double(max(1, status.retry_after_s)))
+        guard status.state == "startable", let source = status.source_id, !source.isEmpty,
+          let size = status.size_bytes, size > 0 else { update(nil); return }
+        update(Offer(key: key, target: target, source: source, size: size,
+          credential: current, snapshot: api.sessionSnapshot()))
+      } catch {
+        guard generation == epoch, !Task.isCancelled else { return }
+        retryAfter[target] = Date().addingTimeInterval(10)
+        update(nil)
+      }
+    }
+  }
+
+  static func open(_ api: APIService, offer: Offer, renewing previous: Lease? = nil) async throws -> Lease {
+    guard api.isSessionUnchanged(from: offer.snapshot) else { throw CancellationError() }
+    let request = Open(target: offer.target, source_id: offer.source, request_id: UUID().uuidString,
+      session_id: previous?.sessionID)
+    let data = try await api.trialPluginRequest(.open, body: JSONEncoder().encode(request), credential: offer.credential)
+    let receipt = try JSONDecoder().decode(Receipt.self, from: data)
+    let expires = Date(timeIntervalSince1970: Double(receipt.expires_at))
+    guard receipt.source_id == offer.source, !receipt.session_id.isEmpty, receipt.size_bytes == offer.size,
+      previous == nil || (previous?.sessionID == receipt.session_id
+        && previous?.stream.videoStreamIndex == receipt.video_stream_index),
+      expires.timeIntervalSinceNow > 5, api.isSessionUnchanged(from: offer.snapshot),
+      let url = URL(string: api.baseURL + "/api/v1/plugin/TrialStream"),
+      let stream = TrialStream(endpoint: url, sourceID: offer.source, ticket: receipt.ticket,
+        size: offer.size, videoStreamIndex: receipt.video_stream_index) else { throw URLError(.badServerResponse) }
+    return Lease(stream: stream, sessionID: receipt.session_id, expires: expires,
+      supportsHandoff: receipt.handoff == true)
+  }
+
+  static func handoff(_ api: APIService, offer: Offer, lease: Lease,
+    at offset: Int64) async throws -> ProtectedVideoReader.TrialRead? {
+    struct Query: Encodable {
+      let target: Target
+      let source_id: String
+      let session_id: String
+    }
+    guard lease.supportsHandoff, api.isSessionUnchanged(from: offer.snapshot) else { throw CancellationError() }
+    let query = Query(target: offer.target, source_id: offer.source, session_id: lease.sessionID)
+    let data = try await api.trialPluginRequest(.handoff, body: JSONEncoder().encode(query), credential: offer.credential)
+    guard let file = try await TrialFile.decode(data, source: offer.source, session: lease.sessionID, size: offer.size)
+    else { return nil }
+    try Task.checkCancellation()
+    guard api.isSessionUnchanged(from: offer.snapshot), offer.credential == api.session.credentialID,
+      eligible(api) else { throw CancellationError() }
+    let read: ProtectedVideoReader.TrialRead = { [weak api] offset in
+      guard let api, api.isSessionUnchanged(from: offer.snapshot) else { throw CancellationError() }
+      let data = try await DiscError.readingDisc(window: .seconds(10)) {
+        try await file.read(at: offset) { range in
+          try await api.readTrialRange(file, range: range, credential: offer.credential)
+        }
+      }
+      guard api.isSessionUnchanged(from: offer.snapshot), offer.credential == api.session.credentialID,
+        eligible(api) else { throw CancellationError() }
+      return data
+    }
+    // 先读断点所在分片并校验。原下载读取器在这期间仍能从临时搬移中自行恢复。
+    var first: Data?
+    do {
+      first = try await read(offset)
+    } catch DiscError.http(404), DiscError.http(500), DiscError.downloadRejected {
+      // MP 3.4.1 把尚不可见的本地路径交给 FileResponse 时也可能返回 500。
+      // 只在交接前等下一次检查，和等待整理记录共用时限。
+      return nil
+    }
+    return { [weak api] next in
+      try Task.checkCancellation()
+      guard let api, api.isSessionUnchanged(from: offer.snapshot), offer.credential == api.session.credentialID,
+        eligible(api) else { throw CancellationError() }
+      if let data = first {
+        first = nil
+        if next >= offset, next - offset < data.count { return data.dropFirst(Int(next - offset)) }
+      }
+      return try await read(next)
+    }
+  }
+}
+
+/// 主读取的 401 和提前续期共享一项任务，重载或退出时不允许旧回调替换新票。
+@MainActor
+final class TrialTicketSession {
+  private let api: APIService
+  private let offer: TrialStreamClient.Offer
+  private(set) var lease: TrialStreamClient.Lease
+  private var request: Task<Void, Error>?
+  private var stopped = false
+  private var lostSince: ContinuousClock.Instant?
+
+  init(api: APIService, offer: TrialStreamClient.Offer, lease: TrialStreamClient.Lease) {
+    self.api = api
+    self.offer = offer
+    self.lease = lease
+  }
+
+  func refresh(_ playback: TrialPlayback) async throws {
+    guard !stopped, playback.player.trialRead == nil else { throw CancellationError() }
+    if let request { return try await request.value }
+    let operation = Task { @MainActor in
+      do {
+        let next = try await TrialStreamClient.open(api, offer: offer, renewing: lease)
+        try Task.checkCancellation()
+        try playback.renew(next.stream)
+        lease = next
+      } catch APIError.httpStatus(409, _, _) where lease.supportsHandoff {
+        // 整理可能先于下一次 Range。原票仍有效时给整理记录一点落库时间。
+        playback.deferRenewalForTransfer()
+      }
+    }
+    request = operation
+    defer { request = nil }
+    try await operation.value
+  }
+
+  /// 和原来的一秒续期检查共用生命周期。正常下载和普通缺块不查整理历史。
+  func maintain(_ playback: TrialPlayback, now: ContinuousClock.Instant = .now) async throws {
+    guard !stopped, playback.player.trialRead == nil else { return }
+    if lease.expires.timeIntervalSinceNow < 45, playback.renewalRetry.map({ $0 <= now }) ?? true {
+      try await refresh(playback)
+    }
+    try Task.checkCancellation()
+    let waiting = playback.transferOffset
+    guard waiting != nil || playback.renewalRetry != nil else {
+      lostSince = nil
+      return
+    }
+    // 同一次整理可能先报 moving，再报 gone。切换状态不重新计时。
+    let since = lostSince ?? now
+    lostSince = since
+    guard since.duration(to: now) < .seconds(30) else { throw URLError(.fileDoesNotExist) }
+    // 续期可能在暂停或仍有缓冲时先发现文件消失，优先探测下一次取流的位置。
+    guard lease.supportsHandoff, let offset = waiting ?? playback.nextOffset else { return }
+    func stillNeeded() -> Bool {
+      guard !stopped, playback.player.trialRead == nil else { return false }
+      if let current = playback.transferOffset { return current == offset }
+      return playback.renewalRetry != nil && waiting == nil
+    }
+    let deadline = since.advanced(by: .seconds(30))
+    do {
+      let prepared = try await withThrowingTaskGroup(of: ProtectedVideoReader.TrialRead?.self) { group in
+        group.addTask { [api, offer, lease] in
+          try await TrialStreamClient.handoff(api, offer: offer, lease: lease, at: offset)
+        }
+        group.addTask {
+          try await Task.sleep(until: deadline, clock: .continuous)
+          throw URLError(.fileDoesNotExist)
+        }
+        defer { group.cancelAll() }
+        return try await group.next() ?? nil
+      }
+      try Task.checkCancellation()
+      guard let read = prepared, stillNeeded() else { return }
+      guard api.isSessionUnchanged(from: offer.snapshot), offer.credential == api.session.credentialID,
+        TrialStreamClient.eligible(api) else { throw CancellationError() }
+      playback.useTrialFile(read)
+    } catch {
+      try Task.checkCancellation()
+      guard stillNeeded() else { return }
+      if DiscError.canRetryRead(error) { return }
+      throw error
+    }
+  }
+
+  func cancel() {
+    stopped = true
+    request?.cancel()
+  }
+}

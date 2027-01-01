@@ -240,6 +240,8 @@ private struct EpisodeBrowser: View {
   )?
   /// 面板关掉后要做的事：全屏播放器不能叠在面板上起播，先关面板再播。
   @State private var afterPanelDismiss: (() -> Void)?
+  @State private var streamOffer: TrialStreamClient.Offer?
+  @State private var streamReturnEpisode: MoviePilotEpisode?
   /// 按下「试看」到服务给出结果之间的集（试看键），期间再按不重复发起。
   @State private var startingTrials: Set<String> = []
   /// 试看时发现自动添加的试看规则组被删了，弹窗说明一次。
@@ -613,6 +615,15 @@ private struct EpisodeBrowser: View {
       } else if let previous, let state = currentAvailability(season: previous.seasonNumber),
         state.load.isReading || state.load.blocksControls {
         group.availabilityUpdates += 1
+      }
+    }
+    .fullScreenCover(item: $streamOffer, onDismiss: restoreTrialFocus) { offer in
+      TrialPlayerView(api: apiService, service: trial, offer: offer) { failed in
+        guard streamOffer?.id == offer.id else { return }
+        streamOffer = nil
+        if failed, apiService.isSessionUnchanged(from: offer.snapshot) {
+          notificationManager.show(message: "暂时无法边下边播，仍会继续跟踪入库", type: .info)
+        }
       }
     }
     .sheet(item: $panelEpisode, onDismiss: runAfterPanelDismiss) { episode in
@@ -992,6 +1003,8 @@ private struct EpisodeBrowser: View {
     let entry = entry(for: episode)
     if let disc = gapDisc(episode, entry: entry) {
       play(episode, accepting: .confirmedOnly, disc: disc)
+    } else if case .stream(let id) = entry?.primaryAction {
+      presentStream(episode, id: id)
     } else if entry?.primaryAction == .play {
       play(episode, accepting: .confirmedOnly)
     } else {
@@ -1007,6 +1020,7 @@ private struct EpisodeBrowser: View {
       return
     }
     switch entry?.playPauseAction {
+    case .stream(let id): presentStream(episode, id: id)
     case .play: play(episode, accepting: .confirmedOnly)
     case .openPanel: presentEpisode(episode)
     case .explain(let message): notificationManager.show(message: message, type: .info)
@@ -1027,6 +1041,9 @@ private struct EpisodeBrowser: View {
         play(episode, accepting: acceptance, choice: choice)
       }
       panelEpisode = nil
+    case .stream(let id):
+      afterPanelDismiss = { presentStream(episode, id: id) }
+      panelEpisode = nil
     case .startTrial:
       // 进度显示在卡片正中，不用开着面板等：关掉面板，焦点回到这张卡。
       panelEpisode = nil
@@ -1038,6 +1055,22 @@ private struct EpisodeBrowser: View {
       retryAvailability(season: episode.seasonNumber)
     case .trialUnavailable: break
     }
+  }
+
+  private func presentStream(_ episode: MoviePilotEpisode, id: UUID) {
+    guard streamOffer == nil, allowsRequests, entry(for: episode)?.primaryAction == .stream(id),
+      let key = trialKey(for: episode), let offer = trial.streamOffer(key), offer.id == id,
+      apiService.isSessionUnchanged(from: offer.snapshot) else { return }
+    streamReturnEpisode = episode
+    streamOffer = offer
+  }
+
+  private func restoreTrialFocus() {
+    if let episode = streamReturnEpisode, case .episodes(let episodes) = rowContent,
+      episodes.contains(where: { $0.id == episode.id }) {
+      focus = .episode(episode.id)
+    }
+    streamReturnEpisode = nil
   }
 
   private func runAfterPanelDismiss() {

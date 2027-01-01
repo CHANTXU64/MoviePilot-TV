@@ -67,6 +67,12 @@ final class EpisodeTrialService: ObservableObject {
   /// 订阅提醒按季只留最近这么多条。
   nonisolated static let reminderLimit = 100
 
+  private let streamClient = TrialStreamClient()
+  @Published private(set) var streamingEnabled = false
+  @Published private(set) var streamHint: String?
+  @Published private var streamOffers: [String: TrialStreamClient.Offer] = [:]
+  private var streamingKey: String?
+  let timing = EpisodeTrialTiming()
   @Published private(set) var progress: [String: EpisodeTrialProgress] = [:]
   /// 当前账号保存的试看规则；没保存过时是默认规则，引用自动创建的优先级规则组，其余沿用 MoviePilot 的默认设置。
   @Published private(set) var rule = EpisodeTrialRule()
@@ -189,6 +195,8 @@ final class EpisodeTrialService: ObservableObject {
   nonisolated struct DownloadReceipt: Codable {
     /// 仅靠本人下载列表查空不能推断全服查重命中的任务已结束。兼容旧回执。
     var fromSharedLookup: Bool? = nil
+    /// 旧回执没有历史主键，仍按原流程跟踪入库。
+    let historyID: Int?
     let hash: String
     let title: String?
     let date: String?
@@ -202,6 +210,7 @@ final class EpisodeTrialService: ObservableObject {
     init?(_ record: EpisodeTrialHistoryRecord) {
       guard let hash = record.download_hash else { return nil }
       self.hash = hash
+      historyID = record.id > 0 ? record.id : nil
       title = record.title
       date = record.date
       let confirmed = record.note?.confirmed_selection?.downloaderNames
@@ -401,6 +410,7 @@ final class EpisodeTrialService: ObservableObject {
         Logger.warning("[试看] 保存的下载跟踪读不出来，打开这一集时按服务器现状重新推导：\(error.localizedDescription)")
       }
     }
+    streamingEnabled = accountData.readTrialData(.streaming, for: account) == Data([1])
     if let data = accountData.readTrialData(.rule, for: account),
       let saved = try? JSONDecoder().decode(EpisodeTrialRule.self, from: data)
     {
@@ -441,10 +451,94 @@ final class EpisodeTrialService: ObservableObject {
     setUpFilterRulesIfAvailable()
   }
 
+  var canConfigureStreaming: Bool {
+    guard isPartitionOpen, let api else { return false }
+    return TrialStreamClient.eligible(api)
+  }
+
+  func configureStreaming(_ enabled: Bool) async {
+    guard canConfigureStreaming, let api, let openedAccount else { return }
+    do {
+      try accountData.writeTrialData(Data([enabled ? 1 : 0]), to: .streaming, for: openedAccount, policy: .userIntent)
+      streamingEnabled = enabled
+      streamHint = nil
+      streamClient.reset()
+      streamOffers.removeAll()
+      guard enabled else { return }
+      let names = try await streamClient.check(api)
+      guard streamingEnabled, !isTornDown, !Task.isCancelled else { return }
+      streamHint = names.isEmpty ? "插件不可用" : "已开启"
+      for key in visiblePages.keys { updateStreamOffer(key) }
+    } catch {
+      if !isTornDown, !Task.isCancelled { streamHint = "未能核对" }
+    }
+  }
+
+  private func streamTarget(_ key: String) -> TrialStreamClient.Target? {
+    guard streamingEnabled, canConfigureStreaming, canMaintain,
+      let observation = observations[key], observation.isOwnTrial, observation.requiresAdministrator != true,
+      let id = observation.subscriptionID, id > 0, let created = observation.notBefore, !created.isEmpty,
+      let receipt = observation.receipt, receipt.fromSharedLookup != true,
+      let history = receipt.historyID, let name = receipt.downloader, !name.isEmpty
+    else { return nil }
+    switch progress[key] {
+    case .downloading, .waitingForOrganization, .organizing, .waitingForLibrary: break
+    default: return nil
+    }
+    let target = observation.target
+    return .init(history_id: history, subscription_id: id, created_at: created,
+      media_source: target.tmdbID == nil ? target.source : "themoviedb",
+      media_id: target.tmdbID.map(String.init) ?? target.mediaId, season: target.season,
+      episode: target.episodeNumber, episode_group: target.episodeGroup, downloader: name)
+  }
+
+  func streamOffer(_ key: String) -> TrialStreamClient.Offer? {
+    guard let offer = streamOffers[key], api?.session.credentialID == offer.credential,
+      streamTarget(key) == offer.target else { return nil }
+    return offer
+  }
+
+  private func updateStreamOffer(_ key: String) {
+    guard streamingKey != key, visiblePages[key]?.isEmpty == false else { return }
+    guard let api, let target = streamTarget(key) else {
+      if streamOffers[key] != nil { streamOffers[key] = nil }
+      return
+    }
+    streamClient.poll(api, key: key, target: target) { [weak self] offer in
+      guard let self, self.streamingKey != key, self.visiblePages[key]?.isEmpty == false,
+        self.streamTarget(key) == target else { return }
+      let before = self.streamOffers[key]
+      guard before?.source != offer?.source || before?.size != offer?.size
+        || before?.target != offer?.target || before?.credential != offer?.credential else { return }
+      self.streamOffers[key] = offer
+      if offer != nil { self.timing.mark(key, .streamOffered) }
+    }
+  }
+
+  func beginStreaming(_ offer: TrialStreamClient.Offer) -> Bool {
+    guard streamingKey == nil, streamOffer(offer.key) == offer else { return false }
+    timing.mark(offer.key, .streamSelected)
+    streamingKey = offer.key
+    return true
+  }
+
+  func endStreaming(_ offer: TrialStreamClient.Offer, failed: Bool) {
+    guard streamingKey == offer.key else { return }
+    streamingKey = nil
+    if failed { streamOffers[offer.key] = nil }
+  }
+
   // MARK: - 页面入口
 
   /// 用户按「试看」：先按服务器现状对账，这一集已经在路上就接着显示，都没有才新建。
   func start(_ request: EpisodeTrialRequest) async -> EpisodeTrialProgress {
+    timing.begin(request.key)
+    let result = await startAfterChecks(request)
+    timing.observe(request.key, result)
+    return result
+  }
+
+  private func startAfterChecks(_ request: EpisodeTrialRequest) async -> EpisodeTrialProgress {
     if api?.canRequestSuperUserEndpoints == false {
       await prepareAvailability(retry: true)
       if let reason = unavailableReason { return .unavailable(reason) }
@@ -454,6 +548,7 @@ final class EpisodeTrialService: ObservableObject {
     }
     do { try await api?.prepareMutation(requiring: .episodeTrial) }
     catch { return .unavailable(error.localizedDescription) }
+    timing.mark(request.key, .authorized)
     let result = await update(request, kind: .start)
     if let pages = visiblePages[request.key] {
       for page in pages.values { page.yield() }
@@ -482,6 +577,7 @@ final class EpisodeTrialService: ObservableObject {
       let before = progress[key]
       let wasTracked = isTracked(key)
       let current = await update(request, kind: .poll)
+      if !Task.isCancelled { updateStreamOffer(key) }
       // 刷新途中页面离开了，这次变成可以播放已经没人看到，照样通知。从没试看过、本来就在库里的不算。
       if Task.isCancelled, wasTracked, visiblePages[key]?.count == 1 {
         announceIfReady(request.target, from: before, to: current)
@@ -533,9 +629,11 @@ final class EpisodeTrialService: ObservableObject {
 
   /// 集列表里一集的试看状态，卡片和单集面板据此显示。`key`、`seasonKey` 与 `EpisodeTrialRequest` 的相同。
   func snapshot(key: String, seasonKey: String) -> EpisodeTrialSnapshot {
-    EpisodeTrialSnapshot(
+    var snapshot = EpisodeTrialSnapshot(
       key: key, seasonKey: seasonKey, progress: progress, endings: endings, credentials: credentials,
       followedDownloads: followedDownloads)
+    if !snapshot.isCancelRequested { snapshot.streamID = streamOffer(key)?.id }
+    return snapshot
   }
 
   /// 这些集里本次运行查到已经入库的。详情页重新查播放状态前记下，查完交给 `libraryRechecked`。
@@ -664,6 +762,9 @@ final class EpisodeTrialService: ObservableObject {
 
   func tearDown() {
     isTornDown = true
+    timing.interrupt()
+    streamClient.reset()
+    streamOffers.removeAll()
     adminProxyUpdates = nil
     for run in seasonRuns.values { run.task.cancel() }
     seasonRuns.removeAll()
@@ -959,6 +1060,7 @@ final class EpisodeTrialService: ObservableObject {
       }
       result = reported
     }
+    timing.observe(request.key, result)
     progress[request.key] = result
     if tracking, result.isReady, !isTornDown {
       api.sessionScope.libraryContentChanged(.work(type: "tv", identities: request.knownIdentities))
@@ -1049,6 +1151,7 @@ final class EpisodeTrialService: ObservableObject {
     let library = await availability(request, fresh)
     try operation.check()
 
+    if mayCreate { timing.mark(key, .libraryLookup) }
     var reusableMarker: String?
     var ended: EpisodeTrialProgress?
     if var credential = credential(forSeason: request.seasonKey) {
@@ -1149,6 +1252,7 @@ final class EpisodeTrialService: ObservableObject {
     }
     let conflict = try await operation.lookup.conflict(for: request, excluding: Set(credentials.map(\.marker)))
     try operation.check()
+    timing.mark(request.key, .duplicateCheck)
     if let conflict { return conflict }
     guard library?.allowsTrial == true else {
       return .unavailable(library?.message ?? "无法确认媒体库是否已有这一集")
@@ -1164,6 +1268,7 @@ final class EpisodeTrialService: ObservableObject {
     of request: EpisodeTrialRequest, isOwnTrial: Bool, operation: Operation
   ) async throws -> EpisodeTrialProgress? {
     let records = try await downloadHistory(operation: operation, target: request.target, request: request)
+    timing.mark(request.key, .historyLookup)
     let receipts = records.compactMap(DownloadReceipt.init)
     guard !receipts.isEmpty else { return nil }
     let queue = try await operation.lookup.queuedDownloads(target: request.target, receipts: receipts)
@@ -1189,6 +1294,7 @@ final class EpisodeTrialService: ObservableObject {
     _ receipt: DownloadReceipt, downloaders: Set<String>, request: EpisodeTrialRequest, isOwnTrial: Bool
   ) throws {
     var receipt = receipt
+    timing.mark(request.key, .existingReceipt)
     receipt.fromSharedLookup = true
     if receipt.confirmedDownloaders == nil {
       if downloaders.count == 1 { receipt.downloader = downloaders.first }
@@ -1262,6 +1368,7 @@ final class EpisodeTrialService: ObservableObject {
     // 只有订阅行带本次标记才归本机管理，否则只移除本地记录，不能修改或删除用户原有的订阅。
     credential = try record(.creation(receipt), for: credential)
     try operation.check()
+    timing.mark(request.key, .created)
     switch receipt {
     case .rejected:
       return .unavailable("MoviePilot 拒绝创建试看订阅")
@@ -1294,6 +1401,7 @@ final class EpisodeTrialService: ObservableObject {
       if case .ended = result, observations[key] != nil {
         current = try await observe(key, request: nil, operation: operation)
       }
+      timing.observe(key, current)
       progress[key] = current
       return current
     } catch {
@@ -1430,6 +1538,7 @@ final class EpisodeTrialService: ObservableObject {
       return .inProgress(unavailableProgress(for: credential.target.episodeKey, api: operation.api))
     }
     // 回执丢了时列表上也看不到手动搜索，就再发一次；MoviePilot 对同一条订阅的搜索会排队，不会并行。
+    timing.mark(credential.target.episodeKey, .rulesReady)
     let receipt: EpisodeTrialSearchReceipt
     do {
       receipt = try await write(.search, for: credential, operation: operation, unconfirmed: .unconfirmed) {
@@ -1446,6 +1555,7 @@ final class EpisodeTrialService: ObservableObject {
     try operation.check()
     switch receipt {
     case .scheduled:
+      timing.mark(credential.target.episodeKey, .searchSubmitted)
       return try await checkSearch(credential, operation: operation)
     case .rejected:
       return try await cancel(credential, operation: operation)
@@ -1831,6 +1941,7 @@ final class EpisodeTrialService: ObservableObject {
       try setObservation(observation, for: key)
     }
     let isLocalReceipt = observation.subscriptionID != nil
+    timing.mark(key, isLocalReceipt ? .newReceipt : .existingReceipt)
 
     // 整理成功和文件位置已经按这份回执确认：下载任务消失、整理历史暂时读不出来，都不该退回「正在确认进度」。
     // 继续驱动入库扫描，直到媒体库确认入库（`advance` 在 observe 之前返回 ready）或这份回执被替换。
@@ -2201,6 +2312,7 @@ final class EpisodeTrialService: ObservableObject {
     observations[key]?.reconciled = .waitingForLibrary
     observations[key]?.libraryScanLocation = location
     observations[key]?.libraryWait = nil
+    timing.mark(key, .transferred)
     progress[key] = .waitingForLibrary
     if let request {
       requestLibraryScan(key: key, context: request.playbackContext, file: location)
@@ -2225,6 +2337,7 @@ final class EpisodeTrialService: ObservableObject {
     observations[key]?.reconciled = .organizing
     observations[key]?.libraryScanLocation = nil
     observations[key]?.libraryWait = nil
+    timing.mark(key, .organizing)
     progress[key] = .organizing
     return true
   }
@@ -2306,6 +2419,7 @@ final class EpisodeTrialService: ObservableObject {
     guard let observation = observations[key], observation.isOwnTrial else { return }
     let scan = libraryScan
     guard let requestedAt = observation.libraryScanRequestedAt else {
+      timing.mark(key, .scanRequested)
       observations[key]?.libraryScanRequestedAt = now()
       nudge("叫媒体服务器入库") { _ in await scan(context, .located(file)) }
       return
@@ -2557,6 +2671,7 @@ extension EpisodeTrialService {
       result[".reminders"] = try encoder.encode(merged.suffix(Self.reminderLimit))
     }
     if target[".rule"] == nil { result[".rule"] = source[".rule"] }
+    if target[".streaming"] == nil { result[".streaming"] = source[".streaming"] }
     return result
   }
 }

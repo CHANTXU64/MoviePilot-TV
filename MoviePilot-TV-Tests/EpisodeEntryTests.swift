@@ -24,6 +24,22 @@ final class EpisodeEntryTests: XCTestCase {
 
   // MARK: 按下与播放键
 
+  func testEarlyStreamingRequiresCurrentOfferAndYieldsToLibraryPlayback() {
+    var snapshot = trial(.downloading(progress: 42), followingDownload: true)
+    let id = UUID()
+    snapshot.streamID = id
+    let active = entry(.notOnServer, trial: snapshot)
+    XCTAssertEqual(active.primaryAction, .stream(id))
+    XCTAssertEqual(active.playPauseAction, .stream(id))
+    XCTAssertEqual(active.panel.buttons, [.stream(id)])
+    XCTAssertTrue(active.accessibilityStatus?.contains("边下边播") == true)
+    let ready = entry(.playable(server: "客厅"), trial: snapshot)
+    XCTAssertEqual(ready.primaryAction, .play)
+    XCTAssertEqual(ready.panel.buttons, [.play])
+    snapshot.isCancelRequested = true
+    XCTAssertEqual(entry(.notOnServer, trial: snapshot).primaryAction, .openPanel)
+  }
+
   func testPlayableEpisodePlaysOnSelectAndOffersPlayInThePanel() {
     let playable = entry(.playable(server: "客厅"))
     XCTAssertEqual(playable.primaryAction, .play)

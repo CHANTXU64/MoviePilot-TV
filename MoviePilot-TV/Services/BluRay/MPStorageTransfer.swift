@@ -79,6 +79,7 @@ nonisolated final class MPStorageTransfer: NSObject, URLSessionDataDelegate, @un
 
   let size: Int64
   let video: Video?
+  private let range: Range<Int64>?
   private let redirect: RequestRedirectDelegate
   private let lock = NSLock()
   private var task: URLSessionDataTask?
@@ -90,9 +91,10 @@ nonisolated final class MPStorageTransfer: NSObject, URLSessionDataDelegate, @un
   private var expected: Int64?
   private var refusal: DiscError?
 
-  init(size: Int64, video: Video?, redirect: RequestRedirectDelegate) {
+  init(size: Int64, video: Video?, range: Range<Int64>? = nil, redirect: RequestRedirectDelegate) {
     self.size = size
     self.video = video
+    self.range = range
     self.redirect = redirect
   }
 
@@ -159,8 +161,9 @@ nonisolated final class MPStorageTransfer: NSObject, URLSessionDataDelegate, @un
   ) {
     do {
       guard let http = response as? HTTPURLResponse, redirect.failure(for: response) == nil else { throw DiscError.range }
-      expected = try Self.length(of: http, start: video?.start, size: size,
+      expected = try Self.length(of: http, start: video?.start ?? range?.lowerBound, size: size,
         ifRange: dataTask.currentRequest?.value(forHTTPHeaderField: "If-Range") != nil)
+      if let range, expected != range.upperBound - range.lowerBound { throw DiscError.range }
       try video?.revision.accept(http)
       completionHandler(.allow)
     } catch {

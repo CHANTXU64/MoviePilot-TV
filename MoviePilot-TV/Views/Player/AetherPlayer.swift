@@ -485,7 +485,7 @@ final class AetherPlayer {
       ? [] : preferences.subtitleLanguages
     // 样式随时可切换。原始事件只影响 ASS/SSA，字体默认等首帧后缓冲充足再读。
     options.preserveASSMarkup = true
-    options.skipsContainerAttachments = canSkipSubtitleFonts(source, payload: payload)
+    options.skipsContainerAttachments = payload.trialLength != nil || canSkipSubtitleFonts(source, payload: payload)
     options.readsContainerAttachmentsAtFirstFrame = usesEmbeddedSubtitleStyle && !options.skipsContainerAttachments
     #if DEBUG || TESTING
       options.nativeVideoFrameDiagnostics = UserDefaults.standard.bool(forKey: PlaybackPreferences.nativeVideoFrameDiagnosticsKey)
@@ -986,6 +986,25 @@ final class AetherPlayer {
   private var hasSettledReadings: Bool { active.isReturned || isPlaybackReady }
   /// 播放位置（秒），与进度条同一轴。
   var position: Double { engine.clock.currentTime }
+
+  var trialWait: ProtectedVideoReader.TrialWait? { active.videoReader?.trialWait }
+  var nextTrialOffset: Int64? { active.videoReader?.nextTrialOffset }
+  @ObservationIgnored var trialRead: ProtectedVideoReader.TrialRead? {
+    didSet {
+      if let trialRead { active.videoReader?.useTrialFile(trialRead) }
+    }
+  }
+  var trialVideoRoute: VideoRoute { active.videoRoute }
+  func setTrialMuted(_ muted: Bool) { engine.volume = muted ? 0 : 1 }
+  var trialClock: (picture: Double, buffered: Double)? {
+    guard active.hasFirstFrame, !active.isSeeking, engine.sourceTimeFollowsPicture else { return nil }
+    let picture = engine.clock.sourceTime
+    let buffered = engine.clock.bufferedPosition
+    // 只接受片头归零、画面与起播位置同轴的样本。
+    guard picture.isFinite, picture >= 0, buffered.isFinite, abs(picture - position) < 0.3 else { return nil }
+    return (picture, max(picture, buffered))
+  }
+
   /// 首帧已经可以显示（每次载入重新计）。
   var hasFirstFrame: Bool { active.hasFirstFrame }
   /// 起播正等电视切换显示模式（「匹配内容」或 SDR/HDR 切换）。
@@ -1162,7 +1181,7 @@ final class AetherPlayer {
               self?.engineStateWillChange(to: .ended)
             } else if self?.wantsPlayback == true { engine.play() } else { self?.setStatus(.paused) }
           case .url(let url, _):
-            if !url.isFileURL, payload.checksSTRMRedirects || self?.routeCredentials != nil
+            if !url.isFileURL, payload.trialLength != nil || payload.checksSTRMRedirects || self?.routeCredentials != nil
               || !options.httpHeaders.isEmpty || !payload.otherVersionSizes.isEmpty {
               // 切到副标题会移除正片的选轨来源，盘内重开仍须识别无后缀镜像。
               let probeDisc = payload.discTitle != nil || selection.probesDiscImage
@@ -1173,7 +1192,9 @@ final class AetherPlayer {
                 boundsInitialFetch: options.boundsResumedHeadFetch && (startTime ?? 0) > 0
                   && !options.isLive && !options.heldSourceConnection,
                 strmPolicy: payload.checksSTRMRedirects ? options.sourceOpenPolicy : nil,
-                diagnostics: self?.active.diagnostics, refused: self?.videoRenewal(for: loadGeneration))
+                trialLength: payload.trialLength, diagnostics: self?.active.diagnostics,
+                refused: self?.videoRenewal(for: loadGeneration))
+              if let read = self?.trialRead { self?.active.videoReader?.useTrialFile(read) }
               self?.active.videoReader?.observeReconnections { [weak self] reconnecting in
                 guard let self, self.generation == loadGeneration, self.active.videoReader != nil else { return }
                 self.active.readerReconnecting = reconnecting
@@ -1254,7 +1275,16 @@ final class AetherPlayer {
       autoplay: wantsPlayback, restarting: restartSettings)
   }
 
+  @ObservationIgnored var trialRenewal: ProtectedVideoReader.Renewal?
+
   private func videoRenewal(for loadGeneration: UInt64) -> ProtectedVideoReader.Renewal? {
+    if active.payload?.trialLength != nil, let trialRenewal {
+      return { [weak self] sent in
+        guard let self, generation == loadGeneration, active.videoReader != nil,
+          active.payload?.headers == sent else { return }
+        await trialRenewal(sent)
+      }
+    }
     guard routeCredentials != nil else { return nil }
     return { [weak self] sent in
       guard let self, generation == loadGeneration, active.videoReader != nil,
@@ -3068,7 +3098,7 @@ enum PlaybackEngineLog {
 
   /// 请求头里带凭据的头（大小写不敏感）。
   nonisolated private static let sensitiveHeaderNames: Set<String> = [
-    "cookie", "authorization", "x-emby-token", "x-mediabrowser-token", "token", "x-api-key", "x-emby-authorization", "x-plex-token",
+    "x-trial-ticket", "cookie", "authorization", "x-emby-token", "x-mediabrowser-token", "token", "x-api-key", "x-emby-authorization", "x-plex-token",
   ]
 
   nonisolated private static func sensitiveHeaderValues(_ headers: [String: String]) -> [String] {

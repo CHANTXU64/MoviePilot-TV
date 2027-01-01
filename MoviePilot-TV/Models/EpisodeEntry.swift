@@ -16,6 +16,7 @@ nonisolated struct EpisodeTrialSnapshot: Equatable, Sendable {
   var otherEpisodeInSeason: Int?
   /// 刚按下「试看」、服务还没给出结果（要先查下载、订阅和媒体库，再建订阅、补搜，可能要几秒）。
   var isStarting = false
+  var streamID: UUID?
 
   init(
     progress: EpisodeTrialProgress? = nil, subscriptionID: Int? = nil, isFollowingDownload: Bool = false,
@@ -208,6 +209,7 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     let accessibilityLabel: String
     private let percentage: Double?
     let stage: EpisodeTrialStage?
+    var canStream = false
 
     init(label: String, percentage: Double?, stage: EpisodeTrialStage?, accessibilityLabel: String? = nil) {
       self.label = label
@@ -237,6 +239,13 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
   static func trialIndicator(_ trial: EpisodeTrialSnapshot) -> TrialIndicator? {
     if trial.isStarting { return TrialIndicator(label: "正在发起试看", percentage: nil, stage: nil) }
     if trial.isCancelRequested { return TrialIndicator(label: "正在取消试看", percentage: nil, stage: nil) }
+    if trial.streamID != nil {
+      let percentage: Double? = if case .downloading(let value, _, _) = trial.progress { value } else { nil }
+      var indicator = TrialIndicator(label: "边下边播", percentage: percentage, stage: .download,
+        accessibilityLabel: "可以边下边播，按下播放")
+      indicator.canStream = true
+      return indicator
+    }
     switch trial.progress {
     case .searching: return TrialIndicator(label: "搜索资源中", percentage: nil, stage: .search)
     case .downloading(let progress, let remaining, let speed):
@@ -282,6 +291,7 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
 
   enum PrimaryAction: Equatable, Sendable {
     case play
+    case stream(UUID)
     case openPanel
   }
 
@@ -292,10 +302,20 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     return isPlayable || uncertainMatch?.match.acceptsCardPlayback == true
   }
 
-  var primaryAction: PrimaryAction { canPlayFromCard ? .play : .openPanel }
+  private var earlyStream: UUID? {
+    guard trial.isInProgress, !trial.isStarting, !trial.isCancelRequested,
+      !canPlayFromCard, !offersPlayback, !hasCachedCandidate else { return nil }
+    return trial.streamID
+  }
+
+  var primaryAction: PrimaryAction {
+    if let earlyStream { return .stream(earlyStream) }
+    return canPlayFromCard ? .play : .openPanel
+  }
 
   enum PlayPauseAction: Equatable, Sendable {
     case play
+    case stream(UUID)
     case openPanel
     /// 不能播，提示原因
     case explain(String)
@@ -304,6 +324,7 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
   /// 遥控器播放键和按下卡片用相同的准入判断，不能播时说明原因。
   var playPauseAction: PlayPauseAction? {
     if canPlayFromCard { return .play }
+    if let earlyStream { return .stream(earlyStream) }
     if uncertainMatch != nil { return .openPanel }
     if hasCachedCandidate { return .openPanel }
     return notPlayableMessage.map(PlayPauseAction.explain)
@@ -313,6 +334,7 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
 
   enum PanelButton: Equatable, Sendable {
     case play
+    case stream(UUID)
     /// `isRetry` 时按钮写「重新试看」：上一次试看已经结束或没发起成功。
     case startTrial(isRetry: Bool)
     /// 现在不能试看：按钮照样显示、也能聚焦，让用户知道有这个功能；按下只高亮原因。原因在面板说明或 `Panel.trialNote` 里。
@@ -411,6 +433,10 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     }
     if trial.isInProgress {
       let buttons: [PanelButton] = cancellableSubscriptionID.map { [.cancelTrial(subscriptionID: $0)] } ?? []
+      if let earlyStream {
+        return Panel(.ready, "可以边下边播", "小段未下载的内容会自动跳过，试看进度暂不写入媒体库。",
+          buttons: [.stream(earlyStream)] + buttons)
+      }
       return Panel(.working, "试看中", Self.inProgressMessage(trial), buttons: buttons)
     }
     // 有认不出或没核对成的文件：结论是这一集可能已经入库，原因后面接上这一步的说明，保留「重新检查」。

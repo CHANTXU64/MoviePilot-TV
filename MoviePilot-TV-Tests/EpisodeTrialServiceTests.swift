@@ -695,6 +695,49 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }
   }
 
+  func testTimingFollowsForegroundTrialOnlyAndDoesNotCountPollsTwice() async throws {
+    let library = LibraryBox()
+    try await withService(availability: { _, _ in library.value }) { _, service, _, request in
+      var samples = [EpisodeTrialTiming.Sample]()
+      service.timing.report = { samples.append($0) }
+      _ = await service.refresh(request)
+      XCTAssertTrue(samples.isEmpty)
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true)
+      _ = await service.refresh(request)
+      _ = await service.refresh(request)
+      backend.moveToQueue("target-hash")
+      _ = await service.refresh(request)
+      backend.organize("target-hash", succeeded: true)
+      _ = await service.refresh(request)
+      library.value = .playable(server: "测试媒体库")
+      _ = await service.refresh(request)
+      let phases = samples.map(\.step)
+      XCTAssertEqual(phases.first, .start)
+      XCTAssertTrue(phases.contains(.searchSubmitted))
+      XCTAssertTrue(phases.contains(.newReceipt))
+      XCTAssertTrue(phases.contains(.downloading))
+      XCTAssertTrue(phases.contains(.transferred))
+      XCTAssertEqual(phases.last, .ready)
+      XCTAssertEqual(Set(phases).count, phases.count)
+      XCTAssertEqual(Set(samples.map(\.id)).count, 1)
+      XCTAssertEqual(samples.map(\.elapsed), samples.map(\.elapsed).sorted())
+    }
+  }
+
+  func testLegacyReceiptHasNoHistoryIdentity() throws {
+    typealias Receipt = EpisodeTrialService.DownloadReceipt
+    let legacy = try JSONDecoder().decode(Receipt.self, from: Data(#"{"hash":"existing"}"#.utf8))
+    XCTAssertNil(legacy.historyID)
+    for id in [-1, 0, 2] {
+      let data = Data("{\"id\":\(id),\"download_hash\":\"abc\"}".utf8)
+      let record = try JSONDecoder().decode(EpisodeTrialHistoryRecord.self, from: data)
+      let saved = try JSONEncoder().encode(XCTUnwrap(Receipt(record)))
+      let restored = try JSONDecoder().decode(Receipt.self, from: saved)
+      XCTAssertEqual(restored.historyID, id > 0 ? id : nil)
+    }
+  }
+
   func testSubmittedDownloadIsFollowedAfterTrialIsDeleted() async throws {
     let library = LibraryBox()
     try await withService(availability: { _, _ in library.value }) { _, service, _, request in
@@ -4525,6 +4568,84 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }
   }
 
+  func testEarlyStreamingIsOptInAndRequiresVerifiedAdminAndSupportedEdition() async throws {
+    try await withService { api, service, _, _ in
+      XCTAssertFalse(service.streamingEnabled)
+      await service.configureStreaming(true)
+      XCTAssertFalse(service.streamingEnabled)
+      api.settingsForTesting?.BACKEND_VERSION = "v3.4.1"
+      api.settingsForTesting?.APP_EDITION = "lite"
+      await service.configureStreaming(true)
+      XCTAssertFalse(service.streamingEnabled)
+      XCTAssertFalse(backend.requestLog.contains { $0.contains("plugin/") })
+    }
+    try await withFamily(version: "v3.4.1") { _, service, _ in
+      await service.configureStreaming(true)
+      XCTAssertFalse(service.streamingEnabled)
+      XCTAssertFalse(backend.requestLog.contains { $0.contains("plugin/") })
+    }
+  }
+
+  func testTrialPluginProbeDenialIsCachedAndDoesNotRecoverLogin() async throws {
+    try await withService { api, _, _, _ in
+      api.settingsForTesting?.BACKEND_VERSION = "v3.4.1"
+      let client = TrialStreamClient()
+      backend.rejectTrialPlugin()
+      let credential = api.session.credentialID
+      let one = try await client.check(api)
+      let two = try await client.check(api)
+      XCTAssertTrue(one.isEmpty && two.isEmpty)
+      XCTAssertEqual(api.session.credentialID, credential)
+      XCTAssertTrue(api.isLoggedIn)
+      XCTAssertEqual(backend.requestLog.filter { $0.contains("plugin/") || $0.contains("login/") },
+        ["GET plugin/TrialStream/capabilities"])
+    }
+  }
+
+  func testEarlyStreamingChecksVisibleReceiptAndOpensOnlyOnDemand() async throws {
+    let sleeper = ScriptedSleeper(polls: [.run { FakeMoviePilot.shared.finishSearch(submitted: true) }, .suspend])
+    try await withService(sleep: sleeper.sleep) { api, service, _, request in
+      api.settingsForTesting?.BACKEND_VERSION = "v3.4.1"
+      XCTAssertTrue(service.canConfigureStreaming)
+      await service.configureStreaming(true)
+      XCTAssertEqual(service.streamHint, "已开启")
+      let page = try await openPage(service, request)
+      defer { page.cancel() }
+      _ = await service.start(request)
+      try await waitUntil { service.streamOffer(request.key) != nil }
+      let offer = try XCTUnwrap(service.streamOffer(request.key))
+      XCTAssertEqual(offer.target.history_id, 2)
+      XCTAssertEqual(offer.target.subscription_id, 81)
+      XCTAssertEqual(offer.target.created_at, FakeMoviePilot.subscribedAt)
+      XCTAssertEqual(offer.target.episode, 5)
+      XCTAssertEqual(offer.target.downloader, "fixture-client")
+      XCTAssertEqual(backend.requestLog.filter { $0.contains("plugin/") }, [
+        "GET plugin/TrialStream/capabilities", "POST plugin/TrialStream/status"
+      ])
+      let lease = try await TrialStreamClient.open(api, offer: offer)
+      XCTAssertEqual(lease.stream.endpoint.path, "/api/v1/plugin/TrialStream")
+      XCTAssertEqual(lease.stream.size, 9000)
+      let session = TrialTicketSession(api: api, offer: offer, lease: lease)
+      let player = TrialPlayback(stream: lease.stream)
+      let a = Task { try await session.refresh(player) }
+      let b = Task { try await session.refresh(player) }
+      try await a.value
+      try await b.value
+      let next = session.lease
+      XCTAssertEqual(backend.requestLog.filter { $0 == "POST plugin/TrialStream/open" }.count, 2)
+      player.stop()
+      session.cancel()
+      XCTAssertEqual(lease.sessionID, next.sessionID)
+      XCTAssertNotEqual(lease.stream.ticket, next.stream.ticket)
+      XCTAssertTrue(service.beginStreaming(offer))
+      XCTAssertFalse(service.beginStreaming(offer))
+      service.endStreaming(offer, failed: false)
+      await service.configureStreaming(false)
+      XCTAssertNil(service.streamOffer(request.key))
+      XCTAssertFalse(service.beginStreaming(offer))
+    }
+  }
+
   func testVisiblePageFollowsTheDownloadEveryFewSecondsAndTheBackgroundSlower() async throws {
     // 搜索、整理和入库状态在页面上快速推进，离开页面后继续确认入库。
     let sleeper = ScriptedSleeper(polls: [
@@ -5103,6 +5224,8 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   private var omitsBatchIDOnSearch = false
   private var requests: [String] = []
   private var allRequests: [String] = []
+  private var deniesTrialPlugin = false
+  func rejectTrialPlugin() { lock.withLock { deniesTrialPlugin = true } }
   private var scheduled: [String] = []
   private var totalRequests = 0
   private var listReads = 0
@@ -5237,6 +5360,7 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       omitsBatchIDOnSearch = false
       requests = []
       allRequests = []
+      deniesTrialPlugin = false
       authorizations = [:]
       scheduled = []
       totalRequests = 0
@@ -5515,6 +5639,17 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
     let trailingID = parts.last.flatMap { Int($0) }
     let batchPath = "subscribe/execution/batches/\(Self.batchID)"
     switch (method, path) {
+    case ("GET", "plugin/TrialStream/capabilities"):
+      if deniesTrialPlugin { throw FakeHTTPStatus(code: 401, detail: "插件未授权") }
+      return ["protocol_version": 1, "enabled": true, "eligible": true, "downloaders": ["fixture-client"],
+        "containers": ["mkv", "mp4"]] as [String: Any]
+    case ("POST", "plugin/TrialStream/status"):
+      return ["state": "startable", "retry_after_s": 2, "source_id": "fixture-src", "size_bytes": 9000] as [String: Any]
+    case ("POST", "plugin/TrialStream/open"):
+      let value = try body(request)
+      let renewing = value["session_id"] as? String == "session"
+      return ["source_id": "fixture-src", "size_bytes": 9000, "session_id": "session", "video_stream_index": 0,
+        "ticket": renewing ? "rotated" : "initial", "expires_at": Int(Date().timeIntervalSince1970) + 300] as [String: Any]
     case ("GET", "user/current") where searchProbeStatus != nil:
       throw FakeHTTPStatus(code: searchProbeStatus!, detail: "登录验证失败")
     case ("GET", "user/current") where batchQueryStatus == 401 || createStatus == 401:

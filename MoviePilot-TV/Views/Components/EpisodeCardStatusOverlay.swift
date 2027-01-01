@@ -30,7 +30,10 @@ struct EpisodeCardStatusOverlay: View {
         Color.black.opacity(0.55)
         VStack(spacing: 12) {
           EpisodeTrialRing(indicator: indicator, diameter: ringDiameter)
-          Text(indicator.label)
+          HStack(spacing: 8) {
+            if indicator.canStream { Image(systemName: AppSymbol.play) }
+            Text(indicator.label)
+          }
             .font(.caption.bold())
             .lineLimit(1)
             // 下载剩余时间按小时写时字多，展开页的小卡片上缩一点也要放得下。

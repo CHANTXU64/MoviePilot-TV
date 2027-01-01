@@ -990,6 +990,12 @@ struct SystemView: View {
               }
             }
             .focused($focusedItem, equals: .episodeTrialRule)
+            if TrialStreamClient.eligible(apiService) {
+              TrialStreamSetting(service: apiService.sessionScope.episodeTrial) {
+                row("边下边播", value: $0)
+              }
+              .focused($focusedItem, equals: .trialStreaming)
+            }
           }
         }
       }
@@ -2580,6 +2586,8 @@ struct SystemView: View {
       return "只影响在 TV 端新增的订阅。"
     case .episodeTrialRule:
       return "试看一集时使用的站点、规则组和下载设置。"
+    case .trialStreaming:
+      return "需要 MP 端的 TV 边下边播插件。仅用于本人新建的 qB 单集任务，自动跳过小缺口。长按重新检查。"
     case .mediaSourceSelection:
       return pageDescription(for: .mediaSourceSelection)
     case .siteSelection:
@@ -3163,6 +3171,7 @@ enum SystemSettingsFocus: Hashable {
   case libraryFolder(String)
   case legacyRecognition
   case episodeTrialRule
+  case trialStreaming
   case playbackSettings
   case playbackPreferences
   case inAppPlayback
@@ -3370,6 +3379,30 @@ enum SystemFilterRulePreview {
       return nil
     }
     return trimmed
+  }
+}
+
+private struct TrialStreamSetting<Label: View>: View {
+  @ObservedObject var service: EpisodeTrialService
+  @ViewBuilder let label: (String) -> Label
+  @State private var checking = false
+
+  var body: some View {
+    Button { configure(!service.streamingEnabled) } label: {
+      label(checking ? "正在检查" : service.streamHint ?? (service.streamingEnabled ? "已开启" : "已关闭"))
+    }
+    .contextMenu {
+      if service.streamingEnabled { Button("重新检查插件") { configure(true) } }
+    }
+  }
+
+  private func configure(_ enabled: Bool) {
+    guard !checking else { return }
+    checking = true
+    Task {
+      await service.configureStreaming(enabled)
+      checking = false
+    }
   }
 }
 

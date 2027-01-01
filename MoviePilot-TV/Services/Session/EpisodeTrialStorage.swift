@@ -9,6 +9,7 @@ enum EpisodeTrialStorage {
     case rule = ".rule"
     case endings = ".endings"
     case reminders = ".reminders"
+    case streaming = ".streaming"
     // 迁移按「最后两个是标记」读取，新增的数据项要放在它们前面。
     case filterGroupSeen = ".filterGroupSeen"
     case filterGroupDeletedNotified = ".filterGroupDeletedNotified"
