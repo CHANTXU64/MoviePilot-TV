@@ -14,6 +14,8 @@ final class DownloadTaskSettingsViewModel: ObservableObject {
   @Published var rename = false
   @Published private(set) var directories: [PickerOption<String>] = []
   @Published private(set) var directoryError: String?
+  @Published private(set) var isLoadingDirectories = false
+  @Published private(set) var classifying = false
   @Published private(set) var message: String?
   @Published private var previewTask: Task<Void, Never>?
   @Published private(set) var isWriting = false
@@ -50,7 +52,9 @@ final class DownloadTaskSettingsViewModel: ObservableObject {
   }
 
   func loadDirectories() async {
-    guard api.isSessionUnchanged(from: session) else { return }
+    guard !isLoadingDirectories, api.isSessionUnchanged(from: session) else { return }
+    isLoadingDirectories = true
+    defer { isLoadingDirectories = false }
     do {
       let values = try await api.fetchDownloadDirectories()
       guard api.isSessionUnchanged(from: session), !Task.isCancelled else { return }
@@ -107,6 +111,13 @@ final class DownloadTaskSettingsViewModel: ObservableObject {
     return task
   }
 
+  func setClassifying(_ enabled: Bool) {
+    guard !isWriting, !mustClose, confirmation == nil, classifying != enabled else { return }
+    if !enabled { cancelClassificationPreview() }
+    message = nil
+    classifying = enabled
+  }
+
   func cancelClassificationPreview() {
     previewTask?.cancel()
     previewTask = nil
@@ -124,7 +135,7 @@ final class DownloadTaskSettingsViewModel: ObservableObject {
     var sent = false
     do {
       return try await api.withDownloadTask(target) { current in
-        guard api.isSessionUnchanged(from: session) else { throw CancellationError() }
+        try api.validateSessionSnapshot(session)
         switch action {
         case .save(let patch):
           if let path = patch.save_path {
@@ -137,15 +148,28 @@ final class DownloadTaskSettingsViewModel: ObservableObject {
           let receipt = try await api.updateDownloadTask(target, patch: patch)
           guard api.isSessionUnchanged(from: session) else { return false }
           let accepted = Set(receipt.results.filter(\.success).map(\.operation))
-          draft.accept(accepted, patch: patch, baseline: &baseline)
+          draft.accept(accepted, patch: patch, isQBittorrent: target.isQBittorrent, baseline: &baseline)
           let failed = receipt.results.filter { !$0.success }
           if failed.isEmpty { return true }
+          var pathWarning = ""
+          if accepted.contains("save_path") {
+            // 路径映射可能让下载器回传另一个表示。只有读到已变更的同一任务才替换基线。
+            let refreshed = try? await api.fetchDownloading(clientName: target.client.name)
+            guard api.isSessionUnchanged(from: session) else { return false }
+            if let refreshed, let values = try? target.verify(refreshed, access: api.accessPolicy),
+              let path = values.save_path, !path.isEmpty, path != current.save_path {
+              baseline.path = path
+              draft.path = path
+            } else {
+              pathWarning = " 保存位置尚未核实，请刷新任务后再改路径。"
+            }
+          }
           let reason = failed.map { result in
             let name = Self.operationName(result.operation)
             return result.operation == "trackers" ? "Tracker 添加失败。" :
               APIError.safeBusinessMessage(result.message) ?? "\(name)修改失败。"
           }.joined(separator: " ")
-          message = accepted.isEmpty ? reason : "部分设置已保存。\(reason)"
+          message = accepted.isEmpty ? reason : "部分设置已保存。\(reason)\(pathWarning)"
           return false
         case .classify(let plan, let request):
           guard plan.changed else { return false }
@@ -154,6 +178,8 @@ final class DownloadTaskSettingsViewModel: ObservableObject {
           return api.isSessionUnchanged(from: session)
         }
       }
+    } catch is CancellationError where !sent {
+      return false
     } catch {
       guard api.isSessionUnchanged(from: session) else { return false }
       let failure = APIError.WriteFailure(error)

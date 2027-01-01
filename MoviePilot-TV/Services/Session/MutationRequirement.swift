@@ -116,9 +116,6 @@ nonisolated enum MutationRequirement: Sendable, Equatable {
         throw APIError.requestRejected("当前账号没有订阅权限")
       }
     case .transfer(let reflink, let storage, let redo):
-      if redo && !current.confirmedSupports(ReorganizeTransferCapability.redoMinimumVersion) {
-        throw BackendChanged.server
-      }
       if reflink && !current.confirmedSupports(ReorganizeTransferCapability.reflinkMinimumBackendVersion) {
         throw BackendChanged.server
       }
@@ -126,6 +123,12 @@ nonisolated enum MutationRequirement: Sendable, Equatable {
       // 整理表单在补核前已经生成，首次确认也可能改变同一路径对应的存储。
       if storage && original.supportsReading(minimum) != current.confirmedSupports(minimum) {
         throw BackendChanged.transferStorage
+      }
+      if redo {
+        let minimum = ReorganizeTransferCapability.redoMinimumVersion
+        guard original.supportsReading(minimum) == current.confirmedSupports(minimum),
+          original.supportsReading("v3.0.0") == current.confirmedSupports("v3.0.0")
+        else { throw BackendChanged.server }
       }
     case .watchMark(let local):
       guard current.confirmedSupports(local ? APIService.localMediaServerMinimumVersion : ManualWatchMarks.minimumVersion)

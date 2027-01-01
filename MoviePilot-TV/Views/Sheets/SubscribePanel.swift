@@ -46,6 +46,9 @@ struct SubscribePanel: View {
     }
     .scaleEffect(isContentVisible ? 1 : 0.97)
     .opacity(isContentVisible ? 1 : 0)
+    .onChange(of: viewModel.supportsSearchInterval) { _, supported in
+      if !supported { editingInterval = false }
+    }
     .onAppear { isActive = true }
     .onDisappear { isActive = false }
   }
@@ -95,7 +98,8 @@ struct SubscribePanel: View {
     let ruleOptions = viewModel.ruleOptions
     return SheetSettingsPanel(
       fields: SubscribeSettingField.visibleFields(
-        isTV: viewModel.subscribe.type == "电视剧", supportsSearchInterval: viewModel.supportsSearchInterval),
+        isTV: viewModel.subscribe.type == "电视剧",
+        supportsSearchInterval: viewModel.supportsSearchInterval || viewModel.hasUnsupportedIntervalEdit),
       focusedField: $focusedField,
       helpText: focusedField?.help
     ) {
@@ -170,7 +174,10 @@ struct SubscribePanel: View {
 
   /// 出错原因：加载失败优先，其次是订阅时的失败。
   private var statusMessage: String? {
-    viewModel.loadErrorMessage ?? viewModel.errorMessage ?? viewModel.filterGroupWarning
+    if viewModel.hasUnsupportedIntervalEdit, !viewModel.mustClose, viewModel.loadErrorMessage == nil {
+      return "当前版本不支持搜索周期。请先撤销周期修改，其他设置会保留。"
+    }
+    return viewModel.loadErrorMessage ?? viewModel.errorMessage ?? viewModel.filterGroupWarning
   }
 
   private var isBusy: Bool { isSaving || isReloading || viewModel.isLoading || viewModel.isReleasingEpisodeTrial }
@@ -210,6 +217,7 @@ struct SubscribePanel: View {
         }
       }
     }
+    if viewModel.hasUnsupportedIntervalEdit { return nil }
     if viewModel.errorMessage != nil {
       return {
         guard isContentVisible else { return }
@@ -234,6 +242,13 @@ struct SubscribePanel: View {
 
   private func subscribeButton(focus: FocusState<Bool>.Binding?) -> some View {
     let isNew = viewModel.isNewSubscription
+    if viewModel.hasUnsupportedIntervalEdit, !viewModel.mustClose, viewModel.loadErrorMessage == nil {
+      return SheetActionButton(
+        title: "撤销周期修改", loadingTitle: "处理中", isLoading: isBusy, focus: focus
+      ) {
+        viewModel.discardUnsupportedIntervalEdit()
+      }
+    }
     return SheetActionButton(
       title: isNew ? "订阅" : "保存", systemImage: isNew ? AppSymbol.subscribe : AppSymbol.save,
       loadingTitle: viewModel.isLoading ? "加载中" : isNew ? "订阅中" : "保存中",
@@ -250,9 +265,11 @@ struct SubscribePanel: View {
     switch field {
     case .searchInterval:
       Button {
-        editingInterval = true
+        if viewModel.hasUnsupportedIntervalEdit { viewModel.discardUnsupportedIntervalEdit() }
+        else { editingInterval = true }
       } label: {
-        LabeledContent(field.title, value: viewModel.subscribe.search_interval.map { "\($0) 小时" } ?? "跟随系统")
+        LabeledContent(viewModel.hasUnsupportedIntervalEdit ? "撤销周期修改" : field.title,
+          value: viewModel.subscribe.search_interval.map { "\($0) 小时" } ?? "跟随系统")
       }
     case .totalEpisode:
       textRow(
@@ -399,7 +416,7 @@ private struct SubscriptionIntervalEditor: View {
         .frame(maxWidth: .infinity)
         SheetPicker(
           title: "常用间隔", selection: $hours,
-          options: [1, 3, 6, 12, 24, 48, 72, 168].map { PickerOption(title: "\($0) 小时", value: String($0)) })
+          options: SubscriptionInterval.options(for: hours))
         SheetInlineTextField(title: "自定义小时数", text: $hours, keyboardType: .numberPad)
         if let value = SubscriptionInterval.hours(hours) {
           SheetActionButton(title: "每 \(value) 小时搜索一次", loadingTitle: "", isLoading: false) {
@@ -416,8 +433,16 @@ private struct SubscriptionIntervalEditor: View {
 }
 
 enum SubscriptionInterval {
+  static func options(for text: String) -> [PickerOption<String>] {
+    var values = [1, 3, 6, 12, 24, 48, 72, 168].map { PickerOption(title: "\($0) 小时", value: String($0)) }
+    if !values.contains(where: { $0.value == text }) {
+      values.append(PickerOption(title: "自定义", value: text))
+    }
+    return values
+  }
+
   static func hours(_ text: String) -> Int? {
-    guard let hours = Int(text), (1...8760).contains(hours) else { return nil }
+    guard let hours = Int(text.trimmingCharacters(in: .whitespacesAndNewlines)), (1...8760).contains(hours) else { return nil }
     return hours
   }
 }

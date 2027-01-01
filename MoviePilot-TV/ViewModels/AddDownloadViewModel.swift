@@ -35,8 +35,9 @@ class AddDownloadViewModel: ObservableObject {
 
   var canReplaceMedia: Bool {
     guard let originalMedia, apiService.accessPolicy.canReadMediaMetadata else { return false }
-    return !["音乐", "music"].contains(originalMedia.type?.lowercased() ?? "")
-      && !["音乐", "music"].contains(torrent.category?.lowercased() ?? "")
+    return ![originalMedia.type, torrent.category].contains { value in
+      ["音乐", "music"].contains(MediaIdentifier.normalizedString(value)?.lowercased() ?? "")
+    }
   }
 
   func restoreMedia() {
@@ -45,11 +46,30 @@ class AddDownloadViewModel: ObservableObject {
     errorMessage = nil
   }
 
+  enum ReplacementError: String, LocalizedError {
+    case invalidID = "请填写有效的影视编号。"
+    case mismatch = "查到的媒体与所选来源、编号或类型不符，请重新选择。"
+
+    var errorDescription: String? { rawValue }
+  }
+
+  /// 只规范化来源明确按整数或小写编号处理的 ID，插件编号保留原值。
+  private func replacementID(_ raw: String?, source: MediaSearchSource) -> String? {
+    guard let id = MediaIdentifier.normalizedString(raw), source.isValidManualId(id) else { return nil }
+    switch source {
+    case .imdb: return id.lowercased()
+    case .themoviedb, .bangumi, .anilist:
+      guard id.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+      return MediaIdentifier.validNumericIdentifier(Int(id)).map(String.init)
+    default: return id
+    }
+  }
+
   /// 完整替换 media_in，避免旧季号、剧集组或其他来源的辅助编号留在新媒体中。
   func replaceMedia(source: MediaSearchSource, id: String, type: String) async throws {
-    guard canReplaceMedia, !isSubmitting, let id = MediaIdentifier.normalizedString(id),
-      source.isValidManualId(id), ManualMediaSelection.typeName(from: type) != nil
-    else { throw APIError.requestRejected("请填写有效的影视编号。") }
+    guard canReplaceMedia, !isSubmitting, let id = replacementID(id, source: source),
+      ManualMediaSelection.typeName(from: type) != nil
+    else { throw ReplacementError.invalidID }
     let session = apiService.sessionSnapshot()
     let query = MediaInfo(source: source.rawValue, media_id: id, type: type)
     let result = try await apiService.fetchMediaDetail(media: query, storesInDetailCache: false)
@@ -57,9 +77,10 @@ class AddDownloadViewModel: ObservableObject {
     guard apiService.isSessionUnchanged(from: session), canReplaceMedia, !isSubmitting else {
       throw CancellationError()
     }
-    guard result.identity?.source == source.rawValue, result.identity?.mediaId == id,
+    guard let identity = result.identity, identity.source == source.rawValue,
+      replacementID(identity.mediaId, source: source) == id,
       ManualMediaSelection.typeName(for: result) == type, result.resourceSearchTitle != nil
-    else { throw APIError.invalidResponse("查到的媒体与所选来源、编号或类型不符，请重新选择。") }
+    else { throw ReplacementError.mismatch }
     replacement = result
     errorMessage = nil
   }

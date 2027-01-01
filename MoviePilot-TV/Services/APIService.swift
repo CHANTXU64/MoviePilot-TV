@@ -2697,9 +2697,7 @@ class APIService: ObservableObject {
   }
 
   func matchTransferTarget(_ query: TransferTargetQuery) async throws -> MatchedTransferTarget? {
-    guard accessPolicy.canTransfer(fromHistory: true),
-      backendVersion.supportsReading(ReorganizeTransferCapability.redoMinimumVersion)
-    else { return nil }
+    guard accessPolicy.canMatchHistoryTarget else { return nil }
     let body = try await bearerRequest(endpoint: "/transfer/manual/target-path", semantics: .queryPost,
       body: JSONEncoder().encode(query))
     let result = try JSONDecoder().decode(ApiResponse<MatchedTransferTarget>.self, from: body)
@@ -2718,6 +2716,8 @@ class APIService: ObservableObject {
     form: ReorganizeForm,
     background: Bool
   ) async throws -> TransferSubmissionResult {
+    // 按发出写入时核实的协议接收回执，避免途中更新配置改变判定。
+    let version = SessionOperation.verifiedMutation?.version ?? backendVersion
     let body = try JSONEncoder().encode(form)
     let endpoint = try buildEndpoint(
       path: "/transfer/manual", params: ["background": String(background)])
@@ -2726,9 +2726,17 @@ class APIService: ObservableObject {
       semantics: .mutation(method: "POST"),
       body: body
     )
+    if version.confirmed != nil, MoviePilotV2Support.isLegacy(backendVersion: version) {
+      // v2 正式提交只回顶层状态，Response.data 默认是空对象。预览明细不能当作提交回执。
+      let response = try JSONDecoder().decode(ApiResponse<[String: JSONValue]>.self, from: data)
+      guard let success = response.success, response.data?.isEmpty != false else {
+        throw APIError.invalidResponse("无法核实整理提交结果")
+      }
+      return TransferSubmissionResult(success: success, message: response.localizedMessage, items: [])
+    }
     let response = try JSONDecoder().decode(ApiResponse<ManualTransferSubmission>.self, from: data)
     guard let success = response.success else { throw APIError.invalidResponse("缺少整理提交状态") }
-    if success, form.reorganize == true, backendVersion.confirmedSupports("v3.0.0"),
+    if success, form.reorganize == true, version.confirmedSupports("v3.0.0"),
       response.data?.items.isEmpty != false {
       throw APIError.invalidResponse("缺少逐文件整理结果")
     }

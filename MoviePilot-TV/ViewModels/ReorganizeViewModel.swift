@@ -14,7 +14,7 @@ enum ReorganizePreviewOutcome: Equatable {
 /// 手动整理方式的版本能力。`reflink`（引用链接）从后端 v3.1.9 起由整理链路支持；
 /// 更早的版本会以「不支持的整理方式」拒绝执行，因此不在旧后端上展示该选项。
 enum ReorganizeTransferCapability {
-  static let redoMinimumVersion = "v2.15.6"
+  static let redoMinimumVersion = "v2.15.1"
   static let reflinkMinimumBackendVersion = "v3.1.9"
 
   static func supportsReflink(backendVersion: BackendVersion) -> Bool {
@@ -92,7 +92,12 @@ class ReorganizeViewModel: ObservableObject {
   @Published var mediaId: String
   @Published private(set) var usesDefaultSource = true
   @Published private var match: (query: TransferTargetQuery, target: MatchedTransferTarget)?
-  @Published private(set) var confirmation: [ReorganizeForm]?
+  private struct Submission {
+    let forms: [ReorganizeForm]
+    let version: BackendVersion
+  }
+  @Published private var pendingSubmission: Submission?
+  var confirmation: [ReorganizeForm]? { pendingSubmission?.forms }
   @Published private(set) var results: [(logID: Int, receipt: TransferSubmissionResult)] = []
   @Published private(set) var unconfirmed = false
 
@@ -115,10 +120,10 @@ class ReorganizeViewModel: ObservableObject {
 
   func prepareSubmission() {
     guard !isSubmitting, !isPreviewing, !needsRefresh, confirmation == nil else { return }
-    confirmation = preparedSubmissionForms()
+    pendingSubmission = Submission(forms: preparedSubmissionForms(), version: backendVersion)
   }
 
-  func cancelConfirmation() { confirmation = nil }
+  func cancelConfirmation() { pendingSubmission = nil }
 
   @Published var errorMessage: String?
   @Published var loadErrorMessage: String?
@@ -287,8 +292,8 @@ class ReorganizeViewModel: ObservableObject {
     return resolvedStorageReference(value) ?? value
   }
 
-  private func storageTitle(for identity: String) -> String {
-    storageDisplayNames[identity] ?? identity
+  func storageTitle(for identity: String) -> String {
+    storageDisplayNames[resolvedStorageReference(identity) ?? identity] ?? identity
   }
 
   private func normalizedPath(_ value: String?) -> String {
@@ -426,9 +431,7 @@ class ReorganizeViewModel: ObservableObject {
     self.logIds = logIds
     self.explicitTargetStorage = targetStorage?.trimmingCharacters(in: .whitespacesAndNewlines)
       .nonEmpty
-    let defaultMediaSource =
-      MediaSearchSource(rawValue: apiService.settings?.RECOGNIZE_SOURCE ?? "")
-      ?? .themoviedb
+    let defaultMediaSource = MediaSearchSource(videoSource: apiService.settings?.RECOGNIZE_SOURCE) ?? .themoviedb
     self.mediaSource = defaultMediaSource
     self.mediaId = ""
 
@@ -459,6 +462,15 @@ class ReorganizeViewModel: ObservableObject {
             targetPath: form.target_path, targetStorage: form.target_storage,
             backendVersion: self.backendVersion)
         )
+      }
+      .store(in: &cancellables)
+
+    apiService.$settings
+      .map { MediaSearchSource(videoSource: $0?.RECOGNIZE_SOURCE) ?? .themoviedb }
+      .removeDuplicates()
+      .sink { [weak self] source in
+        guard let self, self.usesDefaultSource else { return }
+        self.applyMediaSource(source, automatic: true)
       }
       .store(in: &cancellables)
 
@@ -576,9 +588,8 @@ class ReorganizeViewModel: ObservableObject {
   var supportsHistoryRules: Bool { backendVersion.supportsReading("v3.3.7") }
 
   var targetQuery: TransferTargetQuery? {
-    guard !isLoading, isFromHistory, logIds.allSatisfy({ $0 > 0 }), canTransfer,
-      normalizedPath(form.target_path).isEmpty,
-      backendVersion.supportsReading(ReorganizeTransferCapability.redoMinimumVersion)
+    guard !isLoading, isFromHistory, logIds.allSatisfy({ $0 > 0 }),
+      normalizedPath(form.target_path).isEmpty, apiService.accessPolicy.canMatchHistoryTarget
     else { return nil }
     return TransferTargetQuery(logids: logIds, target_storage: form.target_storage)
   }
@@ -610,9 +621,20 @@ class ReorganizeViewModel: ObservableObject {
   func applyMatchedTarget(_ target: MatchedTransferTarget) {
     guard target == matchedTarget, let path = target.target_path else { return }
     var updated = form
-    updated.target_storage = directoryStorageIdentity(target.target_storage)
+    updated.target_storage = directorySubmissionStorage(target.target_storage)
     updated.target_path = path
-    if !transferTypeIsUserChosen { updated.transfer_type = target.transfer_type }
+    let crossStorage = crossStorageTransfer(
+      targetPath: path, targetStorage: updated.target_storage, backendVersion: backendVersion)
+    let type = ReorganizeTransferCapability.normalizedTransferType(
+      transferTypeIsUserChosen ? form.transfer_type : target.transfer_type)
+    guard ReorganizeTransferCapability.allows(
+      type, backendVersion: backendVersion, crossStorage: crossStorage)
+    else {
+      presentTransferTypeGateMessage(unsupportedTransferTypeMessage(for: type, crossStorage: crossStorage))
+      return
+    }
+    errorMessage = nil
+    updated.transfer_type = type.nonEmpty
     updated.scrape = target.scrape
     updated.library_type_folder = target.library_type_folder
     updated.library_category_folder = target.library_category_folder
@@ -625,8 +647,9 @@ class ReorganizeViewModel: ObservableObject {
     guard !isSubmitting else { return false }
     // 预览和整理不同时进行：整理成功会关闭面板，迟到的预览结果没有地方显示。
     guard !isPreviewing, !needsRefresh else { return false }
-    let forms = confirmation ?? preparedSubmissionForms()
-    confirmation = nil
+    let forms = pendingSubmission?.forms ?? preparedSubmissionForms()
+    let version = pendingSubmission?.version ?? backendVersion
+    pendingSubmission = nil
     guard forms == preparedSubmissionForms() else {
       errorMessage = "整理设置已变化，请重新确认。"
       return false
@@ -653,8 +676,8 @@ class ReorganizeViewModel: ObservableObject {
       let requirement = MutationRequirement.transfer(
         reflink: forms.contains { $0.transfer_type == "reflink" },
         storage: forms.contains { $0.target_storage != nil || !$0.target_path.isEmpty },
-        redo: forms.contains { $0.reorganize == true })
-      return try await apiService.withVerifiedMutation(requiring: requirement) {
+        redo: forms.contains { $0.logid > 0 })
+      return try await apiService.withVerifiedMutation(requiring: requirement, from: version) {
         if let message = try await validateBeforeSubmit?() {
           mutationRetryMessage = message
           return false
@@ -670,6 +693,7 @@ class ReorganizeViewModel: ObservableObject {
           guard apiService.isSessionUnchanged(from: snapshot) else {
             throw CancellationError()
           }
+          try Task.checkCancellation()
           sending = true
           let result = try await apiService.manualTransfer(
             form: submittedForm,
@@ -696,8 +720,14 @@ class ReorganizeViewModel: ObservableObject {
         }
         return false
       }
+    } catch is CancellationError where !sending && results.isEmpty {
+      return false
     } catch {
       guard apiService.isSessionUnchanged(from: snapshot) else { return false }
+      if !sending, error is CancellationError {
+        errorMessage = "整理已中止，请核对已提交的记录。"
+        return false
+      }
       unconfirmed = sending && APIError.WriteFailure(error) == .unknown
       let prefix = hasAcceptedResults ? "部分文件已提交整理。" : ""
       errorMessage = APIError.failureText(
@@ -865,9 +895,13 @@ class ReorganizeViewModel: ObservableObject {
   }
 
   func selectMediaSource(_ selected: MediaSearchSource?) {
-    usesDefaultSource = selected == nil
-    let source = selected ?? MediaSearchSource(rawValue: apiService.settings?.RECOGNIZE_SOURCE ?? "") ?? .themoviedb
-    guard mediaSource != source else { return }
+    let source = selected ?? MediaSearchSource(videoSource: apiService.settings?.RECOGNIZE_SOURCE) ?? .themoviedb
+    applyMediaSource(source, automatic: selected == nil)
+  }
+
+  private func applyMediaSource(_ source: MediaSearchSource, automatic: Bool) {
+    guard mediaSource != source || usesDefaultSource != automatic else { return }
+    usesDefaultSource = automatic
     mediaSource = source
     mediaId = ""
     form.tmdbid = nil
@@ -1052,11 +1086,15 @@ class ReorganizeViewModel: ObservableObject {
     form.library_type_folder = directory.library_type_folder?.value ?? false
   }
 
-  private func applyDirectoryStorage(_ directory: TransferDirectoryConf, path: String) {
+  private func directorySubmissionStorage(_ storage: String?) -> String? {
     // v3.3.0 起按实例匹配，缺省存储要明确指向本地。旧版按配置原值匹配，
     // 给未配置 library_storage 的目录写入 local 反而会把该目录过滤掉，必须留空。
-    let reference = apiService.backendVersion.supportsReading(ReorganizeTransferCapability.crossStorageMinimumBackendVersion)
-      ? directoryStorageIdentity(directory.library_storage) : directory.library_storage?.nonEmpty
+    return backendVersion.supportsReading(ReorganizeTransferCapability.crossStorageMinimumBackendVersion)
+      ? directoryStorageIdentity(storage) : storage?.nonEmpty
+  }
+
+  private func applyDirectoryStorage(_ directory: TransferDirectoryConf, path: String) {
+    let reference = directorySubmissionStorage(directory.library_storage)
     inferredStorage = (path, reference)
     if form.target_storage != reference { form.target_storage = reference }
   }
@@ -1200,9 +1238,13 @@ class ReorganizeViewModel: ObservableObject {
 
   private func blockedTransferTypeMessage() -> String? {
     guard let message = transferTypeGateMessage else { return nil }
-    errorMessage = message
-    presentedTransferTypeGateMessage = message
+    presentTransferTypeGateMessage(message)
     return message
+  }
+
+  private func presentTransferTypeGateMessage(_ message: String) {
+    presentedTransferTypeGateMessage = message
+    errorMessage = message
   }
 
   /// 根据表单状态更新“指定集数”输入框的禁用状态

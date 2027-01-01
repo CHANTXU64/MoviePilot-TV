@@ -22,6 +22,7 @@ struct ReorganizeSheet: View {
   @State private var showPreview = false
   @FocusState private var focusedField: ReorganizeSettingField?
   @FocusState private var isStartFocused: Bool
+  @FocusState private var isReturnFocused: Bool
 
   init(
     apiService: APIService,
@@ -64,7 +65,8 @@ struct ReorganizeSheet: View {
   }
 
   static func confirmationBlocks(
-    forms: [ReorganizeForm], records: [TransferHistory], sourceTitle: String, showsRules: Bool
+    forms: [ReorganizeForm], records: [TransferHistory], sourceTitle: String, showsRules: Bool,
+    storageTitle: (String) -> String = { $0 }, matchDescription: String? = nil
   ) -> [ReadingBlock] {
     guard let form = forms.first else { return [] }
     let cleanup = form.reorganize == true ? "会" : "可能会"
@@ -72,8 +74,11 @@ struct ReorganizeSheet: View {
     if records.contains(where: { $0.redoCleanupPath != nil }) {
       blocks.append(ReadingBlock("即使改选新目录，MoviePilot 也可能在入队前删除旧目标文件，包括上次拒绝覆盖的同名文件。入队失败也不会恢复已删除的文件。"))
     }
-    blocks.append(.field("目的存储", form.target_storage ?? "自动"))
+    blocks.append(.field("目的存储", form.target_storage.map(storageTitle) ?? "自动"))
     blocks.append(.field("目的目录", form.target_path.isEmpty ? "自动匹配" : form.target_path))
+    if form.target_path.isEmpty, let matchDescription {
+      blocks.append(.field("当前匹配结果", matchDescription))
+    }
     blocks.append(.field("整理方式", ReorganizeTransferCapability.title(for: form.transfer_type ?? "")))
     if form.from_history {
       blocks.append(ReadingBlock("按每条历史记录复用识别信息。"))
@@ -83,9 +88,9 @@ struct ReorganizeSheet: View {
     for record in records {
       blocks.append(.divider)
       let source = record.redoSourcePath ?? record.title ?? "未知文件"
-      blocks.append(.field("来源 #\(record.id)", "[\(record.redoSourceStorage ?? "未知存储")] \(source)"))
+      blocks.append(.field("来源 #\(record.id)", "[\(record.redoSourceStorage.map(storageTitle) ?? "未知存储")] \(source)"))
       if let oldPath = record.redoCleanupPath {
-        let storage = record.redoDestinationStorage ?? "未知存储"
+        let storage = record.redoDestinationStorage.map(storageTitle) ?? "未知存储"
         blocks.append(.field("可能删除", "[\(storage)] \(oldPath)"))
       }
       if form.from_history, showsRules { blocks += record.episodeRuleBlocks }
@@ -95,10 +100,12 @@ struct ReorganizeSheet: View {
 
   private func confirmation(_ forms: [ReorganizeForm]) -> some View {
     let blocks = Self.confirmationBlocks(forms: forms, records: records,
-      sourceTitle: sources.title(for: viewModel.mediaSource), showsRules: viewModel.supportsHistoryRules)
+      sourceTitle: sources.title(for: viewModel.mediaSource), showsRules: viewModel.supportsHistoryRules,
+      storageTitle: viewModel.storageTitle(for:), matchDescription: viewModel.matchDescription)
     return ReadingSheet(title: "重新整理 \(forms.count) 条记录", blocks: blocks, focusesBodyByDefault: false) {
       VStack(spacing: 20) {
         Button("返回修改") { viewModel.cancelConfirmation() }
+          .focused($isReturnFocused)
         Button("确认清理并入队", role: .destructive) {
           Task {
             guard viewModel.confirmation == forms else { return }
@@ -108,7 +115,9 @@ struct ReorganizeSheet: View {
           }
         }
       }
+      .applySheetStyles()
     }
+    .defaultFocus($isReturnFocused, true)
     .onExitCommand { viewModel.cancelConfirmation() }
   }
 
@@ -136,7 +145,10 @@ struct ReorganizeSheet: View {
     }
     return ReadingSheet(title: "整理提交结果", blocks: blocks, focusesBodyByDefault: false) {
       Button(viewModel.needsRefresh ? "完成" : "返回修改", action: finishReport)
+        .focused($isReturnFocused)
+        .applySheetStyles()
     }
+    .defaultFocus($isReturnFocused, true)
     .onExitCommand(perform: finishReport)
   }
 
@@ -204,7 +216,10 @@ struct ReorganizeSheet: View {
 
   /// 左栏居中的说明，只说明当前设置项；焦点在按钮上时留空。
   private var helpText: String? {
-    focusedField?.help(isBatch: records.count > 1)
+    if focusedField == .targetPath, let path = viewModel.matchDescription {
+      return "当前匹配目录：\(path)"
+    }
+    return focusedField?.help(isBatch: records.count > 1)
   }
 
   // MARK: - 左栏
@@ -381,7 +396,7 @@ struct ReorganizeSheet: View {
   private var directoryOptions: [PickerOption<String?>] {
     var options = viewModel.targetDirectoryOptions.map {
       PickerOption<String?>(title: $0.title, value: $0.value,
-        detail: $0.value.isEmpty ? viewModel.matchDescription : nil)
+        detail: $0.value.isEmpty && viewModel.matchedTarget != nil ? "已匹配" : nil)
     }
     if let match = viewModel.matchDescription {
       options.insert(PickerOption(title: "采用匹配的目录设置", value: nil, detail: match), at: 1)

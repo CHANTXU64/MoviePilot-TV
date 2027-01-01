@@ -4,7 +4,7 @@ struct DownloadTaskSettingsSheet: View {
   @Environment(\.dismiss) private var dismiss
   @StateObject private var model: DownloadTaskSettingsViewModel
   @FocusState private var focus: Field?
-  @State private var classifying = false
+  @FocusState private var isReturnFocused: Bool
   @State private var showFailureDetails = false
 
   init(target: DownloadTaskTarget, api: APIService) {
@@ -18,9 +18,9 @@ struct DownloadTaskSettingsSheet: View {
       switch self {
       case .download, .upload: "单位为 KB/s，0 表示不限速。留空保留原值。"
       case .time:
-        target.isQBittorrent ? "单改做种时限会重置分享率和空闲时限。" : "空闲做种的分钟数，0 表示不限时。"
+        target.isQBittorrent ? "-1 不限，-2 跟随全局。单改时限会重置分享率和空闲时限。" : "空闲做种的分钟数，0 表示不限时。"
       case .ratio:
-        target.isQBittorrent ? "单改分享率会取消做种时限和空闲时限。" : "达到指定分享率后停止做种，0 表示不限。"
+        target.isQBittorrent ? "-1 不限，-2 跟随全局。单改分享率会取消做种时限和空闲时限。" : "达到指定分享率后停止做种，0 表示不限。"
       case .path: "修改保存路径可能移动已下载的文件。"
       case .category: "更改 qBittorrent 分类可能触发文件移动。"
       case .tags: "追加新标签，多个标签用逗号分隔。"
@@ -43,7 +43,7 @@ struct DownloadTaskSettingsSheet: View {
     Group {
       if let action = model.confirmation {
         preview(action)
-      } else if classifying {
+      } else if model.classifying {
         classificationOptions
       } else {
         settings
@@ -78,7 +78,7 @@ struct DownloadTaskSettingsSheet: View {
         }
         SheetActionButton(title: "保存设置", systemImage: AppSymbol.save, loadingTitle: "正在保存",
           isLoading: model.busy, closesSheet: model.mustClose) { model.prepareSave() }
-        Button("归类源文件") { classifying = true }
+        Button("归类源文件") { model.setClassifying(true) }
           .disabled(model.busy || model.mustClose)
       }
     } row: { field in
@@ -97,7 +97,8 @@ struct DownloadTaskSettingsSheet: View {
     case .time:
       SheetInlineTextField(title: model.target.seedingTimeTitle + "（分钟）", text: $model.draft.time, keyboardType: .numbersAndPunctuation)
     case .path:
-      SheetPicker(title: "保存路径", selection: $model.draft.path, options: model.paths)
+      SheetPicker(title: "保存路径", selection: $model.draft.path, options: model.paths,
+        unavailableMessage: model.isLoadingDirectories ? "正在加载…" : nil)
     case .category:
       SheetInlineTextField(title: "任务分类", text: $model.draft.category)
     case .tags:
@@ -131,8 +132,8 @@ struct DownloadTaskSettingsSheet: View {
   }
 
   private func returnToSettings() {
-    model.cancelClassificationPreview()
-    classifying = false
+    if model.mustClose { dismiss() }
+    else { model.setClassifying(false) }
   }
 
   private func preview(_ action: DownloadTaskSettingsViewModel.Confirmation) -> some View {
@@ -145,8 +146,8 @@ struct DownloadTaskSettingsSheet: View {
     case .save(let patch):
       title = "确认保存设置"
       canConfirm = true
-      if let speed = patch.download_limit { blocks.append(.field("下载限速", "\(speed) KB/s")) }
-      if let speed = patch.upload_limit { blocks.append(.field("上传限速", "\(speed) KB/s")) }
+      if let speed = patch.download_limit { blocks.append(.field("下载限速", speed == 0 ? "不限速" : "\(speed) KB/s")) }
+      if let speed = patch.upload_limit { blocks.append(.field("上传限速", speed == 0 ? "不限速" : "\(speed) KB/s")) }
       blocks += model.target.seedingConfirmation(for: patch)
       if let category = patch.category { blocks.append(.field("分类", category)) }
       if let tags = patch.tags { blocks.append(.field("追加标签", tags.joined(separator: "、"))) }
@@ -170,13 +171,16 @@ struct DownloadTaskSettingsSheet: View {
     return ReadingSheet(title: title, blocks: blocks, focusesBodyByDefault: false) {
       VStack(spacing: 20) {
         Button("返回修改") { model.cancelConfirmation() }
+          .focused($isReturnFocused)
         if canConfirm {
           Button("确认执行") {
             Task { if await model.confirm() { dismiss() } }
           }
         }
       }
+      .applySheetStyles()
     }
+    .defaultFocus($isReturnFocused, true)
     .onExitCommand { model.cancelConfirmation() }
   }
 }
@@ -188,11 +192,8 @@ extension DownloadTaskTarget {
   func seedingConfirmation(for patch: DownloadTaskPatch) -> [ReadingBlock] {
     guard supportsSeeding, patch.ratio_limit != nil || patch.seeding_time_limit != nil else { return [] }
     var blocks: [ReadingBlock] = []
-    if isQBittorrent {
-      // MP 设置分享率时把空值和 0 分钟都传为 -1，单改时间则把分享率传为 -2。
-      let time = patch.seeding_time_limit ?? -1
-      let minutes = patch.ratio_limit != nil && time == 0 ? -1 : time
-      let ratio = patch.ratio_limit ?? -2
+    let effective = patch.effectiveSeeding(isQBittorrent: isQBittorrent)
+    if isQBittorrent, let minutes = effective.time, let ratio = effective.ratio {
       blocks.append(.field("分享率", ratio == -2 ? "跟随全局设置" : ratio == -1 ? "不限" : String(ratio)))
       blocks.append(.field(seedingTimeTitle, minutes == -2 ? "跟随全局设置" : minutes == -1 ? "不限" : "\(minutes) 分钟"))
       blocks.append(ReadingBlock("qBittorrent 会同时更新以上两项，并取消空闲做种时限。"))

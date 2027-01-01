@@ -1327,6 +1327,7 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     let snapshot = CompatibilityEndpointServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     configureWriteUser(service, permission: .manage)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v2.15.6")
     let viewModel = ReorganizeViewModel(
       logIds: [81, 82],
       fileItem: nil,
@@ -1436,6 +1437,7 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     let snapshot = CompatibilityEndpointServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     configureWriteUser(service, permission: .manage)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v2.15.6")
 
     var validationCount = 0
     let viewModel = ReorganizeViewModel(
@@ -1476,6 +1478,7 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     let snapshot = CompatibilityEndpointServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     configureWriteUser(service, permission: .manage)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v2.15.6")
     let viewModel = ReorganizeViewModel(
       logIds: [81, 82],
       fileItem: nil,
@@ -1503,6 +1506,7 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     let snapshot = CompatibilityEndpointServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     configureWriteUser(service, permission: .manage)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v2.15.6")
     let viewModel = ReorganizeViewModel(
       logIds: [81, 82],
       fileItem: nil,
@@ -1533,6 +1537,7 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     let snapshot = CompatibilityEndpointServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     configureWriteUser(service, permission: .manage)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v2.15.6")
     let viewModel = ReorganizeViewModel(
       logIds: [81, 82],
       fileItem: nil,
@@ -1640,6 +1645,7 @@ final class APIServiceCompatibilityEndpointTests: XCTestCase {
     let snapshot = CompatibilityEndpointServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
     configureWriteUser(service, permission: .manage)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v2.15.6")
     let viewModel = ReorganizeViewModel(
       logIds: [81, 82],
       fileItem: nil,

@@ -287,6 +287,8 @@ private struct DownloadMediaEditor: View {
               try await model.replaceMedia(source: source, id: mediaID, type: type)
               dismiss()
             } catch is CancellationError {
+            } catch let reason as AddDownloadViewModel.ReplacementError {
+              message = reason.rawValue
             } catch {
               message = APIError.readFailureText(error, fallback: "无法读取所选媒体，请核对编号。")
             }

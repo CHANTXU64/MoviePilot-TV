@@ -3133,11 +3133,12 @@ extension TransferHistory {
   var redoSourceStorage: String? {
     usesDestinationForRedo
       ? redoDestinationStorage ?? src_storage
-      : src_fileitem?.storage ?? sparseSource?.storage ?? src_storage
+      : trimmedNonEmpty([src_fileitem?.storage, sparseSource?.storage, src_storage])
   }
 
   var redoSourcePath: String? {
-    usesDestinationForRedo ? redoDestinationPath : src_fileitem?.path ?? sparseSource?.path ?? src
+    if usesDestinationForRedo { return redoDestinationPath }
+    return [src_fileitem?.path, sparseSource?.path, src].compactMap { $0 }.first { !$0.isEmpty }
   }
 
   var redoDestinationStorage: String? {

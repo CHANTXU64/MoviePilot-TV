@@ -61,6 +61,26 @@ final class SheetOptionsTests: XCTestCase {
     for n in [1, 24, 8760] { XCTAssertEqual(SubscriptionInterval.hours(String(n)), n) }
   }
 
+  func testUnsupportedIntervalCanBeUndoneWithoutDiscardingOtherEdits() throws {
+    let api = service()
+    let original = Subscribe(id: 9, name: "原订阅", type: "电影", search_interval: 10)
+    let editor = SubscribeSheetViewModel(subscribe: original, apiService: api)
+    editor.subscribe.keyword = "保留的关键词"
+    editor.subscribe.search_interval = 6
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v2.15.6")
+    XCTAssertTrue(editor.hasUnsupportedIntervalEdit)
+    XCTAssertEqual(editor.subscribe.search_interval, 6)
+    editor.discardUnsupportedIntervalEdit()
+    XCTAssertFalse(editor.hasUnsupportedIntervalEdit)
+    XCTAssertEqual(editor.subscribe.keyword, "保留的关键词")
+    XCTAssertEqual(editor.subscribe.search_interval, 10)
+    let data = try JSONEncoder().encode(SubscriptionWriteDTO(original: original, draft: editor.subscribe))
+    let values = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    XCTAssertNil(values["search_interval"])
+    XCTAssertEqual(SubscriptionInterval.hours(" 10\n"), 10)
+    XCTAssertEqual(SheetPicker<String>.displayTitle(for: "10", in: SubscriptionInterval.options(for: "10")), "自定义")
+  }
+
   func testDirectoryAliasesKeepDifferentSubmissionValues() throws {
     let dirs = try JSONDecoder().decode([DownloadDirectory].self, from: Data(
       #"[{"name":"剧集","download_path":"/tv","save_path":"nas:/tv"},{"name":"追剧","download_path":"/tv","save_path":"nas:/tv"}]"#.utf8))
@@ -100,6 +120,36 @@ final class SheetOptionsTests: XCTestCase {
     XCTAssertEqual(model.media?.title, "原剧")
   }
 
+  func testReplacedMediaUsesNativeIDsAndPreservesLocalValidationReasons() async throws {
+    let api = service()
+    let torrent = try JSONDecoder().decode(TorrentInfo.self, from: Data(#"{"title":"片名"}"#.utf8))
+    let original = MediaInfo(source: "douban", media_id: "11", title: "原片", type: "电影")
+    let editor = AddDownloadViewModel(torrent: torrent, media: original, apiService: api)
+    await stub.respond("/media/tt123", json: #"{"media_source":"imdb","media_id":"tt123","title":"新片","type":"电影"}"#)
+    try await editor.replaceMedia(source: .imdb, id: " TT123 ", type: "电影")
+    XCTAssertEqual(editor.media?.identity?.mediaId, "tt123")
+    await stub.respond("/media/123", json: #"{"media_source":"themoviedb","media_id":"123","title":"新片","type":"电影"}"#)
+    try await editor.replaceMedia(source: .themoviedb, id: "00123", type: "电影")
+    XCTAssertEqual(editor.media?.identity?.mediaId, "123")
+    do {
+      try await editor.replaceMedia(source: .imdb, id: "123", type: "电影")
+      XCTFail("错误的 IMDb 编号应被本地拒绝")
+    } catch let error as AddDownloadViewModel.ReplacementError {
+      XCTAssertEqual(error, .invalidID)
+    }
+    let plugin = try XCTUnwrap(MediaSearchSource(rawValue: "custom"))
+    await stub.respond("/media/00123", json: #"{"media_source":"custom","media_id":"123","title":"其他媒体","type":"电影"}"#)
+    do {
+      try await editor.replaceMedia(source: plugin, id: "00123", type: "电影")
+      XCTFail("不能折叠插件来源的编号")
+    } catch let error as AddDownloadViewModel.ReplacementError {
+      XCTAssertEqual(error, .mismatch)
+    }
+    XCTAssertEqual(editor.media?.identity?.source, "themoviedb")
+    let music = try JSONDecoder().decode(TorrentInfo.self, from: Data(#"{"title":"音乐","category":" Music "}"#.utf8))
+    XCTAssertFalse(AddDownloadViewModel(torrent: music, media: original, apiService: api).canReplaceMedia)
+  }
+
   func testPatchOnlyRetriesRejectedOperations() async throws {
     let api = service()
     let model = try await makeTask(api)
@@ -126,6 +176,79 @@ final class SheetOptionsTests: XCTestCase {
     XCTAssertEqual(Set(retry.keys), ["downloader", "trackers"])
     let calls = await stub.calls(under: path)
     XCTAssertEqual(calls, Array(repeating: "PATCH /api/v1" + path, count: 2))
+  }
+
+  func testPartialSaveReconcilesMappedPathAndQBLimitSideEffects() async throws {
+    let api = service()
+    let model = try await makeTask(api)
+    await stub.respond("/download/paths", json: #"""
+      [{"download_path":"/tv","save_path":"nas:/tv"},{"download_path":"/other","save_path":"nas:/other"}]
+      """#)
+    await model.loadDirectories()
+    model.draft.path = "nas:/tv"
+    model.draft.ratio = "1.5"
+    model.draft.trackers = "udp://example.invalid/announce"
+    model.prepareSave()
+    await stub.respond(path, json: #"{"success":false,"data":{"downloader":"A + B","hash":"\#(taskHash)","results":[{"operation":"limits","success":true},{"operation":"save_path","success":true},{"operation":"trackers","success":false}]}}"#)
+    await stub.holdNext(path)
+    let save = Task { await model.confirm() }
+    await stub.waitForRequest(path: "/api/v1" + path)
+    await stub.respond("/download", json: #"[{"downloader":"A + B","hash":"\#(taskHash)","username":"tester","save_path":"/tv","ratio_limit":1.5,"seeding_time_limit":-1}]"#)
+    await stub.resumeHeld()
+    let saved = await save.value
+    XCTAssertFalse(saved)
+    XCTAssertEqual(model.draft.path, "/tv")
+    XCTAssertEqual(model.draft.time, "-1")
+    model.draft.time = "30"
+    model.draft.path = "nas:/other"
+    model.prepareSave()
+    await stub.respond(path, json: #"{"success":false,"data":{"downloader":"A + B","hash":"\#(taskHash)","results":[{"operation":"limits","success":true},{"operation":"save_path","success":false},{"operation":"trackers","success":false}]}}"#)
+    let second = await model.confirm()
+    XCTAssertFalse(second)
+    XCTAssertEqual(model.draft.ratio, "-2")
+    let patch = try await body(path, index: 1)
+    XCTAssertNil(patch["ratio_limit"])
+    XCTAssertEqual(patch["seeding_time_limit"] as? Int, 30)
+    XCTAssertEqual(patch["save_path"] as? String, "nas:/other")
+    XCTAssertNotNil(patch["trackers"])
+  }
+
+  func testDownloadSettingsMalformedValuesDoNotDropTheListOrAuthorizeAnInvalidTarget() async throws {
+    let api = service()
+    let target = try await makeTask(api).target
+    await stub.respond("/download", json: #"""
+      [
+        {"downloader":"A + B","hash":"\#(taskHash)","upload_limit":5,"seeding_time_limit":"bad","category":42},
+        {"downloader":"A + B","hash":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","seeding_time_limit":10},
+        {"downloader":[],"hash":"cccccccccccccccccccccccccccccccccccccccc","save_path":false}
+      ]
+      """#)
+    let rows = try await api.fetchDownloading(clientName: target.client.name)
+    XCTAssertEqual(rows.count, 3)
+    let row = try XCTUnwrap(rows.first)
+    XCTAssertEqual(row.taskSettings.upload_limit, 5)
+    XCTAssertNil(row.taskSettings.category)
+    XCTAssertNil(row.taskSettings.seeding_time_limit)
+    XCTAssertEqual(rows[1].taskSettings.seeding_time_limit, 10)
+    XCTAssertNil(DownloadTaskTarget(client: target.client, item: rows[2], version: target.version))
+  }
+
+  func testSeedingLimitsRejectUnexpectedNegativeNumbers() async throws {
+    let api = service()
+    for type in ["Transmission", "qbittorrent"] {
+      let model = try await makeTask(api, type: type)
+      model.draft.ratio = type == "Transmission" ? "-1" : "-1.5"
+      model.prepareSave()
+      XCTAssertNil(model.confirmation)
+      model.draft.ratio = "0"
+      model.draft.time = type == "Transmission" ? "-1" : "-3"
+      model.prepareSave()
+      XCTAssertNil(model.confirmation)
+      model.draft.time = type == "Transmission" ? "0" : "-2"
+      model.draft.ratio = type == "Transmission" ? "0" : "-1"
+      model.prepareSave()
+      XCTAssertNotNil(model.confirmation)
+    }
   }
 
   func testStaleOrUnsupportedTaskCannotBeMutated() async throws {
@@ -208,6 +331,29 @@ final class SheetOptionsTests: XCTestCase {
     model.selectMediaSource(nil)
     XCTAssertTrue(model.usesDefaultSource)
     XCTAssertNil(model.preparedSingleSubmissionForm().media_id)
+  }
+
+  func testAutomaticSourceSelectionClearsExplicitIDAndTracksSettings() {
+    let api = service()
+    let model = ReorganizeViewModel(logIds: [1], fileItem: nil, apiService: api)
+    model.selectMediaSource(.themoviedb)
+    model.mediaId = "12"
+    model.form.episode_group = "old"
+    model.selectMediaSource(nil)
+    XCTAssertNil(model.preparedSingleSubmissionForm().media_id)
+    XCTAssertNil(model.form.episode_group)
+    model.mediaId = "34"
+    var settings = GlobalSettings(BACKEND_VERSION: "v3.4.1")
+    settings.RECOGNIZE_SOURCE = "douban"
+    api.settingsForTesting = settings
+    XCTAssertEqual(model.mediaSource, .douban)
+    XCTAssertNil(model.preparedSingleSubmissionForm().media_id)
+    model.selectMediaSource(.anilist)
+    model.mediaId = "56"
+    settings.RECOGNIZE_SOURCE = "bangumi"
+    api.settingsForTesting = settings
+    XCTAssertEqual(model.preparedSingleSubmissionForm().media_source, "anilist")
+    XCTAssertEqual(model.preparedSingleSubmissionForm().media_id, "56")
   }
 
   func testRedoConfirmsExactSettingsAndShowsPartialReceiptsWithoutReplaying() async throws {
@@ -304,6 +450,63 @@ final class SheetOptionsTests: XCTestCase {
     XCTAssertTrue(calls.isEmpty)
   }
 
+  func testHistoryMatchAndRedoHaveSeparateVersionBoundaries() async throws {
+    for (version, canMatch, canRedo) in [
+      ("v2.13.1", false, false), ("v2.13.2", true, false),
+      ("v2.15.0", true, false), ("v2.15.1", true, true)
+    ] {
+      let api = service(version: version)
+      let model = ReorganizeViewModel(logIds: [81], fileItem: nil, apiService: api)
+      model.isLoading = false
+      XCTAssertEqual(model.targetQuery != nil, canMatch, version)
+      XCTAssertEqual(model.preparedSingleSubmissionForm().reorganize == true, canRedo, version)
+    }
+    let manager = Token(access_token: "fixture", token_type: "bearer", super_user: FlexibleBool(false),
+      permissions: [UserPermissionKey.manage.rawValue: true], user_id: 42, user_name: "tester", avatar: nil)
+    XCTAssertFalse(AccessPolicy(user: manager, version: BackendVersion("v2.14.1")).canMatchHistoryTarget)
+    XCTAssertTrue(AccessPolicy(user: manager, version: BackendVersion("v2.14.2")).canMatchHistoryTarget)
+    let model = ReorganizeViewModel(logIds: [1], fileItem: nil, apiService: service(version: "v3.1.8"))
+    model.isLoading = false
+    let endpoint = "/transfer/manual/target-path"
+    await stub.respond(endpoint, json: #"{"success":true,"data":{"target_path":"/TV","transfer_type":"reflink"}}"#)
+    await model.loadMatchedTarget()
+    model.applyMatchedTarget(try XCTUnwrap(model.matchedTarget))
+    XCTAssertNil(model.form.transfer_type)
+    XCTAssertTrue(model.form.target_path.isEmpty)
+    XCTAssertNotNil(model.errorMessage)
+    await stub.respond(endpoint, json: #"{"success":true,"data":{"target_path":"/TV","transfer_type":" "}}"#)
+    await model.loadMatchedTarget()
+    model.applyMatchedTarget(try XCTUnwrap(model.matchedTarget))
+    XCTAssertNil(model.form.target_storage)
+    XCTAssertNil(model.form.transfer_type)
+    XCTAssertEqual(model.form.target_path, "/TV")
+  }
+
+  func testChangingToCopyClearsOnlyTheRejectedMatchWarning() async throws {
+    let model = ReorganizeViewModel(
+      logIds: [81], fileItem: nil, sourceStorages: ["local"], apiService: service())
+    model.storages = [StorageConf(id: "archive", name: "归档", type: "nas")]
+    model.isLoading = false
+    await stub.respond("/transfer/manual/target-path",
+      json: #"{"success":true,"data":{"target_path":"/TV","target_storage":"archive","transfer_type":"link"}}"#)
+    await model.loadMatchedTarget()
+    let match = try XCTUnwrap(model.matchedTarget)
+    model.applyMatchedTarget(match)
+    XCTAssertTrue(model.errorMessage?.contains("硬链接") == true)
+    XCTAssertTrue(model.form.target_path.isEmpty)
+
+    model.selectTransferType("copy")
+    XCTAssertNil(model.errorMessage)
+    XCTAssertEqual(model.form.transfer_type, "copy")
+
+    model.selectTransferType("link")
+    model.applyMatchedTarget(match)
+    XCTAssertTrue(model.errorMessage?.contains("硬链接") == true)
+    model.errorMessage = "预览失败"
+    model.selectTransferType("copy")
+    XCTAssertEqual(model.errorMessage, "预览失败")
+  }
+
   func testLateTargetMatchCannotCrossStorage() async throws {
     let api = service()
     let model = ReorganizeViewModel(logIds: [81], fileItem: nil, apiService: api)
@@ -331,6 +534,50 @@ final class SheetOptionsTests: XCTestCase {
       XCTAssertEqual(success, expected)
       XCTAssertEqual(model.unconfirmed, !expected)
     }
+  }
+
+  func testLegacyEmptyDataRequiresExplicitStatusAndModernReceiptsStayStrict() async throws {
+    let endpoint = "/transfer/manual"
+    for (version, json, expected, unknown) in [
+      ("v2.15.6", #"{"success":true,"data":{}}"#, true, false),
+      ("v2.15.6", #"{"success":true,"data":null}"#, true, false),
+      ("v2.15.6", #"{"success":false,"message":"拒绝整理","data":{}}"#, false, false),
+      ("v2.15.6", #"{"data":{}}"#, false, true),
+      ("v2.15.6", #"{"success":true,"data":{"items":[{"success":true}]}}"#, false, true),
+      ("v3.4.1", #"{"success":true,"data":{}}"#, false, true),
+      ("v3.4.1", #"{"success":true,"data":{"items":[{"state":"future"}]}}"#, false, true),
+    ] {
+      let model = ReorganizeViewModel(logIds: [8], fileItem: nil, apiService: service(version: version))
+      await stub.respond(endpoint, json: json)
+      model.prepareSubmission()
+      let result = await model.submit(background: true)
+      XCTAssertEqual(result, expected, json)
+      XCTAssertEqual(model.unconfirmed, unknown, json)
+      if !expected && !unknown { XCTAssertEqual(model.errorMessage, "拒绝整理") }
+    }
+  }
+
+  func testCancelledPreflightDoesNotReportAnUnconfirmedWrite() async throws {
+    let api = service()
+    let model = ReorganizeViewModel(logIds: [42], fileItem: nil,
+      validateBeforeSubmit: { throw CancellationError() }, apiService: api)
+    model.prepareSubmission()
+    let submitted = await model.submit(background: true)
+    XCTAssertFalse(submitted)
+    XCTAssertNil(model.errorMessage)
+    XCTAssertFalse(model.needsRefresh)
+    XCTAssertFalse(model.showsReport)
+    let settings = try await makeTask(api)
+    settings.draft.tags = "更新"
+    settings.prepareSave()
+    let task = Task { await settings.confirm() }
+    task.cancel()
+    let saved = await task.value
+    XCTAssertFalse(saved)
+    XCTAssertFalse(settings.mustClose)
+    XCTAssertNil(settings.message)
+    let calls = await stub.calls(under: path)
+    XCTAssertTrue(calls.isEmpty)
   }
 
   func testRedoConfirmationListsOldDestinationsExceptSuccessfulMoves() throws {
@@ -365,6 +612,18 @@ final class SheetOptionsTests: XCTestCase {
     let moved = String(decoding: encoded, as: UTF8.self).replacingOccurrences(of: "backup", with: "another")
     let changed = try JSONDecoder().decode(TransferHistory.self, from: Data(moved.utf8))
     XCTAssertFalse(changed.hasSameMutationFingerprint(as: records[2]))
+  }
+
+  func testRedoConfirmationUsesStorageTitlesAndIgnoresEmptyNestedSource() throws {
+    let history = try JSONDecoder().decode(TransferHistory.self, from: Data(
+      #"{"id":1,"status":true,"mode":"copy","src_storage":"local","src":"/old.mkv","src_fileitem":{"storage":"","path":""},"dest_storage":"a","dest":"/new.mkv"}"#.utf8))
+    let model = ReorganizeViewModel(logIds: [1], fileItem: nil, targetStorage: "a", apiService: service())
+    model.storages = [StorageConf(id: "a", name: "资料库", type: "nas")]
+    let blocks = ReorganizeSheet.confirmationBlocks(forms: model.preparedSubmissionForms(), records: [history],
+      sourceTitle: "TMDB", showsRules: true, storageTitle: model.storageTitle(for:))
+    XCTAssertTrue(blocks.contains(.field("目的存储", "资料库")))
+    XCTAssertTrue(blocks.contains(.field("来源 #1", "[本地] /old.mkv")))
+    XCTAssertTrue(blocks.contains(.field("可能删除", "[资料库] /new.mkv")))
   }
 
   func testAllFailedRedoRefreshesHistoryOnceAndRetiresOldForm() async throws {
@@ -468,6 +727,7 @@ final class SheetOptionsTests: XCTestCase {
     let api = service()
     let model = try await makeTask(api)
     let endpoint = path + "/classify-source"
+    model.setClassifying(true)
     model.rename = true
     await stub.respond(endpoint, json: #"{"success":false,"message":"https://example.invalid/?token=redacted"}"#)
     await model.startClassificationPreview()?.value
@@ -479,7 +739,8 @@ final class SheetOptionsTests: XCTestCase {
     await stub.holdNext(endpoint)
     let execution = Task { await model.confirm() }
     await stub.waitForRequest(path: "/api/v1" + endpoint, count: 3)
-    model.cancelClassificationPreview()
+    model.setClassifying(false)
+    XCTAssertTrue(model.classifying)
     XCTAssertTrue(model.isWriting)
     await stub.resumeHeld()
     let saved = await execution.value
@@ -489,5 +750,8 @@ final class SheetOptionsTests: XCTestCase {
     let warning = try XCTUnwrap(model.message)
     XCTAssertTrue(warning.contains("无法自动回滚"))
     XCTAssertTrue(warning.contains("核对目录名称和保存位置"))
+    model.setClassifying(false)
+    XCTAssertFalse(model.classifying)
+    XCTAssertNil(model.message)
   }
 }

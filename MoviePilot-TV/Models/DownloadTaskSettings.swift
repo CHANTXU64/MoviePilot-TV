@@ -8,6 +8,27 @@ nonisolated struct DownloadTaskValues: Codable, Equatable, Sendable {
   var upload_limit: Double?
   var ratio_limit: Double?
   var seeding_time_limit: Int?
+  private(set) var invalidTarget = false
+
+  private enum CodingKeys: String, CodingKey {
+    case downloader, save_path, category, download_limit, upload_limit, ratio_limit, seeding_time_limit
+  }
+
+  init(from decoder: Decoder) throws {
+    let values = try decoder.container(keyedBy: CodingKeys.self)
+    // 旧版允许缺省下载器，但身份或路径字段损坏的任务只允许展示。
+    do {
+      downloader = try values.decodeIfPresent(String.self, forKey: .downloader)
+      save_path = try values.decodeIfPresent(String.self, forKey: .save_path)
+    } catch {
+      invalidTarget = true
+    }
+    category = try? values.decodeIfPresent(String.self, forKey: .category)
+    download_limit = try? values.decodeIfPresent(Double.self, forKey: .download_limit)
+    upload_limit = try? values.decodeIfPresent(Double.self, forKey: .upload_limit)
+    ratio_limit = try? values.decodeIfPresent(Double.self, forKey: .ratio_limit)
+    seeding_time_limit = try? values.decodeIfPresent(Int.self, forKey: .seeding_time_limit)
+  }
 }
 
 struct DownloadTaskTarget: Identifiable {
@@ -27,7 +48,7 @@ struct DownloadTaskTarget: Identifiable {
   private var kind: String { client.type.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
 
   init?(client: DownloaderConf, item: DownloadingInfo, version: BackendVersion) {
-    guard version.supportsReading(Self.minimumVersion),
+    guard version.supportsReading(Self.minimumVersion), !item.taskSettings.invalidTarget,
       MediaIdentifier.normalizedString(client.name) != nil,
       let hash = item.hash, hash.utf8.count == 40, hash.allSatisfy({ $0.isASCII && $0.isHexDigit }),
       item.taskSettings.downloader.map({ $0 == client.name }) ?? true else { return nil }
@@ -43,7 +64,7 @@ struct DownloadTaskTarget: Identifiable {
   func verify(_ tasks: [DownloadingInfo], access: AccessPolicy) throws -> DownloadTaskValues {
     let matches = tasks.filter { $0.hash?.lowercased() == hash.lowercased() }
     guard access.canManageDownloads, matches.count == 1, let row = matches.first,
-      row.taskSettings.downloader.map({ $0 == client.name }) ?? true,
+      !row.taskSettings.invalidTarget, row.taskSettings.downloader.map({ $0 == client.name }) ?? true,
       row.username == username, row.userid == userid,
       access.canViewDownload(userid: row.userid, username: row.username)
     else { throw APIError.requestRejected("下载任务已变化，请关闭后重新选择。") }
@@ -61,6 +82,15 @@ nonisolated struct DownloadTaskPatch: Encodable, Equatable {
   var upload_limit: Double?
   var ratio_limit: Double?
   var seeding_time_limit: Int?
+
+  /// MP 调用 qBittorrent 的分享限制接口时两项一起写，未指定的另一项也会改变。
+  func effectiveSeeding(isQBittorrent: Bool) -> (ratio: Double?, time: Int?) {
+    guard isQBittorrent, ratio_limit != nil || seeding_time_limit != nil else {
+      return (ratio_limit, seeding_time_limit)
+    }
+    let time = seeding_time_limit ?? -1
+    return (ratio_limit ?? -2, ratio_limit != nil && time == 0 ? -1 : time)
+  }
 
   var operations: Set<String> {
     var keys = Set<String>()
@@ -123,9 +153,19 @@ struct DownloadTaskDraft: Equatable {
     patch.tags = list(tags, separators: CharacterSet(charactersIn: ",，").union(.newlines))
     if target.supportsSeeding {
       patch.ratio_limit = try changed(ratio, baseline.ratio)
+      if let ratio = patch.ratio_limit, ratio < 0, !(target.isQBittorrent && (ratio == -1 || ratio == -2)) {
+        throw APIError.requestRejected(target.isQBittorrent
+          ? "分享率须为非负数、-1（不限）或 -2（跟随全局）。" : "分享率须为非负数，0 表示不限。")
+      }
       if time != baseline.time, let clean = MediaIdentifier.normalizedString(time) {
         guard let value = Int(clean) else { throw APIError.requestRejected("做种时间请填写整数分钟。") }
-        if value != Int(baseline.time) { patch.seeding_time_limit = value }
+        if value != Int(baseline.time) {
+          guard value >= (target.isQBittorrent ? -2 : 0) else {
+            throw APIError.requestRejected(target.isQBittorrent
+              ? "时限须为非负整数、-1（不限）或 -2（跟随全局）。" : "时限须为非负整数，0 表示不限。")
+          }
+          patch.seeding_time_limit = value
+        }
       }
       if let urls = list(trackers, separators: .whitespacesAndNewlines) {
         for text in urls {
@@ -141,7 +181,9 @@ struct DownloadTaskDraft: Equatable {
     return patch
   }
 
-  mutating func accept(_ operations: Set<String>, patch: DownloadTaskPatch, baseline: inout Self) {
+  mutating func accept(
+    _ operations: Set<String>, patch: DownloadTaskPatch, isQBittorrent: Bool, baseline: inout Self
+  ) {
     if operations.contains("tags") { tags = "" }
     if operations.contains("trackers") { trackers = "" }
     if operations.contains("save_path"), let path = patch.save_path { baseline.path = path }
@@ -152,8 +194,15 @@ struct DownloadTaskDraft: Equatable {
     if operations.contains("limits") {
       if patch.download_limit != nil { baseline.download = download }
       if patch.upload_limit != nil { baseline.upload = upload }
-      if patch.ratio_limit != nil { baseline.ratio = ratio }
-      if patch.seeding_time_limit != nil { baseline.time = time }
+      let effective = patch.effectiveSeeding(isQBittorrent: isQBittorrent)
+      if let value = effective.ratio {
+        ratio = Int(exactly: value).map(String.init) ?? String(value)
+        baseline.ratio = ratio
+      }
+      if let value = effective.time {
+        time = String(value)
+        baseline.time = time
+      }
     }
   }
 }

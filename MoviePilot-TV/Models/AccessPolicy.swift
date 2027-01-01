@@ -96,6 +96,11 @@ struct AccessPolicy {
     fromHistory ? canViewHistory : allows(.fileManager)
   }
 
+  /// 目的路径匹配在 v2.13.2 仅限超级管理员，v2.14.2 起随整理管理权限开放。
+  var canMatchHistoryTarget: Bool {
+    canTransfer(fromHistory: true) && version.supportsReading(isAdministrator ? "v2.13.2" : "v2.14.2")
+  }
+
   func canPublish(_ selection: TopShelfSelection?) -> Bool {
     guard canViewDetails else { return false }
     // 关闭展示时仍可在设置读取推荐目录，不请求卡片。

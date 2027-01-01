@@ -615,6 +615,28 @@ final class SessionAccountOwnershipTests: XCTestCase {
     XCTAssertTrue(calls.isEmpty)
   }
 
+  func testBatchRedoWithoutTargetRequiresConfirmedVersionBeforeSending() async throws {
+    await configure()
+    await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"dev"}"#)
+    let manager = launch()
+    _ = try await manager.login(username: "test-user", password: "secret", serverURL: server)
+    let api = manager.current
+    api.authenticationRetryDelaysForTesting = []
+    XCTAssertEqual(api.backendVersion, .unknown)
+    let model = ReorganizeViewModel(logIds: [42, 43], fileItem: nil, apiService: api)
+    model.prepareSubmission()
+    XCTAssertNil(model.confirmation?.first?.reorganize)
+    await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"v3.4.1"}"#)
+    let sent = await model.submit(background: true)
+    XCTAssertFalse(sent)
+    XCTAssertEqual(api.backendVersion, BackendVersion("v3.4.1"))
+    XCTAssertFalse(model.unconfirmed)
+    let requests = await stub.calls(under: "/transfer/manual")
+    XCTAssertTrue(requests.isEmpty)
+    model.prepareSubmission()
+    XCTAssertEqual(model.confirmation?.map(\.reorganize), [true, true])
+  }
+
   func testFirstVersionCheckCannotChangeStorageOfPreparedTransfer() async throws {
     await configure()
     await stub.respond("/system/global", json: #"{"BACKEND_VERSION":"dev"}"#)

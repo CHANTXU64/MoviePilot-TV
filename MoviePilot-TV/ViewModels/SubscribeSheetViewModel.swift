@@ -254,6 +254,16 @@ class SubscribeSheetViewModel: ObservableObject {
   private static let searchIntervalMinimumVersion = "v3.0.0"
   @Published private(set) var supportsSearchInterval = false
 
+  var hasUnsupportedIntervalEdit: Bool {
+    !supportsSearchInterval && subscribe.search_interval != original.search_interval
+  }
+
+  func discardUnsupportedIntervalEdit() {
+    guard hasUnsupportedIntervalEdit, !isSaving, !mustClose else { return }
+    subscribe.search_interval = original.search_interval
+    if case .failure = saveIssue { saveIssue = nil }
+  }
+
   var saveVersion: BackendVersion { apiService.backendVersion }
 
   init(request: SubscriptionEditorRequest, apiService: APIService) {
