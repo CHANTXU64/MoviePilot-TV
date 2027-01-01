@@ -10,6 +10,7 @@ import Combine
 import CoreGraphics
 import Network
 import Observation
+import os
 import SwiftUI
 import XCTest
 
@@ -21384,6 +21385,68 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(guessedTarget.libraryItemHint, MediaServerItemRef(itemID: "800", server: "a", origin: origin))
   }
 
+  func testLatestPollingReconcilesFavoritesAndEmbyLinksWithoutRefreshingUnchangedMenu() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let key = PlaybackPreferences.moviePilotOnlyKey
+    let previous = UserDefaults.standard.object(forKey: key)
+    UserDefaults.standard.set(false, forKey: key)
+    defer { UserDefaults.standard.set(previous, forKey: key) }
+    configureBinding(Self.validBinding, version: "v3.4.0")
+    let api = makeSessionOwnedPlaybackService()
+    defer { api.invalidate() }
+    let home = HomeViewModel(apiService: api)
+    let favorites = api.sessionScope.favorites
+    func poll(favorite: Bool, tmdb: String) async {
+      PlaybackURLProtocol.stub.configure {
+        $0.mediaDetails["/api/v1/mediaserver/latest"] =
+          #"[{"id":"m1","item_id":"m1","server_id":"srv","server_type":"emby","type":"电影","title":"测试电影","favorite":\#(favorite)}]"#
+        $0.items["\(Self.lan)|m1"] = Self.movie(id: "m1", tmdb: tmdb)
+      }
+      await home.refreshData(includeContinueWatching: false)
+      await home.waitForLatestLinksForTesting()
+    }
+
+    await poll(favorite: true, tmdb: "222")
+    let item = try XCTUnwrap(home.latestMedia.first)
+    let card = LibraryCardFocus(item: item, server: "emby", origin: home.mediaServerDestination(named: "emby"))
+    let target = try XCTUnwrap(card.favoriteTarget(using: api))
+    XCTAssertEqual(home.libraryLink(for: item, server: "emby")?.tmdbID, 222)
+    // 已在详情页读取过的收藏才会随列表回包核对。
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaDetails["/api/v1/mediaserver/favorites/status"] = #"{"success":true,"data":true}"#
+    }
+    await favorites.refresh(target)
+    XCTAssertEqual(favorites.status(of: target), .known(true))
+
+    let reads = embyItemReadCount()
+    let before = ContinuousClock.now
+    var homeChanges = 0
+    let observation = home.objectWillChange.sink { homeChanges += 1 }
+    defer { observation.cancel() }
+    let menuChanged = OSAllocatedUnfairLock(initialState: false)
+    let title = withObservationTracking {
+      favorites.presentation(of: target, listed: item.favorite)?.title
+    } onChange: {
+      menuChanged.withLock { $0 = true }
+    }
+    XCTAssertEqual(title, "取消收藏")
+    await poll(favorite: true, tmdb: "222")
+    XCTAssertGreaterThan(embyItemReadCount(), reads)
+    XCTAssertTrue(favorites.conflictsWithList(target, listed: false, requestedAt: before), "同值回包仍应更新收藏核对时间")
+    XCTAssertEqual(homeChanges, 0)
+    XCTAssertFalse(menuChanged.withLock { $0 })
+
+    await poll(favorite: true, tmdb: "333")
+    XCTAssertGreaterThan(homeChanges, 0)
+    XCTAssertEqual(home.libraryLink(for: item, server: "emby")?.tmdbID, 333)
+    XCTAssertFalse(menuChanged.withLock { $0 })
+
+    await poll(favorite: false, tmdb: "333")
+    XCTAssertTrue(menuChanged.withLock { $0 })
+    XCTAssertEqual(favorites.presentation(of: target, listed: item.favorite)?.title, "收藏")
+    XCTAssertEqual(home.latestMedia.first?.favorite, false)
+  }
+
   /// 读列表时一起读好的结果：确认与否和现读一致，按下时不再读条目。
   func testPreloadedLatestLinksKeepConfirmation() async throws {
     let (home, own, guessed) = try await makeLatestCardHome(listsLatestItems: true)
@@ -36056,6 +36119,7 @@ extension PlaybackCoordinatorTests {
 
   func testNonAdminHomeReloadsBothRowsWhenVersionArrivesAndTabReactivates() async throws {
     let (coordinator, api, _) = mpPlayback(admin: false, version: "dev")
+    defer { api.invalidate() }
     configureHomeCards("初次")
     var displayed: Bool?
     var polling: HomeViewModel?
@@ -36196,6 +36260,8 @@ extension PlaybackCoordinatorTests {
 
   private func checkMountedVideoLibrary(upgrading: Bool) async throws {
     let (_, api, _) = mpPlayback(admin: upgrading, version: upgrading ? "v3.2.9" : "v3.3.7", canExplore: true)
+    // 恢复首页设置可能让尚未完全卸载的页面重读目录。重置共享请求记录前关闭本用例的会话。
+    defer { api.invalidate() }
     let prefs = LibraryMoviePreferences.shared
     let old = prefs.showsIndependentVideos
     defer {
@@ -36249,6 +36315,7 @@ extension PlaybackCoordinatorTests {
   func testMountedHomeReadsRecoveredLocalLibraryOnReturnFromBrowse() async throws {
     let (_, api, _) = mpPlayback(
       servers: [#"{"name":"MoviePilot Local","type":"local"}"#], admin: false, version: "v3.4.1", canExplore: true)
+    defer { api.invalidate() }
     let key = "MoviePilot Local|library"
     PlaybackURLProtocol.stub.configure {
       $0.browse[key] = #"[{"id":"a","name":"剧集","server_type":"local","type":"mixed","index_state":"indexing"}]"#
@@ -36316,6 +36383,7 @@ extension PlaybackCoordinatorTests {
     let local = #"{"name":"MoviePilot Local","type":"local"}"#
     let (coordinator, api, _) = mpPlayback(
       servers: [Self.mpLibrary, local], admin: false, version: "v3.4.0", canExplore: true)
+    defer { api.invalidate() }
     configureHomeCards("外部")
     PlaybackURLProtocol.stub.configure {
       $0.browse["MoviePilot Local|playing"] = #"[{"id":"9","title":"本地续播","type":"电影","server_type":"local"}]"#
@@ -36380,6 +36448,7 @@ extension PlaybackCoordinatorTests {
         #"{"name":"no-key","type":"emby","enabled":true,"config":{"host":"lan.playback-tests.local"}}"#,
       ],
       admin: true, version: "v3.2.5")
+    defer { api.invalidate() }
     configureHomeCards("旧版")
     PlaybackURLProtocol.stub.configure { $0.browse["no-key|playing"] = "[]" }
     func count(_ endpoint: String) -> Int {

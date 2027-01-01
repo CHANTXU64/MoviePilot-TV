@@ -23,10 +23,18 @@ final class MediaFavorites {
     let isFavorite: Bool
   }
 
-  private struct Reading {
-    let target: FavoriteTarget
-    let status: Status
-    let time: ContinuousClock.Instant
+  /// 已读条目分别通知收藏状态变化。轮询仍需更新读取时间，防止旧回包覆盖新结果。
+  @Observable fileprivate final class Reading {
+    nonisolated deinit {}
+    @ObservationIgnored var target: FavoriteTarget
+    var status: Status
+    @ObservationIgnored var time: ContinuousClock.Instant
+
+    init(target: FavoriteTarget, status: Status, time: ContinuousClock.Instant) {
+      self.target = target
+      self.status = status
+      self.time = time
+    }
   }
   private var statuses: [FavoriteTarget.Key: Reading] = [:]
   private var saving: [FavoriteTarget: UUID] = [:]
@@ -79,9 +87,16 @@ final class MediaFavorites {
 
   private func record(_ status: Status, for target: FavoriteTarget, at time: ContinuousClock.Instant) {
     // 列表只带配置名时保留同一条目已核实的实例。
-    var owner = target.destination == nil ? statuses[target.key]?.target ?? target : target
+    let reading = statuses[target.key]
+    var owner = target.destination == nil ? reading?.target ?? target : target
     owner.childCheck = nil
-    statuses[target.key] = Reading(target: owner, status: status, time: time)
+    if let reading {
+      reading.target = owner
+      reading.time = time
+      if reading.status != status { reading.status = status }
+    } else {
+      statuses[target.key] = Reading(target: owner, status: status, time: time)
+    }
   }
 
   func status(of target: FavoriteTarget) -> Status { statuses[target.key]?.status ?? .unknown }
@@ -118,10 +133,11 @@ final class MediaFavorites {
   /// 写入期间开始的读取可能带回旧状态，等写入结束再读。
   private func publish(_ status: Status, for target: FavoriteTarget, requestedAt: ContinuousClock.Instant) {
     guard apiService?.canFavorite(target) == true, !isSaving(target) else { return }
-    let previous = statuses[target.key]
-    if let previous, previous.time >= requestedAt { return }
+    let reading = statuses[target.key]
+    if let reading, reading.time >= requestedAt { return }
+    let previous = reading?.status
     record(status, for: target, at: requestedAt)
-    if status == .known(false), previous?.status == .known(true) {
+    if status == .known(false), previous == .known(true) {
       changes.send(Change(target: target, isFavorite: false))
     }
   }

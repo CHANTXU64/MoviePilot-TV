@@ -1408,6 +1408,9 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     XCTAssertTrue(viewModel.latestMediaServers.isEmpty && viewModel.continueWatchingServers.isEmpty)
 
     // 让再次进入的那一轮停在读配置那一步。
+    var changes = 0
+    let observation = viewModel.objectWillChange.sink { changes += 1 }
+    defer { observation.cancel() }
     service.mediaServerConfigCache.invalidateAll()
     let gate = DispatchSemaphore(value: 0)
     HomeContinueWatchingURLProtocol.stub.gateNextConfigRead(gate)
@@ -1418,6 +1421,7 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     XCTAssertFalse(viewModel.showsLoadingPlaceholder, "再次进入不整页转圈")
     gate.signal()
     await reentry.value
+    XCTAssertEqual(changes, 0, "回到媒体库且结果相同时，不再通知卡片刷新")
   }
 
   private static func resumeBody(percent: Int) -> String {
