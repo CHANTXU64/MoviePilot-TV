@@ -270,6 +270,51 @@ final class PlaybackSkipTests: XCTestCase {
     hint.offer(nil)
   }
 
+  @MainActor
+  func testHintRearmRestartsOnlyTheVisibleSegmentAndInterruptUsesTheNewStart() {
+    let hint = SegmentHintTimer()
+    let intro = MediaSegmentObserver.Action(generation: 1, segment: .intro(start: 0, end: 90))
+    let credits = MediaSegmentObserver.Action(generation: 1, segment: .credits(start: 1300))
+    let now = ContinuousClock.now
+    hint.offer(intro, at: now)
+    hint.show(intro, at: now)
+    hint.expire(at: now + .seconds(5))
+    hint.offer(nil, at: now + .milliseconds(5100))
+    XCTAssertFalse(hint.accepts(intro, at: now + .milliseconds(5200)))
+    hint.rearm(at: now + .seconds(6))
+    hint.offer(credits, at: now + .seconds(7))
+    hint.show(credits, at: now + .seconds(7))
+    hint.rearm(at: now + .seconds(11))
+    XCTAssertEqual(hint.visible, credits)
+    hint.offer(nil, at: now + .seconds(12))
+    hint.offer(credits, at: now + .seconds(13))
+    XCTAssertEqual(hint.show(credits, at: now + .seconds(13)), .seconds(4))
+    hint.expire(at: now + .seconds(17))
+    hint.rearm(at: now + .milliseconds(17100))
+    XCTAssertFalse(hint.accepts(credits, at: now + .milliseconds(17110)))
+    hint.offer(intro, at: now + .seconds(18))
+    XCTAssertEqual(hint.show(intro, at: now + .seconds(18)), .zero)
+    hint.offer(nil)
+  }
+
+  @MainActor
+  func testHintRearmCancelsThePreviousExpiration() async throws {
+    let hint = SegmentHintTimer()
+    let intro = MediaSegmentObserver.Action(generation: 1, segment: .intro(start: 0, end: 90))
+    hint.offer(intro)
+    defer { hint.offer(nil) }
+    hint.show(intro)
+    hint.rearm(at: .now - .milliseconds(4800))
+    try await Task.sleep(for: .milliseconds(50))
+    hint.rearm()
+    try await Task.sleep(for: .milliseconds(300))
+    XCTAssertEqual(hint.visible, intro)
+    hint.offer(nil)
+    hint.offer(intro)
+    try await Task.sleep(for: .milliseconds(250))
+    XCTAssertEqual(hint.visible, intro)
+  }
+
   func testUnorderedServerNamesAndDuplicateTimestamps() {
     for name in ["ＯＰ", "01. OP", "Opening Credits", "オープニング", "片头曲"] {
       let result = resolve([(90, "Part A"), (0, "Chapter 1"), (0, name), (1310, "エンディング")])

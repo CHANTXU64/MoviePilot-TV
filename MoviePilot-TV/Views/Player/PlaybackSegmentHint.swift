@@ -34,6 +34,7 @@ final class SegmentHintTimer {
   func offer(_ action: Action?, at now: ContinuousClock.Instant = .now) {
     guard offered != action else { return }
     interrupt(at: now)
+    closed = nil
     offered = action
     if let action, generation != action.generation {
       generation = action.generation
@@ -43,20 +44,33 @@ final class SegmentHintTimer {
     schedule()
   }
 
-  /// 用户主动呼出控制条时可以再看一次。
-  func rearm() {
-    remaining = [:]
+  /// 呼出控制条只重新计时当前片段。正在显示时原位续满，不再等首次显示的延迟。
+  func rearm(at now: ContinuousClock.Instant = .now) {
+    guard let offered else { return }
+    task?.cancel()
+    task = nil
+    closed = nil
+    remaining[offered.segment.kind] = nil
+    if visible == offered { shownAt = now }
     schedule()
   }
 
   private func schedule() {
     guard task == nil, let offered, timeLeft(offered) > .zero else { return }
+    let start = shownAt
     task = Task { [weak self] in
-      // 自动动作在位置确认后的下一轮执行，成功时不闪出快捷键。
-      do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
-      guard let left = self?.show(offered) else { return }
-      do { try await Task.sleep(for: left) } catch { return }
-      self?.expire()
+      do {
+        if start == nil {
+          // 自动动作在位置确认后的下一轮执行，成功时不闪出快捷键。
+          try await Task.sleep(for: .milliseconds(100))
+          try Task.checkCancellation()
+          self?.show(offered)
+        }
+        guard let shownAt = self?.shownAt, let left = self?.timeLeft(offered) else { return }
+        try await Task.sleep(until: shownAt + left, clock: .continuous)
+        try Task.checkCancellation()
+        self?.expire()
+      } catch { return }
     }
   }
 
