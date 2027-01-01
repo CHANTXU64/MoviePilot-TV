@@ -24,6 +24,7 @@ final class WatchMarkInteraction {
 
   private var current: WatchMarkTarget?
   private(set) var loaded: WatchMarkPreview?
+  private var retryTarget: WatchMarkTarget?
   var problem: String?
   private(set) var refresh = 0
   private var refreshing = false
@@ -33,6 +34,7 @@ final class WatchMarkInteraction {
 
   func select(_ item: WatchMarkTarget?, active: Bool = true) {
     if let loaded, loaded.target != item { self.loaded = nil }
+    if retryTarget != item { retryTarget = nil }
     let selection = active ? item : nil
     guard current != selection else { return }
     task?.cancel()
@@ -46,10 +48,14 @@ final class WatchMarkInteraction {
 
   func load(_ item: WatchMarkTarget, using marks: ManualWatchMarks, revision: Int) async {
     guard current == item, revision == refresh, !Task.isCancelled else { return }
-    let preview = try? await SessionOperation.$isBackground.withValue(true) { try await marks.read(item) }
+    let initial = revision == 0 && loaded == nil && retryTarget == nil
+    let preview = try? await SessionOperation.$isBackground.withValue(true) {
+      try await marks.read(item, for: initial ? .initialPreview : .preview)
+    }
     guard !Task.isCancelled, current == item, revision == refresh, marks.bound(item) == item else { return }
     // 单季剧必须同时确认标记范围。目录失效时，重试也要从分季开始。
     if preview != nil || item.seriesScope != .whole { loaded = preview }
+    retryTarget = loaded == nil ? item : nil
     refreshing = false
   }
 
@@ -75,12 +81,16 @@ final class WatchMarkInteraction {
   /// 用按钮显示时的状态确定方向。卡片缺少观看记录时，仍可明确选择标为已看。
   func action(
     for item: WatchMarkTarget, listed: Bool? = nil, active: Bool = true, using marks: ManualWatchMarks,
-    didSave: @escaping (_ result: String) -> Void = { _ in }
+    waitingForDetail: Bool = false, prepareSave: @escaping () -> (String) -> Void = { { _ in } }
   ) -> WatchMarkAction {
     let preview = loaded?.target == item ? loaded : nil
     let kind = item.seriesScope == .whole ? item.kind : (preview?.detail.kind ?? .unspecifiedTV)
     if !active && !item.fromCard && preview == nil {
-      return WatchMarkAction(kind: kind, title: "正在读取观看状态", icon: AppSymbol.unwatched, busy: true) {}
+      if retryTarget == item {
+        return WatchMarkAction(kind: kind, title: "重新读取观看状态", icon: AppSymbol.retry, busy: false) {}
+      }
+      return WatchMarkAction(kind: kind, title: waitingForDetail ? "正在读取观看状态" : "观看状态不可用",
+        icon: AppSymbol.unwatched, busy: waitingForDetail) {}
     }
     let saving = marks.isSaving(item)
     // 刚恢复的那一帧还没重新选中条目，已有状态就照常显示，不闪加载图标。
@@ -91,14 +101,14 @@ final class WatchMarkInteraction {
     }
     guard item.fromCard || preview != nil else {
       return WatchMarkAction(kind: kind, title: "重新读取观看状态", icon: AppSymbol.retry, busy: false) {
-        self.perform(item, preview: nil, desired: nil, using: marks, didSave: didSave)
+        self.perform(item, preview: nil, desired: nil, using: marks, didSave: { _ in })
       }
     }
     let desired = item.fromCard ? listed != true : preview?.detail.played != true
     return WatchMarkAction(kind: kind, title: desired ? "标为已看" : "标为未看",
       icon: desired ? AppSymbol.unwatched : AppSymbol.watched, busy: false) {
       guard active else { return }
-      self.perform(item, preview: preview, desired: desired, using: marks, didSave: didSave)
+      self.perform(item, preview: preview, desired: desired, using: marks, didSave: prepareSave())
     }
   }
 
@@ -138,6 +148,7 @@ final class WatchMarkInteraction {
           let checked = try await marks.read(item, for: .retry)
           guard isCurrent(), revision == refresh else { return }
           loaded = checked
+          retryTarget = nil
           return
         }
         let checked: WatchMarkPreview
@@ -200,11 +211,13 @@ private struct WatchMarkControl<Content: View>: View {
   let target: WatchMarkTarget?
   var active = true
   var listed: Bool?
-  var didSave: (_ result: String) -> Void = { _ in }
+  var waitingForDetail = false
+  var sharedInteraction: WatchMarkInteraction?
+  var prepareSave: () -> (String) -> Void = { { _ in } }
   @ViewBuilder var content: (WatchMarkAction?) -> Content
 
   @Environment(\.scenePhase) private var scenePhase
-  @State private var interaction = WatchMarkInteraction()
+  @State private var localInteraction = WatchMarkInteraction()
 
   private struct Request: Equatable {
     let target: WatchMarkTarget?
@@ -213,12 +226,14 @@ private struct WatchMarkControl<Content: View>: View {
   }
 
   var body: some View {
+    let interaction = sharedInteraction ?? localInteraction
     let bound = marks.bound(target)
     let enabled = active && scenePhase == .active
     let request = Request(target: bound, active: enabled, refresh: interaction.refresh)
     let updates = enabled && bound?.fromCard == false ? marks.coordinator?.watchStateUpdates.eraseToAnyPublisher() : nil
     let action = bound.map {
-      interaction.action(for: $0, listed: listed, active: enabled, using: marks, didSave: didSave)
+      interaction.action(for: $0, listed: listed, active: enabled, using: marks,
+        waitingForDetail: waitingForDetail && scenePhase == .active, prepareSave: prepareSave)
     }
     return content(action)
       #if TESTING
@@ -249,14 +264,19 @@ struct WatchMarkButton: View {
   let target: WatchMarkTarget
   var compact = false
   var disabled = false
+  var waitingForDetail = false
   /// 详情加载失败，不会再读观看状态：留在原处灰着，不转圈。
   var unavailable = false
-  /// 首屏按钮只有图标，看不出按下去做了什么，由页面提示结果。带文字的按钮成功后不提示。
-  var onSaved: (_ result: String) -> Void = { _ in }
+  var sharedInteraction: WatchMarkInteraction?
+  /// 按下时捕获本次操作的导航来源，保存结束后仍在原页才提示。
+  var prepareSave: () -> (String) -> Void = { { _ in } }
   @Environment(\.dismiss) private var dismiss
 
   var body: some View {
-    WatchMarkControl(marks: marks, target: target, active: !disabled, didSave: { compact ? onSaved($0) : dismiss() }) { action in
+    WatchMarkControl(marks: marks, target: target, active: !disabled && !unavailable,
+      waitingForDetail: waitingForDetail && !unavailable, sharedInteraction: sharedInteraction,
+      prepareSave: { compact ? prepareSave() : { _ in dismiss() } }
+    ) { action in
       if let action {
         if compact {
           Button(action: action.perform) {

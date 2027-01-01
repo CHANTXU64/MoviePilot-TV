@@ -28,6 +28,8 @@ nonisolated struct WatchMarkTarget: Equatable {
     case whole
     case single(Int)
     case lookup(SessionScope.SeasonQuery, expectsRegularSeason: Bool)
+    /// 剧集栏按季号重查。首屏提供的编号仅供首次展示，写入目标由预览冻结。
+    case librarySeason(number: Int, initialItemID: String)
   }
   var item: FavoriteTarget
   let kind: Kind
@@ -195,6 +197,7 @@ nonisolated struct WatchMarkPreview: Equatable {
   let itemID: String
   let detail: Detail
   let account: EmbyAccountBinding?
+  var separateSeason: WatchMarkTarget?
 
   var change: WatchStateChange {
     let ids = [itemID, target.item.itemID, target.primaryItem, detail.series_id, detail.season_id, target.parent].compactMap { $0 }
@@ -296,30 +299,47 @@ final class ManualWatchMarks {
   }
 
   /// 媒体库把一季拆成多季，或确实没有对应季时，按整剧标记。目录读取失败不能扩大范围。
-  private func resolveScope(_ series: WatchMarkTarget, api: APIService, retry: Bool) async throws -> WatchMarkTarget {
+  private func resolveScope(
+    _ series: WatchMarkTarget, api: APIService, purpose: ReadPurpose
+  ) async throws -> (target: WatchMarkTarget, separateSeason: WatchMarkTarget?) {
+    func season(_ number: Int, _ id: String) throws -> WatchMarkTarget {
+      guard let item = series.item.child(id),
+        let target = bound(.init(item: item, kind: .season, parent: series.item.itemID, season: number))
+      else { throw APIError.requestRejected("无法核对媒体库季编号，请重新选择") }
+      return target
+    }
     let number: Int
     switch series.seriesScope {
-    case .whole: return series
+    case .whole: return (series, nil)
+    case .librarySeason(let selected, let initialItemID):
+      if purpose == .initialPreview { return (try season(selected, initialItemID), nil) }
+      number = selected
     case .single(let season): number = season
     case .lookup(let query, let expectsRegularSeason):
-      let catalog = try await api.getMediaSeasons(query: query, forceRefresh: retry)
+      let catalog = try await api.getMediaSeasons(query: query, forceRefresh: purpose == .retry)
       let seasons = MediaDetailEpisodeSeasons.selectable(catalog)
       guard let first = seasons.first?.subscriptionSeason,
         !expectsRegularSeason || seasons.contains(where: { ($0.season_number ?? 0) > 0 })
       else {
         throw APIError.requestRejected("分季信息不完整，无法确认标记范围")
       }
-      guard seasons.count == 1 else { return series }
+      guard seasons.count == 1 else { return (series, nil) }
       number = first
     }
     let ids = try await api.librarySeasonIDs(series.item, requiresCompleteCatalog: true) { self.bound(series) == series }
     try Task.checkCancellation()
     guard bound(series) == series else { throw CancellationError() }
-    guard ids.keys.allSatisfy({ $0 == number || $0 == 0 }), let id = ids[number] else { return series }
-    guard let item = series.item.child(id),
-      let season = bound(.init(item: item, kind: .season, parent: series.item.itemID, season: number))
-    else { throw APIError.requestRejected("无法核对媒体库季编号，请重新选择") }
-    return season
+    if case .librarySeason = series.seriesScope {
+      guard let id = ids[number] else { throw APIError.requestRejected("媒体库分季已变化，请重新选择") }
+      return (try season(number, id), nil)
+    }
+    guard let id = ids[number] else { return (series, nil) }
+    if ids.keys.contains(where: { $0 != number && $0 != 0 }) {
+      var separate = series
+      separate.seriesScope = .librarySeason(number: number, initialItemID: id)
+      return (series, separate)
+    }
+    return (try season(number, id), nil)
   }
 
   /// 能读分季、尚无收藏入口的 MP 版本也能标记普通季。自定义分季须等完整匹配结果。
@@ -331,7 +351,7 @@ final class ManualWatchMarks {
     return .init(target: item)
   }
 
-  enum ReadPurpose { case preview, retry, verify }
+  enum ReadPurpose { case initialPreview, preview, retry, verify }
 
   func read(_ target: WatchMarkTarget, for purpose: ReadPurpose = .preview) async throws -> WatchMarkPreview {
     guard let api, let target = bound(target), let destination = target.item.destination,
@@ -344,7 +364,11 @@ final class ManualWatchMarks {
     var binding = purpose == .verify ? nil : try await account(item, api: api)
     guard let server = coordinator.favoriteCatalog?.server(named: item.server), bound(target) == target
     else { throw CancellationError() }
-    let resolved = try await resolveScope(target, api: api, retry: purpose == .retry)
+    let (resolved, separateSeason) = try await resolveScope(target, api: api, purpose: purpose)
+    // 季的外部编号和整剧不同，预览、重试和写入都用父剧详情核对作品身份。
+    if target.kind == .series, resolved.kind == .season {
+      _ = try await checkedDetail(target, itemID: item.itemID, api: api)
+    }
     let itemID: String
     if target.followsMoviePlayback, let work = target.expectedWork {
       itemID = try await coordinator.movieWatchMarkID(item.itemID, on: server, expected: work, tmdbID: target.tmdbID)
@@ -366,14 +390,10 @@ final class ManualWatchMarks {
       guard bound(target) == target else { throw CancellationError() }
     }
     if purpose == .verify {
-      // 季的外部编号和整剧的编号不同，作品身份只在父剧详情上核对。
-      if target.kind == .series, resolved.kind == .season {
-        _ = try await checkedDetail(target, itemID: item.itemID, api: api)
-      }
       binding = try await account(item, api: api)
       guard bound(target) == target else { throw CancellationError() }
     }
-    return WatchMarkPreview(target: target, itemID: itemID, detail: detail, account: binding)
+    return WatchMarkPreview(target: target, itemID: itemID, detail: detail, account: binding, separateSeason: separateSeason)
   }
 
   private func checkedDetail(

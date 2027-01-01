@@ -63,7 +63,7 @@ struct DetailHero<Buttons: View>: View {
       buttons
         .lineLimit(1)
     }
-    .animation(.easeInOut(duration: 0.3), value: isLoading)
+    .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: isLoading)
     .padding(.bottom, 40)
   }
 

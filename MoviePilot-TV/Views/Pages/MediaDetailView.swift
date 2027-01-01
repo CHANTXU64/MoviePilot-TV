@@ -10,6 +10,7 @@ struct MediaDetailView: View {
   @ObservedObject private var apiService: APIService
   /// 预加载任务：订阅状态、TMDB 识别、分季信息的唯一数据源
   @ObservedObject var preloadTask: MediaPreloadTask
+  @State private var heroMark = WatchMarkInteraction()
   /// 预期首行加载完毕后回写。已经展示的其他行可以先接焦点。
   @Binding var isContentReady: Bool
   let routeID: UUID
@@ -814,6 +815,8 @@ struct MediaDetailView: View {
               defaultSeasons: viewModel.episodeSeasons,
               onDefaultSeasonsLoaded: { viewModel.receivedEpisodeSeasons($0, tmdbID: episodeTMDBID) },
               seriesSource: viewModel.favoriteSeriesSource,
+              showsSeasonPanel: showsSeasonRow,
+              separateSeason: separateSeasonMark,
               allowsRequests: allowsRequests,
               isContentVisible: showContentPage,
               showsHeader: showsHeader,
@@ -1164,6 +1167,12 @@ struct MediaDetailView: View {
     }
   }
 
+  private var separateSeasonMark: WatchMarkTarget? {
+    guard let preview = heroMark.loaded, preview.target == apiService.sessionScope.watchMarks.bound(viewModel.heroWatchMarkTarget)
+    else { return nil }
+    return preview.separateSeason
+  }
+
   /// 首位查询期间只有一个可聚焦的加载按钮。结果出来时原位换标签，避免删除焦点再创建按钮。
   private func heroActionRow<Other: View>(@ViewBuilder other: () -> Other) -> some View {
     let loadingButtonBecameSubscription = presentationStyle == .standard && viewModel.cardButtonState == .fallback
@@ -1183,8 +1192,9 @@ struct MediaDetailView: View {
         favoriteButton
         if let target = viewModel.heroWatchMarkTarget {
           WatchMarkButton(marks: apiService.sessionScope.watchMarks, target: target, compact: true,
-            disabled: !pageRequestsAllowed || isEntryLoading, unavailable: isEntryLoading && preloadTask.isDetailFailed,
-            onSaved: notificationManager.detailSuccess(on: navigationCoordinator, routeID: routeID))
+            disabled: !pageRequestsAllowed || isEntryLoading, waitingForDetail: pageRequestsAllowed && isEntryLoading,
+            unavailable: isEntryLoading && preloadTask.isDetailFailed, sharedInteraction: heroMark,
+            prepareSave: { notificationManager.detailSuccess(on: navigationCoordinator, routeID: routeID) })
             .focused($focusedAuxiliaryHeader, equals: .watchMark)
             .transition(.opacity)
         }

@@ -266,7 +266,7 @@ struct LibraryMovieDetailView: View {
         favorite
         if let target = model.watchMarkTarget {
           WatchMarkButton(marks: api.sessionScope.watchMarks, target: target, compact: true, disabled: !active,
-            onSaved: notifications.detailSuccess(on: navigation, routeID: routeID))
+            prepareSave: { notifications.detailSuccess(on: navigation, routeID: routeID) })
             .focused($accessory, equals: .watchMark)
         }
         if api.accessPolicy.canViewDetails, model.isCurrent {
