@@ -20,8 +20,10 @@ struct DispatcharrClient {
     return url
   }
 
-  func get<T: Decodable & Sendable>(_ type: T.Type, _ path: String, query: [String: String?] = [:]) async throws -> T {
-    try await Self.decode(type, from: send(path, query: query, semantics: .read))
+  func get<T: Decodable & Sendable>(
+    _ type: T.Type, _ path: String, query: [String: String?] = [:], timeout: TimeInterval? = nil
+  ) async throws -> T {
+    try await Self.decode(type, from: send(path, query: query, semantics: .read, timeout: timeout))
   }
 
   @concurrent
@@ -35,11 +37,13 @@ struct DispatcharrClient {
 
   @discardableResult
   func send(
-    _ path: String, query: [String: String?] = [:], semantics: RequestSemantics, body: JSONValue? = nil
+    _ path: String, query: [String: String?] = [:], semantics: RequestSemantics, body: JSONValue? = nil,
+    timeout: TimeInterval? = nil
   ) async throws -> Data {
     try Task.checkCancellation()
     var request = URLRequest(url: try url(path, query: query))
     request.httpMethod = semantics.httpMethod
+    if let timeout { request.timeoutInterval = timeout }
     request.setValue("application/json", forHTTPHeaderField: "Accept")
     for (name, value) in authorizationHeaders { request.setValue(value, forHTTPHeaderField: name) }
     if let body {
@@ -102,6 +106,16 @@ nonisolated struct DispatcharrChannel: Decodable, Sendable {
   }
 }
 
+/// 频道能不能回看。频道列表的简版里没有，要另外问。
+nonisolated struct DispatcharrReplay: Decodable, Sendable {
+  let id: Int
+  /// 0.28 之前的版本没有这一项。
+  let isAvailable: Bool?
+  let days: Int?
+
+  private enum CodingKeys: String, CodingKey { case id, isAvailable = "is_catchup", days = "catchup_days" }
+}
+
 nonisolated struct DispatcharrGroup: Decodable, Sendable {
   let id: Int
   let name: String
@@ -118,6 +132,12 @@ nonisolated struct DispatcharrGuideChannel: Decodable, Sendable {
 
 nonisolated struct DispatcharrGuide: Decodable, Sendable {
   let data: DispatcharrList<DispatcharrProgram>
+}
+
+/// 节目搜索的一页。
+nonisolated struct DispatcharrProgramPage: Decodable, Sendable {
+  let results: DispatcharrList<DispatcharrProgram>
+  let next: String?
 }
 
 nonisolated struct DispatcharrProgram: Decodable, Sendable {

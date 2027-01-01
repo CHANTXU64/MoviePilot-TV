@@ -25,6 +25,8 @@ final class LiveTVStore {
 
   /// 播放列表里的地址常带会过期的令牌，节目单也只有几天，进直播页时超过这个时间就重新下载。
   private static let refreshInterval: TimeInterval = 4 * 3600
+  /// 频道能看、只是节目单没载入时，隔这么久再试。节目单可能有几十 MB，不能每次进来都下载。
+  private static let retryInterval: TimeInterval = 30 * 60
   private static let sourceKey = "liveTV.source"
   private static let apiKeyAccount = "dispatcharrAPIKey"
 
@@ -34,6 +36,7 @@ final class LiveTVStore {
   @ObservationIgnored private let makeProvider: @MainActor (LiveTVSource) -> any LiveTVProvider
   @ObservationIgnored private var provider: (any LiveTVProvider)?
   @ObservationIgnored private var refreshTask: Task<Void, Never>?
+  @ObservationIgnored private var retryAt: Date?
   @ObservationIgnored private var restoreTask: Task<Void, Never>?
 
   init(
@@ -125,6 +128,7 @@ final class LiveTVStore {
     groups = []
     programs = [:]
     updatedAt = nil
+    retryAt = nil
     playlistError = nil
     guideError = nil
     if let cacheURL { try? FileManager.default.removeItem(at: cacheURL) }
@@ -143,13 +147,26 @@ final class LiveTVStore {
     return try await provider.open(channel, streamAt: index)
   }
 
+  func replayPrograms(on channel: LiveTVChannel, now: Date = Date()) async throws -> [LiveTVProgram] {
+    guard let provider else { throw CancellationError() }
+    return try await provider.replayPrograms(on: channel, now: now)
+  }
+
+  func openReplay(of program: LiveTVProgram, on channel: LiveTVChannel, id: String) throws -> LiveTVFile {
+    guard let provider else { throw CancellationError() }
+    return try provider.openReplay(of: program, on: channel, id: id)
+  }
+
   // MARK: 更新
 
   /// 进直播页时调用：先显示上次保存的，过期了再下载。
   func refreshIfNeeded(now: Date = Date()) async {
     guard source != nil else { return }
     await restoreCache()
-    if playlistError == nil, guideError == nil, let updatedAt, now.timeIntervalSince(updatedAt) < Self.refreshInterval, !channels.isEmpty { return }
+    if playlistError == nil, !channels.isEmpty {
+      if let retryAt, now < retryAt { return }
+      if let updatedAt, now.timeIntervalSince(updatedAt) < Self.refreshInterval { return }
+    }
     await refresh()
   }
 
@@ -204,7 +221,8 @@ final class LiveTVStore {
     }
     Logger.info("[直播] 已更新：\(channels.count) 个频道，\(programs.count) 个有节目单")
     // 即使首轮节目单暂时不可用，也保留频道供下次进入。过期时间会触发补读。
-    updatedAt = guideError == nil ? now : nil
+    updatedAt = guideError == nil && !current.isIncomplete ? now : nil
+    retryAt = updatedAt == nil ? now.addingTimeInterval(Self.retryInterval) : nil
     if let cacheURL, !provider.isAccountBound {
       await Self.write(
         Snapshot(source: source, channels: channels, programs: programs, updatedAt: updatedAt ?? .distantPast), to: cacheURL)

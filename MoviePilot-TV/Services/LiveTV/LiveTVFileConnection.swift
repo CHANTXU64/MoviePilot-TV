@@ -1,6 +1,6 @@
 import Foundation
 
-/// 用点播播放器播放一个地址已知的节目：Dispatcharr 录好的文件，或播放列表的回看。没有其他版本。
+/// 用点播播放器播放一个地址已知的节目：Dispatcharr 录好的文件，或频道的回看。没有其他版本。
 struct LiveTVFileConnection: MediaServerConnection {
   let serverName: String
   let server: URL

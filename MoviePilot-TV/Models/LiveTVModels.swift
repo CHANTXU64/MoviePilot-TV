@@ -118,6 +118,8 @@ nonisolated struct LiveTVPlaylist: Equatable, Sendable {
   let channels: [LiveTVChannel]
   /// 播放列表自带的节目单地址。
   let guideURLs: [URL]
+  /// 频道能看，但有一部分信息没有读到，过一会儿要再读。
+  var isIncomplete = false
 }
 
 nonisolated struct LiveTVProgram: Codable, Hashable, Sendable {

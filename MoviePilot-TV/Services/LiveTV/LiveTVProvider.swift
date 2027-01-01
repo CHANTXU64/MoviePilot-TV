@@ -22,11 +22,19 @@ protocol LiveTVProvider {
   func guide(for playlist: LiveTVPlaylist, now: Date) async throws -> [String: [LiveTVProgram]]?
   /// 打开一条线路。服务器可能为它占着调谐器，用完要 `close`；取消时由实现自己归还。
   func open(_ channel: LiveTVChannel, streamAt index: Int) async throws -> LiveTVLease
+  /// 由服务器提供回看的频道，播过的和正在播的节目，按开始时间排好。
+  func replayPrograms(on channel: LiveTVChannel, now: Date) async throws -> [LiveTVProgram]
+  /// 打开能回看的频道播过的节目，交给点播播放器。
+  func openReplay(of program: LiveTVProgram, on channel: LiveTVChannel, id: String) throws -> LiveTVFile
 }
 
 extension LiveTVProvider {
   var isAccountBound: Bool { false }
   var recorder: (any LiveTVRecorder)? { nil }
+  func replayPrograms(on channel: LiveTVChannel, now: Date) async throws -> [LiveTVProgram] { [] }
+  func openReplay(of program: LiveTVProgram, on channel: LiveTVChannel, id: String) throws -> LiveTVFile {
+    try .replay(of: program, on: channel, id: id)
+  }
 }
 
 nonisolated enum LiveTVGuideWindow {

@@ -415,6 +415,65 @@ final class LiveTVProviderTests: XCTestCase {
     XCTAssertTrue(LiveTVServerStub.calls.allSatisfy { $0.headers["X-API-Key"] == "dvr-key" })
   }
 
+  func testDispatcharrReplay() async throws {
+    let list = "GET /api/channels/channels/"
+    reply("GET /api/channels/channels/summary/", """
+      [{"id":10,"uuid":"uuid-10","name":"能回看","channel_number":1,"epg_data_id":3},
+      {"id":11,"uuid":"uuid-11","name":"不能回看","channel_number":2,"epg_data_id":4}]
+      """)
+    reply("GET /api/channels/groups/", "[]")
+    reply(list, #"[{"id":10,"is_catchup":true,"catchup_days":3}]"#)
+    reply("GET /api/epg/epgdata/", #"[{"id":3,"tvg_id":"a"},{"id":4,"tvg_id":"b"}]"#)
+    reply("GET /api/epg/grid/", #"{"data":[]}"#)
+    let playlist = try await dispatcharr.channels()
+    XCTAssertEqual(LiveTVServerStub.calls(to: list).first?.query, ["only_catchup": "true"])
+    XCTAssertEqual(playlist.channels.map { $0.replay?.rule.days }, [3, nil])
+    let guide = try await dispatcharr.guide(for: playlist, now: now)
+    XCTAssertEqual(guide, [:])
+    XCTAssertEqual(
+      LiveTVServerStub.calls(to: "GET /api/epg/grid/").first?.query["start"], "2026-12-25T05:40:00Z",
+      "一次要所有频道几天前的节目太大")
+
+    let search = "GET /api/epg/programs/search/"
+    reply(search, """
+      {"count":2,"next":null,"results":[
+      {"id":2,"start_time":"2026-12-25T07:30:00Z","end_time":"2026-12-25T08:00:00Z","title":"正在播","sub_title":""},
+      {"id":1,"start_time":"2026-12-23T08:00:00Z","end_time":"2026-12-23T08:30:00Z","title":"前天的"}]}
+      """)
+    let programs = try await dispatcharr.replayPrograms(on: playlist.channels[0], now: now)
+    XCTAssertEqual(programs.map(\.title), ["前天的", "正在播"])
+    let asked = LiveTVServerStub.calls(to: search).first?.query
+    XCTAssertEqual(asked?["channel_id"], "10")
+    XCTAssertEqual(asked?["start_after"], "2026-12-22T07:40:00Z")
+
+    func open(from start: TimeInterval, to end: TimeInterval) async throws -> PlaybackPayload {
+      let now = Date()
+      let program = LiveTVProgram(
+        title: "新闻", subtitle: nil, overview: nil, category: nil, start: now.addingTimeInterval(start),
+        end: now.addingTimeInterval(end))
+      let file = try dispatcharr.openReplay(of: program, on: playlist.channels[0], id: "replay")
+      return try await file.connection.prepareStream(for: file.item, version: .automatic).primary.payload
+    }
+    let finished = try await open(from: -7200, to: -5400)
+    let url = try XCTUnwrap(finished.url)
+    let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+    XCTAssertEqual(url.path(), "/proxy/catchup/uuid-10")
+    XCTAssertEqual(query.first { $0.name == "duration" }?.value, "30")
+    XCTAssertNotNil(query.first { $0.name == "session_id" }?.value?.nilIfBlank, "不带编号可能跳转到直播源")
+    XCTAssertEqual(finished.headers, ["X-API-Key": "dvr-key"])
+    let airing = try await open(from: -595, to: 1200)
+    XCTAssertTrue(airing.url?.query()?.contains("duration=10") == true, "正在播的只能看到现在")
+    do { _ = try await open(from: -4 * 86400, to: -4 * 86400 + 60); XCTFail("超过保留天数") } catch {}
+
+    for (status, body, isIncomplete) in [(500, "{}", true), (200, #"[{"id":10}]"#, false)] {
+      reply(list, body, status: status)
+      let playlist = try await dispatcharr.channels()
+      XCTAssertEqual(playlist.channels.count, 2, "问不到能不能回看，直播照样能看")
+      XCTAssertNil(playlist.channels[0].replay)
+      XCTAssertEqual(playlist.isIncomplete, isIncomplete, "旧版服务器没有回看，不用反复问")
+    }
+  }
+
   func testDispatcharrExplainsFailures() async {
     let summary = "GET /api/channels/channels/summary/"
     for (status, body, message) in [

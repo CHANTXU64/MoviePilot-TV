@@ -12,9 +12,15 @@ struct LiveTVReplayView: View {
   @State private var focusRestore = PlaybackFocusRestore<String>()
   @FocusState private var focusedID: String?
   @State private var chosenDay: Date?
+  /// 向服务器要来的节目。播放列表的直接用节目单里的。
+  @State private var loaded: [LiveTVProgram]?
+  @State private var loadError: String?
+
+  private var isFromServer: Bool { channel.replay?.rule.isFromServer == true }
+  private var programs: [LiveTVProgram]? { isFromServer ? loaded : store.programs[channel.id] ?? [] }
 
   var body: some View {
-    let days = days
+    let days = days(in: programs ?? [])
     let day = days.first { $0.date == chosenDay } ?? days.first
     Group {
       if let day {
@@ -38,7 +44,12 @@ struct LiveTVReplayView: View {
           }
         }
         .scrollClipDisabled()
-        .background(focusReturn(day.programs.map(id)))
+      } else if let loadError {
+        EmptyDataView(
+          title: "没有载入节目", systemImage: AppSymbol.warning, description: loadError, actionTitle: "重试",
+          action: { Task { await load() } })
+      } else if programs == nil {
+        ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity).focusable().focusEffectDisabled()
       } else {
         EmptyDataView(
           title: "没有可以回看的节目", systemImage: AppSymbol.replay, description: "节目单里没有这个频道播过的节目")
@@ -46,7 +57,23 @@ struct LiveTVReplayView: View {
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity)
     .background(AppBackground())
+    .background(focusReturn(day?.programs.map(id) ?? []))
     .providesInitialFocusClaim()
+    .task { if isFromServer, loaded == nil { await load() } }
+  }
+
+  private func load() async {
+    loadError = nil
+    do {
+      let programs = try await store.replayPrograms(on: channel)
+      loaded = programs
+      // 刚才焦点在转圈上，节目出来后移到第一行。
+      if isActive, let first = days(in: programs).first?.programs.first {
+        $focusRestore.requestFocusRestore(to: id(first))
+      }
+    } catch {
+      if !Task.isCancelled { loadError = LiveTVSourceError.message(for: error) }
+    }
   }
 
   private struct Day {
@@ -54,11 +81,10 @@ struct LiveTVReplayView: View {
     let programs: [LiveTVProgram]
   }
 
-  private var days: [Day] {
+  private func days(in programs: [LiveTVProgram]) -> [Day] {
     guard let rule = channel.replay?.rule else { return [] }
     let now = Date()
-    let programs = (store.programs[channel.id] ?? []).filter { rule.covers($0, at: now) }
-    return Dictionary(grouping: programs) { Calendar.current.startOfDay(for: $0.start) }
+    return Dictionary(grouping: programs.filter { rule.covers($0, at: now) }) { Calendar.current.startOfDay(for: $0.start) }
       .map { Day(date: $0.key, programs: $0.value.reversed()) }
       .sorted { $0.date > $1.date }
   }
@@ -93,7 +119,7 @@ struct LiveTVReplayView: View {
     let coordinator = apiService.sessionScope.playbackCoordinator
     let id = id(program)
     playbackFocusHandoff.play(returningTo: .homeMedia(ownerID: focusOwnerID, itemID: id), on: coordinator) {
-      coordinator.play(liveTVFile: id) { try LiveTVFile.replay(of: program, on: channel, id: id) }
+      coordinator.play(liveTVFile: id) { [store] in try store.openReplay(of: program, on: channel, id: id) }
     }
   }
 

@@ -7,16 +7,19 @@
 // 修改（CHANTXU64，2026-12）：
 // - 增加国内列表的 `${(b)yyyyMMddHHmmss}`、`${(e)yyyyMMddHHmmss}`，以及 `shift` 拼法和 `{lutc}`。
 // - 没写天数时按 7 天；回看地址可以不在直播地址那台服务器上。
+// - 增加由服务器提供回看的频道。
 
 import Foundation
 
-/// 播放列表里写的回看规则：把节目的起止时间填进地址，就能看已经播过的节目。
+/// 频道能回看多久以前的节目。播放列表还写了回看地址的拼法，把节目的起止时间填进去就能看。
 nonisolated struct LiveTVReplay: Codable, Hashable, Sendable {
   private enum Mode: String, Codable {
     /// 模板是完整的地址。
     case `default`
     /// 模板接在直播地址后面。
     case append
+    /// 没有模板，地址由来源自己拼。
+    case server
   }
 
   static let maximumDays = 7
@@ -40,6 +43,15 @@ nonisolated struct LiveTVReplay: Codable, Hashable, Sendable {
     else { return nil }
   }
 
+  /// 服务器提供的回看。没给天数时和播放列表一样按最长的算。
+  init(serverDays: Int?) {
+    (mode, template) = (.server, "")
+    days = serverDays.flatMap { $0 > 0 ? min(Self.maximumDays, $0) : nil } ?? Self.maximumDays
+  }
+
+  /// 由服务器提供。播过的节目不在节目单里，打开回看时再向它要。
+  var isFromServer: Bool { mode == .server }
+
   /// 已经开始、还在保留天数内的节目。
   func covers(_ program: LiveTVProgram, at now: Date) -> Bool {
     program.start < now && now.timeIntervalSince(program.start) <= Double(days) * 86400
@@ -47,7 +59,7 @@ nonisolated struct LiveTVReplay: Codable, Hashable, Sendable {
 
   /// 正在播的节目只能看到现在。
   func url(for program: LiveTVProgram, liveURL: URL, now: Date = Date()) -> URL? {
-    guard covers(program, at: now),
+    guard !isFromServer, covers(program, at: now),
       let text = Self.fill(template, start: program.start, end: min(program.end, now), now: now)
     else { return nil }
     guard mode == .append else { return URL(string: text, relativeTo: liveURL)?.absoluteURL }

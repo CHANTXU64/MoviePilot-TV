@@ -19,6 +19,7 @@ struct DispatcharrLiveTVProvider: LiveTVProvider {
 
   func channels() async throws -> LiveTVPlaylist {
     let client = try client()
+    async let replayable = replays(from: client)
     let channels: [DispatcharrChannel]
     do {
       channels = try await client.get(DispatcharrList<DispatcharrChannel>.self, "api/channels/channels/summary/").items
@@ -27,6 +28,7 @@ struct DispatcharrLiveTVProvider: LiveTVProvider {
     }
     guard !channels.isEmpty else { throw LiveTVSourceError.server("Dispatcharr 里还没有频道，请先在它的网页上添加") }
     let groups = try await client.get(DispatcharrList<DispatcharrGroup>.self, "api/channels/groups/").items
+    let replays = try await replayable
     let groupNames = Dictionary(groups.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
 
     let list = try channels.sorted { ($0.number ?? .infinity, $0.id) < ($1.number ?? .infinity, $1.id) }.compactMap { channel -> LiveTVChannel? in
@@ -37,10 +39,24 @@ struct DispatcharrLiveTVProvider: LiveTVProvider {
         logo: try channel.logoID.map { try client.url("api/channels/logos/\($0)/cache/") },
         guideID: channel.guideID.map(String.init), guideName: nil,
         // 播放不用登录。按设置它可能跳转到直播源，带着密钥会一起交给对方。
-        streams: [LiveTVStream(url: try client.url("proxy/ts/stream/\(streamID)"), label: nil, headers: [:])])
+        streams: [LiveTVStream(
+          url: try client.url("proxy/ts/stream/\(streamID)"), label: nil, headers: [:], replay: replays?[channel.id])])
     }
     guard !list.isEmpty else { throw LiveTVSourceError.emptyPlaylist }
-    return LiveTVPlaylist(channels: list, guideURLs: [])
+    return LiveTVPlaylist(channels: list, guideURLs: [], isIncomplete: replays == nil)
+  }
+
+  /// 直播源是 Xtream 账号、服务商又留着录像的频道才能回看。没读到时返回 nil，照样能看直播，也不能让直播等太久。
+  private func replays(from client: DispatcharrClient) async throws -> [Int: LiveTVReplay]? {
+    do {
+      let items = try await client.get(
+        DispatcharrList<DispatcharrReplay>.self, "api/channels/channels/", query: ["only_catchup": "true"],
+        timeout: 10).items
+      return items.reduce(into: [:]) { if $1.isAvailable == true { $0[$1.id] = LiveTVReplay(serverDays: $1.days) } }
+    } catch let error as LiveTVSourceError {
+      Logger.warning("[直播] 没有读到 Dispatcharr 哪些频道能回看：\(error)")
+      return nil
+    }
   }
 
   func guide(for playlist: LiveTVPlaylist, now: Date) async throws -> [String: [LiveTVProgram]]? {
@@ -61,13 +77,9 @@ struct DispatcharrLiveTVProvider: LiveTVProvider {
     var byGuideChannel: [String: [LiveTVProgram]] = [:]
     for item in guide.data.items {
       // 没有节目单的频道，服务器会补上编出来的节目，不要。
-      guard let id = item.id, !id.hasPrefix("dummy-standard"), let channel = item.tvgID,
-        let title = item.title?.nilIfBlank, let start = item.start.flatMap(XMLTVGuideParser.isoDate),
-        let end = item.end.flatMap(XMLTVGuideParser.isoDate), end > start
+      guard item.id?.hasPrefix("dummy-standard") == false, let channel = item.tvgID, let program = Self.program(item)
       else { continue }
-      byGuideChannel[channel, default: []].append(LiveTVProgram(
-        id: id, title: title, subtitle: item.subtitle?.nilIfBlank, overview: item.overview?.nilIfBlank,
-        category: nil, start: start, end: end))
+      byGuideChannel[channel, default: []].append(program)
     }
     let tvgIDs = Dictionary(
       guideChannels.compactMap { channel in channel.tvgID.map { (String(channel.id), $0) } },
@@ -83,10 +95,57 @@ struct DispatcharrLiveTVProvider: LiveTVProvider {
     return result
   }
 
+  private nonisolated static func program(_ item: DispatcharrProgram) -> LiveTVProgram? {
+    guard let title = item.title?.nilIfBlank, let start = item.start.flatMap(XMLTVGuideParser.isoDate),
+      let end = item.end.flatMap(XMLTVGuideParser.isoDate), end > start
+    else { return nil }
+    return LiveTVProgram(
+      id: item.id, title: title, subtitle: item.subtitle?.nilIfBlank, overview: item.overview?.nilIfBlank,
+      category: nil, start: start, end: end)
+  }
+
+  /// 节目单的接口只能一次要所有频道的，往前几天的太大，所以用节目搜索只查这一个频道。
+  func replayPrograms(on channel: LiveTVChannel, now: Date) async throws -> [LiveTVProgram] {
+    guard let rule = channel.replay?.rule else { return [] }
+    let client = try client()
+    var programs: [LiveTVProgram] = [], page = 1
+    while true {
+      let result = try await client.get(
+        DispatcharrProgramPage.self, "api/epg/programs/search/",
+        query: [
+          "channel_id": channel.id, "start_after": now.addingTimeInterval(Double(-rule.days) * 86400).ISO8601Format(),
+          "start_before": now.ISO8601Format(), "fields": "id,title,sub_title,description,start_time,end_time",
+          "page": String(page), "page_size": "500",
+        ])
+      programs += result.results.items.compactMap(Self.program)
+      guard result.next != nil, !result.results.items.isEmpty else { break }
+      page += 1
+    }
+    return programs.sorted { $0.start < $1.start }
+  }
+
   func open(_ channel: LiveTVChannel, streamAt index: Int) async throws -> LiveTVLease {
     guard let url = channel.streams[index].url else { throw LiveTVSourceError.invalidAddress }
     // 断开连接就算不看了，不用另外告诉服务器。
     return LiveTVLease(url: url)
+  }
+
+  func openReplay(of program: LiveTVProgram, on channel: LiveTVChannel, id: String) throws -> LiveTVFile {
+    let client = try client(), now = Date()
+    guard let replay = channel.replay, replay.rule.covers(program, at: now) else { throw LiveTVSourceError.notFound }
+    // 正在播的节目只能看到现在。
+    let minutes = Int((min(program.end, now).timeIntervalSince(program.start) / 60).rounded(.up))
+    // 编号由这边定：拖动进度时服务器靠它认出是同一次观看；不带的话，按设置它可能跳转到直播源，把密钥一起交给对方。
+    let url = try client.url(
+      "proxy/catchup/\(replay.url.lastPathComponent)",
+      query: [
+        "start": program.start.ISO8601Format(), "duration": String(max(1, minutes)), "session_id": UUID().uuidString,
+      ])
+    let item = ServerMediaItem(id: id, kind: .movie, name: program.title, overview: program.overview)
+    return LiveTVFile(
+      connection: LiveTVFileConnection(
+        serverName: "Dispatcharr", server: client.baseURL, file: item, url: url, headers: client.authorizationHeaders),
+      item: item)
   }
 }
 
