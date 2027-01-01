@@ -219,10 +219,10 @@ final class EpisodeEntryTests: XCTestCase {
       downloading.cardStatus,
       .trialInProgress(EpisodeEntry.TrialIndicator(label: "下载中", percentage: 42, stage: .download)))
     XCTAssertEqual(downloading.panel.buttons, [.cancelTrial(subscriptionID: 81)])
-    XCTAssertEqual(downloading.panel.detail, "正在下载 42%，可提前播放时会显示「边下边播」")
+    XCTAssertEqual(downloading.panel.detail, "正在下载 42%，下完还要整理和入库才能播放")
     XCTAssertFalse(downloading.canStartTrial)
     XCTAssertEqual(downloading.accessibilityStatus, "试看中，下载中，42%")
-    XCTAssertEqual(downloading.notPlayableMessage, "正在下载 42%，可提前播放时会显示「边下边播」", "按播放键时说明还要多久、还差哪几步")
+    XCTAssertEqual(downloading.notPlayableMessage, "正在下载 42%，下完还要整理和入库才能播放", "按播放键时说明还要多久、还差哪几步")
   }
 
   func testThePanelSaysWhatIsLeftSoDownloadedIsNotMistakenForPlayable() {
@@ -231,7 +231,7 @@ final class EpisodeEntryTests: XCTestCase {
     XCTAssertEqual(searching.panel.detail, "正在搜索资源，找到后还要下载、整理和入库才能播放")
 
     let unknownProgress = entry(.notOnServer, trial: trial(.downloading(progress: nil)))
-    XCTAssertEqual(unknownProgress.panel.detail, "正在下载，可提前播放时会显示「边下边播」")
+    XCTAssertEqual(unknownProgress.panel.detail, "正在下载，下完还要整理和入库才能播放")
 
     XCTAssertEqual(
       unknownProgress.cardStatus,
@@ -259,13 +259,19 @@ final class EpisodeEntryTests: XCTestCase {
     XCTAssertEqual(EpisodeEntry.trialIndicator(trial(.downloading(progress: 42)))?.label, "下载中", "没有速度时不估时间")
   }
 
+  func testOnlyEligibleStreamShowsEarlyPlaybackHint() {
+    var snapshot = trial(.downloading(progress: 42), subscriptionID: 81)
+    snapshot.canStreamEarly = true
+    XCTAssertEqual(entry(.notOnServer, trial: snapshot).panel.detail, "正在下载 42%，可提前播放时会显示「边下边播」")
+  }
+
   func testDownloadHidesETAOnCardAndPanel() {
     let downloading = entry(.notOnServer, trial: trial(.downloading(progress: 42, remainingSeconds: 725), subscriptionID: 81))
     XCTAssertEqual(
       downloading.cardStatus,
       .trialInProgress(EpisodeEntry.TrialIndicator(label: "下载中", percentage: 42, stage: .download)),
       "不把下载预计剩余时间当作可播时间")
-    XCTAssertEqual(downloading.panel.detail, "正在下载 42%，可提前播放时会显示「边下边播」")
+    XCTAssertEqual(downloading.panel.detail, "正在下载 42%，下完还要整理和入库才能播放")
     XCTAssertEqual(downloading.accessibilityStatus, "试看中，下载中，42%")
   }
 

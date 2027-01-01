@@ -51,7 +51,7 @@ extension VideoPlayer.PlaybackControls.Toolbar.ActionButtons {
                     }
                 }
                 .menuOrder(.fixed)
-                .disabled(!mediaSession.canControlPlayback)
+                .disabled(!mediaSession.canChangeTracks)
             }
         }
     }

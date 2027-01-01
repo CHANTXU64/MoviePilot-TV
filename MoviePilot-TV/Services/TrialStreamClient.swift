@@ -144,9 +144,9 @@ final class TrialStreamClient {
 
   static func eligible(_ api: APIService) -> Bool { restriction(api) == nil }
 
-  func reset() {
+  func reset(keepingUnsupported: Bool = false) {
     generation = UUID()
-    retryAfter.removeAll()
+    retryAfter = keepingUnsupported ? retryAfter.filter { $0.value == .distantFuture } : [:]
     for task in requests.values { task.cancel() }
     requests.removeAll()
   }
@@ -181,7 +181,7 @@ final class TrialStreamClient {
     } catch { return .unknown }
   }
 
-  func poll(_ api: APIService, key: String, target: Target, episodeMinutes: Int?, update: @escaping @MainActor (Offer?) -> Void) {
+  func poll(_ api: APIService, key: String, target: Target, episodeMinutes: Int?, update: @escaping @MainActor (Offer?, Bool) -> Void) {
     guard requests[key] == nil, retryAfter[target] ?? .distantPast <= Date() else { return }
     let current = api.session.credentialID
     let epoch = generation
@@ -196,13 +196,16 @@ final class TrialStreamClient {
           : Date().addingTimeInterval(Double(max(1, status.retry_after_s)))
         guard status.state == "startable", status.fits(episodeMinutes: episodeMinutes),
           let source = status.source_id, !source.isEmpty,
-          let size = status.size_bytes, size > 0 else { update(nil); return }
+          let size = status.size_bytes, size > 0 else {
+          update(nil, status.state == "waiting" || status.state == "startable")
+          return
+        }
         update(Offer(key: key, target: target, source: source, size: size,
-          credential: current, snapshot: api.sessionSnapshot(), durationLimit: Status.durationLimit(episodeMinutes)))
+          credential: current, snapshot: api.sessionSnapshot(), durationLimit: Status.durationLimit(episodeMinutes)), true)
       } catch {
         guard generation == epoch, !Task.isCancelled else { return }
         retryAfter[target] = Date().addingTimeInterval(10)
-        update(nil)
+        update(nil, false)
       }
     }
   }
@@ -220,7 +223,22 @@ final class TrialStreamClient {
         return try await api.trialPluginRequest(.open, body: body, credential: offer.credential, timeout: timeout)
       }
     } else {
-      data = try await api.trialPluginRequest(.open, body: body, credential: offer.credential)
+      // 只有明确标记为预测暂未通过且尚未签票的 409 才重试。失效的片源和其他拒绝立即退出。
+      let deadline = ContinuousClock.now.advanced(by: .seconds(6))
+      while true {
+        try Task.checkCancellation()
+        guard api.isSessionUnchanged(from: offer.snapshot) else { throw CancellationError() }
+        let remaining = ContinuousClock.now.duration(to: deadline).seconds
+        guard remaining > 0 else { throw URLError(.timedOut) }
+        do {
+          data = try await api.trialPluginRequest(.open, body: body, credential: offer.credential, timeout: min(5, remaining))
+          break
+        } catch APIError.httpStatus(409, _, let after?) {
+          let delay = max(1, after.timeIntervalSinceNow)
+          guard delay < ContinuousClock.now.duration(to: deadline).seconds else { throw URLError(.timedOut) }
+          try await Task.sleep(for: .seconds(delay))
+        }
+      }
     }
     let receipt = try JSONDecoder().decode(Receipt.self, from: data)
     let expires = Date(timeIntervalSince1970: Double(receipt.expires_at))
@@ -338,9 +356,30 @@ final class TrialTicketSession {
     self.lease = lease
   }
 
+  func bind(_ playback: TrialPlayback) {
+    playback.player.trialRenewal = { [weak self, weak playback] sent in
+      guard let self, let playback, sent["X-Trial-Ticket"] == self.lease.stream.ticket else { return }
+      if let retry = playback.renewalRetry, retry > .now {
+        playback.player.deferTrialReaderForTransfer()
+        return
+      }
+      try? await self.refresh(playback)
+    }
+  }
+
   func refresh(_ playback: TrialPlayback) async throws {
     guard !stopped, playback.player.trialRead == nil else { throw CancellationError() }
-    if let request { return try await request.value }
+    if let request {
+      try await request.value
+      if playback.renewalRetry != nil { playback.player.deferTrialReaderForTransfer() }
+      return
+    }
+    // 原票过期后不能再续，也不能用它读数据。仅允许用 MP 登录身份核对已整理文件。
+    if lease.supportsHandoff, lease.expires <= Date() {
+      guard lease.expires.timeIntervalSinceNow > -45 else { throw URLError(.timedOut) }
+      playback.deferRenewalForTransfer()
+      return
+    }
     let operation = Task { @MainActor in
       do {
         let next = try await TrialStreamClient.open(api, offer: offer, renewing: lease)

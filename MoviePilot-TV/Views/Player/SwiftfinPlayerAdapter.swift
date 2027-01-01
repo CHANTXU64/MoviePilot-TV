@@ -380,7 +380,7 @@ final class MediaSession {
     var item = BaseItemDto(id: nil)
     item.name = title
     playbackItem = MediaPlayerItem(baseItem: item, source: ServerMediaSource(id: "trial"),
-      player: trial.player, startSeconds: 0)
+      player: trial.player, startSeconds: 0, trial: trial)
   }
 
   func selectTextStyle(_ style: SubtitleTextStyle, trackID: Int) -> Bool {
@@ -504,6 +504,10 @@ final class MediaSession {
 
   var canControlPlayback: Bool {
     (state == .preparing || state == .playback) && playbackState.isReady
+  }
+
+  var canChangeTracks: Bool {
+    canControlPlayback && (trial == nil || (trial?.state == .playing && enginePlayer.isPlaybackReady))
   }
 
   var canSeek: Bool {
@@ -1229,7 +1233,7 @@ final class MediaSession {
       }
       let seconds = enginePlayer.duration
       if seconds.isFinite, seconds > 0 { next.duration = .seconds(seconds) }
-      if let picture = enginePlayer.trialClock?.picture, picture.isFinite, picture > observedPosition.seconds {
+      if let picture = enginePlayer.trialProgressClock?.picture, picture.isFinite, picture > observedPosition.seconds {
         publishPosition(.seconds(picture))
       }
     }
@@ -1398,6 +1402,7 @@ final class MediaPlayerItem {
   var configuration = MediaPlaybackConfiguration()
 
   @ObservationIgnored private let player: AetherPlayer
+  private let trial: TrialPlayback?
   /// 字幕关闭时记住的轨道；nil 表示还没选过，打开时用默认轨道。
   private var disabledSubtitleTrackIndex: Int? {
     get { player.disabledSubtitleTrackID }
@@ -1417,8 +1422,9 @@ final class MediaPlayerItem {
 
   init(
     baseItem: BaseItemDto, source: ServerMediaSource, player: AetherPlayer, startSeconds: Double,
-    previous: MediaPlayerItem? = nil
+    previous: MediaPlayerItem? = nil, trial: TrialPlayback? = nil
   ) {
+    self.trial = trial
     self.baseItem = baseItem
     mediaSource = PlaybackMediaSourceInfo(source: source)
     versionID = source.id
@@ -1471,7 +1477,7 @@ final class MediaPlayerItem {
     subtitleOffset = .zero
   }
 
-  private var canSelectTracks: Bool { player.isPlaybackReady }
+  private var canSelectTracks: Bool { player.isPlaybackReady && (trial == nil || trial?.state == .playing) }
 
   private func stream(for track: PlayerTrack, offset: Int, type: MediaStreamType) -> MediaStream {
     MediaStream(

@@ -4673,6 +4673,25 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }
   }
 
+  func testStreamOfferKeepsMatchedDoubanDownloadIdentity() async throws {
+    let media = MediaInfo(tmdb_id: 91, douban_id: "3500", source: "douban", title: "试看测试", type: "电视剧")
+    let sleeper = ScriptedSleeper(polls: [.run {
+      FakeMoviePilot.shared.finishSearch(submitted: true, mediaSource: "douban", mediaID: "3500")
+    }, .suspend])
+    try await withService(sleep: sleeper.sleep, media: media) { api, service, _, request in
+      api.settingsForTesting?.BACKEND_VERSION = "v3.4.1"
+      await service.detectStreaming()
+      let page = try await openPage(service, request)
+      defer { page.cancel() }
+      _ = await service.start(request)
+      try await waitUntil { service.streamOffer(request.key) != nil }
+      let offer = try XCTUnwrap(service.streamOffer(request.key))
+      XCTAssertEqual(offer.target.media_source, "douban")
+      XCTAssertEqual(offer.target.media_id, "3500")
+      XCTAssertTrue(service.snapshot(key: request.key, seasonKey: request.seasonKey).canStreamEarly)
+    }
+  }
+
   func testStreamOfferExpiresAcrossPlaybackAndPageAbsenceButNotDuringOpen() async throws {
     let clock = ClockBox()
     let sleeper = ScriptedSleeper(polls: [.run { FakeMoviePilot.shared.finishSearch(submitted: true) }, .suspend])
@@ -5653,7 +5672,7 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   func finishSearch(
     submitted: Bool, state: String = "completed", recordsHistory: Bool = true,
     season: Int = 2, episodeNumber: Int = 5, seasonEpisode: String = "S02 E05",
-    confirmedDownloaders: [String]? = ["fixture-client"]
+    confirmedDownloaders: [String]? = ["fixture-client"], mediaSource: String = "tmdb", mediaID: String = "91"
   ) {
     lock.withLock {
       batchState = state
@@ -5670,7 +5689,7 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
         ]
       }
       history.insert([
-        "id": 2, "title": "MP 识别标题", "media_source": "tmdb", "media_id": "91",
+        "id": 2, "title": "MP 识别标题", "media_source": mediaSource, "media_id": mediaID,
         "seasons": String(format: "S%02d", season), "episodes": String(format: "E%02d", episodeNumber),
         "download_hash": "target-hash", "date": "2026-11-21 12:05:00",
         "note": note,

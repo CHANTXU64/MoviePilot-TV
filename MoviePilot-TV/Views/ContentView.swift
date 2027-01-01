@@ -415,8 +415,9 @@ struct TrialStreamDetection: View {
         guard !Task.isCancelled else { return }
         await api.sessionScope.episodeTrial.detectStreaming()
       }
-      .onChange(of: inSettings) { _, selected in
-        if selected { Task { await api.sessionScope.episodeTrial.detectStreaming() } }
+      .task(id: inSettings) {
+        guard inSettings, !Task.isCancelled else { return }
+        await api.sessionScope.episodeTrial.detectStreaming()
       }
   }
 }

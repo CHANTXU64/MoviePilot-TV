@@ -44,6 +44,7 @@ final class TrialPlayback {
   func deferRenewalForTransfer() {
     guard !stopped, player.trialRead == nil else { return }
     renewalRetry = .now.advanced(by: .seconds(5))
+    player.deferTrialReaderForTransfer()
   }
 
   func useTrialFile(_ read: @escaping ProtectedVideoReader.TrialRead) {
@@ -143,7 +144,7 @@ final class TrialPlayback {
           state = .playing
         }
         guard !player.isSeeking else { lastPicture = nil; continue }
-        guard let clock = player.trialClock else { continue }
+        guard let clock = player.trialProgressClock else { continue }
         let picture = Int64((clock.picture * 1000).rounded(.down))
         if !paused { quality.picture(clock.picture) }
         if let pausedSince {
@@ -156,7 +157,7 @@ final class TrialPlayback {
           continue
         }
         if let previous = lastPicture, picture > previous {
-          if picture - previous < 1000 { budget.advance(by: picture - previous) }
+          if picture - previous < 1000, player.trialClock != nil { budget.advance(by: picture - previous) }
           lastAdvance = .now
         } else if lastPicture == nil { lastAdvance = .now }
         lastPicture = picture
@@ -182,7 +183,8 @@ final class TrialPlayback {
           continue
         }
         state = .waiting
-        if relocation == nil, wait.reason == .pending, budget.remainingMS > 0, !attemptedOffsets.contains(wait.offset) {
+        if relocation == nil, wait.reason == .pending, player.trialClock != nil,
+          budget.remainingMS > 0, !attemptedOffsets.contains(wait.offset) {
           try await consider(wait, bufferedMS: Int64((clock.buffered * 1000).rounded(.down)))
         } else if lastAdvance.duration(to: .now) >= (player.trialVideoRoute == .loopback ? .seconds(6) : .seconds(20)) {
           // 回环分段请求早于画面停止发出。先退出载入，避开 AVPlayer 对长期未完成分段的恢复。
@@ -226,6 +228,7 @@ final class TrialPlayback {
     player.setTrialMuted(true)
     player.load(stream.payload, startTime: Double(target) / 1000, selection: selection, restarting: settings)
     let started = ContinuousClock.now
+    var firstLanded: Int64?
     while started.duration(to: .now) < .seconds(8) {
       try await Task.sleep(for: .milliseconds(50))
       guard !stopped else { return }
@@ -234,7 +237,14 @@ final class TrialPlayback {
         player.selectedAudioTrackID == audio, let clock = player.trialClock else { continue }
       let landed = Int64((clock.picture * 1000).rounded(.up))
       guard landed >= target else { continue }
-      guard budget.commit(from: anchor, to: landed) else { break }
+      // 首个真实落点决定少看了多久。确认之后又有新画面才解除静音，不能把静帧算作恢复。
+      guard let firstLanded else {
+        guard budget.allows(from: anchor, to: landed) else { break }
+        firstLanded = landed
+        continue
+      }
+      guard landed > firstLanded else { continue }
+      guard landed - firstLanded <= 500, budget.commit(from: anchor, to: firstLanded) else { break }
       lastPicture = landed
       lastAdvance = .now
       state = .playing
@@ -262,6 +272,10 @@ final class TrialPlayback {
           if stream.ticket == sent { await player.trialRenewal?(["X-Trial-Ticket": sent]) }
           try Task.checkCancellation()
           guard !stopped, player.trialRead == nil else { return nil }
+          if stream.ticket == sent, renewalRetry != nil {
+            observe(.gone)
+            return 1
+          }
           guard stream.ticket != sent else { throw error }
           challenged = true
           return try await stream.retryDelay(at: offset, minimum: minimum, timeout: timeout, onWait: observe)

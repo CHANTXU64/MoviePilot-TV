@@ -989,6 +989,7 @@ final class AetherPlayer {
 
   var trialWait: ProtectedVideoReader.TrialWait? { active.videoReader?.trialWait }
   var nextTrialOffset: Int64? { active.videoReader?.nextTrialOffset }
+  func deferTrialReaderForTransfer() { active.videoReader?.deferTrialReaderForTransfer() }
   @ObservationIgnored var trialRead: ProtectedVideoReader.TrialRead? {
     didSet {
       if let trialRead { active.videoReader?.useTrialFile(trialRead) }
@@ -996,6 +997,17 @@ final class AetherPlayer {
   }
   var trialVideoRoute: VideoRoute { active.videoRoute }
   func setTrialMuted(_ muted: Bool) { engine.volume = muted ? 0 : 1 }
+  // 缓冲、进度和重开使用从片头开始的显示时间。只有可确认的同轴画面允许自动跳过。
+  var trialProgressClock: (picture: Double, buffered: Double)? {
+    guard active.hasFirstFrame, !active.isSeeking else { return nil }
+    return trialClock ?? Self.trialDisplayClock(position: position, buffered: engine.clock.bufferedPosition)
+  }
+
+  static func trialDisplayClock(position: Double, buffered: Double) -> (picture: Double, buffered: Double)? {
+    guard position.isFinite, position >= 0, position < Double(Int64.max / 1000) else { return nil }
+    return (position, buffered.isFinite ? max(position, buffered) : position)
+  }
+
   var trialClock: (picture: Double, buffered: Double)? {
     guard active.hasFirstFrame, !active.isSeeking, engine.sourceTimeFollowsPicture else { return nil }
     let picture = engine.clock.sourceTime

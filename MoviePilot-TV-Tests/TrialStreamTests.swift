@@ -646,11 +646,29 @@ extension TrialStreamTests {
     let resumeMS: Int64
   }
 
-  private func samples() throws -> [(Movie, Data)] {
+  private func sampleDirectory() throws -> URL {
     let folder = ProcessInfo.processInfo.environment["MPTV_TRIAL_FIXTURES"].map { URL(fileURLWithPath: $0) }
     guard let dir = folder ?? Bundle(for: Self.self).url(forResource: "TrialOffline", withExtension: "bundle") else {
       throw XCTSkip("先用 scripts/trial-fixtures.py 生成本地断供样本")
     }
+    return dir
+  }
+
+  func testNonzeroPresentationOriginStillWaitsAndResumes() async throws {
+    let dir = try sampleDirectory()
+    let file = dir.appendingPathComponent("offset.json")
+    guard FileManager.default.fileExists(atPath: file.path) else { throw XCTSkip("用 trial-fixtures.py 重新生成带起始偏移的样本") }
+    let movie = try JSONDecoder().decode(Movie.self, from: Data(contentsOf: file))
+    let data = try Data(contentsOf: dir.appendingPathComponent(movie.name))
+    let fixture = TrialFixture(data, missing: movie.offset..<(movie.offset + movie.length))
+    let server = try await PlaybackHTTPFixture.start(responseForRequest: fixture.respond)
+    defer { server.cancel() }
+    try await play(movie, stream: source(server, size: Int64(data.count)), fixture: fixture,
+      hold: 8, checkPause: false)
+  }
+
+  private func samples() throws -> [(Movie, Data)] {
+    let dir = try sampleDirectory()
     let manifest = try Data(contentsOf: dir.appendingPathComponent("samples.json"))
     let movies = try JSONDecoder().decode([Movie].self, from: manifest)
     XCTAssertEqual(movies.count, 4)
@@ -966,6 +984,70 @@ extension TrialStreamTests {
     XCTAssertEqual(opens.withLock { $0 }, 2)
   }
 
+  func testOpeningWaitsOnlyForExplicitForecastRetry() async throws {
+    let persistence = APIServicePersistenceSnapshot.capture()
+    defer { persistence.restore() }
+    for retry in [false, true] {
+      let fixture = TrialFixture(Data(0...63), missing: 0..<1)
+      let opens = OSAllocatedUnfairLock(initialState: 0)
+      let server = try await PlaybackHTTPFixture.start { request in
+        if request.contains("/open "), opens.withLock({ $0 += 1; return $0 == 1 }) {
+          let hint = retry ? "Retry-After: 1\r\n" : ""
+          return Data("HTTP/1.1 409 Conflict\r\n\(hint)Content-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+        }
+        return fixture.respond(request)
+      }
+      defer { server.cancel() }
+      let target = TrialStreamClient.Target(history_id: 8, subscription_id: 9, created_at: "2026-01-01 10:00:00",
+        media_source: "themoviedb", media_id: "1", season: 1, episode: 4, episode_group: nil, downloader: "fixture")
+      do {
+        let session = try await openTransfer(port: XCTUnwrap(server.port?.rawValue), target: target,
+          source: "sample", size: 64)
+        session.cancel()
+        XCTAssertTrue(retry)
+      } catch APIError.httpStatus(409, _, _) {
+        XCTAssertFalse(retry)
+      }
+      XCTAssertEqual(opens.withLock { $0 }, retry ? 2 : 1)
+    }
+  }
+
+  func testUnauthorizedRangeWithGoneRenewalWaitsForHandoff() async throws {
+    let persistence = APIServicePersistenceSnapshot.capture()
+    defer { persistence.restore() }
+    let (_, data) = try XCTUnwrap(samples().first { $0.0.name == "head.mp4" })
+    let fixture = TrialFixture(data, missing: 0..<data.count)
+    let opens = OSAllocatedUnfairLock(initialState: 0)
+    let server = try await PlaybackHTTPFixture.start { request in
+      if request.contains("/open "), opens.withLock({ $0 += 1; return $0 > 1 }) {
+        return Data("HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+      }
+      if request.contains("/stream ") {
+        return Data("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+      }
+      return fixture.respond(request)
+    }
+    defer { server.cancel() }
+    let target = TrialStreamClient.Target(history_id: 8, subscription_id: 9, created_at: "2026-01-01 10:00:00",
+      media_source: "themoviedb", media_id: "1", season: 1, episode: 4, episode_group: nil, downloader: "fixture")
+    let session = try await openTransfer(port: XCTUnwrap(server.port?.rawValue), target: target,
+      source: "sample", size: Int64(data.count))
+    let playback = TrialPlayback(stream: session.lease.stream)
+    session.bind(playback)
+    let task = Task { await playback.run() }
+    defer { session.cancel(); task.cancel(); playback.stop() }
+    for _ in 0..<100 where playback.transferOffset == nil { try await Task.sleep(for: .milliseconds(30)) }
+    XCTAssertEqual(playback.transferOffset, 0)
+    XCTAssertEqual(opens.withLock { $0 }, 2)
+    try await session.maintain(playback)
+    XCTAssertNil(playback.player.trialRead)
+    try await session.maintain(playback)
+    XCTAssertNotNil(playback.player.trialRead)
+    for _ in 0..<120 where playback.player.position < 0.25 { try await Task.sleep(for: .milliseconds(50)) }
+    XCTAssertGreaterThan(playback.player.position, 0.2)
+    XCTAssertEqual(playback.state, .playing)
+  }
+
   func testRenewalDetectsMoveBeforeNextRangeAndKeepsPause() async throws {
     let persistence = APIServicePersistenceSnapshot.capture()
     defer { persistence.restore() }
@@ -1006,6 +1088,13 @@ extension TrialStreamTests {
     XCTAssertNotEqual(playback.state, .failed)
     XCTAssertTrue(playback.paused)
     XCTAssertEqual(playback.budget.count, 0)
+  }
+
+  func testDisplayClockCanWaitWithoutAlignedSourceTime() {
+    XCTAssertEqual(AetherPlayer.trialDisplayClock(position: 8, buffered: 9)?.picture, 8)
+    XCTAssertEqual(AetherPlayer.trialDisplayClock(position: 8, buffered: .nan)?.buffered, 8)
+    XCTAssertNil(AetherPlayer.trialDisplayClock(position: .infinity, buffered: 11))
+    XCTAssertNil(AetherPlayer.trialDisplayClock(position: -1, buffered: 11))
   }
 
   func testSingleWaitAcrossPauseExcludesOnlyPausedTime() {
@@ -1456,6 +1545,7 @@ extension TrialStreamTests {
     organized: ProtectedVideoReader.TrialRead? = nil) async throws {
     let playback = TrialPlayback(stream: stream, trackStore: trackStore ?? .disabled)
     playback.player.trialRead = organized
+    session?.bind(playback)
     let screen = MediaSession(trial: playback, title: "缺块恢复") { _ in }
     let close = try presentTrial(playback, screen: screen)
     defer { close() }
@@ -1506,6 +1596,7 @@ extension TrialStreamTests {
         XCTAssertGreaterThan(screen.runtime ?? .zero, .seconds(20))
         XCTAssertFalse(screen.isWaitingForFirstFrame)
         XCTAssertFalse(screen.canSeek)
+        XCTAssertFalse(screen.canChangeTracks)
         XCTAssertLessThanOrEqual(player.position, 10.75, "断供时不能让时钟继续空走")
         if checkPause { playback.setPaused(true) }
         let fixture = try XCTUnwrap(fixture)

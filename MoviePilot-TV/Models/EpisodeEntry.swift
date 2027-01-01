@@ -17,6 +17,7 @@ nonisolated struct EpisodeTrialSnapshot: Equatable, Sendable {
   /// 刚按下「试看」、服务还没给出结果（要先查下载、订阅和媒体库，再建订阅、补搜，可能要几秒）。
   var isStarting = false
   var streamID: UUID?
+  var canStreamEarly = false
 
   init(
     progress: EpisodeTrialProgress? = nil, subscriptionID: Int? = nil, isFollowingDownload: Bool = false,
@@ -551,7 +552,8 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
       return "正在搜索资源，找到后还要下载、整理和入库才能播放"
     case .downloading:
       let percent = trialIndicator(trial)?.percentageText.map { " \($0)" } ?? ""
-      return "正在下载\(percent)，可提前播放时会显示「边下边播」"
+      return trial.canStreamEarly ? "正在下载\(percent)，可提前播放时会显示「边下边播」"
+        : "正在下载\(percent)，下完还要整理和入库才能播放"
     case .downloadingResource:
       let percent = trialIndicator(trial)?.percentageText.map { "已下载 \($0)" } ?? "正在下载"
       return "资源包\(percent)，下完还要整理和入库才能播放"

@@ -240,8 +240,6 @@ private struct EpisodeBrowser: View {
   )?
   /// 面板关掉后要做的事：全屏播放器不能叠在面板上起播，先关面板再播。
   @State private var afterPanelDismiss: (() -> Void)?
-  @State private var streamOffer: TrialStreamClient.Offer?
-  @State private var streamReturnEpisode: MoviePilotEpisode?
   /// 按下「试看」到服务给出结果之间的集（试看键），期间再按不重复发起。
   @State private var startingTrials: Set<String> = []
   /// 试看时发现自动添加的试看规则组被删了，弹窗说明一次。
@@ -615,15 +613,6 @@ private struct EpisodeBrowser: View {
       } else if let previous, let state = currentAvailability(season: previous.seasonNumber),
         state.load.isReading || state.load.blocksControls {
         group.availabilityUpdates += 1
-      }
-    }
-    .fullScreenCover(item: $streamOffer, onDismiss: restoreTrialFocus) { offer in
-      TrialPlayerView(api: apiService, service: trial, offer: offer) { failed in
-        guard streamOffer?.id == offer.id else { return }
-        streamOffer = nil
-        if failed, apiService.isSessionUnchanged(from: offer.snapshot) {
-          notificationManager.show(message: "暂时无法边下边播，仍会继续跟踪入库", type: .info)
-        }
       }
     }
     .sheet(item: $panelEpisode, onDismiss: runAfterPanelDismiss) { episode in
@@ -1058,19 +1047,13 @@ private struct EpisodeBrowser: View {
   }
 
   private func presentStream(_ episode: MoviePilotEpisode, id: UUID) {
-    guard streamOffer == nil, allowsRequests, entry(for: episode)?.primaryAction == .stream(id),
+    guard allowsRequests, entry(for: episode)?.primaryAction == .stream(id),
       let key = trialKey(for: episode), let offer = trial.streamOffer(key), offer.id == id,
       apiService.isSessionUnchanged(from: offer.snapshot) else { return }
-    streamReturnEpisode = episode
-    streamOffer = offer
-  }
-
-  private func restoreTrialFocus() {
-    if let episode = streamReturnEpisode, case .episodes(let episodes) = rowContent,
-      episodes.contains(where: { $0.id == episode.id }) {
-      focus = .episode(episode.id)
-    }
-    streamReturnEpisode = nil
+    let coordinator = apiService.sessionScope.playbackCoordinator
+    playbackFocusHandoff.play(
+      returningTo: .episode(ownerID: focusOwnerID, seriesID: tmdbID, id: episode.id), on: coordinator
+    ) { coordinator.playTrial(offer) }
   }
 
   private func runAfterPanelDismiss() {

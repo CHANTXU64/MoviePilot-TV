@@ -71,6 +71,8 @@ final class EpisodeTrialService: ObservableObject {
   @Published private(set) var streamDetection: TrialStreamClient.Detection = .unknown
   private var detection: (credential: UUID, task: Task<Void, Never>)?
   private var detectedCredential: UUID?
+  private var detectedDownloaders: [String] = []
+  @Published private var streamCandidates: [String: TrialStreamClient.Target] = [:]
   private var episodeMinutes: [String: Int] = [:]
   // 插件超过 20 秒没有采样会重新观察。给状态请求和打开留出余量，短暂切换卡片和面板时复用入口。
   private final class CheckedStreamOffer {
@@ -212,6 +214,8 @@ final class EpisodeTrialService: ObservableObject {
     var fromSharedLookup: Bool? = nil
     /// 旧回执没有历史主键，仍按原流程跟踪入库。
     let historyID: Int?
+    let mediaSource: String?
+    let mediaID: String?
     let hash: String
     let title: String?
     let date: String?
@@ -226,6 +230,8 @@ final class EpisodeTrialService: ObservableObject {
       guard let hash = record.download_hash else { return nil }
       self.hash = hash
       historyID = record.id > 0 ? record.id : nil
+      mediaSource = record.media_source
+      mediaID = record.media_id
       title = record.title
       date = record.date
       let confirmed = record.note?.confirmed_selection?.downloaderNames
@@ -474,7 +480,12 @@ final class EpisodeTrialService: ObservableObject {
       return
     }
     detection?.task.cancel()
-    streamClient.reset()
+    if detectedCredential != credential {
+      detectedDownloaders = []
+      streamCandidates.removeAll()
+      streamClient.reset()
+    }
+    // 设置页可显示检查中。同一账号的集卡片保留上次确认的资格，直到复检返回。
     streamDetection = .checking
     let task = Task { [weak self] in
       // 用户刚升级服务器或更换版本时，旧的已确认版本也要重读。
@@ -489,8 +500,14 @@ final class EpisodeTrialService: ObservableObject {
         streamDetection = .unknown
         return
       }
+      let checked = TrialStreamClient.restriction(api) ?? result
+      let names: [String] = if case .available(let names) = checked { names } else { [] }
+      let unchanged = detectedCredential == credential && detectedDownloaders == names
+      streamClient.reset(keepingUnsupported: unchanged && !refreshVersion)
+      if !unchanged { streamCandidates.removeAll() }
       detectedCredential = credential
-      streamDetection = TrialStreamClient.restriction(api) ?? result
+      detectedDownloaders = names
+      streamDetection = checked
       for key in Array(streamOffers.keys) where key != streamingKey && streamOffer(key) == nil {
         streamOffers[key] = nil
       }
@@ -508,17 +525,28 @@ final class EpisodeTrialService: ObservableObject {
       let history = receipt.historyID, let name = receipt.downloader, !name.isEmpty
     else { return nil }
     if !opening {
-      guard detectedCredential == api.session.credentialID, case .available(let names) = streamDetection,
-        names.contains(name) else { return nil }
+      guard detectedCredential == api.session.credentialID, detectedDownloaders.contains(name) else { return nil }
     }
     switch progress[key] {
     case .downloading, .waitingForOrganization, .organizing, .waitingForLibrary: break
     default: return nil
     }
     let target = observation.target
+    // MP 校验的是命中的下载记录。仅老回执缺少来源时沿用原来的 TMDB 回退。
+    let source: String
+    let mediaID: String
+    if let rawSource = receipt.mediaSource, let rawID = receipt.mediaID {
+      guard let identity = MediaIdentifier.resolve(source: rawSource, mediaId: rawID),
+        target.identities.contains(identity) else { return nil }
+      source = rawSource
+      mediaID = rawID
+    } else {
+      guard receipt.mediaSource == nil, receipt.mediaID == nil else { return nil }
+      source = target.tmdbID == nil ? target.source : "themoviedb"
+      mediaID = target.tmdbID.map(String.init) ?? target.mediaId
+    }
     return .init(history_id: history, subscription_id: id, created_at: created,
-      media_source: target.tmdbID == nil ? target.source : "themoviedb",
-      media_id: target.tmdbID.map(String.init) ?? target.mediaId, season: target.season,
+      media_source: source, media_id: mediaID, season: target.season,
       episode: target.episodeNumber, episode_group: target.episodeGroup, downloader: name)
   }
 
@@ -533,12 +561,15 @@ final class EpisodeTrialService: ObservableObject {
     guard streamingKey != key, visiblePages[key]?.isEmpty == false else { return }
     guard let api, let target = streamTarget(key) else {
       if streamOffers[key] != nil { streamOffers[key] = nil }
+      if streamCandidates[key] != nil { streamCandidates[key] = nil }
       return
     }
     let checkedAt = now()
-    streamClient.poll(api, key: key, target: target, episodeMinutes: episodeMinutes[key]) { [weak self] offer in
+    streamClient.poll(api, key: key, target: target, episodeMinutes: episodeMinutes[key]) { [weak self] offer, supported in
       guard let self, self.streamingKey != key, self.visiblePages[key]?.isEmpty == false,
         self.streamTarget(key) == target else { return }
+      let candidate = supported ? target : nil
+      if self.streamCandidates[key] != candidate { self.streamCandidates[key] = candidate }
       guard let offer else {
         if self.streamOffers[key] != nil { self.streamOffers[key] = nil }
         return
@@ -681,7 +712,10 @@ final class EpisodeTrialService: ObservableObject {
     var snapshot = EpisodeTrialSnapshot(
       key: key, seasonKey: seasonKey, progress: progress, endings: endings, credentials: credentials,
       followedDownloads: followedDownloads)
-    if !snapshot.isCancelRequested { snapshot.streamID = streamOffer(key)?.id }
+    if !snapshot.isCancelRequested {
+      snapshot.streamID = streamOffer(key)?.id
+      if let candidate = streamCandidates[key] { snapshot.canStreamEarly = streamTarget(key) == candidate }
+    }
     return snapshot
   }
 
@@ -819,6 +853,7 @@ final class EpisodeTrialService: ObservableObject {
     detection = nil
     streamClient.reset()
     streamOffers.removeAll()
+    streamCandidates.removeAll()
     adminProxyUpdates = nil
     for run in seasonRuns.values { run.task.cancel() }
     seasonRuns.removeAll()

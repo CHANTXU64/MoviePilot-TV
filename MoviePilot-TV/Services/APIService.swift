@@ -1026,9 +1026,8 @@ class APIService: ObservableObject {
     guard TrialStreamClient.eligible(self), session.credentialID == credential else { throw CancellationError() }
     // 整理交接至多带 100 万个 BT v1 分片的 Base64 摘要。
     let limit = route == .handoff ? 27 * 1024 * 1024 : (route == .installed ? 4 * 1024 * 1024 : 64 * 1024)
-    guard case .body(let data) = result, data.count <= limit else {
-      throw APIError.authenticationChallenge(statusCode: 403, message: nil)
-    }
+    let data = try result.bodyWithoutRecovery()
+    guard data.count <= limit else { throw APIError.invalidResponse("边下边播响应过大") }
     return data
   }
 
@@ -1236,7 +1235,7 @@ class APIService: ObservableObject {
   private static func httpError(_ response: HTTPURLResponse, payload: ErrorPayload?, isTrialOpen: Bool = false) -> APIError {
     .httpStatus(
       statusCode: response.statusCode, message: payload?.localizedMessage,
-      retryAfter: response.statusCode == 429 || (isTrialOpen && response.statusCode == 503) ? retryDate(response) : nil)
+      retryAfter: response.statusCode == 429 || (isTrialOpen && [409, 503].contains(response.statusCode)) ? retryDate(response) : nil)
   }
 
   private struct ErrorPayload: Decodable {

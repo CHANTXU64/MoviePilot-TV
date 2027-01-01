@@ -353,6 +353,22 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
     }
   }
 
+  /// 续票遇到整理冲突时没有新请求头。主读取原位等待，交接成功由 useTrialFile 唤醒。
+  func deferTrialReaderForTransfer() {
+    condition.withLock {
+      guard source.trialLength != nil, source.headers != nil, source.trialRead == nil else { return }
+      for reader in source.readers.allObjects where !reader.closed {
+        guard reader.readRole == PlaybackSourceSample.protectedRead,
+          case .renewing(let sent, _) = reader.state, sent == source.headers else { continue }
+        reader.waiting = TrialWait(reason: .gone, offset: reader.position, previous: reader.waiting)
+        reader.retriedAuthorization = false
+        reader.state = .waitingForTrial(until: Date().addingTimeInterval(1))
+      }
+      source.renewal = nil
+      condition.broadcast()
+    }
+  }
+
   /// 当前已收下的字节仍有效。所有游标在耗尽自己的缓冲后改读同一个已确认的整理文件。
   func useTrialFile(_ read: @escaping TrialRead) {
     condition.withLock {

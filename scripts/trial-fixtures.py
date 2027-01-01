@@ -19,6 +19,9 @@ def make(directory, name, codec):
                          "2\n00:00:14,500 --> 00:00:18,000\nAfter gap\n", encoding="utf-8")
     mp4 = video.suffix == ".mp4"
     options = (["-preset", "ultrafast", "-sc_threshold", "0"] if codec == "libx264" else ["-bf", "0"])
+    shift = 3 if name == "offset.mp4" else 0
+    if shift:
+        options.extend(["-output_ts_offset", str(shift)])
     if name == "head.mp4":
         options.extend(["-movflags", "+faststart"])
     subprocess.run([
@@ -34,10 +37,10 @@ def make(directory, name, codec):
         "ffprobe", "-loglevel", "error", "-select_streams", "v:0", "-show_packets",
         "-show_entries", "packet=pts_time,pos,size,flags", "-of", "json", str(video),
     ]))["packets"]
-    hole = next(p for p in packets if float(p["pts_time"]) >= 10.5 and "K" not in p["flags"])
-    target = next(p for p in packets if "K" in p["flags"] and float(p["pts_time"]) >= 13.9)
+    hole = next(p for p in packets if float(p["pts_time"]) >= 10.5 + shift and "K" not in p["flags"])
+    target = next(p for p in packets if "K" in p["flags"] and float(p["pts_time"]) >= 13.9 + shift)
     return dict(name=name, offset=int(hole["pos"]), length=int(hole["size"]),
-                resumeMS=round(1000 * float(target["pts_time"])))
+                resumeMS=round(1000 * (float(target["pts_time"]) - shift)))
 
 
 def main():
@@ -49,6 +52,8 @@ def main():
         ("head.mp4", "libx264"), ("tail.mp4", "libx264"),
         ("native.mkv", "libx264"), ("software.mkv", "mpeg4"),
     ]]
+    offset = make(directory, "offset.mp4", "libx264")
+    (directory / "offset.json").write_text(json.dumps(offset), encoding="utf-8")
     manifest = json.dumps(samples, indent=2)
     (directory / "samples.json").write_text(manifest, encoding="utf-8")
     print(manifest)

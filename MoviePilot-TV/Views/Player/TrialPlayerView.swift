@@ -9,6 +9,7 @@ struct TrialPlayerView: View {
   @Environment(\.scenePhase) private var phase
   @State private var playback: TrialPlayback?
   @State private var exited = false
+  @State private var active = false
   @State private var renewal: Task<Void, Never>?
   @State private var tickets: TrialTicketSession?
   @State private var controls: MediaSession?
@@ -20,7 +21,8 @@ struct TrialPlayerView: View {
     .onChange(of: playback?.state) { _, state in
       if state == .playing { service.timing.mark(offer.key, .streamFirstFrame) }
     }
-    .onChange(of: phase) { _, next in
+    .onChange(of: phase, initial: true) { _, next in
+      active = next == .active
       if next == .background { end() }
       else if next == .inactive { controls?.setPlaybackRequestStatus(status: .paused) }
     }
@@ -47,16 +49,13 @@ struct TrialPlayerView: View {
     do {
       let first = try await TrialStreamClient.open(api, offer: offer)
       try Task.checkCancellation()
-      guard !exited, service.isOpening(offer), phase == .active else { end(); return }
+      guard !exited, service.isOpening(offer), active else { end(); return }
       let current = TrialPlayback(stream: first.stream, trackStore: TrackMemoryStore(accountData: api.accountData))
       playback = current
       controls = MediaSession(trial: current, title: "第 \(offer.target.episode) 集 · 边下边播") { _ in end() }
       let session = TrialTicketSession(api: api, offer: offer, lease: first)
       tickets = session
-      current.player.trialRenewal = { [weak current, weak session] sent in
-        guard let current, let session, sent["X-Trial-Ticket"] == session.lease.stream.ticket else { return }
-        try? await session.refresh(current)
-      }
+      session.bind(current)
       renewal = Task {
         do {
           while !Task.isCancelled, !exited {

@@ -56,7 +56,7 @@ extension VideoPlayer.PlaybackControls.Toolbar {
                 filteredButtons.removeAll(equalTo: .subtitleOffset)
             }
 
-            if mediaSession.playbackItem == nil || !(mediaSession.player is MediaPlayerOffsetProviding) {
+            if mediaSession.trial != nil || mediaSession.playbackItem == nil || !(mediaSession.player is MediaPlayerOffsetProviding) {
                 filteredButtons.removeAll { $0 == .audioOffset || $0 == .subtitleOffset }
             }
 
