@@ -6,6 +6,7 @@ struct DownloadTaskSettingsSheet: View {
   @FocusState private var focus: Field?
   @FocusState private var isReturnFocused: Bool
   @State private var showFailureDetails = false
+  @State private var confirmedWrite: Task<Bool, Never>?
 
   init(target: DownloadTaskTarget, api: APIService) {
     _model = StateObject(wrappedValue: DownloadTaskSettingsViewModel(target: target, api: api))
@@ -13,6 +14,7 @@ struct DownloadTaskSettingsSheet: View {
 
   private enum Field: CaseIterable {
     case download, upload, ratio, time, path, category, tags, trackers
+    case mediaCategory, rename, preview
 
     func help(for target: DownloadTaskTarget) -> String {
       switch self {
@@ -25,6 +27,9 @@ struct DownloadTaskSettingsSheet: View {
       case .category: "更改 qBittorrent 分类可能触发文件移动。"
       case .tags: "追加新标签，多个标签用逗号分隔。"
       case .trackers: "追加 HTTP、HTTPS 或 UDP 地址，多个地址用空格分隔。"
+      case .mediaCategory: "仅用于归类源文件，留空按识别结果归类。"
+      case .rename: "归类时同时修改根目录名，可先查看新名称。"
+      case .preview: "先核对新旧路径，确认后才会移动文件。"
       }
     }
   }
@@ -34,26 +39,32 @@ struct DownloadTaskSettingsSheet: View {
       switch $0 {
       case .ratio, .time, .trackers: model.target.supportsSeeding
       case .category: model.target.supportsCategory
+      case .rename: model.target.isQBittorrent
       default: true
       }
     }
   }
 
   var body: some View {
-    Group {
-      if let action = model.confirmation {
+    settings
+      .task { await model.loadDirectories() }
+      .onDisappear { model.cancelClassificationPreview() }
+      .sheet(item: Binding(
+        get: { model.confirmation },
+        set: { if $0 == nil { model.cancelConfirmation() } }
+      ), onDismiss: finishConfirmation) { action in
         preview(action)
-      } else if model.classifying {
-        classificationOptions
-      } else {
-        settings
       }
-    }
-    .task { await model.loadDirectories() }
-    .sheet(isPresented: $showFailureDetails) {
-      ReadingSheet(title: "操作提示", blocks: [ReadingBlock(model.message ?? "")])
-    }
-    .cancelOnExternalNavigation()
+      .sheet(isPresented: $showFailureDetails) {
+        ReadingSheet(title: "操作提示", blocks: [ReadingBlock(model.message ?? "")])
+      }
+      .cancelOnExternalNavigation()
+  }
+
+  private func finishConfirmation() {
+    guard let write = confirmedWrite else { return }
+    confirmedWrite = nil
+    Task { if await write.value { dismiss() } }
   }
 
   @ViewBuilder private var feedback: some View {
@@ -77,12 +88,12 @@ struct DownloadTaskSettingsSheet: View {
           SheetMessageBlock(message: error, retry: { Task { await model.loadDirectories() } })
         }
         SheetActionButton(title: "保存设置", systemImage: AppSymbol.save, loadingTitle: "正在保存",
-          isLoading: model.busy, closesSheet: model.mustClose) { model.prepareSave() }
-        Button("归类源文件") { model.setClassifying(true) }
-          .disabled(model.busy || model.mustClose)
+          isLoading: model.isWriting, isDisabled: model.isPreviewing, closesSheet: model.mustClose) {
+          Task { if await model.save() { dismiss() } }
+        }
       }
     } row: { field in
-      row(field).disabled(model.busy || model.mustClose)
+      row(field).disabled(model.mustClose || model.isWriting || (model.isPreviewing && field != .preview))
     }
   }
 
@@ -105,35 +116,19 @@ struct DownloadTaskSettingsSheet: View {
       SheetInlineTextField(title: "添加标签", text: $model.draft.tags)
     case .trackers:
       SheetInlineTextField(title: "添加 Tracker", text: $model.draft.trackers, keyboardType: .URL)
-    }
-  }
-
-  private var classificationOptions: some View {
-    SheetCompactPanel {
-      VStack(alignment: .leading, spacing: 20) {
-        Text("归类源文件").font(.headline)
-        Text(model.target.title).lineLimit(3)
-        Text("按识别结果调整下载目录。先查看路径，确认后才会移动文件。")
-          .font(.caption).foregroundStyle(.secondary)
+    case .mediaCategory:
+      VStack(alignment: .leading, spacing: 12) {
+        Text("归类源文件").font(.caption).foregroundStyle(.secondary)
         SheetInlineTextField(title: "媒体分类（可选）", text: $model.mediaCategory)
-          .disabled(model.busy || model.mustClose)
-        if model.target.isQBittorrent {
-          Toggle("同时智能重命名根目录", isOn: $model.rename)
-            .disabled(model.busy || model.mustClose)
-        }
-        feedback
-        SheetActionButton(title: "预览归类", loadingTitle: "正在处理", isLoading: model.busy,
-          closesSheet: model.mustClose) { model.startClassificationPreview() }
-        Button("返回设置", action: returnToSettings).disabled(model.isWriting || model.mustClose)
+      }
+      .padding(.top, 12)
+    case .rename:
+      Toggle("归类时重命名根目录", isOn: $model.rename)
+    case .preview:
+      SheetActionButton(title: "预览归类", loadingTitle: "正在预览", isLoading: model.isPreviewing) {
+        model.startClassificationPreview()
       }
     }
-    .onExitCommand(perform: returnToSettings)
-    .onDisappear { model.cancelClassificationPreview() }
-  }
-
-  private func returnToSettings() {
-    if model.mustClose { dismiss() }
-    else { model.setClassifying(false) }
   }
 
   private func preview(_ action: DownloadTaskSettingsViewModel.Confirmation) -> some View {
@@ -144,7 +139,7 @@ struct DownloadTaskSettingsSheet: View {
     let canConfirm: Bool
     switch action {
     case .save(let patch):
-      title = "确认保存设置"
+      title = "确认下载任务变更"
       canConfirm = true
       if let speed = patch.download_limit { blocks.append(.field("下载限速", speed == 0 ? "不限速" : "\(speed) KB/s")) }
       if let speed = patch.upload_limit { blocks.append(.field("上传限速", speed == 0 ? "不限速" : "\(speed) KB/s")) }
@@ -174,14 +169,15 @@ struct DownloadTaskSettingsSheet: View {
           .focused($isReturnFocused)
         if canConfirm {
           Button("确认执行") {
-            Task { if await model.confirm() { dismiss() } }
+            guard confirmedWrite == nil else { return }
+            confirmedWrite = Task { await model.confirm() }
           }
         }
       }
       .applySheetStyles()
     }
     .defaultFocus($isReturnFocused, true)
-    .onExitCommand { model.cancelConfirmation() }
+    .cancelOnExternalNavigation()
   }
 }
 

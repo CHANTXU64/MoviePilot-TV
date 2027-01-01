@@ -109,8 +109,7 @@ class ReorganizeViewModel: ObservableObject {
   }
 
   var showsReport: Bool {
-    unconfirmed || results.contains { !$0.receipt.items.isEmpty } ||
-      (needsRefresh && errorMessage != nil)
+    unconfirmed || results.contains { !$0.receipt.fullyQueued } || (needsRefresh && errorMessage != nil)
   }
 
   func closeReport() {

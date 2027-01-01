@@ -20,6 +20,7 @@ struct ReorganizeSheet: View {
   @StateObject private var viewModel: ReorganizeViewModel
   @StateObject private var sources: MediaSourceOptionsModel
   @State private var showPreview = false
+  @State private var confirmedSubmission: Task<Bool, Never>?
   @FocusState private var focusedField: ReorganizeSettingField?
   @FocusState private var isStartFocused: Bool
   @FocusState private var isReturnFocused: Bool
@@ -50,18 +51,28 @@ struct ReorganizeSheet: View {
 
   var body: some View {
     Group {
-      if let forms = viewModel.confirmation {
-        confirmation(forms)
-      } else if viewModel.showsReport && !viewModel.isSubmitting {
+      if viewModel.showsReport && !viewModel.isSubmitting {
         report
       } else {
         settings
       }
     }
+    .sheet(isPresented: Binding(
+      get: { viewModel.confirmation != nil },
+      set: { if !$0 { viewModel.cancelConfirmation() } }
+    ), onDismiss: finishConfirmation) {
+      if let forms = viewModel.confirmation { confirmation(forms) }
+    }
     .task { await viewModel.loadConfig() }
     .task(id: viewModel.targetQuery) { await viewModel.loadMatchedTarget() }
     .task { await sources.load() }
     .cancelOnExternalNavigation()
+  }
+
+  private func finishConfirmation() {
+    guard let submission = confirmedSubmission else { return }
+    confirmedSubmission = nil
+    Task { if await submission.value { dismiss() } }
   }
 
   static func confirmationBlocks(
@@ -107,18 +118,17 @@ struct ReorganizeSheet: View {
         Button("返回修改") { viewModel.cancelConfirmation() }
           .focused($isReturnFocused)
         Button("确认清理并入队", role: .destructive) {
-          Task {
-            guard viewModel.confirmation == forms else { return }
-            if await viewModel.submit(background: true), !viewModel.showsReport {
-              dismiss()
-            }
+          guard confirmedSubmission == nil else { return }
+          confirmedSubmission = Task {
+            guard viewModel.confirmation == forms else { return false }
+            return await viewModel.submit(background: true)
           }
         }
       }
       .applySheetStyles()
     }
     .defaultFocus($isReturnFocused, true)
-    .onExitCommand { viewModel.cancelConfirmation() }
+    .cancelOnExternalNavigation()
   }
 
   private var report: some View {

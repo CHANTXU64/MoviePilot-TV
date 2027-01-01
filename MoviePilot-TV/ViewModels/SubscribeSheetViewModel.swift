@@ -254,12 +254,36 @@ class SubscribeSheetViewModel: ObservableObject {
   private static let searchIntervalMinimumVersion = "v3.0.0"
   @Published private(set) var supportsSearchInterval = false
 
+  // 非法输入留在原框里供修改，只有清空才表示恢复系统默认。
+  @Published private var invalidIntervalText: String?
+
+  var searchIntervalText: String {
+    get { invalidIntervalText ?? subscribe.search_interval.map(String.init) ?? "" }
+    set {
+      let text = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+      if text.isEmpty {
+        subscribe.search_interval = nil
+      } else if let hours = Int(text), (1...8760).contains(hours) {
+        subscribe.search_interval = hours
+      } else {
+        invalidIntervalText = newValue
+        return
+      }
+      invalidIntervalText = nil
+    }
+  }
+
+  var searchIntervalError: String? {
+    invalidIntervalText == nil ? nil : "搜索周期请填 1 到 8760 的整数，或留空。"
+  }
+
   var hasUnsupportedIntervalEdit: Bool {
-    !supportsSearchInterval && subscribe.search_interval != original.search_interval
+    !supportsSearchInterval && (invalidIntervalText != nil || subscribe.search_interval != original.search_interval)
   }
 
   func discardUnsupportedIntervalEdit() {
     guard hasUnsupportedIntervalEdit, !isSaving, !mustClose else { return }
+    invalidIntervalText = nil
     subscribe.search_interval = original.search_interval
     if case .failure = saveIssue { saveIssue = nil }
   }
@@ -831,7 +855,7 @@ class SubscribeSheetViewModel: ObservableObject {
   /// 已经保存成功、只是后面的启用或搜索失败时，再调用不会重新保存：设置没改过就只补做没完成的步骤；
   /// 保存后又改了设置，才只写这次的改动。
   func save(from version: BackendVersion? = nil, onSave: ((Subscribe) -> Void)? = nil) async -> Bool {
-    guard !isSaving, !mustClose, !shouldRollbackCreatedSubscription, ownsCurrentSession,
+    guard !isSaving, !mustClose, searchIntervalError == nil, !shouldRollbackCreatedSubscription, ownsCurrentSession,
       createdSubscriptionReceipt == nil || hasPreparedSubscription else { return false }
     let savedDraft = subscribe
     // 本次新建且尚未保存的暂停记录没有历史进度，首次保存只需核对写入协议。

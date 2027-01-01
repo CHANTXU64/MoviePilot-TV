@@ -2114,6 +2114,42 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     check(body, saved)
   }
 
+  func testSearchIntervalInputSavesHoursAndClearsToSystemDefault() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscribeSheetURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscribeSheetURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    let stub = SubscribeSheetURLProtocol.stub
+    await stub.reset()
+    service.baseURLForTesting = "http://subscribe-sheet-tests.local"
+    configureSubscriber(service)
+    let path = "/api/v1/subscribe"
+    await stub.respond(method: "PUT", path: path, json: #"{"success":true}"#)
+    await stub.respond(method: "PUT", path: path + "/", json: #"{"success":true}"#)
+    await stub.respond(method: "POST", path: path + "/search/788", json: #"{"success":true}"#)
+    let editor = SubscribeSheetViewModel(
+      subscribe: Subscribe(id: 788, name: "测试", type: "电影"), apiService: service)
+
+    editor.searchIntervalText = "8761"
+    let invalid = await editor.save()
+    XCTAssertFalse(invalid)
+    let writes = await stub.requestCount(method: "PUT")
+    XCTAssertEqual(writes, 0)
+
+    for text in ["10", ""] {
+      editor.searchIntervalText = text
+      let saved = await editor.save()
+      XCTAssertTrue(saved)
+      var body = await stub.requestBody(method: "PUT", path: path)
+      if body == nil { body = await stub.requestBody(method: "PUT", path: path + "/") }
+      let json = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(body)) as? [String: Any])
+      if text.isEmpty {
+        XCTAssertTrue(json["search_interval"] is NSNull)
+      } else {
+        XCTAssertEqual(json["search_interval"] as? Int, 10)
+      }
+    }
+  }
+
   func testSaveExistingSubscriptionSendsNullForClearedInclude() async throws {
     XCTAssertTrue(APIService.installURLProtocolForTesting(SubscribeSheetURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SubscribeSheetURLProtocol.self) }

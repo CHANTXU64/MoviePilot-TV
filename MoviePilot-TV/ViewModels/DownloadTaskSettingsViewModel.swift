@@ -15,11 +15,14 @@ final class DownloadTaskSettingsViewModel: ObservableObject {
   @Published private(set) var directories: [PickerOption<String>] = []
   @Published private(set) var directoryError: String?
   @Published private(set) var isLoadingDirectories = false
-  @Published private(set) var classifying = false
   @Published private(set) var message: String?
   @Published private var previewTask: Task<Void, Never>?
   @Published private(set) var isWriting = false
-  var busy: Bool { isWriting || previewTask != nil }
+  var isPreviewing: Bool { previewTask != nil }
+  var busy: Bool { isWriting || isPreviewing }
+  private var hasClassificationOptions: Bool {
+    MediaIdentifier.normalizedString(mediaCategory) != nil || (target.isQBittorrent && rename)
+  }
   @Published private(set) var mustClose = false
   @Published private(set) var confirmation: Confirmation?
 
@@ -66,15 +69,25 @@ final class DownloadTaskSettingsViewModel: ObservableObject {
     }
   }
 
-  func prepareSave() {
-    guard !busy, !mustClose, confirmation == nil else { return }
+  /// 普通设置直接提交。路径、任务分类可能移动文件，qB 的做种设置会连带修改其他限制。
+  func save() async -> Bool {
+    guard !busy, !mustClose, confirmation == nil, api.isSessionUnchanged(from: session) else { return false }
     message = nil
     do {
       let patch = try draft.patch(for: target, baseline: baseline)
-      guard !patch.operations.isEmpty else { message = "没有需要保存的修改。"; return }
-      confirmation = .save(patch)
+      guard !patch.operations.isEmpty else {
+        message = hasClassificationOptions ? "请点「预览归类」查看文件将移到哪里。" : "没有需要保存的修改。"
+        return false
+      }
+      if patch.save_path != nil || patch.category != nil
+        || (target.isQBittorrent && (patch.ratio_limit != nil || patch.seeding_time_limit != nil)) {
+        confirmation = .save(patch)
+        return false
+      }
+      return await execute(.save(patch))
     } catch {
       message = error.localizedDescription
+      return false
     }
   }
 
@@ -111,13 +124,6 @@ final class DownloadTaskSettingsViewModel: ObservableObject {
     return task
   }
 
-  func setClassifying(_ enabled: Bool) {
-    guard !isWriting, !mustClose, confirmation == nil, classifying != enabled else { return }
-    if !enabled { cancelClassificationPreview() }
-    message = nil
-    classifying = enabled
-  }
-
   func cancelClassificationPreview() {
     previewTask?.cancel()
     previewTask = nil
@@ -129,6 +135,10 @@ final class DownloadTaskSettingsViewModel: ObservableObject {
   func confirm() async -> Bool {
     guard !busy, !mustClose, let action = confirmation else { return false }
     confirmation = nil
+    return await execute(action)
+  }
+
+  private func execute(_ action: Confirmation) async -> Bool {
     isWriting = true
     defer { isWriting = false }
     guard api.isSessionUnchanged(from: session) else { return false }
@@ -150,7 +160,13 @@ final class DownloadTaskSettingsViewModel: ObservableObject {
           let accepted = Set(receipt.results.filter(\.success).map(\.operation))
           draft.accept(accepted, patch: patch, isQBittorrent: target.isQBittorrent, baseline: &baseline)
           let failed = receipt.results.filter { !$0.success }
-          if failed.isEmpty { return true }
+          if failed.isEmpty {
+            if hasClassificationOptions {
+              message = "任务设置已保存。请点「预览归类」核对文件位置。"
+              return false
+            }
+            return true
+          }
           var pathWarning = ""
           if accepted.contains("save_path") {
             // 路径映射可能让下载器回传另一个表示。只有读到已变更的同一任务才替换基线。

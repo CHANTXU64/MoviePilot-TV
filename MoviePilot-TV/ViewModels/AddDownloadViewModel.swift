@@ -23,7 +23,7 @@ class AddDownloadViewModel: ObservableObject {
   /// 提交时所属的会话已经不是当前会话（换账号、登出重登、权限变化）时显示。
   nonisolated static let sessionChangedMessage = "登录状态或权限已变化，请重新添加下载。"
 
-  // 只有 /download/add 接受手填身份。带 media_in 的 /download/ 直接使用已识别的媒体。
+  // 未关联时可直接手填。已有 media_in 时，修改后要先取回并核对完整媒体。
   @Published var mediaType = ""
   @Published private(set) var mediaSource: MediaSearchSource
   @Published var mediaId: String = ""
@@ -40,10 +40,34 @@ class AddDownloadViewModel: ObservableObject {
     }
   }
 
+  private typealias MediaFields = (source: MediaSearchSource, id: String, type: String)
+  private let defaultMediaSource: MediaSearchSource
+  private var mediaFields: MediaFields { (mediaSource, mediaId, mediaType) }
+  private var checkedFields: MediaFields? {
+    guard let media else { return nil }
+    let identity = media.identity
+    return (
+      MediaSearchSource(videoSource: identity?.source) ?? defaultMediaSource,
+      identity?.mediaId ?? "",
+      ManualMediaSelection.typeName(for: media) ?? ""
+    )
+  }
+
+  var needsMediaCheck: Bool {
+    guard let checkedFields else { return false }
+    return mediaFields != checkedFields
+  }
+
+  private func resetMediaFields() {
+    guard let checkedFields else { return }
+    (mediaSource, mediaId, mediaType) = checkedFields
+    errorMessage = nil
+  }
+
   func restoreMedia() {
     guard !isSubmitting else { return }
     replacement = nil
-    errorMessage = nil
+    resetMediaFields()
   }
 
   enum ReplacementError: String, LocalizedError {
@@ -66,15 +90,19 @@ class AddDownloadViewModel: ObservableObject {
   }
 
   /// 完整替换 media_in，避免旧季号、剧集组或其他来源的辅助编号留在新媒体中。
-  func replaceMedia(source: MediaSearchSource, id: String, type: String) async throws {
-    guard canReplaceMedia, !isSubmitting, let id = replacementID(id, source: source),
+  func replaceMedia() async throws {
+    try Task.checkCancellation()
+    let selection = mediaFields
+    let (source, rawID, type) = selection
+    guard canReplaceMedia, !isSubmitting, let id = replacementID(rawID, source: source),
       ManualMediaSelection.typeName(from: type) != nil
     else { throw ReplacementError.invalidID }
     let session = apiService.sessionSnapshot()
     let query = MediaInfo(source: source.rawValue, media_id: id, type: type)
     let result = try await apiService.fetchMediaDetail(media: query, storesInDetailCache: false)
     try Task.checkCancellation()
-    guard apiService.isSessionUnchanged(from: session), canReplaceMedia, !isSubmitting else {
+    guard apiService.isSessionUnchanged(from: session), canReplaceMedia, !isSubmitting,
+      selection == mediaFields else {
       throw CancellationError()
     }
     guard let identity = result.identity, identity.source == source.rawValue,
@@ -82,7 +110,7 @@ class AddDownloadViewModel: ObservableObject {
       ManualMediaSelection.typeName(for: result) == type, result.resourceSearchTitle != nil
     else { throw ReplacementError.mismatch }
     replacement = result
-    errorMessage = nil
+    resetMediaFields()
   }
 
   let canEditVideoIdentity: Bool
@@ -110,6 +138,7 @@ class AddDownloadViewModel: ObservableObject {
     self.originalMedia = media
     self.onSuccess = onSuccess
     self.apiService = apiService
+    defaultMediaSource = MediaSearchSource(videoSource: apiService.settings?.RECOGNIZE_SOURCE) ?? .themoviedb
     // 音乐分类不接收影视身份。影视资源中混入的音乐来源只丢弃其编号，不改变资源类型。
     let category = torrent.category?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
     canEditVideoIdentity = media == nil && category != "音乐" && category != "music"
@@ -124,16 +153,25 @@ class AddDownloadViewModel: ObservableObject {
       identified.media_id = id
       self.torrent = identified
     } else {
-      self.mediaSource = MediaSearchSource(videoSource: apiService.settings?.RECOGNIZE_SOURCE) ?? .themoviedb
+      self.mediaSource = defaultMediaSource
       self.torrent = torrent.withoutMediaIdentity
     }
     self.mediaType = canPrefill ? ManualMediaSelection.typeName(from: torrent.category) ?? "" : ""
+    resetMediaFields()
   }
 
   var directoryOptions: [PickerOption<String>] { DownloadDirectory.choices(directories, for: .download) }
 
   var isMediaIdValid: Bool {
-    !canEditVideoIdentity || mediaSource.isValidManualId(mediaId)
+    if needsMediaCheck, let id = MediaIdentifier.normalizedString(mediaId) {
+      return replacementID(id, source: mediaSource) != nil
+    }
+    return !canEditVideoIdentity || mediaSource.isValidManualId(mediaId)
+  }
+
+  var canCheckMedia: Bool {
+    canReplaceMedia && needsMediaCheck && !mediaType.isEmpty
+      && replacementID(mediaId, source: mediaSource) != nil
   }
 
   /// 切换来源时清空上一来源的 ID，避免同一编号被当作新来源提交。
@@ -204,6 +242,10 @@ class AddDownloadViewModel: ObservableObject {
     // 上一次的确认请求已经作废：重新提交一律按当前设置重新走识别。
     pendingConfirmation = nil
     isShowingUnrecognizedConfirmation = false
+    guard !needsMediaCheck else {
+      errorMessage = "请先核对关联媒体。"
+      return
+    }
     guard isMediaIdValid else {
       errorMessage = MediaSearchSource.invalidManualIdMessage
       return
