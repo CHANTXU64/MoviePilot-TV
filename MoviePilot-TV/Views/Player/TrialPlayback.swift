@@ -84,6 +84,13 @@ final class TrialPlayback {
     player.updateRequestHeaders(["X-Trial-Ticket": next.ticket])
   }
 
+  /// 缓冲快耗尽时尽早释放回环请求。有余量时保留短暂停的缓冲，但同一位置最多挂起 30 秒。
+  static func shouldReleasePausedLoopback(_ wait: ProtectedVideoReader.TrialWait,
+    pausedSince: ContinuousClock.Instant, bufferedSeconds: Double, now: ContinuousClock.Instant = .now) -> Bool {
+    let nearGap = bufferedSeconds < 0.5 && max(pausedSince, wait.began).duration(to: now) >= .seconds(6)
+    return nearGap || max(pausedSince, wait.blockedSince).duration(to: now) >= .seconds(30)
+  }
+
   func setPaused(_ value: Bool) {
     guard value != paused, !stopped else { return }
     pausedSince = value ? .now : nil
@@ -141,8 +148,8 @@ final class TrialPlayback {
         if let pausedSince {
           // 暂停不会取消 AVPlayer 的回环分段请求。缺口处及时退役旧载入，保留暂停和音轨选择。
           if player.trialVideoRoute == .loopback, let wait = player.trialWait,
-            player.trialRead == nil || wait.reason == .network, picture > 0, clock.buffered - clock.picture < 0.5,
-            max(pausedSince, wait.began).duration(to: .now) >= .seconds(6) {
+            player.trialRead == nil || wait.reason == .network, picture > 0,
+            Self.shouldReleasePausedLoopback(wait, pausedSince: pausedSince, bufferedSeconds: clock.buffered - clock.picture) {
             try await waitOutsidePlayer(at: wait.offset, anchor: picture, settings: player.restartSettings)
           }
           continue
@@ -238,7 +245,7 @@ final class TrialPlayback {
   /// 单字节探测可能恰好遇到提前续期。已换票时直接重读，否则和主读取共用一次续期。
   func probeDelay(at offset: Int64, minimum: Int64 = 1) async throws -> TimeInterval? {
     let observe: @MainActor @Sendable (ProtectedVideoReader.TrialWait.Reason) -> Void = { [weak self] reason in
-      self?.probeWait = .init(reason: reason, offset: offset, began: .now)
+      self?.probeWait = .init(reason: reason, offset: offset)
     }
     var challenged = false
     do {

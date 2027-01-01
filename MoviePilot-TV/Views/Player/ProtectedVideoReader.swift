@@ -279,7 +279,19 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
     let reason: Reason
     let offset: Int64
     let began: ContinuousClock.Instant
-    var retryAfter: Date? = nil
+    let blockedSince: ContinuousClock.Instant
+    var retryAfter: Date?
+
+    init(reason: Reason, offset: Int64, previous: Self? = nil, retryAfter: Date? = nil,
+      now: ContinuousClock.Instant = .now) {
+      // 同一字节仍在等待时，缺块与网络错误交替也不能重置回环请求的阻塞时长。
+      let prior = previous.flatMap { $0.offset == offset ? $0 : nil }
+      self.reason = reason
+      self.offset = offset
+      self.retryAfter = retryAfter
+      began = prior.flatMap { $0.reason == reason ? $0.began : nil } ?? now
+      blockedSince = prior?.blockedSince ?? now
+    }
   }
 
   private var waiting: TrialWait?
@@ -513,7 +525,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
         current.reason == .network || (source.trialRead == nil && current.reason.isRelocation) {
         waiting?.retryAfter = retryAfter
       } else {
-        waiting = TrialWait(reason: .network, offset: offset, began: .now, retryAfter: retryAfter)
+        waiting = TrialWait(reason: .network, offset: offset, previous: waiting, retryAfter: retryAfter)
       }
       recovery.deadline = nil
       recovery.attempts += 1
@@ -810,8 +822,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
         retriedAuthorization = false
         recovery = Recovery()
         reconnecting = false
-        let began = waiting.flatMap { $0.reason == reason ? $0.began : nil } ?? .now
-        waiting = TrialWait(reason: reason, offset: position, began: began)
+        waiting = TrialWait(reason: reason, offset: position, previous: waiting)
         let now = Date()
         let retry = APIService.retryDate(http) ?? now.addingTimeInterval(1)
         state = .waitingForTrial(until: max(now.addingTimeInterval(0.25), retry))

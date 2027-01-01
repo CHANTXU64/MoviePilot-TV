@@ -1008,6 +1008,99 @@ extension TrialStreamTests {
     XCTAssertEqual(playback.budget.count, 0)
   }
 
+  func testPausedLoopbackUsesOnlyContinuousOverlapAtSameOffset() {
+    typealias Wait = ProtectedVideoReader.TrialWait
+    let start = ContinuousClock.now
+    let earlier = start.advanced(by: .seconds(-60))
+    let wait = Wait(reason: .pending, offset: 4, now: earlier)
+    func release(_ wait: Wait, _ seconds: Double, buffer: Double = 3,
+      pausedSince: ContinuousClock.Instant) -> Bool {
+      TrialPlayback.shouldReleasePausedLoopback(wait, pausedSince: pausedSince, bufferedSeconds: buffer,
+        now: start.advanced(by: .seconds(seconds)))
+    }
+    XCTAssertFalse(release(wait, 5.9, buffer: 0.4, pausedSince: start))
+    XCTAssertTrue(release(wait, 6, buffer: 0.4, pausedSince: start))
+    XCTAssertFalse(release(wait, 29.9, buffer: 0.5, pausedSince: start))
+    XCTAssertTrue(release(wait, 30, pausedSince: start))
+
+    let late = Wait(reason: .pending, offset: 4, now: start)
+    let retry = Wait(reason: .network, offset: 4, previous: late, now: start.advanced(by: .seconds(20)))
+    XCTAssertFalse(release(retry, 29.9, pausedSince: earlier))
+    XCTAssertTrue(release(retry, 30, pausedSince: earlier))
+    let moved = Wait(reason: .pending, offset: 5, previous: retry, now: start.advanced(by: .seconds(25)))
+    XCTAssertFalse(release(moved, 30, pausedSince: earlier))
+    XCTAssertFalse(release(wait, 30, pausedSince: start.advanced(by: .seconds(25))))
+  }
+
+  #if !targetEnvironment(simulator)
+    func testLongPauseBeforeGapKeepsNativePlayback() async throws {
+      guard ProcessInfo.processInfo.environment["MPTV_TRIAL_LONG"] == "1" else {
+        throw XCTSkip("设置 MPTV_TRIAL_LONG=1 实测缺口前长暂停")
+      }
+      let (movie, data) = try XCTUnwrap(samples().first { $0.0.name == "head.mp4" })
+      let fixture = TrialFixture(data, missing: movie.offset..<(movie.offset + movie.length), resumeMS: 21_500)
+      let server = try await PlaybackHTTPFixture.start(responseForRequest: fixture.respond)
+      defer { server.cancel() }
+      let playback = try TrialPlayback(stream: source(server, size: Int64(data.count)))
+      let close = try presentTrial(playback)
+      defer { close() }
+      let player = playback.player
+      let deadline = ContinuousClock.now.advanced(by: .seconds(30))
+      while ContinuousClock.now < deadline {
+        if let clock = player.trialClock, clock.picture >= 5.2, clock.buffered - clock.picture > 1.2,
+          player.trialWait?.offset == Int64(movie.offset) { break }
+        try await Task.sleep(for: .milliseconds(50))
+      }
+      let clock = try XCTUnwrap(player.trialClock)
+      XCTAssertGreaterThanOrEqual(clock.picture, 5.2)
+      XCTAssertGreaterThan(clock.buffered - clock.picture, 1.2)
+      XCTAssertEqual(player.trialWait?.reason, .pending)
+      XCTAssertEqual(player.trialWait?.offset, Int64(movie.offset))
+      XCTAssertEqual(player.trialVideoRoute, .loopback)
+      let generation = player.generation
+      let audio = try XCTUnwrap(player.selectedAudioTrackID)
+      let pausedAt = ContinuousClock.now
+      playback.setPaused(true)
+      Logger.info("[试看实验] 提前暂停 t=\(clock.picture) remaining=\(clock.buffered - clock.picture)")
+      while pausedAt.duration(to: .now) < .seconds(28) {
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertTrue(playback.paused)
+        XCTAssertEqual(player.generation, generation)
+        XCTAssertEqual(player.trialVideoRoute, .loopback)
+      }
+      while player.generation == generation, pausedAt.duration(to: .now) < .seconds(34) {
+        try await Task.sleep(for: .milliseconds(100))
+      }
+      let held = pausedAt.duration(to: .now)
+      XCTAssertGreaterThanOrEqual(held, .seconds(30))
+      XCTAssertGreaterThan(player.generation, generation)
+      XCTAssertEqual(playback.state, .waiting)
+      XCTAssertFalse(player.hasFirstFrame)
+      Logger.info("[试看实验] 同一缺口暂停 \(held) 后退出回环载入")
+      let requests = fixture.requests.count
+      try await Task.sleep(until: pausedAt.advanced(by: .seconds(180)), clock: .continuous)
+      XCTAssertTrue(playback.paused)
+      XCTAssertEqual(playback.state, .waiting)
+      XCTAssertEqual(playback.nextOffset, Int64(movie.offset))
+      XCTAssertEqual(fixture.requests.count, requests)
+      playback.setPaused(false)
+      try await Task.sleep(for: .seconds(2))
+      XCTAssertEqual(playback.state, .waiting)
+      fixture.fill()
+      let end = ContinuousClock.now.advanced(by: .seconds(32))
+      while player.position < 15.5, ContinuousClock.now < end, playback.state != .failed {
+        try await Task.sleep(for: .milliseconds(100))
+      }
+      Logger.info("[试看实验] 提前暂停 180s 后 \(player.trialVideoRoute.rawValue) start=\(player.loadedStartTime ?? -1) t=\(player.position)")
+      XCTAssertEqual(playback.state, .playing)
+      XCTAssertEqual(player.trialVideoRoute, .loopback)
+      XCTAssertEqual(try XCTUnwrap(player.loadedStartTime), clock.picture, accuracy: 0.15)
+      XCTAssertGreaterThanOrEqual(player.position, 15.5)
+      XCTAssertEqual(player.selectedAudioTrackID, audio)
+      XCTAssertEqual(playback.budget.totalMS, 0)
+    }
+  #endif
+
   func testLongPauseAtGapRestartsWithoutSoftwareFallback() async throws {
     guard ProcessInfo.processInfo.environment["MPTV_TRIAL_LONG"] == "1" else {
       throw XCTSkip("设置 MPTV_TRIAL_LONG=1 实测缺块时暂停")
@@ -1236,25 +1329,30 @@ extension TrialStreamTests {
     }
   #endif
 
-  private func play(_ movie: Movie, stream: TrialStream, fixture: TrialFixture?,
-    hold: Int?, checkPause: Bool, session: TrialTicketSession? = nil,
-    trackStore: TrackMemoryStore? = nil, pauseAtGap: Int? = nil,
-    organized: ProtectedVideoReader.TrialRead? = nil) async throws {
-    let playback = TrialPlayback(stream: stream, trackStore: trackStore ?? .disabled)
-    playback.player.trialRead = organized
+  private func presentTrial(_ playback: TrialPlayback) throws -> @MainActor () -> Void {
     let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
     let previous = scene.windows.first(where: \.isKeyWindow)
     let window = UIWindow(windowScene: scene)
     window.rootViewController = UIHostingController(rootView: TrialSurface(playback: playback))
     window.makeKeyAndVisible()
     let task = Task { await playback.run() }
-    defer {
+    return {
       task.cancel()
       playback.stop()
       window.isHidden = true
       window.rootViewController = nil
       previous?.makeKey()
     }
+  }
+
+  private func play(_ movie: Movie, stream: TrialStream, fixture: TrialFixture?,
+    hold: Int?, checkPause: Bool, session: TrialTicketSession? = nil,
+    trackStore: TrackMemoryStore? = nil, pauseAtGap: Int? = nil,
+    organized: ProtectedVideoReader.TrialRead? = nil) async throws {
+    let playback = TrialPlayback(stream: stream, trackStore: trackStore ?? .disabled)
+    playback.player.trialRead = organized
+    let close = try presentTrial(playback)
+    defer { close() }
     let began = ContinuousClock.now
     var stalled: ContinuousClock.Instant?
     var filled = false
