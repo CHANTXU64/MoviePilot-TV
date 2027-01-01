@@ -103,6 +103,36 @@ final class MediaCacheTests: XCTestCase {
     XCTAssertEqual(stub.requestCount(douban), 3)
   }
 
+  func testRecommendationRefreshFailureAndEmptyResultCannotReviveOldPage() async throws {
+    for path in ["recommend/tmdb_trending", "bangumi/recommend/15"] {
+      let endpoint = "/api/v1/" + path
+      stubResponse(endpoint, #"[{"title":"旧推荐"}]"#)
+      for _ in 0..<2 {
+        let cached = try await service.fetchRecommend(path: path)
+        XCTAssertEqual(cached.first?.title, "旧推荐")
+      }
+      XCTAssertEqual(stub.requestCount(endpoint), 1)
+      stubResponse(endpoint, "{}", statusCode: 500)
+      do {
+        _ = try await service.fetchRecommend(path: path, forceRefresh: true)
+        XCTFail("强刷失败应返回错误")
+      } catch APIError.httpStatus(500, _, _) {}
+      stubResponse(endpoint, #"[{"title":"恢复"}]"#)
+      let recovered = try await service.fetchRecommend(path: path)
+      XCTAssertEqual(recovered.first?.title, "恢复")
+      XCTAssertEqual(stub.requestCount(endpoint), 3)
+      stubResponse(endpoint, "[]")
+      let empty = try await service.fetchRecommend(path: path, forceRefresh: true)
+      XCTAssertTrue(empty.isEmpty)
+      stubResponse(endpoint, #"[{"title":"新推荐"}]"#)
+      for _ in 0..<2 {
+        let fresh = try await service.fetchRecommend(path: path)
+        XCTAssertEqual(fresh.first?.title, "新推荐")
+      }
+      XCTAssertEqual(stub.requestCount(endpoint), 5)
+    }
+  }
+
   func testPeopleCollectionsRecommendationsAndFormOptionsAreShared() async throws {
     let person = "/api/v1/tmdb/person/30"
     let collection = "/api/v1/tmdb/collection/20"

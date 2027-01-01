@@ -173,6 +173,8 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
     let trailers = try await perform(.readItem) {
       try await client.localTrailers(itemID: itemID, userID: userID)
     }
+    // 成功查空才确认文件消失。下方的临时取流失败仍返回 nil，保留入口供重试。
+    guard !trailers.isEmpty else { throw PlaybackError.notFound }
     for trailer in trailers.prefix(3) {
       try Task.checkCancellation()
       do {

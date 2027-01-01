@@ -1771,26 +1771,39 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   /// 按下播放时按原服务器和条目编号复核，不能改用同一作品的另一份副本。
   func localTrailer(_ source: LibraryTrailer) async -> [PlaybackRoute]? {
-    guard source.hasLocal, scope.canContinue, allowsPlayback else { return nil }
-    return try? await serverPool.withNamedConnection(to: source.server) { connection in
-      if let mp = connection as? MoviePilotServerConnection {
-        guard let adapter = try self.serverPool.trailerAdapter(for: mp.client),
-          let item = try await mp.client.detail(source.itemID, timeout: MediaServerHTTP.quickTimeout, forceRefresh: true)?.item(),
-          source.expected.accepts(item, strict: source.strict),
-          let match = try await adapter.lookup(item: item, expected: source.expected),
-          match.file == source.file, let route = match.route, self.allowsPlayback else { return nil }
-        return [route]
+    guard let file = source.file, scope.canContinue, allowsPlayback else { return nil }
+    do {
+      return try await serverPool.withNamedConnection(to: source.server) { connection in
+        if let mp = connection as? MoviePilotServerConnection {
+          guard let adapter = try self.serverPool.trailerAdapter(for: mp.client) else { return nil }
+          guard let item = try await mp.client.detail(
+            source.itemID, timeout: MediaServerHTTP.quickTimeout, forceRefresh: true)?.item(),
+            source.expected.accepts(item, strict: source.strict) else { throw PlaybackError.notFound }
+          guard let route = try await adapter.lookup(item: item, expected: source.expected, verifying: file)?.route,
+            self.allowsPlayback else { return nil }
+          return [route]
+        }
+        guard file == .emby, let emby = connection as? EmbyServerConnection else { return nil }
+        guard let item = try await emby.trailerInfo(for: source.itemID, expected: source.expected, strict: source.strict),
+          item.localTrailerCount != 0 else { throw PlaybackError.notFound }
+        try self.scope.check()
+        let routes = try await emby.localTrailer(for: item.id)
+        try self.scope.check()
+        try emby.validateForReading()
+        guard self.isCurrentDestination(source.server.destination), self.allowsPlayback else { return nil }
+        return routes
       }
-      guard source.file == .emby, let emby = connection as? EmbyServerConnection,
-        let item = try await emby.trailerInfo(for: source.itemID, expected: source.expected, strict: source.strict)
-      else { return nil }
-      try self.scope.check()
-      let routes = try await emby.localTrailer(for: item.id)
-      try self.scope.check()
-      try emby.validateForReading()
-      guard self.isCurrentDestination(source.server.destination), self.allowsPlayback else { return nil }
-      return routes
+    } catch PlaybackError.notFound {
+      // 所选文件已消失或作品身份不匹配。
+    } catch let error as MediaServerError where error.reason == .notFound {
+      // Emby 的 LocalTrailers 接口返回 404。
+    } catch {
+      return nil
     }
+    guard !Task.isCancelled, scope.canContinue, serverPool.isCurrent(source.server) else { return nil }
+    let item = PlaybackItemCache.Key(server: source.server, itemID: source.itemID)
+    scope.items.trailers.invalidate { $0.item == item }
+    return nil
   }
 
   /// 读详情页这部剧（`target` 是入库查询找到的整剧条目）在可播放服务器上的集和观看记录，第一台找到这部剧的为准。

@@ -2313,20 +2313,28 @@ class APIService: ObservableObject {
   func fetchRecommend(path: String, page: Int = 1, forceRefresh: Bool = false) async throws -> [MediaInfo] {
     let endpoint = try relativeBackendEndpoint(path: path, params: ["page": String(page)])
     guard accessPolicy.canReadRecommendation(path: endpoint) else { throw CancellationError() }
+    // 自定义、随机和实时来源保留原读取方式。用实际请求路径区分来源、类型、筛选和分页。
+    let related = ["/tmdb/recommend/", "/tmdb/similar/", "/douban/recommend/", "/bangumi/recommend/", "/anilist/recommend/"]
+    let cache: CoalescingCache<String, [MediaInfo]>?
+    if page == 1, related.contains(where: { endpoint.hasPrefix($0) }) {
+      cache = sessionScope.reads.related
+    } else if page == 1, RecommendViewModel.allShelves.contains(where: { $0.id == path }) {
+      cache = sessionScope.reads.shelves
+    } else {
+      cache = nil
+    }
     let load: @MainActor @Sendable () async throws -> [MediaInfo] = {
-      let data = try await self.bearerRequest {
+      let data = try await self.bearerRequest(semantics: cache != nil || forceRefresh ? .freshRead : .read) {
         guard self.accessPolicy.canReadRecommendation(path: endpoint) else { throw CancellationError() }
         return endpoint
       }
       return try await self.decodeOrUnwrap([MediaInfo].self, from: data)
     }
-    // 自定义、随机和实时来源保留原读取方式。用实际请求路径区分来源、类型、筛选和分页。
-    let related = ["/tmdb/recommend/", "/tmdb/similar/", "/douban/recommend/", "/bangumi/recommend/", "/anilist/recommend/"]
     let items: [MediaInfo]
-    if page == 1, related.contains(where: { endpoint.hasPrefix($0) }) {
-      items = try await sessionCachedValue(sessionScope.reads.related, key: endpoint, forceRefresh: forceRefresh, load: load)
-    } else if page == 1, RecommendViewModel.allShelves.contains(where: { $0.id == path }) {
-      items = try await sessionCachedValue(sessionScope.reads.shelves, key: endpoint, forceRefresh: forceRefresh, load: load)
+    if let cache {
+      // Top Shelf 与页面共享首屏。强刷失败或查空时，下次普通读取必须重新请求。
+      if forceRefresh { cache.removeCachedValue(forKey: endpoint) }
+      items = try await sessionCachedValue(cache, key: endpoint, forceRefresh: forceRefresh, load: load)
     } else {
       items = try await load()
     }

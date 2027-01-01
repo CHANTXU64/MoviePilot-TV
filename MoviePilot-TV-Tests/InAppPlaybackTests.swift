@@ -2632,6 +2632,46 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertEqual(PlaybackURLProtocol.stub.requests().filter { $0.url.path.hasSuffix("/LocalTrailers") }.count, 1)
   }
 
+  func testEmbyTrailerHintRechecksOnForegroundAndConfirmedRemoval() async throws {
+    configureBinding(Self.validBinding)
+    let stub = PlaybackURLProtocol.stub
+    let key = "\(Self.lan)|m1"
+    func setTrailer(_ local: Bool) {
+      stub.configure {
+        $0.items[key] = """
+          {"Id":"m1","Type":"Movie","ProviderIds":{"Tmdb":"123"},"LocalTrailerCount":\(local ? 1 : 0),
+            "RemoteTrailers":[{"Url":"https://youtu.be/aBC1234_-XY"}]}
+          """
+      }
+    }
+    setTrailer(true)
+    let api = makeService()
+    let coordinator = makeCoordinator(api)
+    let target = PlaybackTarget.libraryItem(
+      itemID: "m1", expected: LibraryItemExpectation(media: MediaInfo(tmdb_id: 123, type: "电影")), owner: "emby")
+    let initial = await coordinator.trailerInfo(for: target)
+    XCTAssertEqual(initial?.hasLocal, true)
+    setTrailer(false)
+    let cached = await coordinator.trailerInfo(for: target)
+    XCTAssertEqual(cached?.hasLocal, true, "同一条目在有效期内复用已核实线索")
+    coordinator.noteEnteredBackground()
+    coordinator.refreshWatchStateAfterReturningToForeground()
+    let foreground = await coordinator.trailerInfo(for: target)
+    XCTAssertEqual(foreground?.hasLocal, false)
+    setTrailer(true)
+    coordinator.invalidateItemDetails()
+    let next = await coordinator.trailerInfo(for: target)
+    let local = try XCTUnwrap(next)
+    XCTAssertTrue(local.hasLocal)
+    stub.configure { $0.localTrailers[key] = "[]" }
+    let routes = await coordinator.localTrailer(local)
+    XCTAssertNil(routes)
+    setTrailer(false)
+    let reopened = await coordinator.trailerInfo(for: target)
+    XCTAssertEqual(reopened?.hasLocal, false)
+    XCTAssertEqual(reopened?.video?.value, "aBC1234_-XY")
+  }
+
   private func detailTrailerPlan(
     itemID: String = "m1", owner: String = "emby", media: MediaInfo = MediaInfo(tmdb_id: 123, type: "电影")
   ) async throws -> (APIService, TrailerPlan) {
@@ -2924,6 +2964,30 @@ final class PlaybackCoordinatorTests: XCTestCase {
     XCTAssertNil(api.sessionScope.playbackCoordinator.session)
   }
 
+  func testJellyfinTrailerKeepsHintOnReadErrorButRechecksMissingFile() async throws {
+    configureTrailerLibrary(type: "jellyfin", item: Self.jellyMovie)
+    let stub = PlaybackURLProtocol.stub
+    let key = "\(Self.lan)|\(Self.jellyMovie)"
+    stub.configure { $0.localTrailers[key] = #"[{"Id":"\#(Self.jellyTrailer)","Type":"Trailer"}]"# }
+    let (api, plan) = try await detailTrailerPlan(itemID: Self.jellyMovie, owner: "library")
+    let coordinator = api.sessionScope.playbackCoordinator
+    let target = try XCTUnwrap(plan.request.target)
+    let found = await coordinator.trailerInfo(for: target)
+    let local = try XCTUnwrap(found)
+    XCTAssertTrue(local.hasLocal)
+    stub.configure { $0.localTrailers[key] = "invalid" }
+    let failed = await coordinator.localTrailer(local)
+    XCTAssertNil(failed)
+    stub.configure { $0.localTrailers[key] = "[]" }
+    let cached = await coordinator.trailerInfo(for: target)
+    XCTAssertEqual(cached?.hasLocal, true, "临时读取失败不能当作本地文件已删除")
+    let missing = await coordinator.localTrailer(local)
+    XCTAssertNil(missing)
+    let remote = await coordinator.trailerInfo(for: target)
+    XCTAssertEqual(remote?.hasLocal, false)
+    XCTAssertEqual(remote?.video?.value, "aBC1234_-XY")
+  }
+
   func testJellyfinRemoteOnlyUsesAppLinkWithoutStartingPlayback() async throws {
     configureTrailerLibrary(type: "jellyfin", item: Self.jellyMovie)
     let (_, plan) = try await detailTrailerPlan(itemID: Self.jellyMovie, owner: "library")
@@ -2952,6 +3016,30 @@ final class PlaybackCoordinatorTests: XCTestCase {
       }
     }
     XCTAssertTrue(PlaybackURLProtocol.stub.requests().contains { $0.url.path == "/prefix/library/metadata/42/extras" })
+  }
+
+  func testPlexTrailerRefusesReplacedFileAndDiscoversItsReplacementOnReentry() async throws {
+    configureTrailerLibrary(type: "plex", item: "42")
+    func install(_ id: Int) {
+      PlaybackURLProtocol.stub.configure {
+        $0.localTrailers["\(Self.lan)|42"] = """
+          {"MediaContainer":{"Metadata":[{"type":"clip","subtype":"trailer",
+           "Media":[{"Part":[{"id":\(id),"key":"/library/parts/\(id)/file.mp4"}]}]}]}}
+          """
+      }
+    }
+    install(1)
+    let (api, plan) = try await detailTrailerPlan(itemID: "/library/metadata/42", owner: "library")
+    let coordinator = api.sessionScope.playbackCoordinator
+    let target = try XCTUnwrap(plan.request.target)
+    let found = await coordinator.trailerInfo(for: target)
+    let original = try XCTUnwrap(found)
+    XCTAssertEqual(original.file, .plex(part: "/library/parts/1/file.mp4", isExtra: false))
+    install(2)
+    let routes = await coordinator.localTrailer(original)
+    XCTAssertNil(routes, "不能替用户改播另一个文件")
+    let replacement = await coordinator.trailerInfo(for: target)
+    XCTAssertEqual(replacement?.file, .plex(part: "/library/parts/2/file.mp4", isExtra: false))
   }
 
   func testPlexTrailerOnlyPlaysLocalTrailerPartAndRechecksMovie() async throws {
@@ -21572,6 +21660,25 @@ extension PlaybackCoordinatorTests {
     await home.waitForLatestLinksForTesting()
     XCTAssertEqual(embyItemReadCount(), before + 2)
     XCTAssertEqual(home.libraryLink(for: own, server: "a")?.tmdbID, 333)
+  }
+
+  func testLibraryPreloadDoesNotEraseLatestCheckOrLinkOnOmission() async throws {
+    let (home, own, _) = try await makeLatestCardHome(listsLatestItems: true)
+    await home.waitForLatestLinksForTesting()
+    let origin = try XCTUnwrap(home.mediaServerDestination(named: "a"))
+    let server = try XCTUnwrap(home.playableServer(for: .init(name: "a", destination: origin)))
+    XCTAssertEqual(home.libraryLink(for: own, server: "a")?.tmdbID, 222)
+    for omitted in [false, true] {
+      if omitted { PlaybackURLProtocol.stub.configure { $0.items["\(Self.lan)|731"] = nil } }
+      let loaded = await home.loadLibraryLinks(for: [own], on: server)
+      XCTAssertTrue(loaded)
+      let reads = embyItemReadCount()
+      XCTAssertEqual(home.libraryLink(for: own, server: "a")?.tmdbID, 222)
+      await home.refreshData(includeContinueWatching: false)
+      await home.waitForLatestLinksForTesting()
+      XCTAssertEqual(embyItemReadCount(), reads, "普通库行不能重置最近添加的核验时间")
+      XCTAssertEqual(home.libraryLink(for: own, server: "a")?.tmdbID, 222)
+    }
   }
 
   func testLatestPollingBatchesOnlyAddedChangedExpiredAndOmittedItems() async throws {

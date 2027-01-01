@@ -67,7 +67,12 @@ final class LibraryCardResolver: ObservableObject {
 
   private struct LatestCheck {
     let identity: CardIdentity
-    let expires: Date
+    let checkedAt: Date
+
+    // 普通库行也可能补齐或撤销编号。按当前结论选择有效期，不改变最近添加的核验时间。
+    func isFresh(at now: Date, link: LibraryItemLink?) -> Bool {
+      now.timeIntervalSince(checkedAt) < (link?.tmdbID == nil ? 60 : 3600)
+    }
   }
   // 每台服务器只跟踪上一次成功返回的最近添加行。链接仍以 batchItems 的最新结果为准。
   private var latestChecks: [String: [String: LatestCheck]] = [:]
@@ -158,7 +163,7 @@ final class LibraryCardResolver: ObservableObject {
           if links[key] != nil { links[key] = nil }
           return true
         }
-        guard source == .poll, now < check.expires else { return true }
+        guard source == .poll, check.isFresh(at: now, link: batchItems[key]?.link) else { return true }
         kept[card.id] = check
         return false
       }
@@ -172,14 +177,15 @@ final class LibraryCardResolver: ObservableObject {
     for card in pending {
       let key = Key(server: server.name, id: card.id)
       let item = raw[key.id]
+      // 普通库行的批查漏项不能抹掉最近添加已经核实的编号，否则下轮只剩核验时间却没有链接。
+      if source == .library, item == nil, let check = latestChecks[server.name]?[card.id],
+        check.identity.server == server.identity, check.isFresh(at: now, link: batchItems[key]?.link) { continue }
       let link = item.flatMap { LibraryItemLink(item: $0) }
       batchItems[key] = link.map { BatchItem(link: $0, addedAt: item?.addedAt) }
       if source != .library, item != nil {
         // 确认的作品编号按小时重验。暂未刮到编号或实际是单集时，一分钟后再查（约六轮）。
         latestChecks[server.name, default: [:]][card.id] = LatestCheck(
-          identity: CardIdentity(card.item, on: server), expires: now.addingTimeInterval(link?.tmdbID == nil ? 60 : 3600))
-      } else {
-        latestChecks[server.name]?[card.id] = nil
+          identity: CardIdentity(card.item, on: server), checkedAt: now)
       }
       // 列表可能省略条目类型。单集的编号不能判断所属剧是否已匹配。
       if item?.kind == .episode { continue }

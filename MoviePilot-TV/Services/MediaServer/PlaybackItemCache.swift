@@ -201,6 +201,7 @@ final class PlaybackItemCache {
   func invalidateDetails() {
     // 作品编号由条目详情派生，显式核对后不能再从旧详情拿到变更前的编号。
     works.invalidateAll()
+    trailers.invalidateAll()
     moviePilotDetails.invalidateAll()
     episodeMaps.invalidateAll()
     parts.invalidate { $0.policy == .derivedFromItem }
