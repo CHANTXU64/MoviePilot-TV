@@ -21,7 +21,11 @@ extension LiveGuideViewController {
   func collectionView(
     _ collectionView: UICollectionView, shouldUpdateFocusIn context: UICollectionViewFocusUpdateContext
   ) -> Bool {
-    guard collectionView === gridView, let next = context.nextFocusedIndexPath else { return true }
+    guard collectionView === gridView else { return true }
+    if context.focusHeading.contains(.left), let previous = context.previouslyFocusedIndexPath, revealStart(of: previous) {
+      return false
+    }
+    guard let next = context.nextFocusedIndexPath else { return true }
     let isVertical = context.focusHeading.contains(.up) || context.focusHeading.contains(.down)
     focusMoveIsVertical = next == pendingFocusRedirect || isVertical
     if next == pendingFocusRedirect { return true }
@@ -43,6 +47,33 @@ extension LiveGuideViewController {
     lastVetoedMove = (previous, next)
     redirectFocus(to: IndexPath(item: wanted, section: next.section))
     return false
+  }
+
+  // MARK: 往左先看到节目开头
+
+  /// 节目的开头滚出了屏幕时，往左先翻回开头，再按才离开这个节目。返回 true 表示这次不移动焦点。
+  ///
+  /// 系统按整个格子的位置找左边的目标，格子伸到频道列底下时会跳过频道列，伸出屏幕时一个也找不到。
+  func revealStart(of indexPath: IndexPath) -> Bool {
+    guard indexPath.section < rows.count, indexPath.item < rows[indexPath.section].cells.count else { return false }
+    let x = span(at: indexPath).x
+    guard gridView.contentOffset.x - x >= LiveGuideMetrics.pointsPerMinute else { return false }
+    // 已经在往开头翻。拦下一个目标后，系统会在同一次按键里换下一个目标再问，翻完之前都不放行。
+    guard gridTargetX - x >= LiveGuideMetrics.pointsPerMinute else { return revealingStart == indexPath }
+    revealingStart = indexPath
+    let start = model.axis.date(atX: x)
+    scrollGrid(to: start, animated: true)
+    model.anchor = .focused(start: start, visibleStart: start, now: Date())
+    return true
+  }
+
+  /// 左边找不到目标时系统不会来问 `shouldUpdateFocusIn`，只发这个通知。
+  @objc func focusMovementDidFail(_ notification: Notification) {
+    guard runsClock,
+      let context = notification.userInfo?[UIFocusSystem.focusUpdateContextUserInfoKey] as? UIFocusUpdateContext,
+      context.focusHeading.contains(.left), let focused = focusedIndexPath(in: gridView)
+    else { return }
+    _ = revealStart(of: focused)
   }
 
   /// 这一行里在选中时间上的那一格。
@@ -90,8 +121,9 @@ extension LiveGuideViewController {
     targetContentOffset: UnsafeMutablePointer<CGPoint>
   ) {
     targetContentOffset.pointee.y = restingOffset(targetContentOffset.pointee.y, in: scrollView)
-    guard scrollView === gridView, focusMoveIsVertical else { return }
-    targetContentOffset.pointee.x = scrollView.contentOffset.x
+    guard scrollView === gridView else { return }
+    if focusMoveIsVertical { targetContentOffset.pointee.x = scrollView.contentOffset.x }
+    gridTargetX = targetContentOffset.pointee.x
   }
 
   // MARK: 焦点落下之后
@@ -100,6 +132,7 @@ extension LiveGuideViewController {
     _ collectionView: UICollectionView, didUpdateFocusIn context: UICollectionViewFocusUpdateContext,
     with coordinator: UIFocusAnimationCoordinator
   ) {
+    revealingStart = nil
     if collectionView === categoryView { cancelCategoryChange() }
     guard let indexPath = context.nextFocusedIndexPath else { return }
     if collectionView !== gridView {

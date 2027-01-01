@@ -336,6 +336,14 @@ final class LiveTVPlaybackTests: XCTestCase {
     await wait("载入节目单后仍在所选时段") {
       focused()?.item == controller.anchoredItem(in: 0) && model.heroProgram?.title == "节目 2"
     }
+    // 开头滚出屏幕的节目，往左先翻回开头，再按才离开。
+    controller.scrollGrid(to: model.axis.start.addingTimeInterval(3600))
+    XCTAssertFalse(controller.revealStart(of: IndexPath(item: 2, section: 0)))
+    XCTAssertTrue(controller.revealStart(of: IndexPath(item: 0, section: 0)))
+    XCTAssertEqual(controller.gridTargetX, 0)
+    XCTAssertTrue(controller.revealStart(of: IndexPath(item: 0, section: 0)), "翻完之前不放行")
+    await wait("翻回开头") { grid.contentOffset.x < 1 }
+    XCTAssertFalse(controller.revealStart(of: IndexPath(item: 0, section: 0)))
     grid.setContentOffset(CGPoint(x: LiveGuideMetrics.slotWidth * 12, y: 0), animated: false)
     grid.layoutIfNeeded()
     XCTAssertGreaterThan(grid.contentOffset.x, grid.bounds.width)

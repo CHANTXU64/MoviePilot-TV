@@ -73,6 +73,10 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
   private var shownCategory: LiveTVCategory?
 
   private var isSyncingScroll = false
+  /// 网格横向滚动要停的位置，滚动动画没做完时和当前位置不同。
+  var gridTargetX: CGFloat = 0
+  /// 正在翻回开头的节目，焦点一动就清掉。
+  var revealingStart: IndexPath?
   /// 下一次焦点更新要落的格子（见 LiveGuideViewController+Focus）。
   var pendingFocusRedirect: IndexPath?
   /// 正在进行的移动是上下方向，它带来的滚动不能让网格左右动。
@@ -143,6 +147,8 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
     categoryView.remembersLastFocusedIndexPath = true
     // 时间尺只跟着网格走，不参与焦点。
     rulerView.isUserInteractionEnabled = false
+    NotificationCenter.default.addObserver(
+      self, selector: #selector(focusMovementDidFail), name: UIFocusSystem.movementDidFailNotification, object: nil)
 
     model.refreshAxis()
     model.anchorToLastWatched()
@@ -240,12 +246,13 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
   private var maxOffsetX: CGFloat { max(0, model.axis.totalWidth - gridView.bounds.width) }
 
   /// 左边缘停在整点或半点上。
-  private func scrollGrid(to date: Date) {
+  func scrollGrid(to date: Date, animated: Bool = false) {
     let slot = LiveGuideAxis.floorToSlot(date)
-    setGridOffset(x: min(max(0, model.axis.x(for: slot)), maxOffsetX), animated: false)
+    setGridOffset(x: min(max(0, model.axis.x(for: slot)), maxOffsetX), animated: animated)
   }
 
   private func setGridOffset(x: CGFloat, animated: Bool) {
+    gridTargetX = x
     gridView.setContentOffset(CGPoint(x: x, y: gridView.contentOffset.y), animated: animated)
   }
 
