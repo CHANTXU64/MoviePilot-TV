@@ -145,13 +145,13 @@ final class DownloadTaskViewRefreshLoopTests: XCTestCase {
     XCTAssertEqual(cancelCount, 1)
   }
 
-  func testTransferHistoryMountsOnlyThreeRowsUntilItsSectionIsActivated() {
+  func testTransferHistoryMountsOnlyFourRowsUntilItsSectionIsActivated() {
     XCTAssertEqual(
       TransferHistoryView.mountedRowCount(
         totalCount: 20,
         hasActivatedHistoryRows: false
       ),
-      3
+      4
     )
     XCTAssertEqual(
       TransferHistoryView.mountedRowCount(
