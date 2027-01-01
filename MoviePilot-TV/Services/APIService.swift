@@ -2773,36 +2773,44 @@ class APIService: ObservableObject {
     let body = try JSONEncoder().encode(form)
     let endpoint = try buildEndpoint(
       path: "/transfer/manual", params: ["background": String(background)])
-    let data = try await bearerRequest(
-      endpoint: endpoint,
-      semantics: .mutation(method: "POST"),
-      body: body
-    )
-    let result: TransferSubmissionResult
+    let snapshot = sessionSnapshot()
+    func invalidateTransferReads() {
+      guard isSessionUnchanged(from: snapshot) else { return }
+      activeSessionScope?.reads.statistics.invalidateAll()
+      activeSessionScope?.reads.space.invalidateAll()
+      activeSessionScope?.playbackCoordinator.invalidateLibraryReads()
+    }
+    do {
+      let data = try await bearerRequest(endpoint: endpoint, semantics: .mutation(method: "POST"), body: body)
+      let result = try decodeTransferSubmission(data, version: version, reorganize: form.reorganize == true)
+      // 部分入队也要刷新。按历史重整时，后端可能已在入队前清理旧目标。
+      if result.accepted || form.logid > 0 { invalidateTransferReads() }
+      return result
+    } catch where APIError.WriteFailure(error) == .unknown {
+      // 写入可能已生效。下次读取重新核实，保留原错误供界面阻止重复提交。
+      invalidateTransferReads()
+      throw error
+    }
+  }
+
+  private func decodeTransferSubmission(
+    _ data: Data, version: BackendVersion, reorganize: Bool
+  ) throws -> TransferSubmissionResult {
     if version.confirmed != nil, MoviePilotV2Support.isLegacy(backendVersion: version) {
       // v2 正式提交只回顶层状态，Response.data 默认是空对象。预览明细不能当作提交回执。
       let response = try JSONDecoder().decode(ApiResponse<[String: JSONValue]>.self, from: data)
       guard let success = response.success, response.data?.isEmpty != false else {
         throw APIError.invalidResponse("无法核实整理提交结果")
       }
-      result = TransferSubmissionResult(success: success, message: response.localizedMessage, items: [])
-    } else {
-      let response = try JSONDecoder().decode(ApiResponse<ManualTransferSubmission>.self, from: data)
-      guard let success = response.success else { throw APIError.invalidResponse("缺少整理提交状态") }
-      if success, form.reorganize == true, version.confirmedSupports("v3.0.0"),
-        response.data?.items.isEmpty != false {
-        throw APIError.invalidResponse("缺少逐文件整理结果")
-      }
-      result = TransferSubmissionResult(success: success, message: response.localizedMessage,
-        items: response.data?.items ?? [])
+      return TransferSubmissionResult(success: success, message: response.localizedMessage, items: [])
     }
-    // 部分入队也要刷新。按历史重整时，后端可能已在入队前清理旧目标。
-    if result.accepted || form.logid > 0 {
-      activeSessionScope?.reads.statistics.invalidateAll()
-      activeSessionScope?.reads.space.invalidateAll()
-      activeSessionScope?.playbackCoordinator.invalidateLibraryReads()
+    let response = try JSONDecoder().decode(ApiResponse<ManualTransferSubmission>.self, from: data)
+    guard let success = response.success else { throw APIError.invalidResponse("缺少整理提交状态") }
+    if success, reorganize, version.confirmedSupports("v3.0.0"), response.data?.items.isEmpty != false {
+      throw APIError.invalidResponse("缺少逐文件整理结果")
     }
-    return result
+    return TransferSubmissionResult(success: success, message: response.localizedMessage,
+      items: response.data?.items ?? [])
   }
 
   func previewManualTransfer(form: ReorganizeForm) async throws -> ManualTransferPreviewData {

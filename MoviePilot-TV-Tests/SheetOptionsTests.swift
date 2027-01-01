@@ -619,6 +619,88 @@ final class SheetOptionsTests: XCTestCase {
     XCTAssertEqual(queries.map { $0["background"] }, ["true", "true"])
   }
 
+  func testRedoRefreshesLibraryAndDashboardOnlyWhenFailureMayHaveChangedFiles() async throws {
+    // 同样的超时发生在提交前核对时，不能当成整理结果未知。
+    let cases: [(status: Int?, unknown: Bool)] = [
+      (nil, false), (URLError.cannotConnectToHost.rawValue, false), (422, false),
+      (URLError.timedOut.rawValue, true), (200, true),
+    ]
+    for (status, unknown) in cases {
+      await stub.reset()
+      let api = service()
+      await stub.respond("/system/setting/MediaServers", json: #"{"value":[]}"#)
+      await stub.respond("/mediaserver/clients", json: #"[{"name":"MoviePilot Local","type":"local"}]"#)
+      _ = try await api.sessionScope.playbackCoordinator.playbackServerCatalog()
+      let movie = try XCTUnwrap(FavoriteTarget(server: PlaybackServer.localName, itemID: "m1"))
+      let dashboard = StatusViewModel(apiService: api)
+      await stub.respond("/dashboard/downloader", json: #"{"download_speed":7,"upload_speed":1}"#)
+      await stub.respond("/dashboard/statistic", json: #"{"movie_count":2}"#)
+      await stub.respond("/dashboard/storage", json: #"{"total_storage":100,"used_storage":40}"#)
+      await stub.respond("/mediaserver/detail", json: #"{"item_id":"m1","title":"原影片"}"#)
+      await dashboard.refreshAllData()
+      XCTAssertEqual(dashboard.statistic?.movie_count, 2)
+      XCTAssertEqual(dashboard.storage?.used_storage, 40)
+      let original = try await api.sessionScope.favorites.detail(of: movie)
+      XCTAssertEqual(original.title, "原影片")
+
+      var refreshes = 0
+      let model = ReorganizeViewModel(logIds: [42], fileItem: nil, validateBeforeSubmit: {
+        if status == nil { throw URLError(.timedOut) }
+        return nil
+      }, onHistoryChanged: { refreshes += 1 }, apiService: api)
+      if let status {
+        // 现代后端只回 success，缺少逐文件回执。
+        await stub.respond("/transfer/manual", status: status, json: #"{"success":true}"#)
+      }
+      let submitted = await model.submit(background: true)
+      XCTAssertFalse(submitted)
+      XCTAssertEqual(model.unconfirmed, unknown)
+      XCTAssertEqual(refreshes, unknown ? 1 : 0)
+      if unknown {
+        let retried = await model.submit(background: true)
+        XCTAssertFalse(retried)
+      }
+      let writes = await stub.calls(under: "/transfer/manual")
+      XCTAssertEqual(writes.count, status == nil ? 0 : 1)
+
+      await stub.respond("/dashboard/statistic", json: #"{"movie_count":3}"#)
+      await stub.respond("/dashboard/storage", json: #"{"total_storage":100,"used_storage":60}"#)
+      await stub.respond("/mediaserver/detail", json: #"{"item_id":"m1","title":"新影片"}"#)
+      await dashboard.refreshAllData(isPolling: true)
+      XCTAssertEqual(dashboard.statistic?.movie_count, unknown ? 3 : 2)
+      XCTAssertEqual(dashboard.storage?.used_storage, unknown ? 60 : 40)
+      let current = try await api.sessionScope.favorites.detail(of: movie)
+      XCTAssertEqual(current.title, unknown ? "新影片" : "原影片")
+      for path in ["/dashboard/statistic", "/dashboard/storage", "/mediaserver/detail"] {
+        let reads = await stub.calls(under: path)
+        XCTAssertEqual(reads.count, unknown ? 2 : 1, path)
+      }
+    }
+  }
+
+  func testLateRedoFailureDoesNotInvalidateAnotherAccount() async {
+    let api = service()
+    var refreshes = 0
+    let model = ReorganizeViewModel(logIds: [42], fileItem: nil,
+      onHistoryChanged: { refreshes += 1 }, apiService: api)
+    let endpoint = "/transfer/manual"
+    await stub.respond(endpoint, status: URLError.timedOut.rawValue)
+    await stub.holdNext(endpoint)
+    let submission = Task { await model.submit(background: true) }
+    await stub.waitForRequest(path: "/api/v1" + endpoint)
+    let other = Token(access_token: "other", token_type: "bearer", super_user: FlexibleBool(true),
+      permissions: nil, user_id: 43, user_name: "other", avatar: nil)
+    api.replaceSessionForTesting(baseURL: api.baseURL, token: other.access_token, currentUser: other)
+    let space = api.sessionScope.reads.space
+    space.replace(Storage(total_storage: 100, used_storage: 70), for: "space")
+    await stub.resumeHeld()
+    let submitted = await submission.value
+    XCTAssertFalse(submitted)
+    XCTAssertFalse(model.unconfirmed)
+    XCTAssertEqual(refreshes, 0)
+    XCTAssertEqual(space.cachedValue(for: "space")?.used_storage, 70)
+  }
+
   func testMalformedReceiptsDoNotOfferBlindResubmission() async throws {
     let api = service()
     let model = ReorganizeViewModel(logIds: [42], fileItem: nil, apiService: api)
