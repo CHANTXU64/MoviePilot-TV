@@ -171,10 +171,10 @@ private enum EpisodeBrowserLayout {
   case shelf(showsHeader: Bool, onExpand: (MediaEpisodeGridRequest) -> Void)
   case grid(PageImageLifecycle)
 
-  var episodePageSize: Int {
+  func episodePages(count: Int) -> [Range<Int>] {
     switch self {
-    case .shelf: 50
-    case .grid: 100
+    case .shelf: DetailPageRanges.episodeShelf(count: count)
+    case .grid: DetailPageRanges.ranges(count: count, size: 100)
     }
   }
 }
@@ -475,7 +475,7 @@ private struct EpisodeBrowser: View {
 
   private var showsEpisodePagePicker: Bool {
     guard seasonNumber != nil, case .episodes(let episodes) = rowContent else { return false }
-    return episodes.count > layout.episodePageSize
+    return layout.episodePages(count: episodes.count).count > 1
   }
 
   private var showsAvailabilityRetry: Bool {
@@ -486,10 +486,8 @@ private struct EpisodeBrowser: View {
   private func episodePage(count: Int, season: Int) -> Range<Int> {
     let hintedOffset = hintedEpisode.flatMap { $0.seasonNumber == season ? $0.index : nil }
     let initialOffset = season == initialSeason ? initialEpisodeOffset : hintedOffset
-    return DetailPageRanges.current(
-      count: count, size: layout.episodePageSize,
-      offset: group.episodePageOffsets[season] ?? initialOffset ?? 0
-    )
+    return DetailPageRanges.page(
+      containing: group.episodePageOffsets[season] ?? initialOffset ?? 0, in: layout.episodePages(count: count))
   }
 
   private func visibleEpisodes(_ episodes: [MoviePilotEpisode]) -> ArraySlice<MoviePilotEpisode> {
@@ -527,7 +525,8 @@ private struct EpisodeBrowser: View {
       case .shelf(let showsHeader, let onExpand):
         EpisodeShelf(
           seasons: seasonOptions, season: seasonNumber, content: pageContent, groupID: groupID,
-          hintedEpisodeID: hintedEpisode?.id, showsHeader: showsHeader, hasControls: hasFocusableHeaderControls,
+          hintedEpisodeID: hintedEpisode?.id, seasonChipLimit: groupMenu == nil ? .standard : .crowdedShelf,
+          showsHeader: showsHeader, hasControls: hasFocusableHeaderControls,
           focus: $focus, focusedSeason: $focusedSeason,
           onSelectSeason: { group.selectedSeason = $0 },
           onBrowse: { if group.selectedSeason != $0 { group.selectedSeason = $0 } }
@@ -729,12 +728,16 @@ private struct EpisodeBrowser: View {
 
   @ViewBuilder
   private func shelfControls(onExpand: @escaping (MediaEpisodeGridRequest) -> Void) -> some View {
+    // 只有剧集组的名字可能很长，可以截短，其余按钮的文字都要完整。
     seasonMarkButton
+      .fixedSize(horizontal: true, vertical: false)
     episodePagePicker
       .focused($focusedHeaderControl, equals: .page)
     supplementalSeasonRetry
+      .fixedSize(horizontal: true, vertical: false)
       .focused($focusedHeaderControl, equals: .seasonRetry)
     availabilityRetry
+      .fixedSize(horizontal: true, vertical: false)
       .focused($focusedHeaderControl, equals: .availabilityRetry)
     groupMenu?.control(defaultSeasons: defaultMenuSeasons)
       .focused($focusedHeaderControl, equals: .group)
@@ -746,6 +749,7 @@ private struct EpisodeBrowser: View {
           defaultSeasons: defaultSeasons, seriesSource: seriesSource
         ))
       }
+      .fixedSize(horizontal: true, vertical: false)
       .accessibilityLabel("展开剧集")
       .focused($focusedHeaderControl, equals: .expand)
     }
@@ -756,22 +760,22 @@ private struct EpisodeBrowser: View {
       title: media.cleanedTitle ?? media.title ?? "剧集", cardImageSize: EpisodeCardLayout.gridStillSize
     ) {
       HStack(spacing: 20) {
-        Group {
-          if let seasonNumber {
-            EpisodeSeasonPicker(
-              options: seasonOptions, selection: seasonNumber, showsMenuTitle: false, focused: $focusedSeason,
-              onSelect: { group.selectedSeason = $0 })
-          }
+        if let seasonNumber {
+          EpisodeSeasonPicker(
+            options: seasonOptions, selection: seasonNumber, limit: .grid, showsMenuTitle: false,
+            focused: $focusedSeason, onSelect: { group.selectedSeason = $0 })
+            // 同详情页的行头：先排选季，右边挤的时候只截短剧集组的名字。
+            .layoutPriority(1)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        Spacer(minLength: 0)
         seasonMarkButton
+          .fixedSize(horizontal: true, vertical: false)
         episodePagePicker
         supplementalSeasonRetry
+          .fixedSize(horizontal: true, vertical: false)
         availabilityRetry
-        if let groupMenu, groupMenu.isVisible {
-          groupMenu.control(defaultSeasons: defaultMenuSeasons)
-            .frame(maxWidth: 540, alignment: .trailing)
-        }
+          .fixedSize(horizontal: true, vertical: false)
+        groupMenu?.control(defaultSeasons: defaultMenuSeasons)
       }
       .font(.callout)
       .focusSection()
@@ -801,7 +805,7 @@ private struct EpisodeBrowser: View {
   private var episodePagePicker: some View {
     if showsEpisodePagePicker, let seasonNumber, case .episodes(let episodes) = rowContent {
       EpisodePageRangePicker(
-        episodes: episodes, pageSize: layout.episodePageSize,
+        episodes: episodes, pages: layout.episodePages(count: episodes.count),
         offset: episodePage(count: episodes.count, season: seasonNumber).lowerBound
       ) { offset in
         group.selectedSeason = seasonNumber
@@ -1338,10 +1342,6 @@ private struct EpisodeBrowser: View {
 
 /// 剧集行的季列表规则，单独拆出便于测试。
 enum MediaDetailEpisodeSeasons {
-  /// 胶囊最多放几季（含特别篇）、标题总字数上限。超过任一项改用下拉菜单：行头一排按钮太长不好看，也不好扫。
-  static let maxChipCount = 4
-  static let maxChipCharacters = 24
-
   static func tmdbID(for media: MediaInfo) -> Int? {
     guard media.type == "电视剧", media.identity?.source == "themoviedb" else { return nil }
     return MediaIdentifier.validNumericIdentifier(media.tmdb_id)
@@ -1410,10 +1410,6 @@ enum MediaDetailEpisodeSeasons {
     if let selected, available.contains(selected) { return selected }
     if let preferred, available.contains(preferred) { return preferred }
     return available.first(where: { $0 > 0 }) ?? available.first
-  }
-
-  static func fitsChips(titles: [String]) -> Bool {
-    titles.count <= maxChipCount && titles.reduce(0) { $0 + $1.count } <= maxChipCharacters
   }
 
   static func menuGroups(_ options: [EpisodeSeasonOption]) -> [ShelfMenuOptionGroup<Int>] {

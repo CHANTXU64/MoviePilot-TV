@@ -781,14 +781,40 @@ final class FocusScrollTests: XCTestCase {
     }
   }
 
+  /// 七季加集数范围和展开，一行放得下，不改成下拉菜单。
+  func testSevenSeasonsStayAsChipsNextToThePagePickerAndExpandButton() async throws {
+    try await withEpisodeBrowser(seasonCount: 7) { model, host in
+      let header = try self.headerFrames(in: host)
+      XCTAssertEqual(header.count, 9, "\(header)")
+      XCTAssertGreaterThanOrEqual(try XCTUnwrap(header.first).minX, 80)
+      XCTAssertLessThanOrEqual(try XCTUnwrap(header.last).maxX, host.bounds.width - 80)
+      for (left, right) in zip(header, header.dropFirst()) { XCTAssertGreaterThan(right.minX, left.maxX) }
+    }
+  }
+
+  /// 集行上方那一排按钮的位置，从左到右。
+  private func headerFrames(in window: CardFocusWindow) throws -> [CGRect] {
+    @MainActor func leaves(_ container: any UIFocusItemContainer) -> [CGRect] {
+      container.focusItems(in: container.coordinateSpace.bounds).flatMap { item -> [CGRect] in
+        let children = item.focusItemContainer.map(leaves) ?? []
+        return children.isEmpty ? [container.coordinateSpace.convert(item.frame, to: window)] : children
+      }
+    }
+    let frames = leaves(try XCTUnwrap(window.rootViewController?.view.focusItemContainer))
+    // 最右边那个按钮所在的一排，不含单集卡片和上方的「演员」。
+    let row = try XCTUnwrap(frames.filter { $0.height < 100 && $0.maxX <= window.bounds.width }.max { $0.maxX < $1.maxX })
+    return frames.filter { abs($0.midY - row.midY) < 5 }.sorted { $0.minX < $1.minX }
+  }
+
   private func withEpisodeBrowser(
-    partial: Bool = false, run: (EpisodeBrowseFixture, CardFocusWindow) async throws -> Void
+    partial: Bool = false, seasonCount: Int = 2, run: (EpisodeBrowseFixture, CardFocusWindow) async throws -> Void
   ) async throws {
     let api = APIService.isolatedTestingInstance {
       APIService.testingManager(configuration: $0, type: EpisodeFocusService.self).current
     }
-    let seasons = try JSONDecoder().decode([TmdbSeason].self, from: Data(
-      #"[{"season_number":1,"episode_count":80},{"season_number":2,"episode_count":80}]"#.utf8))
+    let rows = (1...seasonCount).map { #"{"season_number":\#($0),"episode_count":80}"# }
+    let seasons = try JSONDecoder().decode(
+      [TmdbSeason].self, from: Data("[\(rows.joined(separator: ","))]".utf8))
     let media = MediaInfo(tmdb_id: 123, title: "剧集定位", type: "电视剧", season_info: seasons)
     let groups = SubscribeSeasonViewModel(mediaInfo: media, apiService: api)
     let model = EpisodeBrowseFixture(groups: groups, seasons: seasons, partial: partial)

@@ -15,7 +15,6 @@ struct LibraryEpisodeShelf: View {
   @State private var restore = PlaybackFocusRestore<EpisodeRowFocus>()
   @FocusState private var focus: EpisodeRowFocus?
   @FocusState private var focusedSeason: Int?
-  private let pageSize = 50
 
   var body: some View {
     let directory = model.directory
@@ -25,8 +24,9 @@ struct LibraryEpisodeShelf: View {
     let episodes = rows.enumerated().map { MoviePilotEpisode(library: $0.element, index: $0.offset) }
     let hint = model.episodeHint.flatMap { directory?.row(containing: $0.id)?.id }
     let index = hint.flatMap { id in episodes.firstIndex { $0.id == id } } ?? 0
-    let start = min(pageStart ?? (index / pageSize * pageSize), max(0, (episodes.count - 1) / pageSize * pageSize))
-    let page = episodes[start..<min(episodes.count, start + pageSize)]
+    let pages = DetailPageRanges.episodeShelf(count: episodes.count)
+    let range = DetailPageRanges.page(containing: pageStart ?? index, in: pages)
+    let page = episodes[range]
     let choices = seasons.enumerated().map { offset, value in
       EpisodeSeasonOption(id: offset, title: directory?.titles[value]?.nilIfBlank ??
         value.number.map { $0 == 0 ? "特别篇" : "第 \($0) 季" } ?? "未编号季 \(offset + 1)", number: value.number)
@@ -35,16 +35,16 @@ struct LibraryEpisodeShelf: View {
       seasons: choices, season: season.flatMap { seasons.firstIndex(of: $0) },
       content: page.isEmpty ? status : .episodes(page),
       groupID: season.map { "\($0.id ?? "")|\($0.number.map(String.init) ?? "")" },
-      hintedEpisodeID: hint, showsHeader: showsHeader, hasControls: episodes.count > pageSize,
+      hintedEpisodeID: hint, showsHeader: showsHeader, hasControls: pages.count > 1,
       focus: $focus, focusedSeason: $focusedSeason,
       onSelectSeason: { index in
         guard seasons.indices.contains(index) else { return }
         selected = seasons[index]
         pageStart = nil
-      }, onBrowse: { _ in selected = season; pageStart = start }
+      }, onBrowse: { _ in selected = season; pageStart = range.lowerBound }
     ) {
-      if episodes.count > pageSize {
-        EpisodePageRangePicker(episodes: episodes, pageSize: pageSize, offset: start) {
+      if pages.count > 1 {
+        EpisodePageRangePicker(episodes: episodes, pages: pages, offset: range.lowerBound) {
           selected = season
           pageStart = $0
         }

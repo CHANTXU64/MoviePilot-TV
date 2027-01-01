@@ -6,9 +6,23 @@ enum DetailPageRanges {
     stride(from: 0, to: count, by: size).map { $0..<min($0 + size, count) }
   }
 
+  /// 集行一页 20 集。最后剩下不到 7 集就并进前一页：一季常见 22–26 集，不用为最后几集再翻一页。
+  static func episodeShelf(count: Int) -> [Range<Int>] {
+    var pages = ranges(count: count, size: 20)
+    if pages.count > 1, let tail = pages.last, tail.count < 7 {
+      pages.removeLast(2)
+      pages.append((tail.lowerBound - 20)..<count)
+    }
+    return pages
+  }
+
   static func current(count: Int, size: Int, offset: Int) -> Range<Int> {
-    let start = min(max(offset, 0), max(count - 1, 0)) / size * size
-    return start..<min(start + size, count)
+    page(containing: offset, in: ranges(count: count, size: size))
+  }
+
+  /// 超出末尾时停在最后一页。
+  static func page(containing offset: Int, in pages: [Range<Int>]) -> Range<Int> {
+    pages.last { $0.lowerBound <= offset } ?? pages.first ?? 0..<0
   }
 
   static func title(for range: Range<Int>, numbers: [Int?], unit: String) -> String {

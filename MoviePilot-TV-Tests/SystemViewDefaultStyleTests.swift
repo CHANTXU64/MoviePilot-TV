@@ -884,7 +884,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
 
     XCTAssertFalse(sheetStyleSource.contains("struct SheetFeedbackView: View"))
     XCTAssertTrue(sheetStyleSource.contains("struct SheetActionButton: View"))
-    XCTAssertTrue(sheetStyleSource.contains("guard !isLoading else { return }"))
+    XCTAssertTrue(sheetStyleSource.contains("guard !isLoading, !isWaiting else { return }"))
     XCTAssertTrue(sheetStyleSource.contains(".disabled(isDisabled && !closesSheet)"))
     XCTAssertFalse(sheetStyleSource.contains(".disabled(isLoading || isDisabled)"))
     XCTAssertTrue(subscribePanelSource.contains("SheetActionButton("))
