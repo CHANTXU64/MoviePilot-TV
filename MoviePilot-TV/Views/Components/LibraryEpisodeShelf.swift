@@ -179,8 +179,11 @@ struct LibraryEpisodeOptions: View {
             SheetFavoriteButton(favorites: api.sessionScope.favorites, itemID: item, target: "这一集",
               allowsRemovingMissing: saved, allowsAdding: verified, focus: $focusesFavorite)
           }
-          if !missing, let mark = model.episodeWatchMarkTarget(item, selection: selection) {
-            WatchMarkButton(marks: api.sessionScope.watchMarks, target: mark)
+          let mark = model.episodeWatchMarkTarget(item, selection: selection)
+          // 换文件的那一刻选择还是旧文件的，也算没读完。
+          let isReading = selection?.details.file.itemID != file.id && !failed
+          if !missing, let shown = mark ?? (isReading ? model.pendingEpisodeWatchMarkTarget(item) : nil) {
+            WatchMarkButton(marks: api.sessionScope.watchMarks, target: shown, waitingForDetail: mark == nil)
           }
         }
       }

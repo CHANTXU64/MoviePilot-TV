@@ -548,6 +548,7 @@ final class EpisodeFileSelectionTests: XCTestCase {
     let first = presentation(nil)
     XCTAssertNotNil(first.choice.file)
     XCTAssertNil(first.watchMarkTarget(rechecking: false, saving: false))
+    XCTAssertEqual(first.pendingWatchMarkTarget(failed: false)?.item.itemID, "e1", "版本没读完时先占住按钮的位置")
     let file = EpisodePanelFile(try XCTUnwrap(first.request))
     XCTAssertNil(presentation(file).watchMarkTarget(rechecking: false, saving: false))
     await file.load { _ in details }
@@ -555,9 +556,11 @@ final class EpisodeFileSelectionTests: XCTestCase {
     XCTAssertEqual(ready.watchMarkTarget(rechecking: false, saving: false)?.item.itemID, "other")
     XCTAssertNil(ready.watchMarkTarget(rechecking: true, saving: false))
     XCTAssertNil(ready.watchMarkTarget(rechecking: false, saving: true))
+    XCTAssertEqual(ready.pendingWatchMarkTarget(failed: false)?.item.itemID, "other", "重新核对时按钮留在原位")
     let failed = EpisodePanelFile(file.request)
     await failed.load { _ in nil }
     XCTAssertNil(presentation(failed).watchMarkTarget(rechecking: false, saving: false))
+    XCTAssertNil(presentation(failed).pendingWatchMarkTarget(failed: true), "版本读不到时不能一直占位")
     XCTAssertNotNil(presentation(failed).choice.file, "版本读取失败仍可播放")
   }
 
@@ -825,6 +828,47 @@ final class EpisodeFileSelectionTests: XCTestCase {
       }, onRemember: { _ in }, onAction: { _, _ in })
     let stops = try await focusStops(in: sheet)
     XCTAssertEqual(stops, 1, "只应有播放按钮，上一集重读过不应让本集多出读取中按钮")
+  }
+
+  func testOpeningThePanelDuringARefreshKeepsFocusOnPlayWithoutAddingAButton() async throws {
+    @MainActor final class Model: ObservableObject {
+      @Published var load = PlaybackPanelLoad.refreshing
+    }
+    struct Host: View {
+      @ObservedObject var model: Model
+      let hold: AsyncStream<Void>
+      var body: some View {
+        EpisodeActionSheet(
+          episode: MoviePilotEpisode(TmdbEpisode(id: 101, episodeNumber: 1), season: 1, index: 0), seriesTitle: "剧名",
+          entry: EpisodeEntry(availability: .playable(server: "emby")), isCancellingTrial: false, load: model.load,
+          candidates: [], loadFile: { _ in
+            for await _ in hold { break }
+            return nil
+          }, onRemember: { _ in }, onAction: { _, _ in })
+      }
+    }
+    let (hold, release) = AsyncStream<Void>.makeStream()
+    defer { release.finish() }
+    let model = Model()
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    let host = UIHostingController(rootView: Host(model: model, hold: hold))
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer { window.isHidden = true; previous?.makeKey() }
+    try await Task.sleep(for: .seconds(1))
+    func stops(in container: any UIFocusItemContainer) -> Int {
+      container.focusItems(in: container.coordinateSpace.bounds).reduce(0) { count, item in
+        count + (item.canBecomeFocused ? 1 : 0) + (item.focusItemContainer.map(stops) ?? 0)
+      }
+    }
+    let container = try XCTUnwrap(host.view.focusItemContainer)
+    XCTAssertEqual(stops(in: container), 1, "不是用户按下的刷新，不应多出「读取中」按钮")
+    let focused = try XCTUnwrap(UIFocusSystem.focusSystem(for: window)?.focusedItem, "「播放」还不能按时也要接住焦点")
+    model.load = .ready
+    try await Task.sleep(for: .milliseconds(500))
+    XCTAssertTrue(UIFocusSystem.focusSystem(for: window)?.focusedItem === focused, "刷新完焦点仍在「播放」上")
   }
 
   func testPickedDiscMakesPanelPlayableAndKeepsTrialReason() throws {

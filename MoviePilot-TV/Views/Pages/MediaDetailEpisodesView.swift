@@ -1282,7 +1282,9 @@ private struct EpisodeBrowser: View {
         state.combinedLabels = lookup.combinedLabels
         state.pendingFiles = lookup.pendingFiles
         state.candidates = lookup.keepingPending(from: previous?.candidates ?? [:])
-        state.issues = EpisodeReadIssues(servers: lookup.incompleteServers, parts: lookup.missingParts)
+        // 还没返回的服务器不在部分结果里。读完前沿用上一轮的缺口，面板的「重新读取」不会撤下又加回来。
+        state.issues = partial && previous?.results != nil ? previous?.issues ?? .init()
+          : EpisodeReadIssues(servers: lookup.incompleteServers, parts: lookup.missingParts)
         state.canSupplementEpisodes = lookup.canSupplementEpisodes
         state.serverRuntimes = Dictionary(
           zip(episodes.map(\.id), lookup.serverRuntimeSeconds).compactMap { id, seconds in seconds.map { (id, $0) } },

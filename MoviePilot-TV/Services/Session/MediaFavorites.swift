@@ -620,11 +620,30 @@ final class MediaFavorites {
     }
   }
 
+  /// 不联网就能判断面板选中的文件会有收藏按钮，面板先按它占位。最终以 `resolve` 为准。
+  func expects(_ child: FavoriteChild) -> Bool {
+    guard let episode = child.episode, let file = episode.file, file.series == episode.seriesID, file.episode == episode.id,
+      let server = apiService?.sessionScope.playbackCoordinator.favoriteCatalog?.server(named: child.series.server),
+      let series = child.series.bound(to: server) else { return false }
+    return Self.accepts(file, fromGroupPanel: episode.groupID != nil, series: series, server: server)
+  }
+
+  private static func accepts(
+    _ file: EpisodeFileCandidate, fromGroupPanel: Bool, series: FavoriteTarget, server: PlaybackServer
+  ) -> Bool {
+    guard file.belongsToFavoriteSeries(series, on: server), !file.isManualOnly else { return false }
+    if file.confirmed { return true }
+    // 合并文件不一定允许快捷起播。只接受索引明确覆盖的集，随后再比对当前文件的实际范围。
+    let covered = file.item.episodeNumberEnd != nil && file.coverage.contains(file.episode)
+    guard let match = file.match, match.hasNoContraryEvidence, !match.numberingConflict else { return false }
+    return match.acceptsCardPlayback || fromGroupPanel || covered
+  }
+
   private func verify(
     _ file: EpisodeFileCandidate, fromGroupPanel: Bool, series: FavoriteTarget, server: PlaybackServer, api: APIService
   ) async throws -> FileMatch? {
-    guard file.belongsToFavoriteSeries(series, on: server),
-      !file.isManualOnly, var target = series.child(file.id.itemID) else { return nil }
+    guard Self.accepts(file, fromGroupPanel: fromGroupPanel, series: series, server: server),
+      var target = series.child(file.id.itemID) else { return nil }
     // 中转详情不带路径，合并文件按覆盖的集复核。直连清单仍按文件自己的编号和集号范围复核。
     let coverage = file.item.isEpisodeSummary
       ? EpisodeCoverage(ids: file.coverage, firstID: file.firstCoveredID) : EpisodeCoverage()
@@ -632,10 +651,6 @@ final class MediaFavorites {
     target.childCheck = .episode(series: series.itemID, judgement: judgement)
     let seasonID = file.item.episodeSeasonID.map(server.playbackItemID)
     if file.confirmed { return FileMatch(target: target, seasonID: seasonID, confirmed: true) }
-    // 合并文件不一定允许快捷起播。只接受索引明确覆盖的集，随后再比对当前文件的实际范围。
-    let covered = file.item.episodeNumberEnd != nil && file.coverage.contains(file.episode)
-    guard let match = file.match, match.hasNoContraryEvidence, !match.numberingConflict,
-      match.acceptsCardPlayback || fromGroupPanel || covered else { return nil }
     guard let fresh = try await checkedEpisode(
       target, seriesID: series.itemID, judgement: judgement, api: api, beforeSaving: false
     ) else { return nil }

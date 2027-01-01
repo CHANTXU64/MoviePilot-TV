@@ -25732,14 +25732,71 @@ extension PlaybackCoordinatorTests {
 
   private struct EpisodeShelfHost: View {
     @ObservedObject var viewModel: MediaDetailViewModel
+    var panelRequest: EpisodePanelRequest?
 
     var body: some View {
       MediaDetailEpisodesView(
         media: viewModel.detail, tmdbID: 100, subscriptionSeasons: nil, playback: viewModel.episodePlayback,
-        rowHint: viewModel.episodeRowHint, panelRequest: viewModel.episodePanelRequest,
+        rowHint: viewModel.episodeRowHint, panelRequest: panelRequest ?? viewModel.episodePanelRequest,
         defaultSeasons: viewModel.episodeSeasons, allowsRequests: true, isContentVisible: true,
         showsHeader: true, onExpand: { _ in })
     }
+  }
+
+  func testUnreachableServerKeepsPanelButtonsInPlaceWhileRechecking() async throws {
+    // 第二台上次就没读到，面板一打开就有「重新读取」。第一台先返回时不能撤下它，否则「播放」会上下跳。
+    let (viewModel, service) = try twoServerSeries(
+      Self.watchedEpisode("a", episode: 1, tmdb: 11), Self.watchedEpisode("b", episode: 1, tmdb: 11))
+    PlaybackURLProtocol.stub.configure { $0.episodesStatus["\(Self.wan)|s1"] = 500 }
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    func root(_ request: EpisodePanelRequest?) -> AnyView {
+      AnyView(EpisodeShelfHost(viewModel: viewModel, panelRequest: request)
+        .environmentObject(service).environmentObject(NotificationManager(manager: service.fixtureManager)))
+    }
+    let host = UIHostingController(rootView: root(nil))
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    let gate = DispatchSemaphore(value: 0)
+    defer {
+      for _ in 0..<20 { gate.signal() }
+      viewModel.cancelForPop()
+      host.dismiss(animated: false)
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+    func reads() -> Int {
+      PlaybackURLProtocol.stub.requests().filter { $0.url.host == Self.wan && $0.url.path.hasSuffix("/Episodes") }.count
+    }
+    try await waitUntil { reads() > 0 }
+    try await Task.sleep(for: .seconds(1))
+    let before = reads()
+    PlaybackURLProtocol.stub.configure { $0.episodesGates[Self.wan] = gate }
+    host.rootView = root(EpisodePanelRequest(hint: EpisodeRowHint(season: 1, tmdbEpisodeID: 11, episodeNumber: 1)))
+    try await waitUntil {
+      guard let panel = host.presentedViewController else { return false }
+      return panel.viewIfLoaded?.window != nil && !panel.isBeingPresented
+    }
+    /// 左栏的按钮数。右栏的文件和轨道菜单本来就会陆续出现。
+    func buttons(in container: any UIFocusItemContainer) -> Int {
+      container.focusItems(in: container.coordinateSpace.bounds).reduce(0) { count, item in
+        let frame = container.coordinateSpace.convert(item.frame, to: window)
+        return count + (item.canBecomeFocused && frame.midX < window.bounds.midX ? 1 : 0)
+          + (item.focusItemContainer.map(buttons) ?? 0)
+      }
+    }
+    let panel = try XCTUnwrap(host.presentedViewController?.view.focusItemContainer)
+    var counts: [Int] = []
+    for step in 0..<80 {
+      if step == 30 { for _ in 0..<20 { gate.signal() } }
+      counts.append(buttons(in: panel))
+      try await Task.sleep(for: .milliseconds(30))
+    }
+    XCTAssertGreaterThan(reads(), before, "打开面板要重读上次没读到的服务器")
+    XCTAssertEqual(Set(counts).count, 1, "自动核对期间按钮不能撤下再出现：\(counts)")
+    XCTAssertGreaterThanOrEqual(counts.first ?? 0, 2, "要有「播放」和「重新读取」")
   }
 
   func testHeaderPlayPressedBeforeWatchProgressLoadsFollowsTheContinueDecision() async throws {

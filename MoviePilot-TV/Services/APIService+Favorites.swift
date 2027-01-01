@@ -267,6 +267,12 @@ nonisolated struct FavoriteChild: Equatable, Sendable {
     child.episode?.file = file
     return child
   }
+
+  /// 重读清单会换掉读取时间、观看进度和核对依据。还是同一份文件时，先留着上次查到的结果，重查完再换。
+  func keepsResult(of previous: Self) -> Bool {
+    guard let old = previous.episode?.file, let new = episode?.file else { return previous == self }
+    return previous.selecting(new) == self && old.sharesTrackDraft(with: new)
+  }
 }
 
 extension APIService {

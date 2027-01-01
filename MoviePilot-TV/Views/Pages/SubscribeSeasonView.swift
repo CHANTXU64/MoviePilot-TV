@@ -503,7 +503,8 @@ struct SubscribeSeasonContentView: View {
     let isHeldByTrial = viewModel.isSeasonHeldByEpisodeTrial(seasonNumber)
     let isCancellingTrial = viewModel.isSeasonCancellingTrial(seasonNumber)
     let isProcessing = viewModel.isSeasonSubscribing(seasonNumber)
-    var panel = SeasonDetailSheet.Panel(libraryStatus: viewModel.getStatusText(season: seasonNumber))
+    var panel = SeasonDetailSheet.Panel(
+      libraryStatus: viewModel.getStatusText(season: seasonNumber), isInLibrary: viewModel.isSeasonInLibrary(seasonNumber))
     if isHeldByTrial {
       panel.subscriptionBadge = "试看中"
       panel.subscriptionStatus = isCancellingTrial ? "正在取消试看" : "试看中"
@@ -569,6 +570,8 @@ struct SeasonDetailSheet: View {
 
   struct Panel: Equatable {
     var libraryStatus: String?
+    /// 媒体库里至少有这一季的一部分，收藏和已看按钮先占住位置。
+    var isInLibrary = false
     var subscriptionBadge: String?
     var subscriptionStatus: String?
     /// nil 表示只能看（比如试看中但当前账号不能取消）。
@@ -617,7 +620,8 @@ struct SeasonDetailSheet: View {
           actionButton(action)
         }
         if let favorites, let favoriteChild {
-          ChildFavoriteButton(favorites: favorites, child: favoriteChild, watchMarks: watchMarks)
+          ChildFavoriteButton(
+            favorites: favorites, child: favoriteChild, expected: panel.isInLibrary, watchMarks: watchMarks)
         }
       }
     }
