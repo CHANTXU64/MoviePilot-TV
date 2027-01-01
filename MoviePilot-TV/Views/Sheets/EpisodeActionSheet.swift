@@ -144,12 +144,15 @@ struct EpisodePanelSelection {
     let preview = active?.details.candidate
     let dateWarning = current?.match?.requiredCardDate != nil && preview?.match?.acceptsCardPlayback == false
     let displayed = preview?.isManualOnly == true || dateWarning ? preview : current
+    let content: EpisodeEntry.Panel
     if pending.catalogUnavailable {
       // 试看入库状态可以跨重读保留，但不能替代本轮服务器目录。
-      panel = .init(.caution, "未能读取媒体服务器配置", entry.availability?.message, buttons: [.recheck])
+      content = .init(.caution, "未能读取媒体服务器配置", entry.availability?.message, buttons: [.recheck])
     } else {
-      panel = offersPlayback ? Self.panel(for: entry, chosen: dateWarning ? displayed : selection, current: displayed) : entry.panel
+      content = offersPlayback ? Self.panel(for: entry, chosen: dateWarning ? displayed : selection, current: displayed) : entry.panel
     }
+    // 取消针对本机的试看订阅，和文件是否可播、服务器目录是否可读无关。
+    panel = entry.cancellableSubscriptionID.map { content.adding(.cancelTrial(subscriptionID: $0)) } ?? content
     // 选轨已经绑定预览的文件。仅因仍在搜索、保留草稿而锁定它，不代表用户另选了副本。
     let lockFile = dateWarning || displayed?.isManualOnly == true || pin?.selectedFromMenu == true
       || (active?.pick == nil && (searching || selection != nil))
@@ -176,9 +179,7 @@ struct EpisodePanelSelection {
     } else {
       panel = EpisodeEntry(availability: .playable(server: current.id.server)).panel
     }
-    guard current.sidecar == .canCheck, !panel.buttons.contains(.recheck) else { return panel }
-    return .init(panel.tone, panel.headline, panel.detail, buttons: panel.buttons + [.recheck],
-      proceedsDespiteWarning: panel.proceedsDespiteWarning, trialNote: panel.trialNote)
+    return current.sidecar == .canCheck ? panel.adding(.recheck) : panel
   }
 }
 

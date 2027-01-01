@@ -535,6 +535,48 @@ final class EpisodeFileSelectionTests: XCTestCase {
     XCTAssertNil(ambiguous.watchMarkItemID)
   }
 
+  func testStartingTrialKeepsOneButtonWhenSubscriptionIDArrivesBeforeStartCompletes() {
+    func buttons(_ trial: EpisodeTrialSnapshot) -> [EpisodeEntry.PanelButton] {
+      let entry = EpisodeEntry(availability: .notOnServer, trial: trial, trialBlock: nil, canCancelTrial: true)
+      return EpisodePanelSelection(entry: entry, episode: 101, current: nil, pin: nil, file: nil,
+        pending: .init(), retry: 0, searching: false).panel.buttons
+    }
+
+    var trial = EpisodeTrialSnapshot(isStarting: true)
+    XCTAssertEqual(buttons(trial), [.startTrial(isRetry: false)])
+    trial.subscriptionID = 81
+    XCTAssertEqual(buttons(trial), [.startTrial(isRetry: false)])
+    trial.progress = .searching
+    trial.isStarting = false
+    XCTAssertEqual(buttons(trial), [.cancelTrial(subscriptionID: 81)])
+  }
+
+  func testActiveTrialCanStillBeCancelledWhenPlaybackNeedsConfirmationOrCatalogFails() {
+    let match = UncertainEpisodeMatch(season: 1, episode: 1, episodeGroup: nil, airDate: .unknown, identityConflict: true)
+    let file = EpisodeFileCandidate(id: .init(server: "emby", itemID: "e1"), destination: .init(), series: 100, episode: 101,
+      item: .init(id: "e1", kind: .episode, seasonNumber: 1, episodeNumber: 1, seriesID: "s1"),
+      coverage: [], match: match, remembered: false)
+    func panel(
+      _ availability: EpisodeAvailability, current: EpisodeFileCandidate? = nil, unavailable: Bool = false,
+      progress: EpisodeTrialProgress = .searching, canCancel: Bool = true
+    ) -> EpisodeEntry.Panel {
+      let entry = EpisodeEntry(availability: availability, trial: .init(progress: progress, subscriptionID: 81),
+        trialBlock: nil, canCancelTrial: canCancel)
+      return EpisodePanelSelection(entry: entry, episode: 101, current: current, pin: nil, file: nil,
+        pending: .init(catalogUnavailable: unavailable), retry: 0, searching: false).panel
+    }
+    let conflict = EpisodeAvailability.uncertain(server: "emby", match: match)
+    let cancel = EpisodeEntry.PanelButton.cancelTrial(subscriptionID: 81)
+    let warning = panel(conflict, current: file)
+    XCTAssertEqual(warning.buttons, [.recheck, .play, cancel])
+    XCTAssertTrue(warning.proceedsDespiteWarning)
+    XCTAssertEqual(panel(.failed("配置超时"), unavailable: true).buttons, [.recheck, cancel])
+    XCTAssertEqual(panel(.notOnServer).buttons, [cancel])
+    XCTAssertEqual(panel(conflict, current: file, canCancel: false).buttons, [.recheck, .play])
+    XCTAssertEqual(panel(.failed("配置超时"), unavailable: true, progress: .cancelling).buttons, [.recheck])
+    XCTAssertFalse(panel(conflict, current: file, progress: .concluded(.cancelled)).buttons.contains(cancel))
+  }
+
   func testEpisodeWatchMarkRequiresReadyVersionAndStableFile() async throws {
     let details = selection([ServerMediaSource(id: "source", itemID: "other")]).details
     let candidate = EpisodeFileCandidate(id: details.file, destination: .init(), series: 100, episode: 101,

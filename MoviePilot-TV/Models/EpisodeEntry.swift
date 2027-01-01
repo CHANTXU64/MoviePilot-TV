@@ -178,9 +178,10 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     }
   }
 
-  /// 可以取消的试看订阅；没在试看、已在取消或不能取消时为 nil。
+  /// 可以取消的试看订阅；发起完成前仍由「试看」按钮显示加载状态。
   var cancellableSubscriptionID: Int? {
-    guard canCancelTrial, !trial.isCancelRequested, trial.progress != .cancelling else { return nil }
+    guard trial.isInProgress, !trial.isStarting, canCancelTrial,
+      !trial.isCancelRequested, trial.progress != .cancelling else { return nil }
     return trial.subscriptionID
   }
 
@@ -341,7 +342,7 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     let headline: String?
     /// 原因或下一步。
     let detail: String?
-    let buttons: [PanelButton]
+    private(set) var buttons: [PanelButton]
     /// 说明里提醒了风险（可能不是这一集、这一集可能已经入库）：按钮写「仍要播放」「仍要试看」。
     let proceedsDespiteWarning: Bool
 
@@ -367,6 +368,13 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
       self.init(
         tone, text.headline, text.detail, buttons: buttons, proceedsDespiteWarning: proceedsDespiteWarning,
         trialNote: trialNote)
+    }
+
+    func adding(_ button: PanelButton) -> Panel {
+      guard !buttons.contains(button) else { return self }
+      var panel = self
+      panel.buttons.append(button)
+      return panel
     }
 
     /// 打开面板时默认聚焦的按钮：第一个能用的，都用不了时是第一个（按下会高亮原因）。没有按钮时为 nil，焦点给简介。
