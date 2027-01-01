@@ -45235,6 +45235,84 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(session.episode?.episode.tmdbEpisodeID, 23)
   }
 
+  private func absoluteQueueScreen(
+    _ coordinator: PlaybackCoordinator
+  ) async throws -> (PlaybackSession, MediaSession, EngineSignalsStandIn) {
+    let session = try await absoluteQueue(coordinator)
+    let (screen, engine) = partScreen(coordinator, session)
+    try await engine.waitUntilEngineTakesOver(screen.enginePlayer)
+    engine.duration = 3600
+    engine.finishReading(chapters: [])
+    engine.hasFirstFrame = true
+    try await waitUntil { screen.queue?.nextItem?.item.id == "extra" && !screen.isPlayerCovered }
+    return (session, screen, engine)
+  }
+
+  func testAbsoluteEpisodeManualNextShowsServerErrorAndCanRetrySameEpisode() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let (session, screen, _) = try await absoluteQueueScreen(coordinator)
+    defer { screen.stop() }
+    let next = try XCTUnwrap(screen.queue?.nextItem)
+    PlaybackURLProtocol.stub.configure { $0.itemStatus["\(Self.lan)|extra"] = 503 }
+    screen.playNewItem(intent: next)
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(session.item.id, "current")
+    XCTAssertTrue(screen.commandError?.contains("503") == true)
+    XCTAssertNil(screen.consumePlaybackNotice())
+    PlaybackURLProtocol.stub.configure { $0.itemStatus["\(Self.lan)|extra"] = nil }
+    screen.commandError = nil
+    screen.playNewItem(intent: next)
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(session.item.id, "extra")
+    XCTAssertEqual(session.episode?.episode.tmdbEpisodeID, 22)
+    XCTAssertNil(screen.consumePlaybackNotice())
+  }
+
+  func testAbsoluteEpisodeEndSwitchReportsSkippedEpisodeAfterServerFailure() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let (session, screen, engine) = try await absoluteQueueScreen(coordinator)
+    defer { screen.stop() }
+    PlaybackURLProtocol.stub.configure { $0.itemStatus["\(Self.lan)|extra"] = 503 }
+    engine.publishTransport(.ended)
+    try await waitUntil { session.item.id != "current" || coordinator.session == nil }
+    XCTAssertTrue(coordinator.session === session)
+    XCTAssertEqual(session.item.id, "native")
+    XCTAssertEqual(session.episode?.episode.tmdbEpisodeID, 23)
+    let notice = try XCTUnwrap(screen.consumePlaybackNotice())
+    XCTAssertTrue(notice.contains("第 2 季") && notice.contains("第 2 集") && notice.contains("跳过"), notice)
+    XCTAssertNil(screen.consumePlaybackNotice())
+  }
+
+  func testAbsoluteEpisodeManualQueuePickNeverSubstitutesAnotherEpisode() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let (session, screen, _) = try await absoluteQueueScreen(coordinator)
+    defer { screen.stop() }
+    let queue = try XCTUnwrap(screen.queue as? MoviePilotEpisodeQueue)
+    try await waitUntil { queue.items.contains { $0.itemID == "extra" } }
+    let pick = try XCTUnwrap(queue.items.first { $0.itemID == "extra" })
+    PlaybackURLProtocol.stub.configure { $0.items["\(Self.lan)|extra"] = nil }
+    queue.select(pick)
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(session.item.id, "current")
+    XCTAssertNotNil(screen.commandError)
+    XCTAssertNil(screen.consumePlaybackNotice())
+  }
+
+  func testAbsoluteEpisodeManualNextOnlySkipsReplacedFileWithNotice() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let (session, screen, _) = try await absoluteQueueScreen(coordinator)
+    defer { screen.stop() }
+    let next = try XCTUnwrap(screen.queue?.nextItem)
+    PlaybackURLProtocol.stub.configure {
+      $0.items["\(Self.lan)|extra"] = Self.embyEpisode("extra", season: 1, episode: 4, tmdb: 999)
+    }
+    screen.playNewItem(intent: next)
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(session.item.id, "native")
+    XCTAssertEqual(session.episode?.episode.tmdbEpisodeID, 23)
+    XCTAssertTrue(screen.consumePlaybackNotice()?.contains("第 2 集") == true)
+  }
+
   func testAbsoluteEpisodeSlowCatalogSharesDeadlineAcrossQueueGaps() async throws {
     let coordinator = makeCoordinator(makeService())
     defer { coordinator.endCurrentSession() }

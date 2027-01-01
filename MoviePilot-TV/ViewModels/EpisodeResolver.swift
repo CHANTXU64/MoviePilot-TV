@@ -3269,6 +3269,12 @@ final class EpisodeResolver {
     return attempt
   }
 
+  /// 重新读取时已确认队列条目消失或指向另一集，且同集的其他副本也无法接替。
+  struct StaleQueueItem: LocalizedError {
+    let reason: PlaybackError
+    var errorDescription: String? { reason.errorDescription }
+  }
+
   /// 播放中换到另一集：先试要求的条目；它已经不在、对不上、没有编号要按集索引核对、读取失败或不能直连时，
   /// 才读集索引，试同一集在这台服务器上的其他条目（要求的条目过时了就重读集索引）。
   /// 都没播成时：有读取失败或不能直连就报它；否则按集索引说明（没读全时说是哪一步失败，见 `ServerEpisodeIndex.availability`）。
@@ -3309,17 +3315,20 @@ final class EpisodeResolver {
     let availability = index.availability(of: tmdbEpisodeID)
     if case .failed(let reason) = availability { throw PlaybackError.episodeUnavailable(reason) }
     if let missingIdentity = requested.missingIdentity ?? alternate.missingIdentity { throw missingIdentity }
+    let reason: PlaybackError
     switch availability {
     case .uncertain(let server, let match) where match.requiresManualConfirmation:
       throw PlaybackError.episodeUnavailable(match.queueConflictMessage(server: server))
     case .playable, .uncertain, .notOnServer:
-      throw PlaybackError.episodeUnavailable("媒体服务器“\(connection.serverName)”上已经找不到这一集")
+      reason = .episodeUnavailable("媒体服务器“\(connection.serverName)”上已经找不到这一集")
     case .checking(let server, _):
       // 播放器里不会自动更新，请用户稍后再试。
       throw PlaybackError.episodeUnavailable(EpisodeAvailability.checkingQueueMessage(server: server))
     case let other:
-      throw PlaybackError.episodeUnavailable(other.message ?? EpisodeAvailability.notOnServerMessage)
+      reason = .episodeUnavailable(other.message ?? EpisodeAvailability.notOnServerMessage)
     }
+    if requested.foundStale { throw StaleQueueItem(reason: reason) }
+    throw reason
   }
 
   // MARK: - 播放队列（上一集、下一集）

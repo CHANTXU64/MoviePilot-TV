@@ -676,11 +676,18 @@ enum PlaybackSwitch {
       }
       return try await prepare(from: origin, read: read, resolver: resolver, connection: connection)
     } catch {
-      // 只回退由上一集、下一集补入的目标。明确点选的文件失败时不可代选另一集。
       guard case .item(_, nil, _, let episode?, let skipping, nil) = self,
-        let direction = episode.fallbackDirection, let context = original.episode?.context else { throw error }
+        let fallback = episode.gapFallback, let context = original.episode?.context else { throw error }
       try PlaybackServerPool.rethrowIfInterrupted(error)
       try read.scope.check()
+      let direction: EpisodeNavigator.Direction
+      switch fallback {
+      case .autoplay: direction = .next
+      case .adjacent(let requested):
+        // 遥控器手动切集时，连接失败和不支持的文件留在当前集，允许重试。
+        guard error is EpisodeResolver.StaleQueueItem else { throw error }
+        direction = requested
+      }
       guard case .play(let entry, _) = try await resolver.adjacentEpisode(
         direction, from: original, refresh: false, includeAbsolute: false) else { throw error }
       return try await PlaybackSwitch.item(

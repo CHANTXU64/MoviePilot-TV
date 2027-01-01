@@ -315,7 +315,7 @@ final class MediaSegmentObserver {
         bufferedAction = request
         return
       }
-      perform(request)
+      perform(request, automatic: true)
     }
   }
 
@@ -329,14 +329,14 @@ final class MediaSegmentObserver {
     return (item.seasonNumber ?? 0) > 0 && (item.episodeNumber ?? 0) > 1
   }
 
-  func perform(_ request: Action, fromMenu: Bool = false) {
+  func perform(_ request: Action, fromMenu: Bool = false, automatic: Bool = false) {
     guard let screen, availableAction(fromMenu: fromMenu) == request else { return }
     suppressed.insert(request.segment.kind)
     if let target = request.segment.introSkipTarget {
       screen.seek(to: .seconds(target), skippingIntro: true)
     } else if let next = screen.queue?.confirmedNextItem {
       let skippingCredits = previous.map { screen.session.canAdoptPlayingPosition($0) } ?? false
-      screen.playNewItem(intent: next, skippingCredits: skippingCredits)
+      screen.playNewItem(intent: next, skippingCredits: skippingCredits, automatic: automatic)
     }
   }
 }

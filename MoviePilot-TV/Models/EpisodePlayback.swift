@@ -278,8 +278,12 @@ nonisolated struct QueuedEpisode: Equatable, Sendable {
   var discProgram: DiscEpisodeProgram?
   /// 前面播过的离散合并集，只有沿下一集前进时传递，手选一集时清空。
   var previouslyCovered: Set<Int> = []
-  /// 仅由相邻集导航传递。新增的文件在切换时失效，仍按原方向跨过缺集。
-  var fallbackDirection: EpisodeNavigator.Direction?
+  /// 仅相邻集导航补入的文件允许跨缺集回退。手选具体集数没有回退目标。
+  enum GapFallback: Equatable, Sendable {
+    case adjacent(EpisodeNavigator.Direction)
+    case autoplay
+  }
+  var gapFallback: GapFallback?
   /// 冻结按下播放时的目标。优先副本、轨道选择和确认风险各有独立的含义。
   enum Intent: Equatable, Sendable {
     case episode
@@ -776,7 +780,7 @@ nonisolated struct EpisodeQueueEntry: Equatable, Sendable {
 
   func queued(in context: EpisodePlaybackContext) -> QueuedEpisode {
     QueuedEpisode(context: context, episode: episode, seasonEpisodes: seasonEpisodes,
-      discProgram: discProgram, previouslyCovered: previouslyCovered, fallbackDirection: fallbackDirection)
+      discProgram: discProgram, previouslyCovered: previouslyCovered, gapFallback: fallbackDirection.map { .adjacent($0) })
   }
 }
 
