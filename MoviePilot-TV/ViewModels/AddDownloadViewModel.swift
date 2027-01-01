@@ -29,7 +29,41 @@ class AddDownloadViewModel: ObservableObject {
   @Published var mediaId: String = ""
 
   let torrent: TorrentInfo
-  let media: MediaInfo?
+  let originalMedia: MediaInfo?
+  @Published private(set) var replacement: MediaInfo?
+  var media: MediaInfo? { replacement ?? originalMedia }
+
+  var canReplaceMedia: Bool {
+    guard let originalMedia, apiService.accessPolicy.canReadMediaMetadata else { return false }
+    return !["音乐", "music"].contains(originalMedia.type?.lowercased() ?? "")
+      && !["音乐", "music"].contains(torrent.category?.lowercased() ?? "")
+  }
+
+  func restoreMedia() {
+    guard !isSubmitting else { return }
+    replacement = nil
+    errorMessage = nil
+  }
+
+  /// 完整替换 media_in，避免旧季号、剧集组或其他来源的辅助编号留在新媒体中。
+  func replaceMedia(source: MediaSearchSource, id: String, type: String) async throws {
+    guard canReplaceMedia, !isSubmitting, let id = MediaIdentifier.normalizedString(id),
+      source.isValidManualId(id), ManualMediaSelection.typeName(from: type) != nil
+    else { throw APIError.requestRejected("请填写有效的影视编号。") }
+    let session = apiService.sessionSnapshot()
+    let query = MediaInfo(source: source.rawValue, media_id: id, type: type)
+    let result = try await apiService.fetchMediaDetail(media: query, storesInDetailCache: false)
+    try Task.checkCancellation()
+    guard apiService.isSessionUnchanged(from: session), canReplaceMedia, !isSubmitting else {
+      throw CancellationError()
+    }
+    guard result.identity?.source == source.rawValue, result.identity?.mediaId == id,
+      ManualMediaSelection.typeName(for: result) == type, result.resourceSearchTitle != nil
+    else { throw APIError.invalidResponse("查到的媒体与所选来源、编号或类型不符，请重新选择。") }
+    replacement = result
+    errorMessage = nil
+  }
+
   let canEditVideoIdentity: Bool
   var showsManualMediaFields: Bool {
     // 自动类型下的预填项在清空、切换来源时仍要保留输入框和焦点。
@@ -52,7 +86,7 @@ class AddDownloadViewModel: ObservableObject {
     onSuccess: (() -> Void)? = nil,
     apiService: APIService
   ) {
-    self.media = media
+    self.originalMedia = media
     self.onSuccess = onSuccess
     self.apiService = apiService
     // 音乐分类不接收影视身份。影视资源中混入的音乐来源只丢弃其编号，不改变资源类型。
@@ -75,24 +109,7 @@ class AddDownloadViewModel: ObservableObject {
     self.mediaType = canPrefill ? ManualMediaSelection.typeName(from: torrent.category) ?? "" : ""
   }
 
-  // 目标目录的可选项（`/download/paths` 的 `save_path`，可直接提交）
-  //
-  // 与 Web 下载弹窗一致：直接取 `/download/paths` 的 `save_path`（本地是路径，远程带存储前缀），
-  // 不再自己拼 `storage:path`。内建「自动」选项的 value 是空串，所以空路径不能进列表：
-  // 必须**先 trim、再丢空、最后去重**。空值按 `download_path` 判定：远程空白路径的
-  // `save_path` trim 后会变成 `u115:` 这种非空伪路径（Web 这里也有同样缺口，TV 不提交它）。
-  var targetDirectories: [String] {
-    var seen = Set<String>()
-    return directories.compactMap { item -> String? in
-      guard
-        let downloadPath = item.download_path?.trimmingCharacters(in: .whitespacesAndNewlines),
-        !downloadPath.isEmpty,
-        let savePath = item.save_path?.trimmingCharacters(in: .whitespacesAndNewlines),
-        !savePath.isEmpty, seen.insert(savePath).inserted
-      else { return nil }
-      return savePath
-    }
-  }
+  var directoryOptions: [PickerOption<String>] { DownloadDirectory.choices(directories, for: .download) }
 
   var isMediaIdValid: Bool {
     !canEditVideoIdentity || mediaSource.isValidManualId(mediaId)

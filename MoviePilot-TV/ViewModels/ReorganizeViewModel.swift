@@ -14,6 +14,7 @@ enum ReorganizePreviewOutcome: Equatable {
 /// 手动整理方式的版本能力。`reflink`（引用链接）从后端 v3.1.9 起由整理链路支持；
 /// 更早的版本会以「不支持的整理方式」拒绝执行，因此不在旧后端上展示该选项。
 enum ReorganizeTransferCapability {
+  static let redoMinimumVersion = "v2.15.6"
   static let reflinkMinimumBackendVersion = "v3.1.9"
 
   static func supportsReflink(backendVersion: BackendVersion) -> Bool {
@@ -89,6 +90,35 @@ class ReorganizeViewModel: ObservableObject {
   @Published var isEpisodeDetailDisabled = false  // 视图绑定，表示“指定集数”是否禁用
   @Published var mediaSource: MediaSearchSource
   @Published var mediaId: String
+  @Published private(set) var usesDefaultSource = true
+  @Published private var match: (query: TransferTargetQuery, target: MatchedTransferTarget)?
+  @Published private(set) var confirmation: [ReorganizeForm]?
+  @Published private(set) var results: [(logID: Int, receipt: TransferSubmissionResult)] = []
+  @Published private(set) var unconfirmed = false
+
+  private var hasAcceptedResults: Bool { results.contains { $0.receipt.accepted } }
+
+  // 后端先清理旧目标和历史，再尝试入队。即使全部失败，原记录也可能已失效。
+  var needsRefresh: Bool {
+    unconfirmed || hasAcceptedResults || results.contains { $0.logID > 0 }
+  }
+
+  var showsReport: Bool {
+    unconfirmed || results.contains { !$0.receipt.items.isEmpty } ||
+      (needsRefresh && errorMessage != nil)
+  }
+
+  func closeReport() {
+    guard !needsRefresh else { return }
+    results = []
+  }
+
+  func prepareSubmission() {
+    guard !isSubmitting, !isPreviewing, !needsRefresh, confirmation == nil else { return }
+    confirmation = preparedSubmissionForms()
+  }
+
+  func cancelConfirmation() { confirmation = nil }
 
   @Published var errorMessage: String?
   @Published var loadErrorMessage: String?
@@ -96,14 +126,13 @@ class ReorganizeViewModel: ObservableObject {
 
   private let apiService: APIService
   private let validateBeforeSubmit: (() async throws -> String?)?
+  private let onHistoryChanged: (() -> Void)?
   private let previewRequest: (ReorganizeForm) async throws -> ManualTransferPreviewData
   private let sourceSession: APIServiceSessionSnapshot?
   private var cancellables = Set<AnyCancellable>()
 
   private var logIds: [Int] = []
-  /// 历史记录里源文件所在存储。整理面板拿不到 `FileItem.storage`（TV 的模型没有该字段），
-  /// 历史重做时用记录自带的 `src_storage`，其余入口退回下载目录配置的存储。
-  /// 历史记录给出的源存储；nil 表示该记录没带 `src_storage`（按本地处理）。
+  /// 历史重做按每条记录的实际来源判断跨存储，缺省存储按本地处理。
   private let sourceStorages: [String?]
   private let explicitTargetStorage: String?
   /// 即使旧协议下的提交值是 nil，也保留它来自哪条目录，便于版本刷新时重算。
@@ -381,6 +410,7 @@ class ReorganizeViewModel: ObservableObject {
     targetStorage: String? = nil,
     sourceStorages: [String?] = [],
     validateBeforeSubmit: (() async throws -> String?)? = nil,
+    onHistoryChanged: (() -> Void)? = nil,
     sourceSession: APIServiceSessionSnapshot? = nil,
     previewRequest: ((ReorganizeForm) async throws -> ManualTransferPreviewData)? = nil,
     apiService: APIService
@@ -388,6 +418,7 @@ class ReorganizeViewModel: ObservableObject {
     self.apiService = apiService
     self.sourceStorages = sourceStorages
     self.validateBeforeSubmit = validateBeforeSubmit
+    self.onHistoryChanged = onHistoryChanged
     self.previewRequest = previewRequest ?? { form in
       try await apiService.previewManualTransfer(form: form)
     }
@@ -542,10 +573,65 @@ class ReorganizeViewModel: ObservableObject {
     storages = []
   }
 
+  var supportsHistoryRules: Bool { backendVersion.supportsReading("v3.3.7") }
+
+  var targetQuery: TransferTargetQuery? {
+    guard !isLoading, isFromHistory, logIds.allSatisfy({ $0 > 0 }), canTransfer,
+      normalizedPath(form.target_path).isEmpty,
+      backendVersion.supportsReading(ReorganizeTransferCapability.redoMinimumVersion)
+    else { return nil }
+    return TransferTargetQuery(logids: logIds, target_storage: form.target_storage)
+  }
+
+  var matchedTarget: MatchedTransferTarget? {
+    guard let match, match.query == targetQuery else { return nil }
+    return match.target
+  }
+
+  var matchDescription: String? {
+    guard let target = matchedTarget, let path = target.target_path else { return nil }
+    return storageTitle(for: directoryStorageIdentity(target.target_storage)) + " · " + path
+  }
+
+  func loadMatchedTarget() async {
+    match = nil
+    guard let query = targetQuery else { return }
+    let session = sourceSession ?? apiService.sessionSnapshot()
+    guard apiService.isSessionUnchanged(from: session) else { return }
+    // 匹配仅用于提示，失败或多个来源没有统一目的地时仍可按自动规则整理。
+    let result = try? await apiService.matchTransferTarget(query)
+    guard !Task.isCancelled, query == targetQuery, apiService.isSessionUnchanged(from: session),
+      let result, let path = result.target_path, normalizedPath(path) == path,
+      query.target_storage == nil || directoryStorageIdentity(query.target_storage) == directoryStorageIdentity(result.target_storage)
+    else { return }
+    match = (query, result)
+  }
+
+  func applyMatchedTarget(_ target: MatchedTransferTarget) {
+    guard target == matchedTarget, let path = target.target_path else { return }
+    var updated = form
+    updated.target_storage = directoryStorageIdentity(target.target_storage)
+    updated.target_path = path
+    if !transferTypeIsUserChosen { updated.transfer_type = target.transfer_type }
+    updated.scrape = target.scrape
+    updated.library_type_folder = target.library_type_folder
+    updated.library_category_folder = target.library_category_folder
+    inferredStorage = (path, updated.target_storage)
+    form = updated
+    clearInvalidCrossStorageTransferType()
+  }
+
   func submit(background: Bool) async -> Bool {
     guard !isSubmitting else { return false }
     // 预览和整理不同时进行：整理成功会关闭面板，迟到的预览结果没有地方显示。
-    guard !isPreviewing else { return false }
+    guard !isPreviewing, !needsRefresh else { return false }
+    let forms = confirmation ?? preparedSubmissionForms()
+    confirmation = nil
+    guard forms == preparedSubmissionForms() else {
+      errorMessage = "整理设置已变化，请重新确认。"
+      return false
+    }
+    results = []
     let snapshot = sourceSession ?? apiService.sessionSnapshot()
     guard apiService.isSessionUnchanged(from: snapshot), canTransfer else { return false }
     errorMessage = nil
@@ -558,14 +644,16 @@ class ReorganizeViewModel: ObservableObject {
       return false
     }
     isSubmitting = true
-    defer { isSubmitting = false }
-    // 记录已受理成功的批次数，用于部分成功时给出准确反馈（与 Web 对齐，不改变重试范围）。
-    var acceptedCount = 0
-    let forms = preparedSubmissionForms()
+    defer {
+      isSubmitting = false
+      if needsRefresh, apiService.isSessionUnchanged(from: snapshot) { onHistoryChanged?() }
+    }
+    var sending = false
     do {
       let requirement = MutationRequirement.transfer(
         reflink: forms.contains { $0.transfer_type == "reflink" },
-        storage: forms.contains { $0.target_storage != nil || !$0.target_path.isEmpty })
+        storage: forms.contains { $0.target_storage != nil || !$0.target_path.isEmpty },
+        redo: forms.contains { $0.reorganize == true })
       return try await apiService.withVerifiedMutation(requiring: requirement) {
         if let message = try await validateBeforeSubmit?() {
           mutationRetryMessage = message
@@ -575,11 +663,14 @@ class ReorganizeViewModel: ObservableObject {
         guard apiService.isSessionUnchanged(from: snapshot), canTransfer else {
           throw CancellationError()
         }
-        var failureMessages: [String] = []
+        guard forms == preparedSubmissionForms() else {
+          throw APIError.requestRejected("整理设置已变化，请重新确认。")
+        }
         for submittedForm in forms {
           guard apiService.isSessionUnchanged(from: snapshot) else {
             throw CancellationError()
           }
+          sending = true
           let result = try await apiService.manualTransfer(
             form: submittedForm,
             background: background
@@ -587,41 +678,30 @@ class ReorganizeViewModel: ObservableObject {
           guard apiService.isSessionUnchanged(from: snapshot) else {
             throw CancellationError()
           }
-          if result.success {
-            acceptedCount += 1
-          } else if let message = result.message?.trimmingCharacters(
-            in: .whitespacesAndNewlines
-          ), !message.isEmpty {
-            failureMessages.append(message)
-          } else if !result.success {
-            failureMessages.append("")
-          }
+          sending = false
+          results.append((submittedForm.logid, result))
         }
 
-        if failureMessages.isEmpty {
-          return true
+        let incomplete = results.filter { !$0.receipt.fullyQueued }
+        guard !incomplete.isEmpty else { return true }
+        let messages = incomplete.compactMap { MediaIdentifier.normalizedString($0.receipt.message) }
+        if results.contains(where: { !$0.receipt.items.isEmpty }) {
+          // 明细区分跳过、重试和人工复核，不能统一算成失败。
+          errorMessage = nil
+        } else if hasAcceptedResults {
+          errorMessage = "部分文件已提交整理，请核对结果后单独处理未完成项。"
+            + (messages.isEmpty ? "" : "失败原因：" + messages.joined(separator: "；"))
         } else {
-          Logger.error("Reorganize request returned false")
-          let backendMessages = failureMessages.filter { !$0.isEmpty }
-          errorMessage =
-            acceptedCount > 0
-            ? "部分文件已提交整理，其余失败，请重试。"
-              + (backendMessages.isEmpty ? "" : "失败原因：" + backendMessages.joined(separator: "；"))
-            : (
-              backendMessages.isEmpty
-                ? "整理没有开始，请检查设置后重试。"
-                : backendMessages.joined(separator: "；")
-            )
-          return false
+          errorMessage = messages.isEmpty ? "整理未受理，请核对整理记录。" : messages.joined(separator: "；")
         }
+        return false
       }
-    } catch is CancellationError {
-      return false
     } catch {
-      Logger.error("Failed to reorganize: \(error)")
+      guard apiService.isSessionUnchanged(from: snapshot) else { return false }
+      unconfirmed = sending && APIError.WriteFailure(error) == .unknown
+      let prefix = hasAcceptedResults ? "部分文件已提交整理。" : ""
       errorMessage = APIError.failureText(
-        error, fallback: acceptedCount > 0 ? "部分文件已提交整理，其余失败，请重试。" : "整理没有开始，请稍后重试。",
-        prefix: acceptedCount > 0 ? "部分文件已提交整理。" : "")
+        error, fallback: prefix + "本次提交未完成，请核对整理记录。", prefix: prefix)
       return false
     }
   }
@@ -642,12 +722,13 @@ class ReorganizeViewModel: ObservableObject {
     defer { isPreviewing = false }
 
     let snapshot = apiService.sessionSnapshot()
-    let target = form.target_storage
+    let forms = preparedSubmissionForms()
     func stillApplies() -> Bool {
-      apiService.isSessionUnchanged(from: snapshot) && form.target_storage == target && transferTypeGateMessage == nil
+      !Task.isCancelled && apiService.isSessionUnchanged(from: snapshot)
+        && forms == preparedSubmissionForms() && transferTypeGateMessage == nil
     }
     var merged = ManualTransferPreviewData.empty
-    for submittedForm in preparedSubmissionForms() {
+    for submittedForm in forms {
       do {
         guard stillApplies() else { return .notGenerated }
         let data = try await previewRequest(submittedForm)
@@ -689,10 +770,11 @@ class ReorganizeViewModel: ObservableObject {
 
     var seenItems = Set<PreviewItemIdentity>()
     merged.items = merged.items.filter { seenItems.insert(PreviewItemIdentity($0)).inserted }
-    let failures = merged.items.filter { $0.success == false }.count
+    let failures = merged.items.filter { !$0.success && $0.overwrite_skipped != true }.count
+    let skipped = merged.items.filter { $0.overwrite_skipped == true }.count
     merged.summary = ManualTransferPreviewSummary(
       total: merged.items.count,
-      success: merged.items.count - failures,
+      success: merged.items.count - failures - skipped,
       failed: failures
     )
     guard stillApplies() else { return .notGenerated }
@@ -708,6 +790,7 @@ class ReorganizeViewModel: ObservableObject {
     let source: String
     let target: String
     let success: Bool
+    let skipped: Bool
 
     init(_ item: ManualTransferPreviewItem) {
       // v3.1.0 的源存储是身份的一部分；旧响应缺少它时保持原来的单存储语义。
@@ -715,6 +798,7 @@ class ReorganizeViewModel: ObservableObject {
       source = item.source ?? ""
       target = item.target ?? ""
       success = item.success
+      skipped = item.overwrite_skipped == true
     }
   }
 
@@ -780,7 +864,9 @@ class ReorganizeViewModel: ObservableObject {
     transferTypeIsUserChosen = !normalized.isEmpty
   }
 
-  func selectMediaSource(_ source: MediaSearchSource) {
+  func selectMediaSource(_ selected: MediaSearchSource?) {
+    usesDefaultSource = selected == nil
+    let source = selected ?? MediaSearchSource(rawValue: apiService.settings?.RECOGNIZE_SOURCE ?? "") ?? .themoviedb
     guard mediaSource != source else { return }
     mediaSource = source
     mediaId = ""
@@ -872,6 +958,8 @@ class ReorganizeViewModel: ObservableObject {
 
   private func applyManualIdentity(to target: inout ReorganizeForm) {
     let normalized = mediaId.trimmingCharacters(in: .whitespacesAndNewlines)
+    target.reorganize = target.logid > 0 && backendVersion.supportsReading(ReorganizeTransferCapability.redoMinimumVersion)
+      ? true : nil
     target.tmdbid = nil
     target.doubanid = nil
     target.bangumiid = nil

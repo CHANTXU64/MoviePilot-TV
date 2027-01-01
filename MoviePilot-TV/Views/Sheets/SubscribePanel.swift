@@ -20,6 +20,7 @@ struct SubscribePanel: View {
   let onSubscribe: () -> Void
 
   @State private var isExpanded = false
+  @State private var editingInterval = false
   @State private var isContentVisible = true
   @State private var isReloading = false
   /// 面板还在显示；关掉后迟到的重新加载结果不再接着订阅。
@@ -31,7 +32,12 @@ struct SubscribePanel: View {
     // 不单独显示加载页：系统 sheet 换尺寸没有动画，加载页和面板来回切会连闪几下。
     // 一打开就是最终尺寸的面板，加载中只让主按钮显示「加载中」。
     Group {
-      if isExpanded || !viewModel.isNewSubscription {
+      if editingInterval && viewModel.supportsSearchInterval {
+        SubscriptionIntervalEditor(interval: $viewModel.subscribe.search_interval) {
+          editingInterval = false
+          focusedField = .searchInterval
+        }
+      } else if isExpanded || !viewModel.isNewSubscription {
         // 打开新增时查到已有订阅，会切成编辑，这时也直接显示大面板。
         expandedPanel
       } else {
@@ -88,7 +94,8 @@ struct SubscribePanel: View {
     // 规则类设置行共用一份可选值，不在每一行各算一次。
     let ruleOptions = viewModel.ruleOptions
     return SheetSettingsPanel(
-      fields: SubscribeSettingField.visibleFields(isTV: viewModel.subscribe.type == "电视剧"),
+      fields: SubscribeSettingField.visibleFields(
+        isTV: viewModel.subscribe.type == "电视剧", supportsSearchInterval: viewModel.supportsSearchInterval),
       focusedField: $focusedField,
       helpText: focusedField?.help
     ) {
@@ -98,7 +105,7 @@ struct SubscribePanel: View {
       subscribeButton(focus: $isConfirmFocused)
     } row: { field in
       row(field, ruleOptions: ruleOptions)
-        .disabled(viewModel.mustClose)
+        .disabled(viewModel.mustClose || isSaving)
     }
   }
 
@@ -241,6 +248,12 @@ struct SubscribePanel: View {
   @ViewBuilder
   private func row(_ field: SubscribeSettingField, ruleOptions: SubscribeRuleOptions) -> some View {
     switch field {
+    case .searchInterval:
+      Button {
+        editingInterval = true
+      } label: {
+        LabeledContent(field.title, value: viewModel.subscribe.search_interval.map { "\($0) 小时" } ?? "跟随系统")
+      }
     case .totalEpisode:
       textRow(
         field,
@@ -296,7 +309,7 @@ enum SubscribeSettingField: Hashable, CaseIterable {
   case totalEpisode, startEpisode
   case quality, resolution, effect
   case sites, downloader, savePath
-  case subscribeMode, searchImdb
+  case subscribeMode, searchImdb, searchInterval
   case keyword, include, exclude, filterGroups
   case episodeGroup, season, mediaCategory, customWords
 
@@ -308,12 +321,13 @@ enum SubscribeSettingField: Hashable, CaseIterable {
     }
   }
 
-  static func visibleFields(isTV: Bool) -> [SubscribeSettingField] {
-    allCases.filter { isTV || !$0.isTVOnly }
+  static func visibleFields(isTV: Bool, supportsSearchInterval: Bool) -> [SubscribeSettingField] {
+    allCases.filter { (isTV || !$0.isTVOnly) && ($0 != .searchInterval || supportsSearchInterval) }
   }
 
   var title: String {
     switch self {
+    case .searchInterval: "搜索周期"
     case .totalEpisode: "总集数"
     case .startEpisode: "开始集数"
     case .quality: "质量"
@@ -339,6 +353,7 @@ enum SubscribeSettingField: Hashable, CaseIterable {
   /// 写给家里所有人看，不提后台设置里的概念；含义已对照 MoviePilot 后端与 Web。
   var help: String {
     switch self {
+    case .searchInterval: "只影响定时搜索，手动搜索和 RSS 刷新不受影响。"
     case .totalEpisode: "本季的总集数，全部下载完成后订阅结束。"
     case .startEpisode: "从此集开始订阅，之前的剧集不会下载。"
     case .quality: "仅下载指定质量的资源，如 WEB-DL、蓝光。"
@@ -358,5 +373,51 @@ enum SubscribeSettingField: Hashable, CaseIterable {
     case .mediaCategory: "整理时使用的类别名称；留空则自动识别。"
     case .customWords: "仅对此订阅生效的识别词，用于纠正识别结果。"
     }
+  }
+}
+
+private struct SubscriptionIntervalEditor: View {
+  @Binding var interval: Int?
+  let finish: () -> Void
+  @State private var hours: String
+
+  init(interval: Binding<Int?>, finish: @escaping () -> Void) {
+    self.finish = finish
+    _interval = interval
+    _hours = State(initialValue: String(interval.wrappedValue ?? 24))
+  }
+
+  var body: some View {
+    SheetCompactPanel {
+      VStack(alignment: .leading, spacing: 18) {
+        Text("搜索周期").font(.headline)
+        Text("仅在 MoviePilot 已开启定时搜索时生效。").font(.caption).foregroundStyle(.secondary)
+        Button("跟随系统") {
+          interval = nil
+          finish()
+        }
+        .frame(maxWidth: .infinity)
+        SheetPicker(
+          title: "常用间隔", selection: $hours,
+          options: [1, 3, 6, 12, 24, 48, 72, 168].map { PickerOption(title: "\($0) 小时", value: String($0)) })
+        SheetInlineTextField(title: "自定义小时数", text: $hours, keyboardType: .numberPad)
+        if let value = SubscriptionInterval.hours(hours) {
+          SheetActionButton(title: "每 \(value) 小时搜索一次", loadingTitle: "", isLoading: false) {
+            interval = value
+            finish()
+          }
+        } else {
+          Text("请输入 1 到 8760 之间的整数。").foregroundStyle(.orange)
+        }
+      }
+    }
+    .onExitCommand(perform: finish)
+  }
+}
+
+enum SubscriptionInterval {
+  static func hours(_ text: String) -> Int? {
+    guard let hours = Int(text), (1...8760).contains(hours) else { return nil }
+    return hours
   }
 }

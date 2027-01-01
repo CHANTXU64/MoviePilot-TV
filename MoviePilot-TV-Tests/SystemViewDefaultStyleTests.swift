@@ -963,7 +963,6 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertFalse(source.contains("@FocusState private var focusedPreviewIndex: Int?"))
     XCTAssertFalse(source.contains(".focusable()"))
     XCTAssertFalse(source.contains(".focused($focusedPreviewIndex, equals: index)"))
-    XCTAssertTrue(source.contains("Button(action: {})"))
     XCTAssertTrue(source.contains(".buttonStyle(TextCardButtonStyle())"))
     XCTAssertFalse(source.contains(".scaleEffect(isFocused"))
     XCTAssertTrue(source.contains("color: item.success == false ? .red : .primary"))

@@ -3,7 +3,7 @@ import SwiftUI
 /// 添加下载：快速确认面板。
 ///
 /// 左栏是这条资源的信息（种子标题、副标题，季集 / 大小 / 发布时间 / 做种 / 站点），
-/// 右栏是少量设置和「下载」，打开时焦点默认在「下载」上，确认一下就走。设置项都是系统菜单，不再弹第二个 Sheet；
+/// 右栏默认聚焦「下载」。关联结果有误时可以单独打开媒体选择面板。
 /// 关闭交给 Menu 键，不放「取消」按钮。
 /// 不放导航栈：tvOS 26 起 sheet 按内容宽高显示；tvOS 18 的 sheet 是全屏，内容居中。
 struct AddDownloadSheet: View {
@@ -12,6 +12,7 @@ struct AddDownloadSheet: View {
   @StateObject private var viewModel: AddDownloadViewModel
   @StateObject private var sources: MediaSourceOptionsModel
   @FocusState private var isConfirmFocused: Bool
+  @State private var editingMedia = false
   /// 资源识别结果，只用于展示副标题和季集，与资源卡取值一致。
   private let meta: MetaInfo?
 
@@ -41,7 +42,10 @@ struct AddDownloadSheet: View {
     .task {
       await viewModel.loadData()
     }
-    .task { if viewModel.canEditVideoIdentity { await sources.load() } }
+    .task { if viewModel.canEditVideoIdentity || viewModel.canReplaceMedia { await sources.load() } }
+    .sheet(isPresented: $editingMedia) {
+      DownloadMediaEditor(model: viewModel, sources: sources)
+    }
     .cancelOnExternalNavigation()
     .alert(
       "无法识别媒体信息",
@@ -98,9 +102,7 @@ struct AddDownloadSheet: View {
             set: { viewModel.selectedDirectory = $0.isEmpty ? nil : $0 }
           ),
           options: [PickerOption(title: "自动", value: "")]
-            + viewModel.targetDirectories.map {
-              PickerOption(title: $0, value: $0)
-            },
+            + viewModel.directoryOptions,
           unavailableMessage: settingsUnavailableMessage
         )
 
@@ -112,6 +114,14 @@ struct AddDownloadSheet: View {
             LabeledContent("\(source) ID", value: identity.mediaId)
               .lineLimit(2)
               .truncationMode(.middle)
+          }
+          if viewModel.canReplaceMedia {
+            Button("更换关联媒体") { editingMedia = true }
+              .disabled(viewModel.isSubmitting)
+            if viewModel.replacement != nil {
+              Button("恢复原关联") { viewModel.restoreMedia() }
+                .disabled(viewModel.isSubmitting)
+            }
           }
         } else if viewModel.canEditVideoIdentity {
           SheetPicker(
@@ -225,5 +235,66 @@ struct AddDownloadSheet: View {
         SheetInfoTag(systemImage: AppSymbol.site, text: site)
       }
     }
+  }
+}
+
+private struct DownloadMediaEditor: View {
+  @Environment(\.dismiss) private var dismiss
+  @ObservedObject var model: AddDownloadViewModel
+  @ObservedObject var sources: MediaSourceOptionsModel
+  @State private var source: MediaSearchSource
+  @State private var mediaID: String
+  @State private var type: String
+  @State private var lookup: Task<Void, Never>?
+  @State private var message: String?
+
+  init(model: AddDownloadViewModel, sources: MediaSourceOptionsModel) {
+    self.model = model
+    self.sources = sources
+    let identity = model.media?.identity
+    _source = State(initialValue: MediaSearchSource(videoSource: identity?.source) ?? model.mediaSource)
+    _mediaID = State(initialValue: identity?.mediaId ?? "")
+    _type = State(initialValue: ManualMediaSelection.typeName(from: model.media?.type) ?? "电影")
+  }
+
+  var body: some View {
+    SheetCompactPanel {
+      VStack(alignment: .leading, spacing: 18) {
+        Text("更换关联媒体").font(.headline)
+        Text("按片名搜索或输入编号，返回下载面板核对后再下载。")
+          .font(.caption).foregroundStyle(.secondary)
+        Group {
+          SheetPicker(title: "媒体类型", selection: $type,
+            options: ["电影", "电视剧"].map { PickerOption(title: $0, value: $0) })
+          SheetPicker(title: "媒体来源", selection: Binding(get: { source }, set: {
+            if source != $0 { source = $0; mediaID = ""; message = nil }
+          }), options: sources.options(including: source).map { PickerOption(title: $0.title, value: $0.source) })
+          ManualMediaIdField(source: source, sourceTitle: sources.title(for: source), isInline: true,
+            mediaId: $mediaID) { id, media in
+              mediaID = id
+              if let selected = ManualMediaSelection.typeName(for: media) { type = selected }
+            }
+        }
+        .disabled(lookup != nil)
+        if let message { SheetMessageBlock(message: message) }
+        SheetActionButton(title: "确认关联", loadingTitle: "正在核对", isLoading: lookup != nil,
+          isDisabled: MediaIdentifier.normalizedString(mediaID) == nil) {
+          guard lookup == nil else { return }
+          message = nil
+          lookup = Task {
+            defer { lookup = nil }
+            do {
+              try await model.replaceMedia(source: source, id: mediaID, type: type)
+              dismiss()
+            } catch is CancellationError {
+            } catch {
+              message = APIError.readFailureText(error, fallback: "无法读取所选媒体，请核对编号。")
+            }
+          }
+        }
+      }
+    }
+    .onDisappear { lookup?.cancel() }
+    .cancelOnExternalNavigation()
   }
 }

@@ -49,8 +49,9 @@ nonisolated enum MutationRequirement: Sendable, Equatable {
   case subscriptionIdentity
   case v3Download
   case downloadScope
+  case downloadSettings
   case episodeTrial
-  case transfer(reflink: Bool, storage: Bool)
+  case transfer(reflink: Bool, storage: Bool, redo: Bool = false)
   case fork
   case mediaFavorite
   case watchMark(local: Bool)
@@ -64,7 +65,7 @@ nonisolated enum MutationRequirement: Sendable, Equatable {
       let access = AccessPolicy(user: user, version: .unknown)
       return access.canSubscribe && !access.canSubscribe(to: type)
     case .downloadScope: return user?.canRequestSuperUserEndpoints != true
-    case .transfer(let reflink, let storage): return reflink || storage
+    case .transfer(let reflink, let storage, let redo): return reflink || storage || redo
     default: return true
     }
   }
@@ -98,6 +99,10 @@ nonisolated enum MutationRequirement: Sendable, Equatable {
     case .v3Download:
       guard current.confirmedSupports(AddDownloadViewModel.v3DownloadMinimumVersion)
       else { throw BackendChanged.server }
+    case .downloadSettings:
+      guard current.confirmedSupports(DownloadTaskTarget.minimumVersion),
+        AccessPolicy(user: user, version: current).canManageDownloads else { throw BackendChanged.server }
+      try MutationRequirement.downloadScope.validate(from: original, to: current, user: user)
     case .downloadScope:
       // 首次确认也可能把本人的任务扩大到全部任务，不能沿用原选择。
       guard AccessPolicy(user: user, version: original).downloads == AccessPolicy(user: user, version: current).downloads
@@ -110,7 +115,10 @@ nonisolated enum MutationRequirement: Sendable, Equatable {
       guard access.isAdministrator || (user != nil && access.canSubscribe(to: "电视剧")) else {
         throw APIError.requestRejected("当前账号没有订阅权限")
       }
-    case .transfer(let reflink, let storage):
+    case .transfer(let reflink, let storage, let redo):
+      if redo && !current.confirmedSupports(ReorganizeTransferCapability.redoMinimumVersion) {
+        throw BackendChanged.server
+      }
       if reflink && !current.confirmedSupports(ReorganizeTransferCapability.reflinkMinimumBackendVersion) {
         throw BackendChanged.server
       }

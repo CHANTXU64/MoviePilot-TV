@@ -222,7 +222,8 @@ class SubscribeSheetViewModel: ObservableObject {
   /// 规则类设置行的可选值。
   var ruleOptions: SubscribeRuleOptions {
     SubscribeRuleOptions(
-      sites: sites, downloaders: downloaders, savePaths: savePathOptions, filterGroups: filterGroups)
+      sites: sites, downloaders: downloaders, savePaths: DownloadDirectory.choices(directories, for: .subscription),
+      filterGroups: filterGroups)
   }
 
   /// 分辨率的显示名；值不在选项里时照原样显示。
@@ -250,11 +251,10 @@ class SubscribeSheetViewModel: ObservableObject {
       && SubscribeIdentityResetConfirmation.backendResetsProgress(version: apiService.backendVersion)
   }
 
-  var saveVersion: BackendVersion { apiService.backendVersion }
+  private static let searchIntervalMinimumVersion = "v3.0.0"
+  @Published private(set) var supportsSearchInterval = false
 
-  var savePathOptions: [String] {
-    SubscribeRuleChoices.savePaths(from: directories)
-  }
+  var saveVersion: BackendVersion { apiService.backendVersion }
 
   init(request: SubscriptionEditorRequest, apiService: APIService) {
     self.subscribe = request.subscribe
@@ -262,6 +262,10 @@ class SubscribeSheetViewModel: ObservableObject {
     self.isNewSubscription = request.isNewSubscription
     self.apiService = apiService
     self.owner = apiService.sessionScope
+    apiService.backendVersionChanges.prepend(apiService.backendVersion)
+      .map { $0.supportsReading(Self.searchIntervalMinimumVersion) }
+      .removeDuplicates()
+      .assign(to: &$supportsSearchInterval)
     ruleAccessObservation = apiService.ruleAccessChanges.sink { [weak self] _ in
       guard let self, ownsCurrentSession, !shouldRollbackCreatedSubscription else { return }
       if case .idle = ruleGroupOptions { return }
@@ -876,6 +880,10 @@ class SubscribeSheetViewModel: ObservableObject {
     do {
       guard apiService.accessPolicy.canSubscribe, let profileKey = apiService.profileKey else {
         return false
+      }
+      if savedDraft.search_interval != original.search_interval,
+        !apiService.backendVersion.confirmedSupports(Self.searchIntervalMinimumVersion) {
+        throw BackendChanged.server
       }
       if ownsCreatedSubscription, currentCreatedSubscriptionReceipt() == nil {
         try await revalidatePreparedReceipt(from: snapshot, followUpOnly: !needsWrite)

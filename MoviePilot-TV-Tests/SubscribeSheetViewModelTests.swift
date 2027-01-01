@@ -821,7 +821,7 @@ final class SubscribeSheetViewModelTests: XCTestCase {
         priority: nil, media_type: nil, media_category: nil),
     ]
 
-    XCTAssertEqual(viewModel.savePathOptions, ["/downloads", "/media"])
+    XCTAssertEqual(viewModel.ruleOptions.savePaths.map(\.value), ["/downloads", "/media"])
   }
 
   func testEditingSeasonOrEpisodeGroupRequiresResetConfirmation() {

@@ -16,7 +16,6 @@ nonisolated func manualTransferPreviewFileName(from path: String?) -> String? {
 struct ReorganizeSheet: View {
   @Environment(\.dismiss) var dismiss
   let records: [TransferHistory]
-  let onDone: () -> Void
 
   @StateObject private var viewModel: ReorganizeViewModel
   @StateObject private var sources: MediaSourceOptionsModel
@@ -31,7 +30,7 @@ struct ReorganizeSheet: View {
     targetStorage: String? = nil,
     sourceSession: APIServiceSessionSnapshot,
     validateBeforeSubmit: @escaping () async throws -> String?,
-    onDone: @escaping () -> Void
+    onHistoryChanged: @escaping () -> Void
   ) {
     self.records = records
     _sources = StateObject(wrappedValue: MediaSourceOptionsModel(apiService: apiService))
@@ -42,13 +41,114 @@ struct ReorganizeSheet: View {
         targetStorage: targetStorage,
         sourceStorages: records.map(\.redoSourceStorage),
         validateBeforeSubmit: validateBeforeSubmit,
+        onHistoryChanged: onHistoryChanged,
         sourceSession: sourceSession, apiService: apiService
       )
     )
-    self.onDone = onDone
   }
 
   var body: some View {
+    Group {
+      if let forms = viewModel.confirmation {
+        confirmation(forms)
+      } else if viewModel.showsReport && !viewModel.isSubmitting {
+        report
+      } else {
+        settings
+      }
+    }
+    .task { await viewModel.loadConfig() }
+    .task(id: viewModel.targetQuery) { await viewModel.loadMatchedTarget() }
+    .task { await sources.load() }
+    .cancelOnExternalNavigation()
+  }
+
+  static func confirmationBlocks(
+    forms: [ReorganizeForm], records: [TransferHistory], sourceTitle: String, showsRules: Bool
+  ) -> [ReadingBlock] {
+    guard let form = forms.first else { return [] }
+    let cleanup = form.reorganize == true ? "会" : "可能会"
+    var blocks = [ReadingBlock("MoviePilot \(cleanup)在入队前清理命中的旧整理记录。")]
+    if records.contains(where: { $0.redoCleanupPath != nil }) {
+      blocks.append(ReadingBlock("即使改选新目录，MoviePilot 也可能在入队前删除旧目标文件，包括上次拒绝覆盖的同名文件。入队失败也不会恢复已删除的文件。"))
+    }
+    blocks.append(.field("目的存储", form.target_storage ?? "自动"))
+    blocks.append(.field("目的目录", form.target_path.isEmpty ? "自动匹配" : form.target_path))
+    blocks.append(.field("整理方式", ReorganizeTransferCapability.title(for: form.transfer_type ?? "")))
+    if form.from_history {
+      blocks.append(ReadingBlock("按每条历史记录复用识别信息。"))
+    } else if let id = form.media_id {
+      blocks.append(.field("媒体 ID", "\(sourceTitle) · \(id)"))
+    }
+    for record in records {
+      blocks.append(.divider)
+      let source = record.redoSourcePath ?? record.title ?? "未知文件"
+      blocks.append(.field("来源 #\(record.id)", "[\(record.redoSourceStorage ?? "未知存储")] \(source)"))
+      if let oldPath = record.redoCleanupPath {
+        let storage = record.redoDestinationStorage ?? "未知存储"
+        blocks.append(.field("可能删除", "[\(storage)] \(oldPath)"))
+      }
+      if form.from_history, showsRules { blocks += record.episodeRuleBlocks }
+    }
+    return blocks
+  }
+
+  private func confirmation(_ forms: [ReorganizeForm]) -> some View {
+    let blocks = Self.confirmationBlocks(forms: forms, records: records,
+      sourceTitle: sources.title(for: viewModel.mediaSource), showsRules: viewModel.supportsHistoryRules)
+    return ReadingSheet(title: "重新整理 \(forms.count) 条记录", blocks: blocks, focusesBodyByDefault: false) {
+      VStack(spacing: 20) {
+        Button("返回修改") { viewModel.cancelConfirmation() }
+        Button("确认清理并入队", role: .destructive) {
+          Task {
+            guard viewModel.confirmation == forms else { return }
+            if await viewModel.submit(background: true), !viewModel.showsReport {
+              dismiss()
+            }
+          }
+        }
+      }
+    }
+    .onExitCommand { viewModel.cancelConfirmation() }
+  }
+
+  private var report: some View {
+    var blocks = [ReadingBlock]()
+    if let error = viewModel.errorMessage { blocks.append(ReadingBlock(error)) }
+    if viewModel.isFromHistory, viewModel.needsRefresh,
+      viewModel.unconfirmed || viewModel.results.contains(where: { !$0.receipt.fullyQueued }) {
+      blocks.append(ReadingBlock("旧记录或旧目标可能已经清理，请先核对整理历史和文件。"))
+    }
+    for (id, receipt) in viewModel.results {
+      if !blocks.isEmpty { blocks.append(.divider) }
+      if receipt.items.isEmpty {
+        blocks.append(.field("记录 \(id)", receipt.success ? "已加入队列" : receipt.message ?? "提交失败"))
+      }
+      for item in receipt.items {
+        blocks.append(.field("记录 \(id)", item.state.label))
+        if let source = item.source { blocks.append(.field("源文件", source)) }
+        if let target = item.target ?? item.target_dir { blocks.append(.field("目标位置", target)) }
+        if item.overwrite_skipped == true { blocks.append(ReadingBlock("按覆盖规则跳过已有文件。")) }
+        if let message = item.message { blocks.append(ReadingBlock(message)) }
+        if let stage = item.failure_stage { blocks.append(.field("失败阶段", stage)) }
+        if let action = item.recovery_action { blocks.append(.field("处理建议", action)) }
+      }
+    }
+    return ReadingSheet(title: "整理提交结果", blocks: blocks, focusesBodyByDefault: false) {
+      Button(viewModel.needsRefresh ? "完成" : "返回修改", action: finishReport)
+    }
+    .onExitCommand(perform: finishReport)
+  }
+
+  private func finishReport() {
+    if viewModel.needsRefresh {
+      dismiss()
+    } else {
+      viewModel.closeReport()
+    }
+  }
+
+  private var settings: some View {
     // 不单独显示加载页：系统 sheet 换尺寸没有动画，加载页和面板来回切会闪。
     // 一打开就是最终尺寸的面板，加载中只让主按钮显示「加载中」。
     SheetSettingsPanel(
@@ -60,13 +160,8 @@ struct ReorganizeSheet: View {
     } actions: {
       actions
     } row: { field in
-      row(field)
+      row(field).disabled(viewModel.isSubmitting)
     }
-    .task {
-      await viewModel.loadConfig()
-    }
-    .task { await sources.load() }
-    .cancelOnExternalNavigation()
     .sheet(isPresented: $showPreview) {
       if let preview = viewModel.previewData {
         ReorganizePreviewSheet(preview: preview)
@@ -256,12 +351,7 @@ struct ReorganizeSheet: View {
         isDisabled: isTransferActionDisabled || viewModel.isPreviewing,
         focus: $isStartFocused
       ) {
-        Task {
-          if await viewModel.submit(background: true) {
-            onDone()
-            dismiss()
-          }
-        }
+        viewModel.prepareSubmission()
       }
 
       SheetActionButton(
@@ -288,6 +378,30 @@ struct ReorganizeSheet: View {
     }
   }
 
+  private var directoryOptions: [PickerOption<String?>] {
+    var options = viewModel.targetDirectoryOptions.map {
+      PickerOption<String?>(title: $0.title, value: $0.value,
+        detail: $0.value.isEmpty ? viewModel.matchDescription : nil)
+    }
+    if let match = viewModel.matchDescription {
+      options.insert(PickerOption(title: "采用匹配的目录设置", value: nil, detail: match), at: 1)
+    }
+    if !options.contains(where: { $0.value == viewModel.targetDirectorySelection }) {
+      options.append(PickerOption(title: viewModel.form.target_path, value: viewModel.targetDirectorySelection))
+    }
+    return options
+  }
+
+  private func directorySetting(_ title: String, _ binding: Binding<Bool?>, matched: Bool?) -> some View {
+    SheetPicker(
+      title: title, selection: binding,
+      options: [
+        PickerOption(title: "跟随目录", value: nil, detail: matched.map { $0 ? "开" : "关" }),
+        PickerOption(title: "开", value: true),
+        PickerOption(title: "关", value: false),
+      ])
+  }
+
   @ViewBuilder
   private func row(_ field: ReorganizeSettingField) -> some View {
     switch field {
@@ -308,12 +422,14 @@ struct ReorganizeSheet: View {
       SheetPicker(
         title: field.title,
         selection: Binding(
-          get: { viewModel.mediaSource },
+          get: { viewModel.usesDefaultSource ? nil : viewModel.mediaSource },
           set: { viewModel.selectMediaSource($0) }
         ),
-        options: sources.options(including: viewModel.mediaSource).map {
-          PickerOption(title: $0.title, value: $0.source)
-        }
+        options: [PickerOption<MediaSearchSource?>(title: "自动", value: nil,
+          detail: viewModel.usesDefaultSource ? sources.title(for: viewModel.mediaSource) : nil)]
+          + sources.options(including: viewModel.mediaSource).map {
+            PickerOption(title: $0.title, value: $0.source)
+          }
       )
     case .mediaId:
       ManualMediaIdField(
@@ -323,13 +439,17 @@ struct ReorganizeSheet: View {
         viewModel.selectManualMedia(media, mediaId: mediaId)
       }
     case .targetPath:
+      let matched = viewModel.matchedTarget
       SheetPicker(
         title: field.title,
-        selection: Binding(
+        selection: Binding<String?>(
           get: { viewModel.targetDirectorySelection },
-          set: { viewModel.selectTargetPath($0) }
+          set: { value in
+            if let value { viewModel.selectTargetPath(value) }
+            else if let matched { viewModel.applyMatchedTarget(matched) }
+          }
         ),
-        options: viewModel.targetDirectoryOptions,
+        options: directoryOptions,
         // 目录还没加载出来时只能是「自动」，菜单里提示正在加载。
         unavailableMessage: viewModel.isLoading ? "正在加载…" : nil
       )
@@ -354,29 +474,11 @@ struct ReorganizeSheet: View {
         options: transferTypeOptions
       )
     case .typeFolder:
-      Toggle(
-        field.title,
-        isOn: Binding(
-          get: { viewModel.form.library_type_folder ?? false },
-          set: { viewModel.form.library_type_folder = $0 }
-        )
-      )
+      directorySetting(field.title, $viewModel.form.library_type_folder, matched: viewModel.matchedTarget?.library_type_folder)
     case .categoryFolder:
-      Toggle(
-        field.title,
-        isOn: Binding(
-          get: { viewModel.form.library_category_folder ?? false },
-          set: { viewModel.form.library_category_folder = $0 }
-        )
-      )
+      directorySetting(field.title, $viewModel.form.library_category_folder, matched: viewModel.matchedTarget?.library_category_folder)
     case .scrape:
-      Toggle(
-        field.title,
-        isOn: Binding(
-          get: { viewModel.form.scrape ?? false },
-          set: { viewModel.form.scrape = $0 }
-        )
-      )
+      directorySetting(field.title, $viewModel.form.scrape, matched: viewModel.matchedTarget?.scrape)
     case .fromHistory:
       Toggle(
         field.title,
@@ -522,6 +624,7 @@ enum ReorganizeSettingField: Hashable, CaseIterable {
 
 private struct ReorganizePreviewSheet: View {
   let preview: ManualTransferPreviewData
+  @State private var detail: ManualTransferPreviewItem?
 
   /// 与统一阅读 Sheet 同规格：1500×900，左右边距 72、顶部 64，标题 `.title3` 加粗。
   /// 列表卡片的左右边距放在滚动内容上，卡片与标题对齐，聚焦放大时也不会被裁掉。
@@ -547,6 +650,10 @@ private struct ReorganizePreviewSheet: View {
           icon: AppSymbol.success,
           color: .green
         )
+        let skipped = preview.items.filter { $0.overwrite_skipped == true }.count
+        if skipped > 0 {
+          summaryCard(title: "将跳过", value: skipped, icon: AppSymbol.info, color: .orange)
+        }
         summaryCard(
           title: "失败",
           value: preview.summary.failed,
@@ -571,7 +678,9 @@ private struct ReorganizePreviewSheet: View {
         ScrollView {
           LazyVStack(spacing: 16) {
             ForEach(Array(preview.items.enumerated()), id: \.offset) { _, item in
-              Button(action: {}) {
+              Button {
+                detail = item
+              } label: {
                 previewRow(item)
               }
               .buttonStyle(TextCardButtonStyle())
@@ -590,6 +699,11 @@ private struct ReorganizePreviewSheet: View {
       height: ReadingSheetLayout.sheetHeight,
       alignment: .topLeading
     )
+    .sheet(isPresented: Binding(get: { detail != nil }, set: { if !$0 { detail = nil } })) {
+      if let detail {
+        ReadingSheet(title: "整理预览详情", blocks: detail.readingBlocks)
+      }
+    }
   }
 
   private func summaryCard(
@@ -630,12 +744,12 @@ private struct ReorganizePreviewSheet: View {
         .foregroundStyle(item.success == false ? .red : .secondary)
 
       pathCard(
-        title: item.success == false ? "无法整理" : "整理后",
+        title: item.overwrite_skipped == true ? "将跳过" : (item.success ? "整理后" : "无法整理"),
         name: manualTransferPreviewFileName(from: item.target)
           ?? (item.success == false ? "无法生成目标文件" : item.title ?? "未生成目标文件"),
         path: item.target ?? "未生成目标路径",
         color: item.success == false ? .red : .primary,
-        message: item.success == false ? item.message : nil
+        message: item.overwrite_skipped == true ? "按覆盖规则跳过已有文件" : item.message
       )
     }
     .padding(24)
@@ -670,4 +784,19 @@ private struct ReorganizePreviewSheet: View {
     .frame(maxWidth: .infinity, alignment: .leading)
   }
 
+}
+
+extension ManualTransferPreviewItem {
+  var readingBlocks: [ReadingBlock] {
+    var blocks: [ReadingBlock] = [.field("源文件", source ?? "未知"), .field("目标文件", target ?? target_dir ?? "未知")]
+    if overwrite_skipped == true { blocks.append(ReadingBlock("按覆盖规则跳过已有文件。")) }
+    if let message { blocks.append(ReadingBlock(message)) }
+    if let failure_stage { blocks.append(.field("失败阶段", failure_stage)) }
+    if let recovery_action { blocks.append(.field("处理建议", recovery_action)) }
+    if let org_string { blocks.append(.field("原始名称", org_string)) }
+    if let apply_words, !apply_words.isEmpty { blocks.append(.field("识别词", apply_words.joined(separator: "、"))) }
+    if let resource_team { blocks.append(.field("制作组", resource_team)) }
+    if let customization { blocks.append(.field("自定义信息", customization)) }
+    return blocks
+  }
 }

@@ -47,7 +47,7 @@ struct SubtitleDownloadSheet: View {
         title: "保存路径",
         selection: Binding(get: { viewModel.selectedSavePath }, set: viewModel.selectSavePath),
         options: [PickerOption<String?>(title: "自动", value: nil)]
-          + viewModel.savePathChoices.map { PickerOption(title: $0, value: Optional($0)) },
+          + viewModel.savePathOptions.map { PickerOption(title: $0.title, value: Optional($0.value)) },
         unavailableMessage: viewModel.isLoadingDirectories ? "正在加载…" : nil
       )
 
