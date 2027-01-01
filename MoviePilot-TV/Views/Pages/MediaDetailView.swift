@@ -1168,9 +1168,7 @@ struct MediaDetailView: View {
   }
 
   private var separateSeasonMark: WatchMarkTarget? {
-    guard let preview = heroMark.loaded, preview.target == apiService.sessionScope.watchMarks.bound(viewModel.heroWatchMarkTarget)
-    else { return nil }
-    return preview.separateSeason
+    heroMark.separateSeason(for: apiService.sessionScope.watchMarks.bound(viewModel.heroWatchMarkTarget))
   }
 
   /// 首位查询期间只有一个可聚焦的加载按钮。结果出来时原位换标签，避免删除焦点再创建按钮。

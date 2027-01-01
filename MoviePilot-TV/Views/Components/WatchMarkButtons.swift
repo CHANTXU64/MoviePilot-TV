@@ -24,6 +24,8 @@ final class WatchMarkInteraction {
 
   private var current: WatchMarkTarget?
   private(set) var loaded: WatchMarkPreview?
+  // 刷新观看状态时保留同一部剧的分季入口，直到新目录确认范围发生变化。
+  private var seasonEntry: (series: WatchMarkTarget, season: WatchMarkTarget)?
   private var retryTarget: WatchMarkTarget?
   var problem: String?
   private(set) var refresh = 0
@@ -32,8 +34,19 @@ final class WatchMarkInteraction {
   @ObservationIgnored private var task: Task<Void, Never>?
   var busy: Bool { operation != nil || refreshing }
 
+  func separateSeason(for item: WatchMarkTarget?) -> WatchMarkTarget? {
+    seasonEntry?.series == item ? seasonEntry?.season : nil
+  }
+
+  private func accept(_ preview: WatchMarkPreview) {
+    loaded = preview
+    retryTarget = nil
+    seasonEntry = preview.separateSeason.map { (preview.target, $0) }
+  }
+
   func select(_ item: WatchMarkTarget?, active: Bool = true) {
     if let loaded, loaded.target != item { self.loaded = nil }
+    if let seasonEntry, seasonEntry.series != item { self.seasonEntry = nil }
     if retryTarget != item { retryTarget = nil }
     let selection = active ? item : nil
     guard current != selection else { return }
@@ -54,8 +67,12 @@ final class WatchMarkInteraction {
     }
     guard !Task.isCancelled, current == item, revision == refresh, marks.bound(item) == item else { return }
     // 单季剧必须同时确认标记范围。目录失效时，重试也要从分季开始。
-    if preview != nil || item.seriesScope != .whole { loaded = preview }
-    retryTarget = loaded == nil ? item : nil
+    if let preview {
+      accept(preview)
+    } else if loaded == nil || item.seriesScope != .whole {
+      loaded = nil
+      retryTarget = item
+    }
     refreshing = false
   }
 
@@ -147,8 +164,7 @@ final class WatchMarkInteraction {
         guard let desired else {
           let checked = try await marks.read(item, for: .retry)
           guard isCurrent(), revision == refresh else { return }
-          loaded = checked
-          retryTarget = nil
+          accept(checked)
           return
         }
         let checked: WatchMarkPreview

@@ -3710,7 +3710,7 @@ class MediaDetailViewModel: ObservableObject {
     guard target.kind == .series, MediaDetailEpisodeSeasons.tmdbID(for: detail) != nil,
       let identity = detail.identity, (detail.reportedSeasonCount ?? 1) <= 1 else { return target }
     let seasons = episodeSeasons ?? MediaDetailEpisodeSeasons.selectable(detail.season_info ?? [])
-    if seasons.isEmpty {
+    if MediaDetailEpisodeSeasons.needsLookup(seasons, media: detail) {
       target.seriesScope = .lookup(
         .init(identity: identity, title: detail.title, year: detail.year, season: nil),
         expectsRegularSeason: detail.reportedSeasonCount == 1)

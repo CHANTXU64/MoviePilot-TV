@@ -987,8 +987,14 @@ class HomeViewModel: ObservableObject {
     for item: MediaServerPlayItem, server: String, origin: PlaybackServer.Destination? = nil, using handler: MediaActionHandler,
     source: MediaActionSource?, library: MediaLibrary? = nil, resume: Bool = false
   ) async -> CardDestination? {
-    guard source?.isCurrent ?? true, !Task.isCancelled,
-      let destination = cardServer(for: item, named: server, origin: origin)?.destination else { return nil }
+    guard source?.isCurrent ?? true, !Task.isCancelled else { return nil }
+    guard let destination = cardServer(for: item, named: server, origin: origin)?.destination else {
+      // 无来源的普通卡片仍需提示详情权限。来源失效的旧卡和仅支持媒体库详情的视频直接退出。
+      if origin == nil, item.homeDestination == nil, item.playbackKind != .video {
+        _ = apiService.requireDetailAccess()
+      }
+      return nil
+    }
     var movie: LibraryMovie?
     if item.playbackKind != nil {
       guard canReadMediaRows, apiService.sessionScope.playbackCoordinator.isCurrentDestination(destination) else { return nil }
