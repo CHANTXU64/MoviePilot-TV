@@ -941,7 +941,7 @@ final class InAppPlaybackModelTests: XCTestCase {
       XCTAssertEqual(action(.init(kind: kind, message: "")), .keep, kind)
     }
     // 设备环境的问题换版本也没用：保留选择。
-    for kind in ["audioSessionFailed", "storageExhausted", PlaybackFailureMessage.initializationKind] {
+    for kind in ["audioSessionFailed", "storageExhausted", "airPlayReceiverRefused"] {
       XCTAssertEqual(action(.init(kind: kind, message: "")), .keep, kind)
     }
     for kind in [
@@ -986,7 +986,9 @@ final class InAppPlaybackModelTests: XCTestCase {
     for kind in ["audioSessionFailed", "storageExhausted", "audioTrackSwitchFailed", "reloadFailed"] {
       XCTAssertEqual(recovery(.init(kind: kind, message: "")), .fail, kind)
     }
-    XCTAssertEqual(recovery(.init(kind: PlaybackFailureMessage.initializationKind, message: "")), .fail)
+    let refused = PlaybackFailure(kind: "airPlayReceiverRefused", underlyingCode: -11870, message: "")
+    XCTAssertEqual(recovery(refused), .fail)
+    XCTAssertFalse(PlaybackFailureMessage.canTryNextRoute(refused, fromDirectSTRM: true))
     XCTAssertEqual(
       recovery(.init(kind: "sourceOpenFailed", underlyingDomain: NSURLErrorDomain, underlyingCode: -1004, message: "")),
       .fail, "网络断开不换版本")
@@ -2187,7 +2189,7 @@ final class InAppPlaybackModelTests: XCTestCase {
     XCTAssertEqual(message("liveReloadNeverReady"), M.liveReconnectFailed)
     XCTAssertEqual(message("demuxedAudioLiveUnsupported"), M.liveAudioUnsupported)
     XCTAssertEqual(message("audioSessionFailed"), M.audioPlaybackFailed)
-    XCTAssertEqual(message(M.initializationKind), M.playerInitializationFailed)
+    XCTAssertEqual(message("airPlayReceiverRefused"), M.airPlayReceiverRefused)
     XCTAssertEqual(message(nil), M.playbackFailedGeneric, "引擎没给类别时给通用提示")
     XCTAssertEqual(message("someKindAddedLater"), M.playbackFailedGeneric, "引擎以后新增的类别不会让提示出错")
 
@@ -2206,7 +2208,7 @@ final class InAppPlaybackModelTests: XCTestCase {
     for text in [
       M.dolbyVisionUnavailable, M.sourceUnreachable, M.sourceInterrupted, M.sourceRefused, M.sourceRateLimited,
       M.certificateRejected, M.unknownFormat, M.formatUnsupported, M.decodeFailed, M.audioUndecodable,
-      M.audioSwitchFailed, M.storageExhausted, M.loadFailedGeneric, M.playbackInterrupted, M.playerInitializationFailed,
+      M.audioSwitchFailed, M.storageExhausted, M.loadFailedGeneric, M.playbackInterrupted, M.airPlayReceiverRefused,
       M.playbackFailedGeneric, M.sourceRangesUnreliable, M.encryptedSource, M.decryptionFailed,
       M.liveFormatUnsupported, M.liveStreamFailed, M.liveSourceUnavailable, M.liveReconnectFailed,
       M.liveAudioUnsupported, M.audioPlaybackFailed,
@@ -2215,7 +2217,7 @@ final class InAppPlaybackModelTests: XCTestCase {
     }
   }
 
-  /// 引擎 7.86.0 的全部失败类别都有专门提示：只有 `sourceOpenFailed` 的通用分支和
+  /// 引擎 8.0.0 的全部失败类别都有专门提示：只有 `sourceOpenFailed` 的通用分支和
   /// `customSourceProbeFailed`（本应用不产生）复用「读取片源失败」。
   func testEveryEngineErrorKindHasItsOwnMessage() {
     typealias M = PlaybackFailureMessage
@@ -2237,6 +2239,7 @@ final class InAppPlaybackModelTests: XCTestCase {
       ("encryptedWithoutKey", M.encryptedSource),
       ("decryptionFailed", M.decryptionFailed),
       ("nativeItemFailed", M.formatUnsupported),
+      ("airPlayReceiverRefused", M.airPlayReceiverRefused),
       ("noPlayableTrackWithinBudget", M.formatUnsupported),
       ("masterPlaylistRejected", M.formatUnsupported),
       ("vodSourceFailed", M.playbackInterrupted),
@@ -10543,7 +10546,7 @@ final class PlaybackCoordinatorTests: XCTestCase {
       PlaybackFailure(kind: "storageExhausted", message: ""),
       PlaybackFailure(kind: "reloadFailed", message: ""),
       PlaybackFailure(kind: "audioTrackSwitchFailed", message: ""),
-      PlaybackFailure(kind: PlaybackFailureMessage.initializationKind, message: ""),
+      PlaybackFailure(kind: "airPlayReceiverRefused", underlyingCode: -11870, message: ""),
     ]
     let info = #"""
       {"PlaySessionId":"ps","MediaSources":[

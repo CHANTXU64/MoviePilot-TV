@@ -21,9 +21,9 @@ ENGINE = "AetherEngine"
 BUNDLE = "AetherEngine_AetherEngine.bundle"
 # Keep this adapter tied to the package graph it was verified against.
 REVISIONS = {
-    "aetherengine": "f32055fa42e52ef42a200e04e7e0351bac3c1141",
-    "ffmpegbuild": "d893893cbb4959c7478f143337d7682cb679fe08",
-    "libdovi": "caff700968700467c089a3f38c8b4180620518b5",
+    "aetherengine": "ce54e63fe1f8ac9b57044c18e47682ed03d74140",
+    "ffmpegbuild-spm": "804de5f59c7eb51a49aeb2e1188919974cbc7b05",
+    "libdovi": "3d77238a9be6d07d1a27c1b6bc8080e10bb3cbf7",
 }
 
 
@@ -32,7 +32,7 @@ def read_tool(*command):
 
 
 def matching_checkouts(packages, *, allow_missing):
-    for name in ("AetherEngine", "FFmpegBuild", "LibDovi"):
+    for name in ("AetherEngine", "FFmpegBuild-SPM", "LibDovi"):
         path = packages / "checkouts" / name
         if allow_missing and not path.exists():
             continue
@@ -55,13 +55,13 @@ let package = Package(
     products: [.library(name: "AetherEngine", targets: ["AetherEngine", "EngineLinkage"])],
     traits: [{trait}],
     dependencies: [
-        .package(url: "https://github.com/superuser404notfound/FFmpegBuild", exact: "4.2.3"),
-        .package(url: "https://github.com/superuser404notfound/LibDovi", exact: "2.2.0"),
+        .package(url: "https://github.com/superuser404notfound/FFmpegBuild-SPM", exact: "4.5.0"),
+        .package(url: "https://github.com/superuser404notfound/LibDovi", exact: "2.4.0"),
     ],
     targets: [
         .binaryTarget(name: "AetherEngine", path: "AetherEngine.xcframework"),
         .target(name: "EngineLinkage", dependencies: [
-            .product(name: "AetherFFmpegBuild", package: "FFmpegBuild"),
+            .product(name: "AetherFFmpegBuild", package: "FFmpegBuild-SPM"),
             .product(name: "Dovi", package: "LibDovi"),
         ]),
     ]
@@ -78,13 +78,11 @@ def prepare(repo, cache, configuration, swift_flags=()):
     project_text = (project / "project.pbxproj").read_text()
     spec = re.search(r'repositoryURL = "https://github.com/superuser404notfound/AetherEngine";'
                      r'\s*(traits\s*=\s*\(\s*BitstreamMediaClock,\s*\);)?\s*'
-                     r'requirement = \{\s*kind = exactVersion;\s*version = 7\.86\.0;', project_text)
+                     r'requirement = \{\s*kind = exactVersion;\s*version = 8\.0\.0;', project_text)
     if not spec:
         return None
     lock = project / "project.xcworkspace" / LOCKFILE
     mirror = lock.parent / "configuration/mirrors.json"
-    if not mirror.is_file():
-        return None
     resolved = lock.read_bytes()
     revisions = {p["identity"]: p["state"].get("revision") for p in json.loads(resolved)["pins"]}
     if not REVISIONS.items() <= revisions.items():
@@ -96,7 +94,8 @@ def prepare(repo, cache, configuration, swift_flags=()):
                                                            "--show-sdk-build-version"),
               configuration, package, "v1", *swift_flags]
     key = hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
-    return EngineCache(cache / key / ENGINE, package, resolved, mirror.read_bytes(), configuration)
+    return EngineCache(cache / key / ENGINE, package, resolved, mirror.read_bytes() if mirror.is_file() else None,
+                       configuration)
 
 
 class EngineCache:
@@ -152,7 +151,9 @@ class EngineCache:
             ET.SubElement(xml, "FileRef", location="absolute:" + str(path))
         for path, data in [(workspace / "contents.xcworkspacedata", ET.tostring(xml, encoding="utf-8")),
                            (lock, self.resolved), (mirror, self.mirror)]:
-            if not path.exists() or path.read_bytes() != data:
+            if data is None:
+                path.unlink(missing_ok=True)
+            elif not path.exists() or path.read_bytes() != data:
                 path.write_bytes(data)
         return workspace
 
@@ -179,7 +180,7 @@ class EngineCache:
             (framework / "Info.plist").write_bytes(plistlib.dumps(dict(
                 CFBundleExecutable=ENGINE, CFBundleIdentifier="org.chantxu.MoviePilot-TV.LocalEngine",
                 CFBundlePackageType="FMWK", CFBundleName=ENGINE, CFBundleVersion="1",
-                CFBundleShortVersionString="7.86.0", MinimumOSVersion="17.4",
+                CFBundleShortVersionString="8.0.0", MinimumOSVersion="17.4",
                 CFBundleSupportedPlatforms=["AppleTVSimulator"],
             )))
             sdk = ["xcrun", "--sdk", "appletvsimulator"]

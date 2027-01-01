@@ -5,8 +5,7 @@ import Foundation
 /// 完整错误照旧写日志；这里只给出用户能理解、和真实原因一致的一句话。不按引擎的错误原文分类：
 /// 原生路径上那段文字是系统按设备语言翻译过的。
 nonisolated enum PlaybackFailureMessage {
-  /// 应用在创建播放器和等待起播时检测到的失败。
-  static let initializationKind = "playerInitializationFailed"
+  /// 应用在等待起播时检测到的失败。
   static let missingVideoKind = "playerMissingVideo"
   static let firstFrameTimeoutKind = "playerFirstFrameTimeout"
   static let playbackStartTimeoutKind = "playerPlaybackStartTimeout"
@@ -19,7 +18,6 @@ nonisolated enum PlaybackFailureMessage {
   static func message(
     for failure: PlaybackFailure, source: ServerMediaSource? = nil, beforeFirstFrame: Bool = true
   ) -> String {
-    if failure.kind == initializationKind { return playerInitializationFailed }
     if failure.kind == missingVideoKind { return "片源只有音频，没有视频轨道" }
     if failure.kind == firstFrameTimeoutKind { return "等待视频首帧超时" }
     if failure.kind == playbackStartTimeoutKind { return "视频未能及时开始播放" }
@@ -87,6 +85,8 @@ nonisolated enum PlaybackFailureMessage {
     case .nativeItemFailed?:
       // 系统播放器失败：底层是网络错误才提网络，否则是格式问题（错误原文按设备语言翻译过，不拿来分类）。
       return isNetworkFailure(failure) ? sourceInterrupted : formatUnsupported
+    case .airPlayReceiverRefused?:
+      return airPlayReceiverRefused
     case .vodSourceFailed?:
       return isNetworkFailure(failure) ? sourceInterrupted : playbackInterrupted
     case .noPlayableTrackWithinBudget?, .masterPlaylistRejected?:
@@ -120,7 +120,6 @@ nonisolated enum PlaybackFailureMessage {
   /// 只有片源确定不在了（`sourceRefused` 404 / 410），或 FFmpeg 认不出数据时才遗忘；
   /// 其余失败（网络、鉴权、限流、证书、5xx、没有状态码和设备类）都保留。引擎下一个版本新加的类别按 `keep` 处理。
   static func rememberedVersionAction(for failure: PlaybackFailure) -> RememberedVersionAction {
-    if failure.kind == initializationKind { return .keep }
     guard let raw = failure.kind else { return .keep }
     let kind = PlaybackErrorKind(rawValue: raw)
     if failure.ffmpegErrorCode == invalidDataCode { return .forget }
@@ -154,7 +153,6 @@ nonisolated enum PlaybackFailureMessage {
   }
 
   static func firstFrameRecovery(for failure: PlaybackFailure) -> FirstFrameRecovery {
-    if failure.kind == initializationKind { return .fail }
     if failure.kind == missingVideoKind || failure.kind == firstFrameTimeoutKind { return .switchVersion }
     guard let raw = failure.kind else { return .fail }
     let kind = PlaybackErrorKind(rawValue: raw)
@@ -203,7 +201,7 @@ nonisolated enum PlaybackFailureMessage {
   static let storageExhausted = "设备存储空间不足，无法播放"
   static let loadFailedGeneric = "读取片源失败，无法播放该影片"
   static let playbackInterrupted = "播放意外中断，无法继续播放该影片"
-  static let playerInitializationFailed = "播放器初始化失败，请稍后重试"
+  static let airPlayReceiverRefused = "隔空播放设备无法播放此视频，请换用其他设备"
   static let playbackFailedGeneric = "播放器出错，无法播放该影片"
   static let preparationFailedGeneric = "播放失败"
 

@@ -35,7 +35,7 @@ class EngineCacheTests(unittest.TestCase):
         self.pbx = self.project / "project.pbxproj"
         self.pbx.write_text('repositoryURL = "https://github.com/superuser404notfound/AetherEngine";\n'
                             'traits = (BitstreamMediaClock,);\n'
-                            'requirement = {kind = exactVersion; version = 7.86.0;};')
+                            'requirement = {kind = exactVersion; version = 8.0.0;};')
         self.output = self.repo / "test build"
         self.products = self.output / "Build/Products/Testing-appletvsimulator"
         self.packages = self.output / "SourcePackages"
@@ -92,7 +92,11 @@ class EngineCacheTests(unittest.TestCase):
         xml = ET.parse(workspace / "contents.xcworkspacedata")
         self.assertEqual([e.get("location") for e in xml.findall("FileRef")],
                          ["absolute:" + str(self.project), "absolute:" + str(cache.root)])
-        (self.packages / "checkouts/FFmpegBuild").mkdir(parents=True)
+        self.mirror.unlink()
+        cache = engine.prepare(self.repo, self.cache, "Testing")
+        self.assertEqual(cache.workspace(self.repo, cold, self.packages, self.binary_packages), workspace)
+        self.assertFalse((lock.parent / "configuration/mirrors.json").exists())
+        (self.packages / "checkouts/FFmpegBuild-SPM").mkdir(parents=True)
         self.dirty = True
         self.assertIsNone(cache.workspace(self.repo, cold, self.packages, self.binary_packages))
 
