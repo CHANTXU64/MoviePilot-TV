@@ -24,7 +24,7 @@ struct DownloadTaskSettingsSheet: View {
       case .ratio:
         target.isQBittorrent ? "-1 不限，-2 跟随全局。单改分享率会取消做种时限和空闲时限。" : "达到指定分享率后停止做种，0 表示不限。"
       case .path: "修改保存路径可能移动已下载的文件。"
-      case .category: "更改 qBittorrent 分类可能触发文件移动。"
+      case .category: "留空保留原值。更改分类可能移动文件。"
       case .tags: "追加新标签，多个标签用逗号分隔。"
       case .trackers: "追加 HTTP、HTTPS 或 UDP 地址，多个地址用空格分隔。"
       case .mediaCategory: "仅用于归类源文件，留空按识别结果归类。"
@@ -136,24 +136,24 @@ struct DownloadTaskSettingsSheet: View {
       .field("下载器", model.target.client.name), .field("任务", model.target.title)
     ]
     let title: String
-    let canConfirm: Bool
+    let confirmTitle: String?
     switch action {
     case .save(let patch):
       title = "确认下载任务变更"
-      canConfirm = true
+      confirmTitle = "保存设置"
       if let speed = patch.download_limit { blocks.append(.field("下载限速", speed == 0 ? "不限速" : "\(speed) KB/s")) }
       if let speed = patch.upload_limit { blocks.append(.field("上传限速", speed == 0 ? "不限速" : "\(speed) KB/s")) }
       blocks += model.target.seedingConfirmation(for: patch)
       if let category = patch.category { blocks.append(.field("分类", category)) }
       if let tags = patch.tags { blocks.append(.field("追加标签", tags.joined(separator: "、"))) }
-      if let trackers = patch.trackers { blocks.append(.field("追加 Tracker", "\(trackers.count) 个地址")) }
+      if let trackers = patch.trackers { blocks.append(.field("Tracker", "追加 \(trackers.count) 个地址")) }
       if let path = patch.save_path { blocks.append(.field("保存到", path)) }
       if patch.category != nil || patch.save_path != nil {
         blocks.append(ReadingBlock("下载器可能移动已下载的文件。"))
       }
     case .classify(let plan, _):
       title = "归类预览"
-      canConfirm = plan.changed
+      confirmTitle = plan.confirmationTitle
       if let name = plan.title { blocks.append(.field("识别结果", name)) }
       if let category = plan.category { blocks.append(.field("媒体分类", category)) }
       blocks.append(.field("当前位置", plan.current_save_path))
@@ -165,12 +165,16 @@ struct DownloadTaskSettingsSheet: View {
     }
     return ReadingSheet(title: title, blocks: blocks, focusesBodyByDefault: false) {
       VStack(spacing: 20) {
-        Button("返回修改") { model.cancelConfirmation() }
-          .focused($isReturnFocused)
-        if canConfirm {
-          Button("确认执行") {
+        Button(action: model.cancelConfirmation) {
+          Text("返回修改").frame(maxWidth: .infinity)
+        }
+        .focused($isReturnFocused)
+        if let confirmTitle {
+          Button {
             guard confirmedWrite == nil else { return }
             confirmedWrite = Task { await model.confirm() }
+          } label: {
+            Text(confirmTitle).frame(maxWidth: .infinity)
           }
         }
       }
@@ -178,6 +182,14 @@ struct DownloadTaskSettingsSheet: View {
     }
     .defaultFocus($isReturnFocused, true)
     .cancelOnExternalNavigation()
+  }
+}
+
+extension DownloadClassification {
+  var confirmationTitle: String? {
+    guard changed else { return nil }
+    if !rename_required { return "移动文件" }
+    return current_save_path == target_save_path ? "重命名目录" : "移动并重命名"
   }
 }
 
@@ -196,7 +208,7 @@ extension DownloadTaskTarget {
     } else {
       if let ratio = patch.ratio_limit { blocks.append(.field("分享率", ratio == 0 ? "不限" : String(ratio))) }
       if let minutes = patch.seeding_time_limit {
-        blocks.append(.field(seedingTimeTitle, minutes == 0 ? "不限" : "\(minutes) 分钟"))
+        blocks.append(.field("空闲时限", minutes == 0 ? "不限" : "\(minutes) 分钟"))
       }
     }
     return blocks

@@ -91,7 +91,7 @@ struct ReorganizeSheet: View {
     blocks.append(.field("目的存储", form.target_storage.map(storageTitle) ?? "自动"))
     blocks.append(.field("目的目录", form.target_path.isEmpty ? "自动匹配" : form.target_path))
     if form.target_path.isEmpty, let matchDescription {
-      blocks.append(.field("当前匹配结果", matchDescription))
+      blocks.append(.field("匹配结果", matchDescription))
     }
     blocks.append(.field("整理方式", ReorganizeTransferCapability.title(for: form.transfer_type ?? "")))
     if form.from_history {
@@ -102,7 +102,7 @@ struct ReorganizeSheet: View {
     for record in records {
       blocks.append(.divider)
       let source = record.redoSourcePath ?? record.title ?? "未知文件"
-      blocks.append(.field("来源 #\(record.id)", "[\(record.redoSourceStorage.map(storageTitle) ?? "未知存储")] \(source)"))
+      blocks.append(.field("来源", "#\(record.id) [\(record.redoSourceStorage.map(storageTitle) ?? "未知存储")] \(source)"))
       if let oldPath = record.redoCleanupPath {
         let storage = record.redoDestinationStorage.map(storageTitle) ?? "未知存储"
         blocks.append(.field("可能删除", "[\(storage)] \(oldPath)"))
@@ -118,14 +118,18 @@ struct ReorganizeSheet: View {
       storageTitle: viewModel.storageTitle(for:), matchDescription: viewModel.matchDescription)
     return ReadingSheet(title: "重新整理 \(forms.count) 条记录", blocks: blocks, focusesBodyByDefault: false) {
       VStack(spacing: 20) {
-        Button("返回修改") { viewModel.cancelConfirmation() }
-          .focused($isReturnFocused)
-        Button("确认清理并入队", role: .destructive) {
+        Button(action: viewModel.cancelConfirmation) {
+          Text("返回修改").frame(maxWidth: .infinity)
+        }
+        .focused($isReturnFocused)
+        Button(role: .destructive) {
           guard confirmedSubmission == nil else { return }
           confirmedSubmission = Task {
             guard viewModel.confirmation == forms else { return false }
             return await viewModel.submit(background: true)
           }
+        } label: {
+          Text("重新整理").frame(maxWidth: .infinity)
         }
       }
       .applySheetStyles()
@@ -764,19 +768,18 @@ private struct ReorganizePreviewSheet: View {
       pathCard(
         title: "整理前",
         name: manualTransferPreviewFileName(from: item.source) ?? item.title ?? "未知文件",
-        path: item.source ?? "未提供来源路径",
-        color: .primary
+        path: item.source ?? "未提供来源路径"
       )
 
       Image(systemName: AppSymbol.arrowRight)
-        .foregroundStyle(item.success == false ? .red : .secondary)
+        .foregroundStyle(item.previewTint ?? .secondary)
 
       pathCard(
         title: item.overwrite_skipped == true ? "将跳过" : (item.success ? "整理后" : "无法整理"),
         name: manualTransferPreviewFileName(from: item.target)
           ?? (item.success == false ? "无法生成目标文件" : item.title ?? "未生成目标文件"),
         path: item.target ?? "未生成目标路径",
-        color: item.success == false ? .red : .primary,
+        tint: item.previewTint,
         message: item.overwrite_skipped == true ? "按覆盖规则跳过已有文件" : item.message
       )
     }
@@ -787,7 +790,7 @@ private struct ReorganizePreviewSheet: View {
     title: String,
     name: String,
     path: String,
-    color: Color,
+    tint: Color? = nil,
     message: String? = nil
   ) -> some View {
     VStack(alignment: .leading, spacing: 8) {
@@ -795,7 +798,7 @@ private struct ReorganizePreviewSheet: View {
         .font(.caption.bold())
         .foregroundStyle(.secondary)
       Text(name)
-        .foregroundStyle(color)
+        .foregroundStyle(tint ?? .primary)
         .lineLimit(2)
       Text(path)
         .font(.caption)
@@ -805,7 +808,7 @@ private struct ReorganizePreviewSheet: View {
       if let message, !message.isEmpty {
         Text(message)
           .font(.caption)
-          .foregroundStyle(.red)
+          .foregroundStyle(tint ?? .secondary)
           .lineLimit(2)
       }
     }
@@ -815,6 +818,11 @@ private struct ReorganizePreviewSheet: View {
 }
 
 extension ManualTransferPreviewItem {
+  var previewTint: Color? {
+    if overwrite_skipped == true { return .orange }
+    return success ? nil : .red
+  }
+
   var readingBlocks: [ReadingBlock] {
     var blocks: [ReadingBlock] = [.field("源文件", source ?? "未知"), .field("目标文件", target ?? target_dir ?? "未知")]
     if overwrite_skipped == true { blocks.append(ReadingBlock("按覆盖规则跳过已有文件。")) }

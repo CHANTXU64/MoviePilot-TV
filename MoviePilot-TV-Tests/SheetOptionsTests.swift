@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import XCTest
 
 @testable import MoviePilot_TV
@@ -238,6 +239,7 @@ final class SheetOptionsTests: XCTestCase {
     let model = try await makeTask(service())
     model.draft.download = "100"
     model.draft.tags = "新标签"
+    model.draft.category = ""
     await stub.respond(path, json: #"{"success":true,"data":{"downloader":"A + B","hash":"\#(taskHash)","results":[{"operation":"limits","success":true},{"operation":"tags","success":true}]}}"#)
     await stub.holdNext(path)
     let first = Task { await model.save() }
@@ -251,6 +253,7 @@ final class SheetOptionsTests: XCTestCase {
     let request = try await body(path)
     XCTAssertEqual(request["download_limit"] as? Int, 100)
     XCTAssertEqual(request["tags"] as? [String], ["新标签"])
+    XCTAssertNil(request["category"])
     let calls = await stub.calls(under: path)
     XCTAssertEqual(calls.count, 1)
   }
@@ -432,6 +435,25 @@ final class SheetOptionsTests: XCTestCase {
     XCTAssertNil(DownloadTaskTarget(client: target.client, item: rows[2], version: target.version))
   }
 
+  func testCorrectingInputClearsValidationWithoutSavingOrPreviewing() async throws {
+    let model = try await makeTask(service())
+    model.draft.download = "-1"
+    _ = await model.save()
+    let warning = try XCTUnwrap(model.message)
+    model.draft.tags = "新标签"
+    XCTAssertEqual(model.message, warning)
+    model.draft.download = "20"
+    XCTAssertNil(model.message)
+
+    model.draft.trackers = "file:///tmp/test"
+    XCTAssertNil(model.startClassificationPreview())
+    XCTAssertNotNil(model.message)
+    model.draft.trackers = "udp://example.invalid/announce"
+    XCTAssertNil(model.message)
+    let requests = await stub.calls(under: path)
+    XCTAssertTrue(requests.isEmpty)
+  }
+
   func testSeedingLimitsRejectUnexpectedNegativeNumbers() async throws {
     let api = service()
     for type in ["Transmission", "qbittorrent"] {
@@ -485,6 +507,8 @@ final class SheetOptionsTests: XCTestCase {
     model.rename = true
     await stub.respond(endpoint, json: classificationResponse(false))
     await model.startClassificationPreview()?.value
+    guard case .classify(let plan, _)? = model.confirmation else { return XCTFail("应有归类预览") }
+    XCTAssertEqual(plan.confirmationTitle, "移动并重命名")
     let query = try await body(endpoint)
     XCTAssertEqual(query["execute"] as? Bool, false)
     model.mediaCategory = "剧集"
@@ -662,8 +686,13 @@ final class SheetOptionsTests: XCTestCase {
     }
     let item = try JSONDecoder().decode(ManualTransferPreviewItem.self, from: Data(
       #"{"source":"x","success":false,"failure_stage":"匹配","recovery_action":"核对目录","overwrite_skipped":true}"#.utf8))
+    XCTAssertEqual(item.previewTint, .orange)
     XCTAssertTrue(item.readingBlocks.contains(.field("处理建议", "核对目录")))
     XCTAssertTrue(item.readingBlocks.contains(.field("失败阶段", "匹配")))
+    let otherItems = try JSONDecoder().decode([ManualTransferPreviewItem].self, from: Data(
+      #"[{"success":false},{"success":true}]"#.utf8))
+    XCTAssertEqual(otherItems[0].previewTint, .red)
+    XCTAssertNil(otherItems[1].previewTint)
   }
 
   func testOnlyConfiguredUnchangedDownloadPathsCanBeSubmitted() async throws {
@@ -846,8 +875,8 @@ final class SheetOptionsTests: XCTestCase {
     let forms = try XCTUnwrap(model.confirmation)
     let blocks = ReorganizeSheet.confirmationBlocks(forms: forms, records: records, sourceTitle: "TMDB", showsRules: true)
     XCTAssertTrue(blocks.contains(.field("目的目录", "/new")))
-    XCTAssertTrue(blocks.contains(.field("来源 #2", "[cloud] /old/b.mkv")))
-    XCTAssertTrue(blocks.contains(.field("来源 #4", "[nas] /in/d.mkv")))
+    XCTAssertTrue(blocks.contains(.field("来源", "#2 [cloud] /old/b.mkv")))
+    XCTAssertTrue(blocks.contains(.field("来源", "#4 [nas] /in/d.mkv")))
     XCTAssertNil(records[3].src_fileitem)
     XCTAssertNil(records[3].dest_fileitem)
     XCTAssertEqual(blocks.filter { $0.style == .field(label: "可能删除") }, [
@@ -864,13 +893,14 @@ final class SheetOptionsTests: XCTestCase {
 
   func testRedoConfirmationUsesStorageTitlesAndIgnoresEmptyNestedSource() throws {
     let history = try JSONDecoder().decode(TransferHistory.self, from: Data(
-      #"{"id":1,"status":true,"mode":"copy","src_storage":"local","src":"/old.mkv","src_fileitem":{"storage":"","path":""},"dest_storage":"a","dest":"/new.mkv"}"#.utf8))
-    let model = ReorganizeViewModel(logIds: [1], fileItem: nil, targetStorage: "a", apiService: service())
+      #"{"id":18342,"status":true,"mode":"copy","src_storage":"local","src":"/old.mkv","src_fileitem":{"storage":"","path":""},"dest_storage":"a","dest":"/new.mkv"}"#.utf8))
+    let model = ReorganizeViewModel(logIds: [history.id], fileItem: nil, targetStorage: "a", apiService: service())
     model.storages = [StorageConf(id: "a", name: "资料库", type: "nas")]
     let blocks = ReorganizeSheet.confirmationBlocks(forms: model.preparedSubmissionForms(), records: [history],
-      sourceTitle: "TMDB", showsRules: true, storageTitle: model.storageTitle(for:))
+      sourceTitle: "TMDB", showsRules: true, storageTitle: model.storageTitle(for:), matchDescription: "/电影")
     XCTAssertTrue(blocks.contains(.field("目的存储", "资料库")))
-    XCTAssertTrue(blocks.contains(.field("来源 #1", "[本地] /old.mkv")))
+    XCTAssertTrue(blocks.contains(.field("匹配结果", "/电影")))
+    XCTAssertTrue(blocks.contains(.field("来源", "#18342 [本地] /old.mkv")))
     XCTAssertTrue(blocks.contains(.field("可能删除", "[资料库] /new.mkv")))
   }
 
@@ -935,6 +965,8 @@ final class SheetOptionsTests: XCTestCase {
     XCTAssertNil(time.ratio_limit)
     XCTAssertTrue(qb.target.seedingConfirmation(for: time).contains(.field("分享率", "跟随全局设置")))
     let tr = try await makeTask(api, type: "Transmission")
+    let idleLimit = DownloadTaskPatch(downloader: tr.target.client.name, seeding_time_limit: 30)
+    XCTAssertEqual(tr.target.seedingConfirmation(for: idleLimit), [.field("空闲时限", "30 分钟")])
     tr.draft.time = "30"
     await stub.respond(path, json: #"{"success":true,"data":{"downloader":"A + B","hash":"\#(taskHash)","results":[{"operation":"limits","success":true}]}}"#)
     let saved = await tr.save()
@@ -1001,6 +1033,8 @@ final class SheetOptionsTests: XCTestCase {
     XCTAssertTrue(warning.contains("无法自动回滚"))
     XCTAssertTrue(warning.contains("核对目录名称和保存位置"))
     model.cancelConfirmation()
+    model.draft.download = "60"
+    model.rename = false
     XCTAssertEqual(model.message, warning)
   }
 }

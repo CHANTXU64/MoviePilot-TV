@@ -965,8 +965,6 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertFalse(source.contains(".focused($focusedPreviewIndex, equals: index)"))
     XCTAssertTrue(source.contains(".buttonStyle(TextCardButtonStyle())"))
     XCTAssertFalse(source.contains(".scaleEffect(isFocused"))
-    XCTAssertTrue(source.contains("color: item.success == false ? .red : .primary"))
-    XCTAssertFalse(source.contains("color: item.success == false ? .red : .green"))
     XCTAssertTrue(
       source.contains(".contentMargins(.horizontal, Self.horizontalPadding, for: .scrollContent)"))
     XCTAssertFalse(source.contains(".scrollClipDisabled()"))
