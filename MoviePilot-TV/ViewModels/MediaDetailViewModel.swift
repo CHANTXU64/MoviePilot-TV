@@ -2461,7 +2461,7 @@ class MediaDetailViewModel: ObservableObject {
     }
     let snapshot = apiService.sessionSnapshot()
     let itemRef: MediaServerItemRef?
-    let favoriteCatalog = apiService.sessionScope.playbackCoordinator.favoriteCatalog
+    let favoriteCatalog = apiService.sessionScope.playbackCoordinator.selectedServerCatalog
     let cardHit: CardHit?
     do {
       (itemRef, cardHit) = try await lookupLibraryItem(lookup, offersPlayback: offersPlayback, snapshot: snapshot)
@@ -2488,7 +2488,7 @@ class MediaDetailViewModel: ObservableObject {
     guard !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot) else { return }
     recordMovieLibraryItem(itemRef)
     let coordinator = apiService.sessionScope.playbackCoordinator
-    let catalog = cardHit?.catalog ?? favoriteCatalog ?? coordinator.favoriteCatalog
+    let catalog = cardHit?.catalog ?? favoriteCatalog ?? coordinator.selectedServerCatalog
     let needsCatalog = catalog == nil && needsFavoriteLookup && itemRef?.server != nil
       && (apiService.canUseFavorites || offersPlayback)
     // 多服查找完成前，入库记录可能仍指向已删除的副本。卡片本身的归属不跟随播放选源。
@@ -2512,12 +2512,12 @@ class MediaDetailViewModel: ObservableObject {
       endPlayButtonPlaceholder()
     }
     if needsCatalog || verifyOwner {
-      var current = coordinator.favoriteCatalog
+      var current = coordinator.selectedServerCatalog
       if current == nil, !offersPlayback {
         current = try? await coordinator.playbackServerCatalog(waitForConnections: false)
       }
       if !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot), case .lookup = libraryFavorite {
-        updateLibraryFavorite(itemRef, catalog: catalog ?? current)
+        updateLibraryFavorite(itemRef, catalog: current ?? catalog)
       }
     }
     await libraryAppURLPublished
@@ -2650,7 +2650,7 @@ class MediaDetailViewModel: ObservableObject {
 
   private func publishPlaybackTarget(
     _ libraryRef: MediaServerItemRef?, snapshot: APIServiceSessionSnapshot,
-    cardHit: CardHit? = nil
+    cardHit lookupHit: CardHit? = nil
   ) async {
     let coordinator = apiService.sessionScope.playbackCoordinator
     movieDiscSearchTarget = nil
@@ -2659,8 +2659,10 @@ class MediaDetailViewModel: ObservableObject {
     }
     do {
       let catalog: PlaybackServerCatalog
-      if let cardHit { catalog = cardHit.catalog }
+      if let lookupHit { catalog = lookupHit.catalog }
       else { catalog = try await coordinator.playbackServerCatalog() }
+      // 全局记录所属服务器没有参与查找时，选中范围内未命中不能否定该记录或触发补查。
+      let cardHit = lookupHit?.item.server.map(apiService.usesMediaServer) == false ? nil : lookupHit
       guard !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot) else { return }
       guard catalog.hasPlayableServer else {
         if detail.type == "电视剧", apiService.canReadLocalDisc { episodePlayback = EpisodePlaybackSource(libraryItem: nil) }

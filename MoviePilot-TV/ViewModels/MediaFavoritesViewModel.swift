@@ -117,6 +117,19 @@ final class MediaFavoritesViewModel: ObservableObject {
     coordinator.watchStateUpdates
       .sink { [weak self] _ in self?.refresh() }
       .store(in: &cancellables)
+    // 所选服务器重新上线时，选择本身没有变化，目录也不会发出移除事件。
+    coordinator.libraryCatalogChanges
+      .map { [weak coordinator] in coordinator?.favoriteServers.isEmpty == false }
+      .prepend(!coordinator.favoriteServers.isEmpty)
+      .removeDuplicates()
+      .dropFirst()
+      .sink { [weak self] available in
+        guard let self, available, self.pageActive, self.position.selection != nil,
+          self.position.selection == self.apiService.accountData.selectedMediaServers,
+          !self.paginator.isFirstLoading, self.refreshTask == nil else { return }
+        self.refresh()
+      }
+      .store(in: &cancellables)
     coordinator.libraryDestinationsRemoved
       // 选择变更先撤下目标，随后统一发可用性通知。只在这里处理仍被选择的服务器变更。
       .filter { [weak apiService] removed in removed.contains { apiService?.usesMediaServer($0.name) == true } }
@@ -132,8 +145,8 @@ final class MediaFavoritesViewModel: ObservableObject {
   private func checkAvailability() {
     guard !paginator.isRetired else { return }
     let selection = apiService.accountData.selectedMediaServers
-    guard apiService.canUseFavorites,
-      position.selection != selection || !apiService.sessionScope.playbackCoordinator.favoriteServers.isEmpty else {
+    // 只有失去收藏能力才永久结束。手动全关、已选服务器暂不可用都可以在当前页面恢复。
+    guard apiService.canUseFavorites else {
       refreshTask?.cancel()
       focusAfterRemoval = nil
       paginator.clear()

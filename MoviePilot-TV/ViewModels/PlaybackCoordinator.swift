@@ -980,7 +980,9 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     serverPool.isCurrent(destination)
   }
 
+  /// 已有条目按原目标校验。新查库需等目录覆盖当前选择。
   var favoriteCatalog: PlaybackServerCatalog? { scope.catalog }
+  var selectedServerCatalog: PlaybackServerCatalog? { serverPool.selectedCatalog }
 
   func queueDirectory(_ series: LibrarySeries, refresh: Bool) async throws -> LibraryEpisodeDirectory {
     try await withPlaybackAccess { try await libraryDirectory(series, refresh: refresh) }
@@ -1177,7 +1179,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     scope.removedDestinations.eraseToAnyPublisher()
   }
 
-  var hasKnownUnavailableCatalog: Bool { scope.catalog?.hasPlayableServer == false }
+  var hasKnownUnavailableCatalog: Bool { selectedServerCatalog?.hasPlayableServer == false }
 
   func destinationRemoved(_ destination: PlaybackServer.Destination) -> AnyPublisher<Void, Never> {
     scope.removedDestinations.first { $0.contains { $0.destination == destination } }.map { _ in () }.eraseToAnyPublisher()

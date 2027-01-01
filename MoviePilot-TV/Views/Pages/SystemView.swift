@@ -1587,7 +1587,7 @@ struct SystemView: View {
             get: { selection?.contains(server.name) ?? true },
             set: { checkMediaServerSave(viewModel.setMediaServer(server.name, enabled: $0)) }
           )) {
-            Text("\(server.name) · \(server.type)")
+            Text(server.displayName)
               .font(.body.bold())
               .fixedSize(horizontal: false, vertical: true)
           }
@@ -1595,7 +1595,13 @@ struct SystemView: View {
         }
         let unavailable = (selection ?? []).subtracting(options.map(\.name)).sorted()
         ForEach(unavailable, id: \.self) { name in
-          Button { checkMediaServerSave(viewModel.setMediaServer(name, enabled: false)) } label: {
+          Button {
+            let saved = viewModel.setMediaServer(name, enabled: false)
+            checkMediaServerSave(saved)
+            if saved {
+              moveFocus(to: SystemSettingsNavigation.afterRemovingServer(name, available: options.map(\.name), unavailable: unavailable))
+            }
+          } label: {
             row(name, value: "暂不可用 · 移除")
           }
           .focused($focusedItem, equals: .mediaServer(name))
@@ -1607,7 +1613,10 @@ struct SystemView: View {
   }
 
   private func checkMediaServerSave(_ saved: Bool) {
-    if !saved { notificationManager.show(message: "未能保存媒体服务器选择，请重试", type: .error) }
+    guard !saved else { return }
+    let savingProgress = apiService.sessionScope.playbackCoordinator.isFinishingPlayback
+    notificationManager.show(message: savingProgress ? "正在保存播放进度，请稍后重试" : "未能保存媒体服务器选择，请重试",
+      type: savingProgress ? .info : .error)
   }
 
   private var mediaLibrariesPage: some View {
@@ -2768,6 +2777,11 @@ struct SystemSettingsAvailability: Equatable {
 
 /// 设置页的纯路由与焦点解析规则：把依赖权限的落点、返回焦点和入口摘要抽出来，方便直接验证。
 enum SystemSettingsNavigation {
+  static func afterRemovingServer(_ name: String, available: [String], unavailable: [String]) -> SystemSettingsFocus {
+    let neighbor = HomeRowFocus.neighbor(of: name, from: unavailable, in: unavailable.filter { $0 != name })
+    return (neighbor ?? available.last).map(SystemSettingsFocus.mediaServer) ?? .noMediaServers
+  }
+
   static func pendingRoute(
     for page: SystemSettingsPage,
     availability: SystemSettingsAvailability

@@ -365,7 +365,7 @@ final class MediaFavorites {
     let coordinator = apiService.sessionScope.playbackCoordinator
     do {
       let catalog: PlaybackServerCatalog
-      if let current = coordinator.favoriteCatalog { catalog = current }
+      if let current = coordinator.selectedServerCatalog { catalog = current }
       else { catalog = try await coordinator.playbackServerCatalog(waitForConnections: false) }
       guard let server = catalog.server(named: child.series.server), server.isEnabled,
         let series = child.series.bound(to: server), apiService.canListFavorite(series) else { return nil }
@@ -659,7 +659,7 @@ final class MediaFavorites {
       else { return nil }
       return parent
     }
-    var catalog = coordinator.favoriteCatalog
+    var catalog = coordinator.selectedServerCatalog
     let item = try? await apiService.fetchMediaServerItemRef(media: media, sourceSeason: season)
     if catalog == nil, item != nil {
       catalog = try? await coordinator.playbackServerCatalog(waitForConnections: false)

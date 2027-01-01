@@ -2954,6 +2954,62 @@ extension AccountSwitchingTests {
     return (coordinator, server, connection)
   }
 
+  func testGrowingSelectionWhileCheckingConnectionReturnsCurrentCatalog() async throws {
+    let manager = launch()
+    try login(manager, id: 1)
+    try login(manager, id: 2)
+    let session = await familySession(secondServer: true)
+    let api = manager.current
+    defer { api.invalidate() }
+    api.makePlaybackCoordinatorForTesting = { PlaybackCoordinator(apiService: $0, mediaServerSession: session) }
+    let coordinator = api.sessionScope.playbackCoordinator
+    XCTAssertTrue(api.accountData.setMediaServerSelection(["Living"]))
+    await stub.holdNext("/system/setting/MediaServers")
+    let read = Task { try await coordinator.playbackServerCatalog() }
+    await stub.waitForRequest(path: "/api/v1/system/setting/MediaServers")
+    let kept = coordinator.favoriteCatalog?.server(named: "Living")?.destination
+    XCTAssertTrue(api.accountData.setMediaServerSelection(nil))
+    await stub.resumeHeld()
+    let current = try await read.value
+    XCTAssertEqual(current.readableServerNames, ["Living", "Bedroom"])
+    XCTAssertEqual(current.server(named: "Living")?.destination, kept)
+    XCTAssertEqual(current.server(named: "Bedroom")?.access, .embyDirect)
+    XCTAssertEqual(current, coordinator.selectedServerCatalog)
+  }
+
+  func testSelectionWaitsForDelegatedProgressAndCancelledSettingsCanReopen() async throws {
+    let manager = launch()
+    defer { manager.current.invalidate() }
+    let (coordinator, _, connection) = try await memberPlayback(manager)
+    let playing = connection.forPlayback()
+    let stream = movieStream(.independent(sessionID: "ongoing", capabilities: .all))
+    let ending = PlaybackEnd(stream: stream, positionSeconds: 85, progress: watchPosition(85), tracks: .init())
+    let settings = SystemViewModel(apiService: manager.current)
+    await stub.holdNext("/Users/personal/Items/42")
+    coordinator.reporterForTesting.enqueue(.finish, for: .file("42", on: playing), reports: stream.reporting) {
+      await playing.finish(ending)
+    }
+    await stub.waitForRequest(path: "/api/v1/Users/personal/Items/42")
+    let readsBeforeCancel = await stub.calls(under: "/mediaserver/clients")
+    let cancelled = Task { await settings.loadMediaServerOptions() }
+    try await waitFor { settings.waitingForPlaybackFinish }
+    cancelled.cancel()
+    await cancelled.value
+    XCTAssertFalse(settings.waitingForPlaybackFinish)
+    let readsAfterCancel = await stub.calls(under: "/mediaserver/clients")
+    XCTAssertEqual(readsAfterCancel.count, readsBeforeCancel.count)
+    let reopened = Task { await settings.loadMediaServerOptions() }
+    try await waitFor { settings.waitingForPlaybackFinish }
+    XCTAssertFalse(settings.selectMediaServers([]))
+    await stub.resumeHeld()
+    await reopened.value
+    let stops = await stub.calls(under: "/Sessions/Playing/Stopped")
+    let writes = await stub.calls(under: "/Users/personal/Items/42/UserData")
+    XCTAssertEqual(stops.count, 1)
+    XCTAssertEqual(writes.count, 1)
+    XCTAssertTrue(settings.selectMediaServers([]))
+  }
+
   func testUnselectedDelegatedConnectionCannotRetryLegacyFoldersAfter404() async throws {
     let manager = launch()
     defer { manager.current.invalidate() }
@@ -4353,8 +4409,14 @@ extension AccountSwitchingTests {
     await stub.waitForRequest(path: "/api/v1/mediaserver/progress", count: 3)
     let writing = try await pool.catalog(forceRefresh: true)
     XCTAssertEqual(writing.playable.first, mp)
+    let settings = SystemViewModel(apiService: api)
+    let options = Task { await settings.loadMediaServerOptions() }
+    try await waitFor { settings.waitingForPlaybackFinish }
+    XCTAssertFalse(settings.selectMediaServers([]))
     await stub.resumeHeld()
     await reporter.waitForQueued()
+    await options.value
+    XCTAssertFalse(settings.waitingForPlaybackFinish)
     let after = await stub.calls(under: "/mediaserver/progress")
     XCTAssertEqual(after.count, 3)
     XCTAssertTrue(notices.isEmpty, "\(notices)")
@@ -4365,6 +4427,7 @@ extension AccountSwitchingTests {
     XCTAssertEqual(direct.destination, mp.destination)
     XCTAssertEqual(direct.access, .embyDirect)
     XCTAssertThrowsError(try connection.validateForReading())
+    XCTAssertTrue(settings.selectMediaServers([]))
   }
 
   func testHomePollingRefreshesServerListWithoutRecheckingDirectConnectionUntilExpiry() async throws {

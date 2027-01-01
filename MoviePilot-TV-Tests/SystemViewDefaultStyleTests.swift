@@ -320,6 +320,25 @@ final class SystemViewDefaultStyleTests: XCTestCase {
   }
 
   @MainActor
+  func testMediaServerNamesAndFocusAfterRemovingUnavailableSelection() {
+    let available = ["客厅", "书房"]
+    let unavailable = ["A", "B", "C"]
+    XCTAssertEqual(SystemSettingsNavigation.afterRemovingServer("B", available: available, unavailable: unavailable),
+      .mediaServer("C"))
+    XCTAssertEqual(SystemSettingsNavigation.afterRemovingServer("C", available: available, unavailable: unavailable),
+      .mediaServer("B"))
+    XCTAssertEqual(SystemSettingsNavigation.afterRemovingServer("A", available: available, unavailable: ["A"]),
+      .mediaServer("书房"))
+    XCTAssertEqual(SystemSettingsNavigation.afterRemovingServer("A", available: [], unavailable: ["A"]), .noMediaServers)
+    for (type, label) in [("emby", "Emby"), ("JELLYFIN", "Jellyfin"), ("plex", "Plex"), ("local", "本地媒体库"),
+      ("trimemedia", "飞牛"), ("mediavault", "Vyo"), ("unknown", "unknown")] {
+      let option = SystemViewModel.MediaServerOption(name: "客厅", type: type)
+      XCTAssertEqual(option.displayName, "客厅 · " + label)
+      XCTAssertEqual(option.id, "客厅")
+    }
+  }
+
+  @MainActor
   func testSettingsNavigationFirstFocusRespectsPermissions() {
     let full = SystemSettingsAvailability(
       hasCurrentAccount: true,

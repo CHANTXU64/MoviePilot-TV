@@ -303,24 +303,18 @@ extension APIService {
     let coordinator = sessionScope.playbackCoordinator
     let selection = accountData.selectedMediaServers
     let catalog: PlaybackServerCatalog?
+    if let current = coordinator.selectedServerCatalog {
+      catalog = current
+    } else if selection != nil || coordinator.favoriteCatalog != nil {
+      catalog = try await coordinator.playbackServerCatalog(waitForConnections: false)
+    } else {
+      catalog = nil
+    }
     let sources: [String?]
     if let selection {
-      let current: PlaybackServerCatalog
-      if let cached = coordinator.favoriteCatalog, selection.isSubset(of: cached.readableServerNames) {
-        current = cached
-      } else {
-        current = try await coordinator.playbackServerCatalog(waitForConnections: false)
-      }
-      catalog = current
       var seen = Set<String>()
-      sources = current.readableServerNames.filter { selection.contains($0) && seen.insert($0).inserted }
+      sources = (catalog?.readableServerNames ?? []).filter { selection.contains($0) && seen.insert($0).inserted }
     } else {
-      // 恢复「全部」时先补回本地库，避免收藏页比首页更早加载而滤掉本地条目。
-      if coordinator.favoriteCatalog?.hasExcludedServers == true {
-        catalog = try await coordinator.playbackServerCatalog(waitForConnections: false)
-      } else {
-        catalog = coordinator.favoriteCatalog
-      }
       sources = [nil]
     }
     guard selection == accountData.selectedMediaServers else { throw CancellationError() }

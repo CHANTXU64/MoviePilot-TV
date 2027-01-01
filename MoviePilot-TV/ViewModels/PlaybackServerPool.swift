@@ -621,12 +621,20 @@ final class PlaybackServerPool {
     scope.catalog?.servers.contains { $0.destination == destination } == true
   }
 
-  /// 同步撤下旧目标。重新启用时从完整配置创建新目标，旧卡片不能再用原来的编号起播。
+  /// 旧目录仍可校验保留的目标，但扩大范围后，不能把缺少的服务器判成不可用。
+  private var needsSelectionRefresh = false
+  var selectedCatalog: PlaybackServerCatalog? {
+    guard !needsSelectionRefresh, let catalog = scope.catalog else { return nil }
+    // 之前暂不可用的选项只在名单仍有效时沿用。过期、切换发行版后允许按需重查。
+    if let api = scope.apiService, let selection = api.accountData.selectedMediaServers,
+      !selection.isSubset(of: catalog.readableServerNames), api.cachedPlaybackServers == nil { return nil }
+    return catalog
+  }
+
   func applyMediaServerSelection(_ selection: Set<String>?) {
-    guard let selection, let catalog = scope.catalog else { return }
-    let remaining = catalog.restricted(to: selection)
-    guard remaining != catalog else { return }
-    for server in catalog.servers where !selection.contains(server.name) {
+    guard let catalog = scope.catalog else { return }
+    needsSelectionRefresh = selection.map { !$0.isSubset(of: catalog.enabledServerNames) } ?? catalog.hasExcludedServers
+    for server in catalog.servers where selection?.contains(server.name) == false {
       if server.isMoviePilotLocal { scope.localStreams.cancelAll() }
       checkingConnections.removeValue(forKey: server.name)?.task.cancel()
       if let target = targets.removeValue(forKey: server.name) {
@@ -634,7 +642,12 @@ final class PlaybackServerPool {
       }
       scope.items.invalidate(server: server.identity)
     }
-    scope.catalog = remaining
+    if needsSelectionRefresh, let servers = scope.apiService?.cachedPlaybackServers {
+      _ = self.catalog(in: servers)
+    } else if let selection {
+      let remaining = catalog.restricted(to: selection)
+      if remaining != catalog { scope.catalog = remaining }
+    }
   }
 
   /// 立即撤下内置库，保留外部服务器的连接、目录身份和个人绑定。
@@ -657,8 +670,22 @@ final class PlaybackServerPool {
 
   /// 配置只对管理员开放。普通账号的目录只接受 /clients 给出的名称和类型。
   func catalog(forceRefresh: Bool = false, waitForConnections: Bool = true) async throws -> PlaybackServerCatalog {
-    try scope.check()
-    if scope.apiService?.accountData.selectedMediaServers?.isEmpty == true { return catalog(in: []) }
+    var refresh = forceRefresh
+    while true {
+      try scope.check()
+      let selection = scope.apiService?.accountData.selectedMediaServers
+      if selection?.isEmpty == true { return catalog(in: []) }
+      let result = try await loadCatalog(forceRefresh: refresh, waitForConnections: waitForConnections)
+      try scope.check()
+      // 等管理员直连核实期间也可能改选。新一轮复用刚读到的配置，只补新增服务器的检查。
+      if selection == scope.apiService?.accountData.selectedMediaServers && !needsSelectionRefresh {
+        return scope.catalog ?? result
+      }
+      refresh = false
+    }
+  }
+
+  private func loadCatalog(forceRefresh: Bool, waitForConnections: Bool) async throws -> PlaybackServerCatalog {
     let servers = try await scope.withAPI { try await $0.playbackServers(forceRefresh: forceRefresh) }
     let initial = catalog(in: servers)
     guard initial.hasPlayableServer, !PlaybackPreferences.moviePilotOnly,
@@ -917,6 +944,7 @@ final class PlaybackServerPool {
     let catalog = PlaybackServerCatalog(servers: entries,
       requiresStrictMatch: enabled.filter { !PlaybackServer.isMoviePilotLocal(name: $0.name, type: $0.type) }.count > 1,
       hasExcludedServers: selection?.isEmpty == true || enabled.contains { selection?.contains($0.name) == false })
+    needsSelectionRefresh = false
     scope.catalog = catalog
     return catalog
   }

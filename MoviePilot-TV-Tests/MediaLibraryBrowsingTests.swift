@@ -2041,6 +2041,55 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     XCTAssertNotEqual(restored.browsableServers.first?.destination, old.destination)
   }
 
+  func testServerSelectionRechecksReadAccessAfterConfirmingOlderVersion() async throws {
+    stub.respond("/api/v1/system/global", #"{"success":true,"data":{"BACKEND_VERSION":"v3.2.5"}}"#)
+    stub.respond("/api/v1/system/global/user", #"{"success":true,"data":{}}"#)
+    for admin in [true, false] {
+      let api = admin ? makeService() : memberService()
+      api.settingsForTesting = nil
+      var pending = api.session
+      pending.backendVersion = BackendVersion("v3.4.0").pending
+      api.configureFixture(pending, cookies: [])
+      XCTAssertTrue(api.playbackAvailability.canReadMediaRows)
+      let path = "/api/v1/system/setting/MediaServers"
+      let before = stub.queries(path).count
+      let servers = try await api.playbackServers(forceRefresh: true, requireComplete: true)
+      XCTAssertEqual(api.backendVersion, BackendVersion("v3.2.5"))
+      XCTAssertEqual(api.playbackAvailability.canReadMediaRows, admin)
+      XCTAssertEqual(servers.map(\.name), admin ? LibraryStub.configurations.map(\.name) : [])
+      XCTAssertEqual(stub.queries(path).count - before, admin ? 1 : 0)
+      XCTAssertTrue(stub.queries("/clients").isEmpty)
+    }
+  }
+
+  func testSelectionRequiresRealEditionWhenOnlyCachedVersionIsAvailable() async throws {
+    let api = makeService()
+    defer { _ = api.accountData.setMediaServerSelection(nil) }
+    for admin in [true, false] {
+      if !admin { _ = memberService() }
+      api.settingsForTesting = nil
+      var pending = api.session
+      pending.backendVersion = BackendVersion("v3.4.0").pending
+      api.configureFixture(pending, cookies: [])
+      XCTAssertNil(api.loadedSettings)
+      XCTAssertTrue(api.playbackAvailability.canReadMediaRows)
+      stub.respond("/clients", #"[{"name":"家里","type":"emby"},{"name":"MoviePilot Local","type":"local"}]"#)
+      stub.respond("/api/v1/system/global", nil)
+      let model = SystemViewModel(apiService: api)
+      await model.loadMediaServerOptions()
+      guard case .failed = model.mediaServerState else { return XCTFail("未确认发行版时不能生成名单") }
+      XCTAssertFalse(model.setMediaServer("家里", enabled: false))
+      XCTAssertNil(model.selectedMediaServers)
+      stub.respond("/api/v1/system/global", #"{"success":true,"data":{"BACKEND_VERSION":"v3.4.0"}}"#)
+      stub.respond("/api/v1/system/global/user", #"{"success":true,"data":{}}"#)
+      await model.loadMediaServerOptions()
+      XCTAssertTrue(api.supportsLocalMediaServer)
+      XCTAssertTrue(model.setMediaServer("家里", enabled: false))
+      XCTAssertTrue(model.selectedMediaServers?.contains(PlaybackServer.localName) == true)
+      XCTAssertTrue(model.selectMediaServers(nil))
+    }
+  }
+
   func testMemberSelectionSurvivesUnavailableServerAndDropsLateLibraries() async throws {
     let api = memberService()
     defer { _ = api.accountData.setMediaServerSelection(nil) }

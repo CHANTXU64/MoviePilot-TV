@@ -103,28 +103,45 @@ extension APIService {
     }
   }
 
-  /// 保留 MP 的完整配置，供设置页重新选择和核对同号条目。TV 的请求范围在连接池建立目标前应用。
-  /// 普通账号只读启用的服务器名称和类型。
-  func playbackServers(forceRefresh: Bool = false, requireComplete: Bool = false) async throws -> [MediaServerConf] {
-    guard playbackAvailability.canReadMediaRows else { return [] }
+  /// 外部配置只从管理员配置接口取，内置库只从已确认的标准版客户端名单补齐。
+  private func playbackServers(configured: [MediaServerConf], clients: [MediaServerConf]) -> [MediaServerConf] {
     func isLocal(_ server: MediaServerConf) -> Bool {
       PlaybackServer.isMoviePilotLocal(name: server.name, type: server.type)
     }
+    if !canRequestSuperUserEndpoints { return supportsLocalMediaServer ? clients : clients.filter { !isLocal($0) } }
+    return configured.filter { !isLocal($0) } + (supportsLocalMediaServer ? clients.filter(isLocal) : [])
+  }
+
+  /// 只复用当前会话仍有效的完整名单。选择变化时无需另存一份密钥或逐台建立连接。
+  var cachedPlaybackServers: [MediaServerConf]? {
+    guard isValid, playbackAvailability.canReadMediaRows else { return nil }
+    let configured = mediaServerConfigCache.cachedValue(for: "MediaServers")
+    let clients = mediaServerConfigCache.cachedValue(for: "clients")
+    if canRequestSuperUserEndpoints && configured == nil { return nil }
+    if (!canRequestSuperUserEndpoints || supportsLocalMediaServer) && clients == nil { return nil }
+    return playbackServers(configured: configured ?? [], clients: clients ?? [])
+  }
+
+  /// 保留 MP 的完整配置，供设置页重新选择和核对同号条目。TV 的请求范围在连接池建立目标前应用。
+  func playbackServers(forceRefresh: Bool = false, requireComplete: Bool = false) async throws -> [MediaServerConf] {
+    guard playbackAvailability.canReadMediaRows else { return [] }
+    if requireComplete, needsMediaServerEdition {
+      // 冷启动只有缓存版本时还不能把「未确认」当作 Lite，重试时也要重新核实。
+      _ = try await fetchSettings()
+      guard !needsMediaServerEdition else { throw APIError.requestRejected("未能确认 MoviePilot 发行版，请重试") }
+      guard playbackAvailability.canReadMediaRows else { return [] }
+    }
+    if !forceRefresh, let cachedPlaybackServers {
+      try Task.checkCancellation()
+      return cachedPlaybackServers
+    }
     guard canRequestSuperUserEndpoints else {
-      let servers = try await fetchMediaServerClients(forceRefresh: forceRefresh)
-      return supportsLocalMediaServer ? servers : servers.filter { !isLocal($0) }
+      let clients = try await fetchMediaServerClients(forceRefresh: forceRefresh)
+      return playbackServers(configured: [], clients: clients)
     }
     guard supportsLocalMediaServer else {
-      return try await fetchCachedMediaServers(forceRefresh: forceRefresh).filter { !isLocal($0) }
-    }
-    // 内置本地库只从 /clients 补上。两份缓存都有效时，起播不必等首页强刷完成。
-    func merged(_ configured: [MediaServerConf], _ clients: [MediaServerConf]) -> [MediaServerConf] {
-      configured.filter { !isLocal($0) } + clients.filter(isLocal)
-    }
-    if !forceRefresh, let configured = mediaServerConfigCache.cachedValue(for: "MediaServers"),
-      let clients = mediaServerConfigCache.cachedValue(for: "clients") {
-      guard isValid, !Task.isCancelled else { throw CancellationError() }
-      return merged(configured, clients)
+      let configured = try await fetchCachedMediaServers(forceRefresh: forceRefresh)
+      return playbackServers(configured: configured, clients: [])
     }
     // 两份回包一起被强刷取代，避免旧配置等到新 /clients 后重新发布。
     let result = try await sessionCachedValue(
@@ -134,11 +151,15 @@ extension APIService {
       async let clients = self.localLibraryClients(forceRefresh: forceRefresh)
       let configured = try await self.fetchCachedMediaServers(forceRefresh: forceRefresh)
       let local = try await clients
-      return (merged(configured, self.supportsLocalMediaServer ? local.servers : []), local.error)
+      return (self.playbackServers(configured: configured, clients: local.servers), local.error)
     }
     // 设置和首页可能共用同一次读取。设置不能把不完整的目录保存成用户的选择。
     if requireComplete, let error = result.clientsError { throw error }
     return result.servers
+  }
+
+  private var needsMediaServerEdition: Bool {
+    loadedSettings == nil && backendVersion.supportsReading(Self.localMediaServerMinimumVersion)
   }
 
   private func localLibraryClients(forceRefresh: Bool) async throws -> (servers: [MediaServerConf], error: (any Error)?) {

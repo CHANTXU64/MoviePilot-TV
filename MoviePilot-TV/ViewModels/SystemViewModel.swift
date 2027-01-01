@@ -156,6 +156,21 @@ class SystemViewModel: ObservableObject {
     let name: String
     let type: String
     var id: String { name }
+
+    var displayName: String {
+      let label: String = switch MediaServerType(rawValue: type.lowercased()) {
+      case .emby: "Emby"
+      case .jellyfin: "Jellyfin"
+      case .plex: "Plex"
+      case .trimemedia: "飞牛"
+      case .ugreen: "绿联"
+      case .zspace: "极空间"
+      case .vyo: "Vyo"
+      case .local: "本地媒体库"
+      default: type
+      }
+      return name.caseInsensitiveCompare(label) == .orderedSame ? name : "\(name) · \(label)"
+    }
   }
 
   @Published private(set) var mediaServerOptions: [MediaServerOption] = []
@@ -175,11 +190,11 @@ class SystemViewModel: ObservableObject {
     mediaServerState = .loading
     do {
       let playback = apiService.sessionScope.playbackCoordinator
-      waitingForPlaybackFinish = playback.isFinishingPlayback
-      if waitingForPlaybackFinish {
+      if playback.isFinishingPlayback {
+        waitingForPlaybackFinish = true
+        defer { waitingForPlaybackFinish = false }
         await playback.waitForPlaybackFinish()
         try apiService.validateSessionSnapshot(session)
-        waitingForPlaybackFinish = false
       }
       let servers = try await apiService.playbackServers(forceRefresh: true, requireComplete: true)
       try apiService.validateSessionSnapshot(session)
