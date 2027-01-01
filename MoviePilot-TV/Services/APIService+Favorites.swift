@@ -167,8 +167,38 @@ nonisolated struct MediaFavorite: Decodable, Identifiable, Equatable, Sendable {
   var watchText: String? { MediaServerBrowseItem.watchText(played: played, unplayedCount: unplayedCount) }
 }
 
+/// MP 汇总列表用 nil 作来源。分服读取时每台服务器独立翻页、结束和前移。
+nonisolated struct MediaFavoriteCursor: Equatable, Sendable {
+  private var consumed: [String?: Int] = [:]
+  private(set) var pageSize: Int?
+  private(set) var finished = Set<String?>()
+
+  func page(for server: String?, count: Int) -> Int { consumed[server, default: 0] / count + 1 }
+
+  /// 手动选择时，连空页也会记下已经查询的来源。
+  func covers(_ servers: [MediaLibraryServer]) -> Bool {
+    servers.allSatisfy { consumed[$0.name] != nil }
+  }
+
+  var pagesRead: Int {
+    guard let pageSize else { return 1 }
+    return max(1, ((consumed.values.max() ?? 0) + pageSize - 1) / pageSize)
+  }
+
+  mutating func advance(_ server: String?, count: Int, full: Bool) {
+    pageSize = count
+    consumed[server] = page(for: server, count: count) * count
+    if !full { finished.insert(server) }
+  }
+
+  mutating func remove(from server: String?) {
+    consumed[server] = max(0, consumed[server, default: 0] - 1)
+  }
+}
+
 /// 收藏列表的一页。接口不给总数，读满一页就可能还有下一页。
 nonisolated struct MediaFavoritePage: Sendable {
+  let next: MediaFavoriteCursor
   let items: [MediaFavorite]
   let isFull: Bool
   let requestedAt: ContinuousClock.Instant
@@ -248,7 +278,7 @@ extension APIService {
   }
 
   func canFavorite(_ target: FavoriteTarget) -> Bool {
-    guard canUseFavorites, !target.isLocal || supportsLocalMediaServer else { return false }
+    guard canUseFavorites, usesMediaServer(target.server), !target.isLocal || supportsLocalMediaServer else { return false }
     guard let destination = target.destination else { return true }
     return sessionScope.playbackCoordinator.favoriteCatalog?.server(named: target.server)?.destination == destination
   }
@@ -260,9 +290,12 @@ extension APIService {
   }
 
   private func favoriteData(
-    _ path: String, target: FavoriteTarget? = nil, params: [String: String?]
+    _ path: String, target: FavoriteTarget? = nil, params: [String: String?], selection: MediaServerSelection = .all
   ) async throws -> Data {
-    func allowed() -> Bool { target.map(canFavorite) ?? canUseFavorites }
+    func allowed() -> Bool {
+      if let target { return canFavorite(target) }
+      return canUseFavorites && selection == accountData.mediaServerSelection
+    }
     let data = try await bearerRequest {
       guard allowed() else { throw CancellationError() }
       var query = params
@@ -273,15 +306,60 @@ extension APIService {
     return data
   }
 
-  /// 不指定服务器，保留 MP 返回的跨库收藏时间顺序。
-  func fetchFavorites(page: Int, count: Int) async throws -> MediaFavoritePage {
-    let catalog = sessionScope.playbackCoordinator.favoriteCatalog
+  /// 默认由 MP 按收藏时间汇总。手动选择时各服按配置顺序拼接，已读完的来源等下一轮刷新。
+  func fetchFavorites(cursor: MediaFavoriteCursor = .init(), count pageSize: Int) async throws -> MediaFavoritePage {
+    let coordinator = sessionScope.playbackCoordinator
+    let selection = accountData.mediaServerSelection
+    let catalog: PlaybackServerCatalog?
+    if let current = coordinator.selectedServerCatalog {
+      catalog = current
+    } else if selection != .all || coordinator.favoriteCatalog != nil {
+      catalog = try await coordinator.playbackServerCatalog(waitForConnections: false)
+    } else {
+      catalog = nil
+    }
+    let sources: [String?]
+    if selection != .all {
+      var seen = Set<String>()
+      sources = (catalog?.readableServerNames ?? []).filter { selection.contains($0) && seen.insert($0).inserted }
+    } else {
+      sources = [nil]
+    }
+    guard selection == accountData.mediaServerSelection else { throw CancellationError() }
+    // 按实际可读的来源分配每页条数。翻页中途有来源恢复时，沿用本轮页长，避免错位。
+    let count = cursor.pageSize ?? max(1, pageSize / max(1, sources.count))
+    let active = sources.filter { !cursor.finished.contains($0) }
     let requestedAt = ContinuousClock.now
-    let data = try await favoriteData(
-      "/mediaserver/favorites", params: ["page": String(page), "count": String(count)])
+    let pages = try await withThrowingTaskGroup(of: (Int, FavoriteBatch).self) { group in
+      for (index, server) in active.enumerated() {
+        group.addTask {
+          let batch = try await self.favoritePage(page: cursor.page(for: server, count: count), count: count,
+            server: server, selection: selection, catalog: catalog)
+          return (index, batch)
+        }
+      }
+      var batches: [(Int, FavoriteBatch)] = []
+      for try await entry in group { batches.append(entry) }
+      return batches.sorted { $0.0 < $1.0 }.map(\.1)
+    }
+    guard !Task.isCancelled, selection == accountData.mediaServerSelection else { throw CancellationError() }
+    var next = cursor
+    for (server, batch) in zip(active, pages) { next.advance(server, count: count, full: batch.isFull) }
+    return MediaFavoritePage(next: next, items: pages.flatMap(\.items),
+      isFull: pages.contains(where: \.isFull), requestedAt: requestedAt)
+  }
+
+  private typealias FavoriteBatch = (items: [MediaFavorite], isFull: Bool)
+
+  private func favoritePage(
+    page: Int, count: Int, server: String?, selection: MediaServerSelection, catalog: PlaybackServerCatalog?
+  ) async throws -> FavoriteBatch {
+    let data = try await favoriteData("/mediaserver/favorites",
+      params: ["page": String(page), "count": String(count), "server": server], selection: selection)
     let entries = try await decodeOrUnwrap([LossyDecodable<MediaFavorite>].self, from: data)
     var seen = Set<FavoriteTarget>()
     let items = try LossyDecodable.validValues(entries).compactMap { entry -> MediaFavorite? in
+      guard server == nil || server == entry.target.server else { return nil }
       var item = entry
       if let server = catalog?.server(named: entry.target.server) {
         guard let bound = entry.target.bound(to: server) else { return nil }
@@ -289,7 +367,7 @@ extension APIService {
       }
       return canListFavorite(item.target) && seen.insert(item.target).inserted ? item : nil
     }
-    return MediaFavoritePage(items: items, isFull: entries.count >= count, requestedAt: requestedAt)
+    return (items, entries.count >= count)
   }
 
   func fetchFavoriteStatus(_ target: FavoriteTarget) async throws -> Bool {

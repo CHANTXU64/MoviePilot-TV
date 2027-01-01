@@ -75,6 +75,7 @@ class HomeViewModel: ObservableObject {
     scope.loadsCatalogOnly = !scope.canReadContinueWatching && !scope.canReadLatest
       && apiService.playbackAvailability.canBrowseLibraries
     scope.supportsLocalMediaServer = apiService.supportsLocalMediaServer
+    scope.mediaServerSelection = apiService.accountData.mediaServerSelection
     return scope
   }
   /// 能列出库和库里内容的服务器，按配置顺序；MoviePilot 版本不够时为空。
@@ -82,6 +83,17 @@ class HomeViewModel: ObservableObject {
     guard apiService.playbackAvailability.canBrowseLibraries, let mediaCatalog else { return [] }
     return mediaCatalog.browsableServers
   }
+  /// 收藏快照只可由当前目录中仍有权浏览的同一台服务器打开。
+  func favoriteSource(for item: MediaFavorite) -> MediaLibraryServer? {
+    guard apiService.canFavorite(item.target) else { return nil }
+    return mediaLibraryServers.first { $0.name == item.target.server && apiService.canBrowseLibrary(on: $0) }
+  }
+
+  var noSelectedMediaServersAvailable: Bool {
+    let selection = apiService.accountData.mediaServerSelection
+    return selection == .disabled || (selection != .all && mediaCatalog?.readableServerNames.isEmpty == true)
+  }
+
   /// 当前目录中能在应用内播放的媒体服务器名称。
   var inAppPlayableServers: Set<String> { mediaCatalog?.playableNames ?? [] }
   private let cardResolver: LibraryCardResolver
@@ -173,8 +185,18 @@ class HomeViewModel: ObservableObject {
       .sink { [weak self] _ in self?.refreshLocalDiscs(keepingOrder: true) }
       .store(in: &cancellables)
 
-    service.localMediaServerAvailabilityChanges
-      .sink { [weak self] in self?.localMediaServerAvailabilityChanged() }
+    // 收藏页可能先于首页恢复服务器。新出现或同名换过目标的来源要立即用于卡片导航。
+    service.sessionScope.playbackCoordinator.libraryCatalogChanges
+      .sink { [weak self] in
+        guard let self, let old = self.mediaCatalog,
+          let current = self.apiService.sessionScope.playbackCoordinator.favoriteCatalog,
+          !Set(current.browsableServers).isSubset(of: old.browsableServers) else { return }
+        self.updateCatalog(current)
+      }
+      .store(in: &cancellables)
+
+    service.mediaServerAvailabilityChanges
+      .sink { [weak self] in self?.mediaServerAvailabilityChanged() }
       .store(in: &cancellables)
 
     // 设置里的应用内播放开关变了：重绘卡片的点击方式和长按菜单（是否能在应用内播放每次都现读）。
@@ -291,13 +313,14 @@ class HomeViewModel: ObservableObject {
     rowLoads.removeAll()
   }
 
-  /// 即使首页藏在导航栈下，也不能继续展示已撤销的本地库。可见时由 mediaRowScope 触发重读。
-  private func localMediaServerAvailabilityChanged() {
+  /// 即使首页藏在导航栈下，也不能继续展示已停用的服务器。可见时由 mediaRowScope 触发重读。
+  private func mediaServerAvailabilityChanged() {
     cancelRowLoads()
     objectWillChange.send()
-    guard !apiService.supportsLocalMediaServer, let catalog = mediaCatalog,
-      catalog.servers.contains(where: \.isMoviePilotLocal) else { return }
-    let remaining = catalog.excludingLocalMediaServer
+    guard let catalog = mediaCatalog else { return }
+    var remaining = apiService.supportsLocalMediaServer ? catalog : catalog.excludingLocalMediaServer
+    remaining = remaining.restricted(to: apiService.accountData.mediaServerSelection)
+    guard remaining != catalog else { return }
     updateCatalog(remaining)
     if mediaRowScope.canReadLatest {
       applyLatestMedia(ServerItemsRead(), catalog: remaining, session: apiService.sessionSnapshot())
@@ -346,6 +369,8 @@ class HomeViewModel: ObservableObject {
       return refresh == .both && mediaRowScope.loadsCatalogOnly
     }
     guard needsCatalog() else { return }
+    // 连接池可能在本次读取返回前就发布新目录，判断另一行是否需要补读要用请求前的目录。
+    let previousCatalog = mediaCatalog
     let catalog: PlaybackServerCatalog?
     var failureReason: String?
     do {
@@ -363,7 +388,7 @@ class HomeViewModel: ObservableObject {
     publishIfChanged(\.catalogFailureReason, failureReason)
     if let catalog {
       // 原请求没点名的另一行，只有在等待期间没有更新的请求认领它时，才可以随目录变化补读。
-      let changed = mediaCatalog != nil && mediaCatalog != catalog
+      let changed = previousCatalog != nil && previousCatalog != catalog
       let needsContinue = continueWatchingConfigFailed || (continueWatchingCatalog.map { $0 != catalog } ?? changed)
       if refresh == .latest, needsContinue, previous[.continueWatching] == rowLoads[.continueWatching]?.request {
         claim(.continueWatching)
@@ -1055,7 +1080,7 @@ class HomeViewModel: ObservableObject {
   func libraryJumpSnapshot(
     for item: MediaServerPlayItem, server: String, confirmedByNavigation: Bool
   ) -> LibraryJumpSnapshot? {
-    guard canReadMediaRows,
+    guard canReadMediaRows, apiService.usesMediaServer(server),
       let itemID = item.playbackItemID ?? trimmedNonEmpty([item.item_id?.value, item.raw_id?.value])
     else { return nil }
     var appLink: URL?
@@ -1205,16 +1230,17 @@ class HomeViewModel: ObservableObject {
     MediaLibraryAppLink.isSupported(serverType: serverType)
   }
 
-  func canOpenMediaLibrary(_ item: MediaServerPlayItem) -> Bool {
-    canReadMediaRows && Self.supportsMediaLibraryDeepLink(serverType: item.serverType)
+  func canOpenMediaLibrary(_ item: MediaServerPlayItem, server: String? = nil) -> Bool {
+    canReadMediaRows && (server ?? item.server).map(apiService.usesMediaServer) != false
+      && Self.supportsMediaLibraryDeepLink(serverType: item.serverType)
   }
 
   func openMediaItem(
-    _ item: MediaServerPlayItem,
+    _ item: MediaServerPlayItem, server: String? = nil,
     using openURL: OpenURLAction,
     onFailure: @escaping (String) -> Void
   ) {
-    guard canReadMediaRows else { return }
+    guard canReadMediaRows, (server ?? item.server).map(apiService.usesMediaServer) != false else { return }
     let outcome = MediaLibraryAppLink.resolve(
       serverType: item.serverType, link: item.link, itemID: item.item_id?.value,
       serverID: item.server_id?.value, rawID: item.raw_id?.value)

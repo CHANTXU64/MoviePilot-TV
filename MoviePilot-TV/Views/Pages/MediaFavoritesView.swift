@@ -20,11 +20,6 @@ struct MediaFavoritesView: View {
     _viewModel = StateObject(wrappedValue: MediaFavoritesViewModel(apiService: apiService))
   }
 
-  private func source(of item: MediaFavorite) -> MediaLibraryServer? {
-    guard apiService.canFavorite(item.target) else { return nil }
-    return homeViewModel.mediaLibraryServers.first { $0.name == item.target.server && apiService.canBrowseLibrary(on: $0) }
-  }
-
   var body: some View {
     let paginator = viewModel.paginator
     let itemIDs = paginator.items.map(\.id)
@@ -79,7 +74,7 @@ struct MediaFavoritesView: View {
 
   @ViewBuilder
   private func card(_ item: MediaFavorite, index: Int, onFocus: @escaping (Bool) -> Void) -> some View {
-    if let server = source(of: item),
+    if let server = homeViewModel.favoriteSource(for: item),
       item.kind == .movie || item.kind == .series || (item.kind == .video && preferences.showsIndependentVideos) {
       MediaLibraryGridCard(
         viewModel: homeViewModel,
@@ -96,9 +91,9 @@ struct MediaFavoritesView: View {
       .equatable()
     } else {
       FavoriteItemCard(
-        viewModel: viewModel, item: item, server: source(of: item), active: imageLifecycle.phase == .active,
+        viewModel: viewModel, item: item, server: homeViewModel.favoriteSource(for: item), active: imageLifecycle.phase == .active,
         action: {
-          guard source(of: item) != nil else {
+          guard homeViewModel.favoriteSource(for: item) != nil else {
             notificationManager.show(message: "媒体服务器「\(item.target.server)」不可用", type: .info)
             return
           }

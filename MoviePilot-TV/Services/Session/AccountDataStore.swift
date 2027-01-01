@@ -147,6 +147,7 @@ final class AccountDataStore {
   private static let deletionsKey = "episodeTrial.pendingDeletions.v1"
   private var trialDeletions: [String: TrialDeletion] = [:]
   private let updates = PassthroughSubject<(String, Set<AccountPreferenceID>), Never>()
+  let mediaServerSelectionChanges = PassthroughSubject<String, Never>()
 
   let searchHistory: SearchHistoryStore
   let searchSuggestions: SearchSuggestionStore
@@ -530,6 +531,33 @@ final class AccountDataScope {
   func collectSuggestions(_ names: [SuggestionName], tier: SuggestionTier) {
     guard let account = suggestionCollectionAccount else { return }
     store.searchSuggestions.collect(names, tier: tier, accountKey: account.key)
+  }
+
+  // MARK: - 同一台 Apple TV 上连接同一 MoviePilot 的账号共用
+
+  /// 服务器名只在所属 MoviePilot 内有效。切换或删除账号都不改变这台 TV 的选择。
+  private var mediaServerSelectionKey: String? {
+    guard let service = validService, !service.baseURL.isEmpty else { return nil }
+    return "mediaServerSelection." + LibraryRecognitionHistory.digest([service.baseURL])
+  }
+
+  /// 沿用已有的数组格式表示「只启用」，排除项另带标记。两种模式共用一个键，切换时不会混用旧名单。
+  var mediaServerSelection: MediaServerSelection {
+    guard let key = mediaServerSelectionKey, let value = store.defaults.object(forKey: key) else { return .all }
+    if let names = value as? [String] { return .only(Set(names)) }
+    if let excluded = (value as? [String: [String]])?["excluded"] { return .excluding(Set(excluded)) }
+    return .all
+  }
+
+  func setMediaServerSelection(_ selection: MediaServerSelection) -> Bool {
+    guard let service = validService, hasPreferenceAccount, let key = mediaServerSelectionKey else { return false }
+    switch selection {
+    case .only(let names): store.defaults.set(names.sorted(), forKey: key)
+    case .excluding(let names) where names.isEmpty: store.defaults.removeObject(forKey: key)
+    case .excluding(let names): store.defaults.set(["excluded": names.sorted()], forKey: key)
+    }
+    store.mediaServerSelectionChanges.send(service.baseURL)
+    return true
   }
 
   // MARK: - 账号偏好（当前按 profileKey 分区）

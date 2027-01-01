@@ -320,6 +320,25 @@ final class SystemViewDefaultStyleTests: XCTestCase {
   }
 
   @MainActor
+  func testMediaServerNamesAndFocusAfterRemovingUnavailableSelection() {
+    let available = ["客厅", "书房"]
+    let unavailable = ["A", "B", "C"]
+    XCTAssertEqual(SystemSettingsNavigation.afterRemovingServer("B", available: available, unavailable: unavailable),
+      .mediaServer("C"))
+    XCTAssertEqual(SystemSettingsNavigation.afterRemovingServer("C", available: available, unavailable: unavailable),
+      .mediaServer("B"))
+    XCTAssertEqual(SystemSettingsNavigation.afterRemovingServer("A", available: available, unavailable: ["A"]),
+      .mediaServer("书房"))
+    XCTAssertEqual(SystemSettingsNavigation.afterRemovingServer("A", available: [], unavailable: ["A"]), .noMediaServers)
+    for (type, label) in [("emby", "Emby"), ("JELLYFIN", "Jellyfin"), ("plex", "Plex"), ("local", "本地媒体库"),
+      ("trimemedia", "飞牛"), ("mediavault", "Vyo"), ("unknown", "unknown")] {
+      let option = SystemViewModel.MediaServerOption(name: "客厅", type: type)
+      XCTAssertEqual(option.displayName, "客厅 · " + label)
+      XCTAssertEqual(option.id, "客厅")
+    }
+  }
+
+  @MainActor
   func testSettingsNavigationFirstFocusRespectsPermissions() {
     let full = SystemSettingsAvailability(
       hasCurrentAccount: true,
@@ -349,7 +368,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
       availability: full), .autoRecognizeLibraryItems)
     for (row, shared) in [(SystemSettingsFocus.autoRecognizeLibraryItems, false), (.legacyRecognition, false),
                           (.showIndependentVideos, true), (.showContinueWatching, false), (.showLatestMedia, false),
-      (.libraryFolder("movies"), true), (.defaultLibraryDetail, true)] {
+      (.mediaServers, true), (.libraryFolder("movies"), true), (.defaultLibraryDetail, true)] {
       XCTAssertEqual(row.showsSharedIndicator(accountCount: 2, tmdbDetailSupported: true,
         playbackSupported: true, upscaleSupported: true), shared)
     }
@@ -423,6 +442,8 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .about, to: .root, availability: full), .about)
 
     // 三级页返回二级分类页，焦点回到进入它的那一行。
+    XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .mediaServers, availability: full), .allMediaServers)
+    XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .mediaServers, to: .librarySettings, availability: full), .mediaServers)
     XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .mediaLibraries, to: .librarySettings, availability: full), .mediaLibraries)
     XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .recommendation, to: .displayAndPages, availability: full), .recommendation)
     XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .exploreContent, to: .displayAndPages, availability: full), .exploreContent)
@@ -442,7 +463,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
       var noLibrary = full
       noLibrary.canConfigureLibraryPage = false
       noLibrary.hasCurrentAccount = hasAccount
-      for page in [SystemSettingsPage.librarySettings, .mediaLibraries, .libraryRecognition] {
+      for page in [SystemSettingsPage.librarySettings, .mediaServers, .mediaLibraries, .libraryRecognition] {
         XCTAssertEqual(
           SystemSettingsNavigation.focusAfterPop(from: page, to: .root, availability: noLibrary),
           hasAccount ? .accounts : .connection)
@@ -502,7 +523,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
       SystemSettingsNavigation.rootCategorySummary(for: .displayAndPages, availability: full),
       "推荐、探索和聚焦增强显示。")
     XCTAssertEqual(SystemSettingsNavigation.rootCategorySummary(for: .librarySettings, availability: full),
-      "页面内容、媒体库与顺序和详情与识别。")
+      "页面内容、媒体服务器、媒体库与顺序和详情与识别。")
     XCTAssertEqual(
       SystemSettingsNavigation.rootCategorySummary(for: .detailSettings, availability: full),
       "TMDB 详情、单季订阅、豆瓣短评和豆瓣推荐。")

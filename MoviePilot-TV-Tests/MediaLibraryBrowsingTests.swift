@@ -1926,6 +1926,29 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     XCTAssertEqual(model.row(for: library).items.map(\.title), ["片10", "片11"], "慢返回的旧成功不能覆盖较新结果")
   }
 
+  func testRetiringOneServerDiscardsOnlyItsCachedLibraryRows() async throws {
+    let api = makeService()
+    defer { _ = api.accountData.setMediaServerSelection(.all) }
+    let rows = MediaLibraryRowsModel(apiService: api)
+    let removed = try library()
+    let kept = try library(on: server("异地"))
+    stub.respond("/browse", Self.page(0..<2, hasMore: false))
+    await rows.load(removed)
+    await rows.load(kept)
+    XCTAssertEqual(rows.row(for: removed).items.count, 2)
+    XCTAssertTrue(api.accountData.setMediaServerSelection(.only(["异地"])))
+    XCTAssertTrue(rows.row(for: removed).items.isEmpty)
+    XCTAssertEqual(rows.row(for: kept).items.count, 2)
+    rows.setNeedsReload()
+    XCTAssertTrue(api.accountData.setMediaServerSelection(.all))
+    let current = api.sessionScope.playbackCoordinator.serverPoolForTesting.catalog(in: LibraryStub.configurations)
+    let restored = try library(on: XCTUnwrap(current.browsableServers.first { $0.name == "家里" }))
+    XCTAssertNotEqual(removed.server, restored.server)
+    await rows.load(restored)
+    XCTAssertTrue(rows.row(for: removed).items.isEmpty)
+    XCTAssertEqual(rows.row(for: restored).items.count, 2)
+  }
+
   func testRowsScanPastDirectoryPagesAndReprobeUnknownCountOnNewRound() async throws {
     let rows = MediaLibraryRowsModel(apiService: makeService())
     let fn = try library(serverType: "trimemedia", count: nil)
@@ -1953,6 +1976,156 @@ final class MediaLibraryBrowsingTests: XCTestCase {
     XCTAssertTrue(rows.isHidden(empty))
     rows.setNeedsReload()
     XCTAssertFalse(rows.isHidden(empty))
+  }
+
+  func testMediaServerSelectionLimitsHomeLibrariesAndPollingBeforeRequests() async throws {
+    let api = makeService()
+    defer {
+      _ = api.accountData.setMediaServerSelection(.all)
+      api.accountData.setString(nil, for: .homeLatestMediaServer)
+      api.accountData.setString(nil, for: .homeContinueWatchingServer)
+    }
+    let settings = SystemViewModel(apiService: api)
+    let names = (1...30).map { "服\($0)" }
+    let entries = names.map { #"{"name":"\#($0)","type":"emby","enabled":true}"# }
+      + [#"{"name":"停用","type":"emby","enabled":false}"#]
+    stub.respond("/api/v1/system/setting/MediaServers", #"{"value":[\#(entries.joined(separator: ","))]}"#)
+    stub.handler = { path, query in
+      guard let name = query["server"] else { return nil }
+      if path == "/library" { return #"[{"id":"1","name":"电影","type":"电影"}]"# }
+      return #"[{"id":"7","title":"\#(name)","server_type":"emby","type":"电影"}]"#
+    }
+    await settings.loadMediaServerOptions()
+    XCTAssertEqual(settings.mediaServerOptions.map(\.name), names)
+    XCTAssertEqual(settings.mediaServerSelection, .all)
+    XCTAssertTrue(stub.queries("/library").isEmpty)
+    XCTAssertTrue(settings.selectMediaServers(.disabled))
+    XCTAssertTrue(settings.setMediaServer("服28", enabled: true))
+    XCTAssertTrue(settings.setMediaServer("服3", enabled: true))
+    let home = HomeViewModel(apiService: api)
+    let list = MediaLibraryListModel(apiService: api)
+    await home.loadData()
+    await list.load(home.mediaLibraryServers)
+    XCTAssertEqual(home.latestMediaServers, ["服3", "服28"])
+    XCTAssertEqual(home.continueWatchingServers, ["服3", "服28"])
+    XCTAssertEqual(list.visibleLibraries.map(\.server.name), ["服3", "服28"])
+    for path in ["/latest", "/playing", "/library"] {
+      XCTAssertEqual(stub.queries(path).compactMap { $0["server"] }.sorted(), ["服28", "服3"], path)
+    }
+    let old = try XCTUnwrap(home.mediaLibraryServers.first)
+    home.selectedLatestMediaServer = old.name
+    home.selectedContinueWatchingServer = old.name
+    XCTAssertEqual(home.latestMedia.first?.title, "服3")
+    let previous = home.mediaRowScope
+    XCTAssertTrue(settings.setMediaServer(old.name, enabled: false))
+    XCTAssertNotEqual(home.mediaRowScope, previous)
+    XCTAssertFalse(api.canBrowseLibrary(on: old))
+    XCTAssertEqual(home.latestMedia.map(\.title), ["服28"])
+    XCTAssertEqual(home.continueWatching.map(\.title), ["服28"])
+    XCTAssertEqual(list.libraries.map(\.server.name), ["服28"])
+    await home.refreshData(includeContinueWatching: false)
+    XCTAssertEqual(stub.queries("/latest").count, 3)
+    XCTAssertEqual(stub.queries("/latest").last?["server"], "服28")
+    XCTAssertEqual(stub.queries("/playing").count, 2)
+    XCTAssertTrue(settings.selectMediaServers(.disabled))
+    await home.loadData()
+    XCTAssertTrue(home.noSelectedMediaServersAvailable)
+    XCTAssertTrue(home.latestMedia.isEmpty && home.continueWatching.isEmpty && list.libraries.isEmpty)
+    XCTAssertEqual(stub.queries("/latest").count, 3)
+    XCTAssertEqual(stub.queries("/playing").count, 2)
+    await settings.loadMediaServerOptions()
+    XCTAssertEqual(settings.mediaServerOptions.map(\.name), names)
+    XCTAssertTrue(settings.selectMediaServers(.all))
+    let restored = try await api.sessionScope.playbackCoordinator.playbackServerCatalog(waitForConnections: false)
+    XCTAssertEqual(restored.readableServerNames, names)
+    XCTAssertNotEqual(restored.browsableServers.first?.destination, old.destination)
+  }
+
+  func testServerSelectionRechecksReadAccessAfterConfirmingOlderVersion() async throws {
+    stub.respond("/api/v1/system/global", #"{"success":true,"data":{"BACKEND_VERSION":"v3.2.5"}}"#)
+    stub.respond("/api/v1/system/global/user", #"{"success":true,"data":{}}"#)
+    for admin in [true, false] {
+      let api = admin ? makeService() : memberService()
+      api.settingsForTesting = nil
+      var pending = api.session
+      pending.backendVersion = BackendVersion("v3.4.0").pending
+      api.configureFixture(pending, cookies: [])
+      XCTAssertTrue(api.playbackAvailability.canReadMediaRows)
+      let path = "/api/v1/system/setting/MediaServers"
+      let before = stub.queries(path).count
+      let servers = try await api.playbackServers(forceRefresh: true, requireComplete: true)
+      XCTAssertEqual(api.backendVersion, BackendVersion("v3.2.5"))
+      XCTAssertEqual(api.playbackAvailability.canReadMediaRows, admin)
+      XCTAssertEqual(servers.map(\.name), admin ? LibraryStub.configurations.map(\.name) : [])
+      XCTAssertEqual(stub.queries(path).count - before, admin ? 1 : 0)
+      XCTAssertTrue(stub.queries("/clients").isEmpty)
+    }
+  }
+
+  func testSelectionRequiresRealEditionWhenOnlyCachedVersionIsAvailable() async throws {
+    let api = makeService()
+    defer { _ = api.accountData.setMediaServerSelection(.all) }
+    let cases: [(Bool, String?)] = [
+      (true, nil), (true, "v3.3.9"), (true, "v3.4.0"), (false, "v3.3.9"), (false, "v3.4.0")
+    ]
+    for (admin, cached) in cases {
+      if !admin { _ = memberService() }
+      api.settingsForTesting = nil
+      var pending = api.session
+      pending.backendVersion = BackendVersion(cached).pending
+      api.configureFixture(pending, cookies: [])
+      XCTAssertNil(api.loadedSettings)
+      XCTAssertTrue(api.playbackAvailability.canReadMediaRows)
+      stub.respond("/clients", #"[{"name":"家里","type":"emby"},{"name":"MoviePilot Local","type":"local"}]"#)
+      stub.respond("/api/v1/system/global", nil)
+      let model = SystemViewModel(apiService: api)
+      await model.loadMediaServerOptions()
+      guard case .failed = model.mediaServerState else { return XCTFail("未确认发行版时不能生成名单") }
+      XCTAssertFalse(model.setMediaServer("家里", enabled: false))
+      XCTAssertEqual(model.mediaServerSelection, .all)
+      stub.respond("/api/v1/system/global", #"{"success":true,"data":{"BACKEND_VERSION":"v3.4.0"}}"#)
+      stub.respond("/api/v1/system/global/user", #"{"success":true,"data":{}}"#)
+      await model.loadMediaServerOptions()
+      XCTAssertTrue(api.supportsLocalMediaServer)
+      XCTAssertTrue(model.setMediaServer("家里", enabled: false))
+      XCTAssertTrue(model.mediaServerSelection.contains(PlaybackServer.localName))
+      XCTAssertTrue(model.selectMediaServers(.all))
+    }
+  }
+
+  func testMemberSelectionSurvivesUnavailableServerAndDropsLateLibraries() async throws {
+    let api = memberService()
+    defer { _ = api.accountData.setMediaServerSelection(.all) }
+    try await refreshEdition(.standard, on: api)
+    let settings = SystemViewModel(apiService: api)
+    let local = PlaybackServer.localName
+    stub.respond("/clients", #"[{"name":"家里","type":"emby"},{"name":"MoviePilot Local","type":"local"}]"#)
+    stub.respond("/library", #"[{"id":"7","name":"电影","type":"电影"}]"#)
+    await settings.loadMediaServerOptions()
+    XCTAssertEqual(settings.mediaServerOptions.map(\.name), ["家里", local])
+    XCTAssertTrue(settings.setMediaServer("家里", enabled: false))
+    XCTAssertEqual(settings.mediaServerSelection, .excluding(["家里"]))
+    let list = MediaLibraryListModel(apiService: api)
+    let gate = stub.holdNextLibrary()
+    defer { gate.signal() }
+    let load = Task { await list.loadForSettings() }
+    try await waitUntil { self.stub.queries("/library").count == 1 }
+    XCTAssertEqual(stub.queries("/library").first?["server"], local)
+    XCTAssertTrue(settings.selectMediaServers(.only(["暂时离线"])))
+    gate.signal()
+    await load.value
+    XCTAssertTrue(list.libraries.isEmpty)
+    XCTAssertTrue(list.failures.isEmpty)
+    await list.loadForSettings()
+    XCTAssertTrue(list.libraries.isEmpty)
+    await settings.loadMediaServerOptions()
+    XCTAssertEqual(settings.mediaServerSelection, .only(["暂时离线"]))
+    XCTAssertTrue(settings.setMediaServer("家里", enabled: true))
+    XCTAssertEqual(settings.mediaServerSelection, .only(["暂时离线", "家里"]))
+    await list.loadForSettings()
+    XCTAssertEqual(list.libraries.filter { !$0.isFavorites }.map(\.server.name), ["家里"])
+    XCTAssertEqual(stub.queries("/library").compactMap { $0["server"] }, [local, "家里"])
+    XCTAssertTrue(stub.queries("/api/v1/system/setting/MediaServers").isEmpty)
   }
 
   func testSettingsRetryForceRefreshesServerCatalogAndLibraryCache() async throws {

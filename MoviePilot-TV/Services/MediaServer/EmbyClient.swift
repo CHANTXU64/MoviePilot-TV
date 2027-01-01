@@ -57,6 +57,8 @@ struct EmbyClient {
   private let apiKey: String
   private let session: URLSession
   var panelRead: PlaybackPanelRead?
+  /// 连接池按本次借用的服务器身份提供，逐次校验同一操作中的翻页、补查和重试。
+  var validateRequest: (@MainActor @Sendable () throws -> Void)?
   /// 只给本次连接副本首次定位用，后续请求共享面板的剩余时间。
   @MainActor final class AddressProbe {
     nonisolated deinit {}
@@ -462,6 +464,7 @@ struct EmbyClient {
     let data: Data
     let response: URLResponse
     do {
+      try validateRequest?()
       (data, response) = try await session.data(for: request, delegate: redirect)
     } catch let error as URLError {
       if error.code == .cancelled { throw CancellationError() }

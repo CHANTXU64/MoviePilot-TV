@@ -236,7 +236,7 @@ struct PreparedPlayback {
   /// 仅交给播放器的这一份保留当前条目的读取和写回能力。目录、预热和待确认的条目仍须使用有效连接。
   func forPlayback() -> Self {
     stream.primary.payload.disc?.beginPlayback()
-    guard let emby = connection as? EmbyServerConnection, emby.delegatedAuthorization != nil else { return self }
+    guard let emby = connection as? EmbyServerConnection else { return self }
     var copy = self
     copy.connection = emby.forPlayback()
     return copy
@@ -896,6 +896,13 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     }
   }
 
+  /// 设置页撤下服务器之前，先让已经排队的停止上报按原账号和绑定完成。
+  var isFinishingPlayback: Bool { reporter.hasPendingFinish }
+
+  func waitForPlaybackFinish() async {
+    if reporter.hasPendingFinish { await reporter.waitForQueued() }
+  }
+
   /// 刚退出播放器时，迟到的 Stop 和自动完播不能覆盖用户手动选择的状态。
   func waitForReports(beforeMarking destination: PlaybackServer.Destination) async {
     if reporter.hasReports(for: destination) { await reporter.waitForQueued() }
@@ -958,6 +965,13 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     serverPool.recognitionNamespace(for: server)
   }
 
+  func mediaServerSelectionChanged(_ selection: MediaServerSelection) {
+    cardFocus.cancel()
+    prewarm.invalidate()
+    episodeResolver.invalidateEpisodeIndexes()
+    serverPool.applyMediaServerSelection(selection)
+  }
+
   func retireLocalMediaServer() -> PlaybackServer.Destination? {
     serverPool.retireLocalMediaServer()
   }
@@ -966,7 +980,9 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     serverPool.isCurrent(destination)
   }
 
+  /// 已有条目按原目标校验。新查库需等目录覆盖当前选择。
   var favoriteCatalog: PlaybackServerCatalog? { scope.catalog }
+  var selectedServerCatalog: PlaybackServerCatalog? { serverPool.selectedCatalog }
 
   func queueDirectory(_ series: LibrarySeries, refresh: Bool) async throws -> LibraryEpisodeDirectory {
     try await withPlaybackAccess { try await libraryDirectory(series, refresh: refresh) }
@@ -1163,7 +1179,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     scope.removedDestinations.eraseToAnyPublisher()
   }
 
-  var hasKnownUnavailableCatalog: Bool { scope.catalog?.hasPlayableServer == false }
+  var hasKnownUnavailableCatalog: Bool { selectedServerCatalog?.hasPlayableServer == false }
 
   func destinationRemoved(_ destination: PlaybackServer.Destination) -> AnyPublisher<Void, Never> {
     scope.removedDestinations.first { $0.contains { $0.destination == destination } }.map { _ in () }.eraseToAnyPublisher()

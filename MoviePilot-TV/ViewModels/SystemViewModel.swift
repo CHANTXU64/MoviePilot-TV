@@ -150,6 +150,79 @@ class SystemViewModel: ObservableObject {
     set { apiService.accountData.setBool(newValue, for: .focusEmphasis) }
   }
 
+  // MARK: - 这台 Apple TV 上共用的媒体服务器选择
+
+  struct MediaServerOption: Identifiable, Equatable {
+    let name: String
+    let type: String
+    var id: String { name }
+
+    var displayName: String {
+      let label: String = switch MediaServerType(rawValue: type.lowercased()) {
+      case .emby: "Emby"
+      case .jellyfin: "Jellyfin"
+      case .plex: "Plex"
+      case .trimemedia: "飞牛"
+      case .ugreen: "绿联"
+      case .zspace: "极空间"
+      case .vyo: "Vyo"
+      case .local: "本地媒体库"
+      default: type
+      }
+      return name.caseInsensitiveCompare(label) == .orderedSame ? name : "\(name) · \(label)"
+    }
+  }
+
+  @Published private(set) var mediaServerOptions: [MediaServerOption] = []
+  @Published private(set) var mediaServerState: SourceCatalogState = .idle
+  @Published private(set) var waitingForPlaybackFinish = false
+
+  var mediaServerSelection: MediaServerSelection { apiService.accountData.mediaServerSelection }
+
+  var mediaServerSummary: String {
+    switch mediaServerSelection {
+    case .excluding(let names): names.isEmpty ? "全部" : "已排除 \(names.count) 台"
+    case .only(let names): names.isEmpty ? "全部关闭" : "已选 \(names.count) 台"
+    }
+  }
+
+  /// 只读名单，不经过连接池，打开选项时不会逐台探测连接或统计媒体库。
+  func loadMediaServerOptions() async {
+    let session = apiService.sessionSnapshot()
+    mediaServerState = .loading
+    do {
+      let playback = apiService.sessionScope.playbackCoordinator
+      if playback.isFinishingPlayback {
+        waitingForPlaybackFinish = true
+        defer { waitingForPlaybackFinish = false }
+        await playback.waitForPlaybackFinish()
+        try apiService.validateSessionSnapshot(session)
+      }
+      let servers = try await apiService.playbackServers(forceRefresh: true, requireComplete: true)
+      try apiService.validateSessionSnapshot(session)
+      var seen = Set<String>()
+      mediaServerOptions = servers.compactMap { server in
+        guard server.isEnabled, server.type.nilIfBlank != nil, seen.insert(server.name).inserted else { return nil }
+        return MediaServerOption(name: server.name, type: server.type)
+      }
+      mediaServerState = .loaded
+    } catch {
+      guard !Task.isCancelled, apiService.isSessionUnchanged(from: session) else { return }
+      mediaServerState = .failed(APIError.readFailureReason(error) ?? "未能读取媒体服务器列表")
+    }
+  }
+
+  func selectMediaServers(_ selected: MediaServerSelection) -> Bool {
+    guard selected != mediaServerSelection else { return true }
+    guard selected == .all || !apiService.sessionScope.playbackCoordinator.isFinishingPlayback else { return false }
+    return apiService.accountData.setMediaServerSelection(selected)
+  }
+
+  func setMediaServer(_ name: String, enabled: Bool) -> Bool {
+    guard mediaServerState == .loaded else { return false }
+    return selectMediaServers(mediaServerSelection.setting(name, enabled: enabled))
+  }
+
   var showContinueWatching: Bool {
     get { apiService.accountData.bool(for: .showContinueWatching) }
     set { apiService.accountData.setBool(newValue, for: .showContinueWatching) }
@@ -564,6 +637,10 @@ class SystemViewModel: ObservableObject {
       .store(in: &cancellables)
     // 同意或撤回只改变本机的保存状态，不会切换会话。
     activeManager?.objectWillChange
+      .sink { [weak self] in self?.objectWillChange.send() }
+      .store(in: &cancellables)
+
+    apiService.mediaServerAvailabilityChanges
       .sink { [weak self] in self?.objectWillChange.send() }
       .store(in: &cancellables)
 

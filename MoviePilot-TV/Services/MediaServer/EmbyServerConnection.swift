@@ -105,8 +105,9 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
   private var playingItem = false
 
   func forPlayback() -> Self {
-    guard delegatedAuthorization?.permitsNewPlayback == true else { return self }
+    guard delegatedAuthorization?.permitsNewPlayback != false else { return self }
     var copy = self
+    copy.client.validateRequest = nil
     copy.playingItem = true
     return copy
   }

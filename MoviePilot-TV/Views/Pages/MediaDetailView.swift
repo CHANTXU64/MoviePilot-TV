@@ -73,9 +73,13 @@ struct MediaDetailView: View {
   /// 详情页接到首焦点后回调：目标交接期间由它撤掉跨子树存活的焦点宿主。
   let onEntryFocusReady: () -> Void
   private var pageRequestsAllowed: Bool { allowsRequests && allowsPageRequests }
+  private var libraryPageActive: Bool {
+    pageRequestsAllowed && navigationCoordinator.isStackInteractive && navigationCoordinator.topEntryID == routeID
+  }
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   @Environment(\.openURL) private var openURL
   @State private var showContentPage = false
+  @State private var didShowLibraryCardNotice = false
   @State private var seasonRowHeight: CGFloat?
   @State private var requestsSeasonFocus = false
   #if TESTING
@@ -514,7 +518,14 @@ struct MediaDetailView: View {
             && (!preloadTask.preloadsEpisodeGroups || seasons.episodeGroupCatalog.loadRequest > 0))
       }
     }
+    .onChange(of: libraryPageActive) { _, active in viewModel.setLibraryPageActive(active) }
+    .onChange(of: libraryPageActive && scenePhase == .active && viewModel.libraryCardNeedsReopen, initial: true) { _, needed in
+      guard needed, !didShowLibraryCardNotice else { return }
+      didShowLibraryCardNotice = true
+      notificationManager.show(message: "原媒体库连接已失效。如需收藏，请返回媒体库重新打开此条目。", type: .info)
+    }
     .onDisappear {
+      viewModel.setLibraryPageActive(false)
       cancelHeaderSubscriptionActions()
       requestsSeasonFocus = false
       tmdbJumpTask?.cancel()
@@ -522,6 +533,7 @@ struct MediaDetailView: View {
     }
     .onAppear {
       handleRouteRemovalIfNeeded()
+      viewModel.setLibraryPageActive(libraryPageActive)
     }
     .onChange(of: imageLifecycle.keepsDetailBackdrop, initial: true) { _, keepsBackground in
       apiService.mediaPreloader.setHeroPresented(

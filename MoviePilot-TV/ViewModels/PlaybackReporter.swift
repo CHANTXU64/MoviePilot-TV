@@ -84,6 +84,10 @@ final class PlaybackReporter {
     }
   }
 
+  var hasPendingFinish: Bool {
+    running?.kind == .finish || pending.contains { $0.kind == .finish }
+  }
+
   var hasPendingProgress: Bool {
     running?.hasPendingProgress == true || pending.contains { $0.hasPendingProgress }
   }
