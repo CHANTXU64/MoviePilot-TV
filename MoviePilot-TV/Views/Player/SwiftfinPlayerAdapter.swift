@@ -1081,7 +1081,7 @@ final class MediaSession {
   func playNewItem(intent: PlaybackIntent, skippingCredits: Bool, automatic: Bool = false) {
     guard !isStopped, interruptionMessage == nil, let itemID = intent.item.playbackItemID else { return }
     var episode = intent.item.queuedEpisode
-    if automatic, episode?.gapFallback == .adjacent(.next) { episode?.gapFallback = .autoplay }
+    if automatic, case .adjacent(.next, _) = episode?.gapFallback { episode?.gapFallback = .autoplay }
     switchPlayback(.item(
       itemID, sourceID: intent.configuration.mediaSourceID,
       position: intent.configuration.startSeconds?.seconds ?? 0, episode: episode,

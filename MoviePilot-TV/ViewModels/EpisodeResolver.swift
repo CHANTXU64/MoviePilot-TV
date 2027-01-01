@@ -3182,7 +3182,7 @@ final class EpisodeResolver {
     /// 重新读取条目时未能确认索引里的匹配，需要刷新集索引。
     var foundStale = false
     /// 只知道条目 ID、条目上又没有编号，要按集索引核对。
-    var needsIndex = false
+    var detailForIndex: ServerMediaItem?
 
     /// 都没播成时报给用户的原因：读取失败在前（稍后重试可能就好），不能直连在后；都没有时为 nil。
     var error: Error? { failure ?? unsupported }
@@ -3192,7 +3192,7 @@ final class EpisodeResolver {
     case prepared(PlaybackPlan)
     case stale(PlaybackError?)
     case missingEpisodeID
-    case needsIndex
+    case needsIndex(ServerMediaItem)
   }
 
   /// 通用起播许可不覆盖编号冲突。只有用户在面板明确选择的文件才能播放。
@@ -3242,7 +3242,7 @@ final class EpisodeResolver {
         case .changed: return .stale(nil)
         case .recoveryDateConflict: return .stale(Self.recoveryDateChanged)
         case .lostEpisodeID: return .missingEpisodeID
-        case .needsIndex: return .needsIndex
+        case .needsIndex: return .needsIndex(detail)
         }
       }
       switch result {
@@ -3252,8 +3252,8 @@ final class EpisodeResolver {
       case .success(.stale(let reason)):
         attempt.foundStale = true
         attempt.missingIdentity = attempt.missingIdentity ?? reason
-      case .success(.needsIndex):
-        attempt.needsIndex = true
+      case .success(.needsIndex(let detail)):
+        attempt.detailForIndex = detail
       case .success(.missingEpisodeID):
         attempt.foundStale = true
         attempt.missingIdentity = .episodeUnavailable(
@@ -3279,7 +3279,8 @@ final class EpisodeResolver {
   /// 才读集索引，试同一集在这台服务器上的其他条目（要求的条目过时了就重读集索引）。
   /// 都没播成时：有读取失败或不能直连就报它；否则按集索引说明（没读全时说是哪一步失败，见 `ServerEpisodeIndex.availability`）。
   func prepareSwitchedEpisode(
-    _ itemID: String, _ queued: QueuedEpisode, on connection: any MediaServerConnection
+    _ itemID: String, _ queued: QueuedEpisode, on connection: any MediaServerConnection,
+    gap: QueuedEpisode.GapFallback? = nil
   ) async throws -> PlaybackPlan {
     try scope.check()
     guard let tmdbEpisodeID = queued.episode.tmdbEpisodeID else {
@@ -3288,25 +3289,34 @@ final class EpisodeResolver {
     let requested = try await self.prepareFirstPlayable(
       [ServerMediaItem(id: itemID, kind: .episode)], on: connection, episode: queued, tmdbEpisodeID: tmdbEpisodeID)
     if let prepared = requested.prepared { return prepared }
-    // 要求的条目是包含多集的文件（记着的是第一集的编号），或者没有编号（按整理记录、季号集号对上的）时，
-    // 上面按单集编号核对不过；按集索引记的样子再核对一次。缓存的集索引核对不过时重读一次。
-    var refreshed = requested.foundStale
+    // 无编号和合并文件要按当前索引核实。手动切集时，旧依据只用于判断文件失效，
+    // 临时读不到补查结果不能作为跳到另一集的依据。
+    var supplemental: EpisodeFileJudgement?
+    var stale = requested.foundStale
+    if case .adjacent(_, let judgement) = gap, let detail = requested.detailForIndex {
+      supplemental = judgement
+      let fresh = connection.playbackDetail(detail, matching: judgement.file)
+      stale = !fresh.hasFile || ServerEpisodeIndex.admit(fresh, as: judgement) != .same
+    }
+    var refreshed = stale
     var index: ServerEpisodeIndex
     var alternate: EpisodeAttempt
     repeat {
       do {
         index = try await sessionEpisodeIndex(queued.context, on: connection, forceRefresh: refreshed, checking: queued.episode).index
-      } catch let error where !(error is CancellationError) {
+      } catch {
+        try PlaybackServerPool.rethrowIfInterrupted(error)
         throw requested.error ?? error
       }
       let alternates = index.playableEpisodes(tmdbEpisodeID: tmdbEpisodeID, forQueue: true).filter {
-        requested.needsIndex || $0.id != itemID || $0.tmdbEpisodeID != tmdbEpisodeID
+        requested.detailForIndex != nil || $0.id != itemID || $0.tmdbEpisodeID != tmdbEpisodeID
       }
       alternate = try await self.prepareFirstPlayable(
         alternates, on: connection, episode: queued, tmdbEpisodeID: tmdbEpisodeID,
         index: index)
       if let prepared = alternate.prepared { return prepared }
-      guard !refreshed, alternate.foundStale else { break }
+      if supplemental?.recovery?.superseded == true { stale = true }
+      guard !refreshed, alternate.foundStale || (supplemental != nil && alternates.isEmpty) else { break }
       refreshed = true
     } while true
     if let error = requested.failure ?? alternate.failure ?? requested.unsupported ?? alternate.unsupported {
@@ -3327,7 +3337,7 @@ final class EpisodeResolver {
     case let other:
       reason = .episodeUnavailable(other.message ?? EpisodeAvailability.notOnServerMessage)
     }
-    if requested.foundStale { throw StaleQueueItem(reason: reason) }
+    if stale { throw StaleQueueItem(reason: reason) }
     throw reason
   }
 
@@ -3503,7 +3513,9 @@ final class EpisodeResolver {
         if includeAbsolute, let directory, let id = episode.tmdbEpisodeID, case .loaded(let index) = currentLookup {
           let extra = try await self.supplementAbsolute(index, directory: directory, reads: reads,
             ids: [id], episodes: [episode], context: context, panel: nil, remembering: true)
-          if let file = extra.playableEpisode(tmdbEpisodeID: id) { return .supplemental(file) }
+          if let file = extra.playableEpisode(tmdbEpisodeID: id) {
+            return .supplemental(file, extra.judgement(of: file, as: id))
+          }
         }
       default: break
       }
