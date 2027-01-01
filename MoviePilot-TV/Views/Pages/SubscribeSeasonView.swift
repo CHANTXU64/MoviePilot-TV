@@ -181,7 +181,7 @@ struct SubscribeSeasonContentView: View {
 
   @ViewBuilder
   private var seasonEntryAction: some View {
-    if let seasonEntry, seasonEntry.wrappedValue, isEnabled, !viewModel.isLoading, !viewModel.showsLoadingState {
+    if let seasonEntry, seasonEntry.wrappedValue, isEnabled, !viewModel.isAwaitingSeasonData {
       PresentationReadyAction(
         isEnabled: scenePhase == .active,
         requiresNavigationTop: true,
@@ -216,6 +216,7 @@ struct SubscribeSeasonContentView: View {
   }
 
   var body: some View {
+    let refresh = viewModel.pendingGroupRefresh
     Group {
       switch layout {
       case .shelf:
@@ -237,9 +238,10 @@ struct SubscribeSeasonContentView: View {
         expandedGrid(imageLifecycle: imageLifecycle)
       }
     }
-    .onChange(of: viewModel.selectedGroupId) { _, _ in
-      seasonPageOffset = 0
-      Task { await viewModel.fetchSeasons() }
+    .onChange(of: viewModel.selectedGroupId) { _, _ in seasonPageOffset = 0 }
+    .task(id: refresh) {
+      guard let refresh, viewModel.pendingGroupRefresh == refresh else { return }
+      await viewModel.fetchSeasons()
     }
     .background {
       if hostsSubscriptionActions {
@@ -258,7 +260,7 @@ struct SubscribeSeasonContentView: View {
         let sheet = SeasonDetailSheet(
           season: current.season, mediaInfo: viewModel.mediaInfo, panel: seasonPanel(for: current.season),
           favorites: apiService.sessionScope.favorites, watchMarks: apiService.sessionScope.watchMarks,
-          favoriteChild: viewModel.isLoading ? nil : current.favoriteChild(series: favoriteSeries, viewModel: viewModel)
+          favoriteChild: viewModel.isAwaitingSeasonData ? nil : current.favoriteChild(series: favoriteSeries, viewModel: viewModel)
         ) { action in
           pendingSeasonAction = (current, action)
           selectedSeasonDetail = nil
@@ -543,7 +545,7 @@ struct SubscribeSeasonContentView: View {
       panel.action = .subscribe
     }
     // 可以先看季简介，等当前编排的状态核对完成再提供订阅操作。
-    if viewModel.isLoading { panel.action = nil }
+    if viewModel.isAwaitingSeasonData { panel.action = nil }
     panel.isProcessing = isProcessing
     if isProcessing || isCancellingTrial { panel.subscriptionBadge = isHeldByTrial ? "取消试看中" : "处理中" }
     return panel
@@ -560,7 +562,7 @@ struct SubscribeSeasonContentView: View {
       let source = navigationCoordinator.sourceToken()
       viewModel.startSeasonAction(season: card.season, isSubscribed: pending.action == .unsubscribe) {
         navigationCoordinator.isCurrent(source) && selectedSeasonDetail == nil && pendingSeasonAction == nil
-          && !viewModel.isLoading && card.current(in: viewModel) != nil
+          && !viewModel.isAwaitingSeasonData && card.current(in: viewModel) != nil
       }
     case .cancelTrial:
       viewModel.episodeTrialNoticeSeason = number

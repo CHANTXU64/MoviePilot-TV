@@ -602,6 +602,7 @@ struct UnifiedSearchResult: View {
           onShareTapped: onShareTapped,
           onItemFocused: { viewModel.noteUnifiedResultFocused() }
         )
+        .id(viewModel.moviePaginator?.listID)
         .scrollRow("best", layout: rowLayout)
       }
     }

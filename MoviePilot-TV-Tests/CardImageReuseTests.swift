@@ -252,6 +252,52 @@ final class CardImageReuseTests: XCTestCase {
     }
   }
 
+  func testBestResultRecoversWhenOnlyFailedFallbackURLChanges() async throws {
+    let processor = ResizingImageProcessor(referenceSize: CGSize(width: 100, height: 150), mode: .aspectFill)
+    let recovered = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).jpg")
+    let key = api.imageSource(for: recovered).cacheKey
+    let poster = try XCTUnwrap(UIImage(systemName: "film"))
+    try await cache.store(poster, forKey: key, processorIdentifier: processor.identifier, toDisk: false)
+    defer { cache.removeImage(forKey: key, processorIdentifier: processor.identifier, fromDisk: false) }
+    for hasPrimary in [false, true] {
+      let coordinator = ImageNavigationCoordinator(apiService: api)
+      coordinator.setStackForeground(true)
+      let lifecycle = coordinator.rootLifecycle
+      let primary = hasPrimary ? recovered.appendingPathExtension("primary") : nil
+      let missing = recovered.appendingPathExtension("missing")
+      let slotKey = PageManagedImageView.slotKey(
+        url: missing, processor: processor, role: .content, skipsMemoryCache: false,
+        fadeDuration: 0.25, scaleFactor: nil, apiService: api)
+      let failed = lifecycle.retainedImageResource(for: slotKey) {
+        PageImageSlot(
+          key: slotKey, url: missing, processor: processor, role: .content, skipsMemoryCache: false,
+          loadsDiskFileSynchronously: false, fadeDuration: 0.25, performsImageRetrieval: false,
+          lifecycle: lifecycle, apiService: api)
+      }
+      func card(_ url: URL) -> some View {
+        BestResultCard(title: "最佳结果", posterUrl: primary, posterFallbackUrl: url, action: {})
+          .environment(\.pageImageLifecycle, lifecycle)
+          .environmentObject(api)
+      }
+      let host = FocusScrollHost(rootView: card(missing))
+      let window = try show(host)
+      defer { window.isHidden = true; window.rootViewController = nil; coordinator.retire() }
+      for _ in 0..<300 where !host.appeared || failed.retrievalStartCount == 0 {
+        try await Task.sleep(for: .milliseconds(10))
+      }
+      XCTAssertEqual(failed.retrievalStartCount, 1)
+      failed.acceptRetrievalFailure()
+      await Task.yield()
+      host.view.layoutIfNeeded()
+      XCTAssertNil(surface(in: window))
+      host.rootView = card(recovered)
+      host.view.setNeedsLayout()
+      host.view.layoutIfNeeded()
+      XCTAssertTrue(surface(in: window)?.image === poster, "同一卡片更新备用图后应直接显示新图")
+      XCTAssertEqual(surface(in: window)?.lastInstallFadeDuration, 0)
+    }
+  }
+
   func testBestResultCardsRestoreTheirOwnSizeWhenRemounted() async throws {
     let processor = ResizingImageProcessor(referenceSize: CGSize(width: 100, height: 150), mode: .aspectFill)
     try await checkReturn(processor: processor) { index, urls in

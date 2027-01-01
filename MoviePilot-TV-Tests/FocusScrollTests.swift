@@ -467,13 +467,41 @@ final class FocusScrollTests: XCTestCase {
     api.replaceSessionForTesting(baseURL: "https://focus-search.invalid", token: "test",
       currentUser: Token(access_token: "test", token_type: "bearer", super_user: FlexibleBool(false),
         permissions: ["discovery": true], user_id: 302, user_name: "test", avatar: nil))
+    let suite = "BestResults.\(UUID())"
+    let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
+    preferences.set(MemoryOptimizationMode.enabled.rawValue, forKey: MemoryOptimizationSettings.modeKey)
+    defer { preferences.removePersistentDomain(forName: suite) }
+    let cache = KingfisherManager.shared.cache
+    let processors: [any ImageProcessor] = [
+      ResizingImageProcessor(referenceSize: CGSize(width: 100, height: 150), mode: .aspectFill),
+      MediaCard.posterProcessor(for: MediaCard.defaultPosterSize),
+    ]
+    let images = try ["film", "tv"].map { try XCTUnwrap(UIImage(systemName: $0)) }
+    defer {
+      for url in api.posters.values {
+        for processor in processors {
+          cache.removeImage(forKey: api.imageSource(for: url).cacheKey, processorIdentifier: processor.identifier, fromDisk: false)
+        }
+      }
+    }
+    for (i, query) in ["第一批", "第二批"].enumerated() {
+      let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).jpg")
+      api.posters[query] = url
+      for processor in processors {
+        try await cache.store(images[i], forKey: api.imageSource(for: url).cacheKey,
+          processorIdentifier: processor.identifier, toDisk: false)
+      }
+    }
     let coordinator = ImageNavigationCoordinator(apiService: api)
+    coordinator.setStackForeground(true)
+    defer { coordinator.retire() }
     let search = SearchViewModel(apiService: api)
     search.mediaSearchSource = .bangumi
     search.query = "第一批"
     await search.submitCurrentSearch()
     let first = try XCTUnwrap(search.moviePaginator)
     XCTAssertEqual(first.items.count, 40)
+    XCTAssertEqual(search.bestResults.count, 12)
     let results = VStack {
       Button("搜索框") {}
       UnifiedSearchResult(viewModel: search, imageLifecycle: coordinator.rootLifecycle,
@@ -482,7 +510,30 @@ final class FocusScrollTests: XCTestCase {
     .environmentObject(coordinator)
     .environmentObject(MediaActionHandler(apiService: api))
     .environmentObject(api)
-    try await withWindow(results) { window in
+    .defaultAppStorage(preferences)
+    try await withWindow(results, makeWindow: { CardFocusWindow(windowScene: $0) }) { window in
+      let host = try XCTUnwrap(window as? CardFocusWindow)
+      @MainActor func best() -> UIScrollView? {
+        self.horizontalScroll(in: window, minWidth: 3000, maxWidth: 3400)
+      }
+      @MainActor func loaded(_ scroll: UIScrollView, image: UIImage) -> [Int] {
+        imageViews(in: scroll).compactMap { surface in
+          guard surface.image === image, surface.lastInstallFadeDuration == 0 else { return nil }
+          return Int(surface.convert(surface.bounds, to: scroll).midX / 526)
+        }.sorted()
+      }
+      let initialBest = try XCTUnwrap(best())
+      let system = try XCTUnwrap(UIFocusSystem.focusSystem(for: host))
+      let last = try XCTUnwrap(cardsInScroll(initialBest).max { $0.frame.midX < $1.frame.midX })
+      host.focus(last)
+      try await wait("最佳结果未进入末列") {
+        initialBest.contentOffset.x > 1000 && loaded(initialBest, image: images[0]) == [2, 2, 3, 3, 4, 4, 5, 5]
+      }
+      let field = try XCTUnwrap(headerItems(in: host).first?.item)
+      XCTAssertFalse(initialBest.contains(field))
+      host.focus(field)
+      try await wait { system.focusedItem === field }
+      XCTAssertGreaterThan(initialBest.contentOffset.x, 1000)
       let original = try XCTUnwrap(horizontalScroll(in: window, minWidth: 8000))
       original.setContentOffset(CGPoint(x: 5000, y: 0), animated: false)
       try await wait { original.contentOffset.x > 4000 }
@@ -491,6 +542,13 @@ final class FocusScrollTests: XCTestCase {
       let replacement = try XCTUnwrap(search.moviePaginator)
       XCTAssertNotEqual(first.listID, replacement.listID)
       XCTAssertEqual(replacement.items.count, first.items.count)
+      XCTAssertEqual(search.bestResults.count, 12)
+      try await wait("最佳结果换词后未恢复首屏，偏移 \(best()?.contentOffset.x ?? -1)") {
+        guard let scroll = best() else { return false }
+        return abs(scroll.contentOffset.x + scroll.adjustedContentInset.left) < 1
+          && loaded(scroll, image: images[1]) == [0, 0, 1, 1, 2, 2, 3, 3]
+          && loaded(scroll, image: images[0]).isEmpty
+      }
       let current = { @MainActor in self.horizontalScroll(in: window, minWidth: 8000) }
       try await wait("换词后 x=\(current()?.contentOffset.x ?? -1)，留白 \(current()?.adjustedContentInset.left ?? -1)") {
         guard let scroll = current() else { return false }
@@ -1317,7 +1375,7 @@ final class FocusScrollTests: XCTestCase {
     task.fullDetail = media
     task.isDetailReady = true
     let shelf = SubscribeSeasonViewModel(mediaInfo: media, apiService: api)
-    shelf.isLoading = true
+    XCTAssertTrue(shelf.isAwaitingSeasonData)
     task.seasonViewModel = shelf
     let navigation = ImageNavigationCoordinator(apiService: api)
     var changes: [Bool] = []
@@ -1343,7 +1401,8 @@ final class FocusScrollTests: XCTestCase {
       root.present(modal, animated: false)
       try await wait { sheetOwnsFocus(in: window) }
       try await wait("离开订阅按钮应取消请求 \(changes)") { changes == [true, false] }
-      shelf.isLoading = false
+      await shelf.loadData()
+      XCTAssertFalse(shelf.isAwaitingSeasonData)
       task.isSeasonDataLoaded = true
       await nextMainTurn()
       XCTAssertTrue(sheetOwnsFocus(in: window))
@@ -1429,6 +1488,7 @@ final class FocusScrollTests: XCTestCase {
       #"[{"season_number":1,"name":"第一季"},{"season_number":2,"name":"第二季"}]"#.utf8))
     let model = SeasonEntryFixture(SubscribeSeasonViewModel(
       mediaInfo: MediaInfo(title: "分季入口", type: "电视剧", season_info: state == .cards ? seasons : []), apiService: api))
+    if state == .cards { await model.seasons.loadData() }
     if state == .empty {
       // 无媒体标识时季接口直接返回空列表，走完真实加载流程后才显示空态。
       XCTAssertNil(model.seasons.mediaInfo.identity)
@@ -2750,13 +2810,16 @@ final class CardFocusWindow: UIWindow {
 @MainActor
 private final class FocusSearchService: APIService {
   nonisolated deinit {}
+  var posters: [String: URL] = [:]
 
   override func searchMedia(
     query: String, page: Int, count: Int?, source: MediaSearchSource?
   ) async throws -> [MediaInfo] {
     guard page == 1 else { return [] }
     let base = query == "第一批" ? 100 : 200
-    return (0..<40).map { index in MediaInfo(tmdb_id: base + index, title: "\(query)\(index)", type: "电影") }
+    return (0..<40).map { index in
+      MediaInfo(tmdb_id: base + index, title: "\(query)\(index)", type: "电影", poster_path: posters[query]?.absoluteString)
+    }
   }
 }
 

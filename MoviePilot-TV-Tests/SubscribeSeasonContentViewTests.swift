@@ -1759,6 +1759,10 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     } else {
       await stub.setUnfilteredSeasonsResponse(response, status: status, waitFor: gate)
     }
+    let beforeLoad = try XCTUnwrap(model.seasonInfos.first)
+    XCTAssertTrue(model.isAwaitingSeasonData)
+    XCTAssertFalse(model.showsLoadingState)
+    XCTAssertNil(SubscribeSeasonContentView(viewModel: model).seasonPanel(for: beforeLoad).action)
     let load = Task { await model.loadSeasonManagementData() }
     defer { Task { await gate.open() } }
     await gate.waitForWaiter()
@@ -2083,6 +2087,10 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
       defer { Task { await gate.open() } }
       model.selectedGroupId = group
       XCTAssertNil(model.getStatusText(season: 1), "同号的季不能沿用上一组的入库状态")
+      let preview = try XCTUnwrap(model.seasonInfos.first)
+      XCTAssertTrue(model.isAwaitingSeasonData)
+      XCTAssertFalse(model.showsLoadingState)
+      XCTAssertNil(SubscribeSeasonContentView(viewModel: model).seasonPanel(for: preview).action)
       try assertPosterOnNextLayout()
       let reading = expectation(description: "正在核对 \(group) 组的入库状态")
       Task {
@@ -2097,10 +2105,77 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
       try assertPosterOnNextLayout()
       await gate.open()
       try await waitUntil { model.isSeasonAvailabilityLoaded && !model.isLoading }
+      XCTAssertFalse(model.isAwaitingSeasonData)
       XCTAssertEqual(SubscribeSeasonContentView(viewModel: model).seasonPanel(for: season).action, .subscribe)
     }
     let count = await stub.requestCount(path: "/api/v1/media/group/seasons/a")
     XCTAssertEqual(count, 1)
+    // 一轮界面更新内切回原组，组名看起来没变，清掉的入库状态仍须重新核对。
+    model.selectedGroupId = "b"
+    model.selectedGroupId = "a"
+    XCTAssertTrue(model.isAwaitingSeasonData)
+    try assertPosterOnNextLayout()
+    try await waitUntil { !model.isAwaitingSeasonData && model.isSeasonAvailabilityLoaded }
+    XCTAssertEqual(model.getStatusText(season: 1), "已入库")
+  }
+
+  func testGroupRefreshStopsOffscreenAndResumesSameSelectionOnReentry() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self) }
+    let service = APIService.isolatedTestingInstance()
+    service.baseURLForTesting = "http://subscription-snapshot-tests.local"
+    configureSubscriptionSnapshotAccess(service)
+    let stub = SubscriptionSnapshotURLProtocol.stub
+    await stub.reset()
+    try await stub.setDefaultSubscriptions([])
+    let gate = SubscriptionSnapshotAsyncGate()
+    defer { Task { await gate.open() } }
+    await stub.setGroupSeasons(groupId: "held", seasonNumber: 2, waitFor: gate)
+    let media = MediaInfo(tmdb_id: 987_669, title: "重入分季", type: "电视剧", season_info: [try makeSeason(number: 1)])
+    let model = SubscribeSeasonViewModel(mediaInfo: media, apiService: service)
+    await model.loadData()
+    let coordinator = ImageNavigationCoordinator(apiService: service)
+    coordinator.setStackForeground(true)
+    func page(_ visible: Bool) -> some View {
+      Group {
+        if visible {
+          SubscribeSeasonContentView(viewModel: model, loadsImages: false, hostsSubscriptionActions: false)
+        } else {
+          Color.clear
+        }
+      }
+      .environmentObject(coordinator)
+      .environmentObject(service)
+    }
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+    let window = UIWindow(windowScene: scene)
+    let host = CardHost(rootView: page(true))
+    window.rootViewController = host
+    window.isHidden = false
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      coordinator.retire()
+    }
+    try await waitUntil(timeout: 10) { host.appeared }
+    XCTAssertFalse(model.isAwaitingSeasonData)
+    model.selectedGroupId = "held"
+    let started = expectation(description: "切组请求已进入季目录")
+    Task { await gate.waitForWaiter(); started.fulfill() }
+    await fulfillment(of: [started], timeout: 3)
+    XCTAssertTrue(model.isLoading)
+    host.rootView = page(false)
+    try await waitUntil(timeout: 3) { !model.isLoading }
+    XCTAssertTrue(model.isAwaitingSeasonData)
+    XCTAssertTrue(model.showsLoadingState)
+    XCTAssertFalse(model.hasSeasonLoadError)
+    await gate.open()
+    host.rootView = page(true)
+    try await waitUntil(timeout: 3) { !model.isAwaitingSeasonData }
+    XCTAssertEqual(model.seasonInfos.map(\.season_number), [2])
+    XCTAssertTrue(model.isSeasonAvailabilityLoaded)
+    let reads = await stub.requestCount(path: "/api/v1/mediaserver/notexists")
+    XCTAssertEqual(reads, 2, "初始加载和重入各核对一次，离页后不得继续核对")
   }
 
   func testGroupPickerKeepsSeasonAtTopDuringAndAfterEmptyGroupLoad() async throws {
@@ -2138,6 +2213,16 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     XCTAssertFalse(model.seasonShelfHasFocusTarget(showsHeader: false))
     XCTAssertEqual(layout().firstVisibleRow, "season")
     XCTAssertNil(layout().realignment(from: loaded, focusedRow: "season"))
+
+    model.selectedGroupId = ""
+    await model.fetchSeasons()
+    model.selectedGroupId = "empty"
+    XCTAssertEqual(model.episodeGroupCatalog.seasonsByGroup["empty"]?.count, 0)
+    XCTAssertTrue(model.showsLoadingState, "曾经为空的编排需要重查，不能先显示空态")
+    await stub.setGroupSeasons(groupId: "empty", seasonNumber: 3)
+    await model.fetchSeasons()
+    XCTAssertFalse(model.isAwaitingSeasonData)
+    XCTAssertEqual(model.seasonInfos.map(\.season_number), [3])
   }
 
   func testEpisodeGroupSeasonReadRecoversAfterCachedEmptyResult() async throws {
@@ -3593,11 +3678,17 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
   }
 
   func testSeasonCardsKeepUnknownSeasonsReadOnlyAndSpecialsActionable() async throws {
+    XCTAssertTrue(APIService.installURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self))
+    defer { APIService.removeURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self) }
+    fixtureClient.baseURLForTesting = "http://subscription-snapshot-tests.local"
     configureSubscriptionSnapshotAccess(fixtureClient)
+    await SubscriptionSnapshotURLProtocol.stub.reset()
+    try await SubscriptionSnapshotURLProtocol.stub.setDefaultSubscriptions([])
     let seasons = try JSONDecoder().decode([TmdbSeason].self, from: Data(
       #"[{"season_number":1},{"season_number":0},{},{"season_number":-1},{"season_number":null}]"#.utf8))
     let model = SubscribeSeasonViewModel(
       mediaInfo: MediaInfo(title: "分季", type: "电视剧", season_info: seasons), apiService: fixtureClient)
+    await model.loadData()
     model.isSeasonAvailabilityLoaded = true
     model.seasonsNotExisted = [0: 1, -1: 2]
     model.seasonSubscriptions = [0: SeasonSubscriptionSummary(id: 8, season: 0, episodeGroup: nil)]

@@ -38,11 +38,11 @@ struct PageManagedImage: View {
       isEnabled: isEnabled,
       role: role,
       participatesInPageLifecycle: participatesInPageLifecycle,
-      fallback: cachedFallbackURL.flatMap {
+      fallback: role == .content ? cachedFallbackURL.flatMap {
         let fallbackProcessor = cachedFallbackProcessor ?? processor
         guard $0 != url || fallbackProcessor.identifier != processor.identifier else { return nil }
         return CardImageFallback(url: $0, processor: fallbackProcessor)
-      },
+      } : nil,
       skipsMemoryCache: skipsMemoryCache,
       scaleFactor: scaleFactor,
       loadsDiskFileSynchronously: loadsDiskFileSynchronously,
@@ -643,6 +643,7 @@ final class PageManagedImageView: UIImageView {
   ) {
     successHandler = onSuccess
     failureHandler = onFailure
+    let fallback = role == .content ? fallback : nil
     if self.fallback != fallback {
       if self.fallback != nil, slot?.decodedImage == nil { clearRenderedImage() }
       self.fallback = fallback

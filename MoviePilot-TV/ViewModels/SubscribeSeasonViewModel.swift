@@ -189,6 +189,11 @@ class SubscribeSeasonViewModel: ObservableObject {
   @Published var selectedGroupId: String = "" {
     didSet {
       guard selectedGroupId != oldValue else { return }
+      // 切换的同一轮就撤销旧请求。即使连续切回原组，也要重新核对已清空的状态。
+      seasonLoadRevision &+= 1
+      seasonAvailabilityRevision &+= 1
+      pendingGroupRefresh = seasonLoadRevision
+      isLoading = false
       // 季表会随选择立即切换，同号的季也不能沿用上一组的入库状态。
       isSeasonAvailabilityLoaded = false
       seasonsNotExisted = [:]
@@ -199,15 +204,18 @@ class SubscribeSeasonViewModel: ObservableObject {
   @Published var seasonsNotExisted: [Int: Int] = [:]
   @Published var isSeasonAvailabilityLoaded: Bool = false
   @Published var isLoading: Bool = false
+  @Published private(set) var pendingGroupRefresh: Int?
   @Published var errorMessage: String?
   @Published var seasonLoadError: String?
   var hasSeasonLoadError: Bool { seasonLoadError != nil }
 
-  /// 只在还没有目标组的季表时占位。入库和订阅状态的更新不撤下已显示的卡片。
+  /// 已有目录可先预览，首次读取或切组核对完成后再开放操作和焦点交接。
+  var isAwaitingSeasonData: Bool {
+    !hasLoaded || pendingGroupRefresh != nil || isLoading
+  }
+
   var showsLoadingState: Bool {
-    guard seasonInfos.isEmpty, !hasSeasonLoadError else { return false }
-    if let effectiveEpisodeGroup, episodeGroupCatalog.seasonsByGroup[effectiveEpisodeGroup] == nil { return true }
-    return isLoading || !hasLoaded
+    seasonInfos.isEmpty && !hasSeasonLoadError && isAwaitingSeasonData
   }
 
   // 各季的订阅状态
@@ -334,39 +342,12 @@ class SubscribeSeasonViewModel: ObservableObject {
     forceRefreshSubscriptions: Bool,
     seasonManagement: Bool
   ) async {
-    guard let apiService else { return }
-    let snapshot = apiService.sessionSnapshot()
     if isSeasonManagementContext != seasonManagement {
       hasLoaded = false
     }
     isSeasonManagementContext = seasonManagement
     guard !hasLoaded else { return }
-    let load = beginSeasonLoad()
-    hasLoaded = true
-    isLoading = true
-    seasonLoadError = nil
-    defer {
-      if seasonLoadRevision == load.revision {
-        isLoading = false
-      }
-    }
-
-    do {
-      // 执行初始分季数据获取
-      try await fetchSeasonsInternal(
-        forceRefreshSubscriptions: forceRefreshSubscriptions,
-        snapshot: snapshot,
-        load: load
-      )
-    } catch is CancellationError {
-      if seasonLoadRevision == load.revision {
-        hasLoaded = false
-      }
-      return
-    } catch {
-      guard isSeasonLoadCurrent(load, snapshot: snapshot) else { return }
-      seasonLoadError = APIError.readFailureText(error)
-    }
+    await fetchSeasons(forceRefreshSubscriptions: forceRefreshSubscriptions)
   }
 
   func retryLoadData(forceRefreshSubscriptions: Bool = true) async {
@@ -382,11 +363,11 @@ class SubscribeSeasonViewModel: ObservableObject {
     try await episodeGroupCatalog.load(tmdbID: tmdbID, apiService: apiService)
   }
 
-  /// 当用户在界面切换剧集组时触发重新加载
-  func fetchSeasons() async {
-    guard let apiService else { return }
+  func fetchSeasons(forceRefreshSubscriptions: Bool = false) async {
+    guard !Task.isCancelled, let apiService else { return }
     let snapshot = apiService.sessionSnapshot()
     let load = beginSeasonLoad()
+    hasLoaded = true
     isLoading = true
     seasonLoadError = nil
     defer {
@@ -396,18 +377,24 @@ class SubscribeSeasonViewModel: ObservableObject {
     }
 
     do {
-      try await fetchSeasonsInternal(snapshot: snapshot, load: load)
-    } catch is CancellationError {
-      return
+      try await fetchSeasonsInternal(
+        forceRefreshSubscriptions: forceRefreshSubscriptions, snapshot: snapshot, load: load)
+      try validateSeasonLoad(load, snapshot: snapshot)
     } catch {
-      guard isSeasonLoadCurrent(load, snapshot: snapshot) else { return }
+      guard isSeasonLoadOwnerCurrent(load) else { return }
+      guard !(error is CancellationError), !Task.isCancelled, apiService.isSessionUnchanged(from: snapshot) else {
+        // 切组任务随视图取消，保留待核对的选择供重入时恢复。首次加载由页面或预载器重启。
+        if pendingGroupRefresh == nil { hasLoaded = false }
+        return
+      }
       seasonLoadError = APIError.readFailureText(error)
     }
+    if pendingGroupRefresh != nil { pendingGroupRefresh = nil }
   }
 
   /// 内部核心加载方法：获取分季详情并排序，随后检查入库和订阅状态
   private func fetchSeasonsInternal(
-    forceRefreshSubscriptions: Bool = false,
+    forceRefreshSubscriptions: Bool,
     snapshot: APIServiceSessionSnapshot,
     load: (revision: Int, episodeGroup: String?)
   ) async throws {
@@ -541,6 +528,7 @@ class SubscribeSeasonViewModel: ObservableObject {
       let result = try await apiService.checkSeasonsNotExists(
         mediaInfo: seasonAvailabilityMedia(episodeGroup: episodeGroup), forDisplay: true
       )
+      try Task.checkCancellation()
       guard apiService.isSessionUnchanged(from: snapshot), isCurrent() else {
         throw CancellationError()
       }

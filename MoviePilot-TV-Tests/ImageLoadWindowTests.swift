@@ -979,6 +979,47 @@ final class ImageLoadWindowTests: XCTestCase {
     XCTAssertEqual(surface.lastInstallFadeDuration, 0, "从第二页恢复时直接铺满大图，由外层整体淡入，不透出底层占位")
   }
 
+  func testChangingCardFallbackDoesNotClearOrReinstallBackdropPreview() throws {
+    let coordinator = ImageNavigationCoordinator(apiService: .detailTestingInstance())
+    coordinator.setStackForeground(true)
+    defer { coordinator.retire() }
+    let lifecycle = coordinator.lifecycle(for: coordinator.push(resourceRequest("detail")))
+    lifecycle.setDetailBackdropVisible(true)
+    let url = try XCTUnwrap(URL(string: "https://example.invalid/background"))
+    let processor = DownsamplingImageProcessor(size: CGSize(width: 1280, height: 720))
+    let key = PageManagedImageView.slotKey(
+      url: url, processor: processor, role: .detailBackdrop, skipsMemoryCache: true,
+      fadeDuration: 0, scaleFactor: nil, apiService: fixtureClient)
+    let slot = lifecycle.retainedImageResource(for: key) {
+      PageImageSlot(
+        key: key, url: url, processor: processor, role: .detailBackdrop, skipsMemoryCache: true,
+        loadsDiskFileSynchronously: false, fadeDuration: 0, performsImageRetrieval: false,
+        lifecycle: lifecycle, apiService: fixtureClient)
+    }
+    let preview = try XCTUnwrap(UIImage(systemName: "film"))
+    lifecycle.prepareBackdropPreview(for: key, role: .detailBackdrop) { preview }
+    let surface = PageManagedImageView(apiService: fixtureClient)
+    let demand = PageImageDemandLease()
+    defer { surface.detach(); demand.cancel() }
+    func configure(_ path: String) {
+      surface.configure(
+        url: url, processor: processor, isEnabled: true, role: .detailBackdrop, participatesInPageLifecycle: true,
+        fallback: CardImageFallback(url: url.appendingPathComponent(path), processor: processor),
+        skipsMemoryCache: true, loadsDiskFileSynchronously: false, fadeDuration: 0, onSuccess: nil, onFailure: nil,
+        lifecycle: lifecycle, gridImageDemandContext: nil, demandLease: demand)
+    }
+    configure("a")
+    XCTAssertTrue(surface.image === preview)
+    // 清图再装回同一张图也会打断原有的图层动画。
+    let animation = CABasicAnimation(keyPath: "opacity")
+    animation.duration = 2
+    surface.layer.add(animation, forKey: "preview")
+    configure("b")
+    XCTAssertTrue(surface.image === preview)
+    XCTAssertNotNil(surface.layer.animation(forKey: "preview"))
+    XCTAssertEqual(slot.retrievalStartCount, 1)
+  }
+
   func testReattachingSurfaceToLoadedOrFailedBackdropSlotDeliversCallbacks() async throws {
     let coordinator = ImageNavigationCoordinator(apiService: .detailTestingInstance())
     coordinator.setStackForeground(true)
