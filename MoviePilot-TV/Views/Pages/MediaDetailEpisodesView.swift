@@ -20,6 +20,8 @@ struct MediaDetailEpisodesView: View {
   var onDefaultSeasonsLoaded: (([TmdbSeason]) -> Void)? = nil
   /// 入库查询还没结束时，展开页也需要知道应该继续查。
   var seriesSource = SubscribeSeasonRequest.FavoriteSeries.known(nil)
+  var showsSeasonPanel = true
+  var separateSeason: WatchMarkTarget?
   let allowsRequests: Bool
   let isContentVisible: Bool
   /// 第一页底部只露出卡片：本行是第二页首行时，行头在翻到第二页后才出现，与其他行一致。
@@ -60,7 +62,8 @@ struct MediaDetailEpisodesView: View {
       defaultSeasons: defaultSeasons,
       onDefaultSeasonsLoaded: onDefaultSeasonsLoaded,
       seriesSource: seriesSource,
-      hasSeasonPanel: subscriptionSeasons != nil,
+      hasSeasonPanel: showsSeasonPanel && subscriptionSeasons != nil,
+      separateSeason: separateSeason,
       showDefaultSeasons: showDefaultSeasons,
       onSeasonChange: onSeasonChange,
       onCannotReportSeasonChange: onCannotReportSeasonChange
@@ -204,6 +207,7 @@ private struct EpisodeBrowser: View {
   var onDefaultSeasonsLoaded: (([TmdbSeason]) -> Void)? = nil
   var seriesSource = SubscribeSeasonRequest.FavoriteSeries.known(nil)
   var hasSeasonPanel = false
+  var separateSeason: WatchMarkTarget?
   @State private var resolvedSeason: (child: FavoriteChild, target: WatchMarkTarget)?
   /// 切回默认分季（不选剧集组）：`panelRequest` 指的是默认顺序里的集，选着剧集组时先切回来。
   var showDefaultSeasons: (() -> Void)? = nil
@@ -691,14 +695,26 @@ private struct EpisodeBrowser: View {
   // MARK: 行头
 
   private var seasonMarkRequest: FavoriteChild? {
-    guard allowsRequests, !hasSeasonPanel || seasons.count == 1,
+    // 分季面板里有同样的按钮。
+    guard allowsRequests, !hasSeasonPanel, !usesHeroScope,
       let number = seasonNumber, let season = seasons.first(where: { $0.season_number == number }),
       let series = seriesSource.target,
       apiService.sessionScope.watchMarks.bound(.init(item: series, kind: .series)) != nil else { return nil }
     return .season(season, series: series, media: media, group: groupID, seasons: seasons)
   }
 
+  /// 默认顺序只有一季时复用首屏核实的分季结果。展开页仍可单独标记。
+  private var usesHeroScope: Bool {
+    guard case .shelf = layout, groupID == nil else { return false }
+    return MediaDetailEpisodeSeasons.only(seasons, media: media) != nil
+  }
+
   private var seasonMarkTarget: WatchMarkTarget? {
+    if usesHeroScope {
+      guard allowsRequests, !hasSeasonPanel, let separateSeason,
+        case .librarySeason(let number, _) = separateSeason.seriesScope, number == seasonNumber else { return nil }
+      return apiService.sessionScope.watchMarks.bound(separateSeason)
+    }
     guard let resolvedSeason, resolvedSeason.child == seasonMarkRequest else { return nil }
     return apiService.sessionScope.watchMarks.bound(resolvedSeason.target)
   }
@@ -1364,6 +1380,11 @@ enum MediaDetailEpisodeSeasons {
     guard let expected = media.reportedSeasonCount else { return false }
     // 第 0 季是特别篇，不计入 TMDB 的常规季总数。
     return seasons.count(where: { ($0.season_number ?? 0) > 0 }) < expected
+  }
+
+  /// 整部剧只有这一季时返回它。季目录还不完整时不算。
+  static func only(_ seasons: [TmdbSeason], media: MediaInfo) -> TmdbSeason? {
+    seasons.count == 1 && !needsLookup(seasons, media: media) ? seasons.first : nil
   }
 
   static func fetch(

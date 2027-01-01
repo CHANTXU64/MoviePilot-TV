@@ -915,7 +915,7 @@ private struct MediaSectionView: View {
       viewModel: viewModel,
       item: item,
       server: selectedServer,
-      origin: library?.server.destination ?? viewModel.mediaServerDestination(named: selectedServer),
+      origin: library?.server.destination ?? item.homeDestination,
       loadsImage: loadsImage,
       library: library,
       onOpenCollection: library.map { library in
@@ -968,7 +968,7 @@ private struct MediaSectionView: View {
   private func continueWatchingCard(_ item: MediaServerPlayItem, loadsImage: Bool) -> some View {
     // 卡片所在的服务器（建卡片时取，不用动作到达时选中的）：条目 ID 只在它自己的服务器上有意义。
     let server = selectedServer
-    let origin = viewModel.mediaServerDestination(named: server)
+    let origin = item.homeDestination
     let action = viewModel.continueWatchingAction(for: item, server: server)
     let images = cardImageURLs(for: item, server: server)
     let focus = isPageActive && navigationCoordinator.isStackInteractive && focusedItemId == item.id

@@ -451,13 +451,15 @@ extension APIService {
   }
 
   /// 收藏和标记整季都必须拿到同一部剧下唯一的季条目。
-  func librarySeasonIDs(_ target: FavoriteTarget, allowed: () -> Bool) async throws -> [Int: String] {
+  func librarySeasonIDs(
+    _ target: FavoriteTarget, requiresCompleteCatalog: Bool = false, allowed: () -> Bool
+  ) async throws -> [Int: String] {
     struct Season: Decodable {
       let item_id: String
       let season_number: Int
       let item_type, series_id, server, server_type: String?
     }
-    let seasonData = try await bearerRequest {
+    let seasonData = try await bearerRequest(semantics: requiresCompleteCatalog ? .freshRead : .read) {
       guard allowed() else { throw CancellationError() }
       return try self.buildEndpoint(path: "/mediaserver/seasons", params: ["server": target.server, "itemid": target.itemID])
     }
@@ -470,10 +472,18 @@ extension APIService {
         && (row.server_type == nil || row.server_type?.lowercased() == target.serverType?.rawValue)
         && (row.series_id == nil || target.child(row.series_id) == target)
     }
-    return Dictionary(grouping: seasons, by: \.season_number).compactMapValues { rows in
+    let grouped = Dictionary(grouping: seasons, by: \.season_number)
+    let ids = grouped.compactMapValues { rows in
       let ids = Set(rows.compactMap { target.child($0.item_id)?.itemID })
       return ids.count == 1 ? ids.first : nil
     }
+    // 查某一季可以忽略其他坏项。决定是否标记整剧时，缺项和冲突都不能当成该季不存在。
+    if requiresCompleteCatalog {
+      guard seasons.count == rows.count, ids.count == grouped.count,
+        Set(ids.values).count == ids.count, !ids.values.contains(target.itemID)
+      else { throw APIError.requestRejected("媒体库分季信息不完整或有冲突，无法确认标记范围") }
+    }
+    return ids
   }
 
   func fetchFavoriteEpisodes(

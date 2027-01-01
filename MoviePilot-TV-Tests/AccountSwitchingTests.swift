@@ -2980,6 +2980,7 @@ extension AccountSwitchingTests {
   }
 
   func testMemberExclusionPreservesAdminOnlyLocalLibraryAndNewServers() async throws {
+    await stub.reset()
     let manager = launch()
     defer { manager.current.invalidate() }
     try login(manager, id: 1, backendVersion: "v3.4.0")

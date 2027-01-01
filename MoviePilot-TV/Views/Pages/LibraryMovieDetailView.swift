@@ -258,13 +258,15 @@ struct LibraryMovieDetailView: View {
           .accessibilityLabel("播放选项")
           .focused($accessory, equals: .playbackOptions)
         }
-        Button(action: showInformation) {
-          Label(model.movie.isVideo ? "视频信息" : "影片信息", systemImage: AppSymbol.details)
-        }
-        .focused($button, equals: .otherInfo)
+        // 收藏和「已看」读到后才出现，排在它们前面，位置才不会变。
+        Button(action: showInformation) { Image(systemName: AppSymbol.details) }
+          .buttonBorderShape(.circle)
+          .accessibilityLabel(model.movie.isVideo ? "视频信息" : "影片信息")
+          .focused($button, equals: .otherInfo)
         favorite
         if let target = model.watchMarkTarget {
-          WatchMarkButton(marks: api.sessionScope.watchMarks, target: target, compact: true, disabled: !active)
+          WatchMarkButton(marks: api.sessionScope.watchMarks, target: target, compact: true, disabled: !active,
+            prepareSave: { notifications.detailSuccess(on: navigation, routeID: routeID) })
             .focused($accessory, equals: .watchMark)
         }
         if api.accessPolicy.canViewDetails, model.isCurrent {
@@ -272,7 +274,7 @@ struct LibraryMovieDetailView: View {
             Label("TMDB", systemImage: AppSymbol.link)
           }
           .accessibilityHint("手动识别并打开 TMDB 详情")
-          .focused($accessory, equals: .tmdb)
+          .focused($accessory, equals: .links)
         }
         if (model.problem != nil || retrying) && !model.needsBrowseUpgrade {
           Button(action: retryLoading) { LoadingIcon(systemImage: AppSymbol.retry, isLoading: retrying) }
@@ -308,9 +310,13 @@ struct LibraryMovieDetailView: View {
       let action = api.sessionScope.favorites.presentation(of: target, listed: model.headerCard?.favorite) {
       Button {
         let favorites = api.sessionScope.favorites
+        let onSaved = notifications.detailSuccess(on: navigation, routeID: routeID)
         Task {
           guard active, card?.favoriteTarget(using: api)?.requestID == target.requestID else { return }
-          if let problem = await favorites.perform(action, on: target, card: model.headerCard), active {
+          let problem = await favorites.perform(action, on: target, card: model.headerCard) {
+            if active { onSaved($0) }
+          }
+          if let problem, active {
             notifications.show(message: problem, type: .error)
           }
         }

@@ -22796,8 +22796,17 @@ extension PlaybackCoordinatorTests {
         #"[{"id":"card","item_id":"e1","title":"别名","type":"电视剧","server_type":"emby","image":"https://images.example/still.jpg"}]"#
     }
     await home.refreshContinueWatching()
+    let previous = api.accountData.string(for: .homeContinueWatchingServer)
+    defer { api.accountData.setString(previous, for: .homeContinueWatchingServer) }
+    home.selectedContinueWatchingServer = "first"
+    let other = try XCTUnwrap(home.continueWatching.first)
+    home.selectedContinueWatchingServer = "emby"
     let card = try XCTUnwrap(home.continueWatching.first)
     let owner = try await api.sessionScope.playbackCoordinator.playbackServerCatalog().serverForDirectItem(named: "emby")
+    XCTAssertEqual(other.id, card.id)
+    let wrongServer = await home.cardDestination(
+      for: other, server: "emby", origin: owner.destination, using: MediaActionHandler(apiService: api), source: nil, resume: true)
+    XCTAssertNil(wrongServer, "切换服务器后，另一台的同号卡不能打开当前服务器的详情")
     let target = try detailTarget(await home.cardDestination(
       for: card, server: "emby", origin: owner.destination, using: MediaActionHandler(apiService: api), source: nil, resume: true))
     let route = target
@@ -28725,6 +28734,13 @@ extension PlaybackCoordinatorTests {
         await home.refreshContinueWatching()
         let stale = await home.mediaServerSearchInfo(for: card, server: "emby", origin: origin)
         XCTAssertEqual(stale?.title, "原剧", "刷新后旧菜单仍然属于旧卡")
+        let oldCard = await home.mediaServerSearchInfo(for: card, server: "emby")
+        XCTAssertEqual(oldCard?.title, "原剧", "未传菜单来源时，条目也不能转交给同名新服")
+        XCTAssertNil(oldCard?.tmdb_id)
+        let detail = await home.cardDestination(
+          for: card, server: "emby", origin: home.mediaServerDestination(named: "emby"),
+          using: MediaActionHandler(apiService: service), source: nil, resume: true)
+        XCTAssertNil(detail, "用新目录重建菜单也不能把旧卡当成新服条目")
         XCTAssertEqual(playbackTokens("/Items/e1"), ["emby-key"])
         let fresh = try XCTUnwrap(home.continueWatching.first)
         let info = await home.mediaServerSearchInfo(for: fresh, server: "emby")
@@ -40795,9 +40811,14 @@ extension PlaybackCoordinatorTests {
     let scope = app.serverPoolForTesting.scope
     let local = try DiscLibraryConnection(scope: scope)
     let store = try XCTUnwrap(DiscWatchProgress.positions(on: local, scope: scope))
-    let previous = store.account.data(for: .localWatchPositions)
-    store.account.setData(nil, for: .localWatchPositions)
-    addTeardownBlock { @MainActor in store.account.setData(previous, for: .localWatchPositions) }
+    // 用例可能主动使会话失效，清理时仍需恢复原测试账号的播放记录。
+    let profile = try XCTUnwrap(store.account.preferencePartitionID)
+    let files = store.account.store.playbackMemory
+    let previous = try store.account.readData(for: .localWatchPositions)
+    XCTAssertTrue(store.account.setData(nil, for: .localWatchPositions))
+    addTeardownBlock { @MainActor in
+      XCTAssertTrue(files.save(previous, for: .localWatchPositions, profile: profile))
+    }
     return store
   }
 
@@ -51656,6 +51677,13 @@ extension PlaybackCoordinatorTests {
     screen.enginePlayer.clockDidChange(seconds, status: .playing, hasFirstFrame: true, isSeeking: false, isBuffering: false)
   }
 
+  /// 真实界面由 `SegmentHint` 在入段 0.1 秒后显示提示，连按两下只在提示显示时有效。
+  private func showSkipHint(_ screen: MediaSession, line: UInt = #line) throws {
+    let action = try XCTUnwrap(screen.segments.action, line: line)
+    screen.segments.hint.offer(action)
+    screen.segments.hint.show(action)
+  }
+
   private func skipBufferingSample(_ screen: MediaSession, at position: Double) {
     let player = screen.enginePlayer
     player.isBufferingForTesting = true
@@ -51684,6 +51712,7 @@ extension PlaybackCoordinatorTests {
   func testSkipSeekStillCancelsPendingDoublePress() async throws {
     let (screen, container) = try await embySkipScreen()
     skipClock(screen, 10)
+    try showSkipHint(screen)
     container.handlePlayPauseBegan()
     container.handlePlayPauseEnded()
     XCTAssertTrue(container.isHandlingPlayPause)
@@ -51929,6 +51958,7 @@ extension PlaybackCoordinatorTests {
     await Task.yield()
     XCTAssertFalse(screen.isSeeking)
     XCTAssertEqual(screen.segments.action?.segment, .intro(start: 0, end: 90))
+    try showSkipHint(screen)
     let now = ContinuousClock.now
     container.handlePlayPauseBegan(at: now)
     container.handlePlayPauseEnded(at: now + .milliseconds(50))
@@ -51963,6 +51993,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(early.segment, .intro(start: 92, end: 182))
     XCTAssertEqual(screen.segments.introMenuAction, early)
     skipClock(screen, 91.9)
+    try showSkipHint(screen)
     container.handlePlayPauseBegan()
     container.handlePlayPauseEnded()
     skipClock(screen, 92)
@@ -52092,6 +52123,7 @@ extension PlaybackCoordinatorTests {
     skipClock(screen, 1260)
     if mode == .manual {
       XCTAssertEqual(screen.segments.action?.nextID, "e3")
+      try showSkipHint(screen)
       for _ in 0..<2 {
         container.handlePlayPauseBegan()
         container.handlePlayPauseEnded()
@@ -52218,6 +52250,7 @@ extension PlaybackCoordinatorTests {
     skipClock(screen, 1260)
     if mode == .manual {
       XCTAssertEqual(screen.segments.action?.nextID, "e3")
+      try showSkipHint(screen)
       for _ in 0..<2 {
         container.handlePlayPauseBegan()
         container.handlePlayPauseEnded()
@@ -52255,6 +52288,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertNil(coordinator.switchTaskForTesting)
     XCTAssertEqual(screen.session.item.id, "e2")
     XCTAssertEqual(screen.segments.action?.nextID, "e3")
+    try showSkipHint(screen)
     for _ in 0..<2 {
       container.handlePlayPauseBegan()
       container.handlePlayPauseEnded()
@@ -52311,6 +52345,7 @@ extension PlaybackCoordinatorTests {
     landSeek(screen, at: 1260)
     skipClock(screen, 1262)
     XCTAssertEqual(screen.segments.action?.nextID, "e3")
+    try showSkipHint(screen)
     for _ in 0..<2 {
       container.handlePlayPauseBegan()
       container.handlePlayPauseEnded()
@@ -52399,6 +52434,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertTrue(switched.isEmpty, "首集片尾只允许手动切集")
     XCTAssertEqual(screen.segments.action?.nextID, "e2")
     XCTAssertNil(screen.segments.introMenuAction)
+    try showSkipHint(screen)
     for _ in 0..<2 {
       container.handlePlayPauseBegan()
       container.handlePlayPauseEnded()
@@ -52456,7 +52492,7 @@ extension PlaybackCoordinatorTests {
     XCTAssertTrue(screen.seek(to: .seconds(110)))
     try await waitUntil { !screen.isSeeking }
     skipClock(screen, 110)
-    XCTAssertNotNil(screen.segments.action)
+    try showSkipHint(screen)
     for _ in 0..<2 {
       container.handlePlayPauseBegan()
       container.handlePlayPauseEnded()
@@ -52476,6 +52512,67 @@ extension PlaybackCoordinatorTests {
     XCTAssertNotNil(screen.segments.action)
     await Task.yield()
     XCTAssertFalse(screen.isSeeking, "用户退回仍可手动跳，不能再自动跳")
+  }
+
+  func testSkipShortcutEndsShortlyAfterTheHintDisappears() async throws {
+    // 第一下落在收起后 0.5 秒内就算数；再晚就只是普通播放键，立即暂停。
+    for (delay, skips) in [(Duration.milliseconds(450), true), (.milliseconds(510), false)] {
+      let (screen, container) = try await embySkipScreen()
+      skipClock(screen, 50)
+      try showSkipHint(screen)
+      let closed = ContinuousClock.now
+      screen.segments.hint.expire(at: closed)
+      XCTAssertNotNil(screen.segments.action)
+      container.handlePlayPauseBegan(at: closed + delay)
+      container.handlePlayPauseEnded(at: closed + delay + .milliseconds(50))
+      XCTAssertEqual(container.isHandlingPlayPause, skips)
+      XCTAssertEqual(screen.playbackRequestStatus, skips ? .playing : .paused)
+      guard skips else { continue }
+      container.handlePlayPauseBegan(at: closed + delay + .milliseconds(150))
+      container.handlePlayPauseEnded(at: closed + delay + .milliseconds(200))
+      XCTAssertTrue(screen.isSeeking)
+      XCTAssertEqual(screen.seconds, .seconds(88))
+    }
+  }
+
+  /// 片头里反复跳转时，提示总共只显示 5 秒，不会每跳一次就重新计时。呼出控制条可以再看一次。
+  func testSkipHintDoesNotStayOnScreenWhileSeekingInsideTheIntro() async throws {
+    let (screen, container) = try await embySkipScreen(start: 30)
+    let state = container.viewState
+    let hint = screen.segments.hint
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let window = UIWindow(windowScene: scene)
+    window.rootViewController = UIHostingController(
+      rootView: VideoPlayer.SegmentHint(stack: state.notices)
+        .environment(state).environment(screen).environmentObject(state.focusCoordinator)
+        .environment(\.scenePhase, .active))
+    window.isHidden = false
+    defer { window.isHidden = true }
+
+    let begin = ContinuousClock.now
+    var shown = Duration.zero
+    var last = begin
+    var nextSeek = begin + .seconds(1.5)
+    while last - begin < .seconds(9) {
+      let now = ContinuousClock.now
+      if hint.visible != nil { shown += now - last }
+      last = now
+      if now >= nextSeek {
+        nextSeek = now + .seconds(1.5)
+        screen.segments.seekStarted()
+      } else {
+        skipClock(screen, 40 + (now - begin) / .seconds(1))
+      }
+      try await Task.sleep(for: .milliseconds(50))
+    }
+    XCTAssertNil(hint.visible)
+    XCTAssertGreaterThan(shown, .seconds(3.5))
+    XCTAssertLessThan(shown, .seconds(5.6))
+    state.hideControls(autoHideAt: nil)
+    try await Task.sleep(for: .milliseconds(200))
+    XCTAssertNil(hint.visible)
+    state.showControls()
+    try await waitUntil { hint.visible != nil }
   }
 
   func testSkipLastTwoSecondsExpireMenuAndKeepImmediatePause() async throws {
@@ -52542,6 +52639,7 @@ extension PlaybackCoordinatorTests {
   func testSkipSecondPressHeldTooLongSettlesOnlyFirstPause() async throws {
     let (screen, container) = try await embySkipScreen()
     skipClock(screen, 50)
+    try showSkipHint(screen)
     let now = ContinuousClock.now
     container.handlePlayPauseBegan(at: now)
     container.handlePlayPauseEnded(at: now + .milliseconds(50))
@@ -52555,6 +52653,7 @@ extension PlaybackCoordinatorTests {
   func testSkipLateSecondPressSettlesFirstBeforeTimerRuns() async throws {
     let (screen, container) = try await embySkipScreen()
     skipClock(screen, 50)
+    try showSkipHint(screen)
     let now = ContinuousClock.now
     container.handlePlayPauseBegan(at: now)
     container.handlePlayPauseEnded(at: now + .milliseconds(50))
@@ -52774,7 +52873,7 @@ extension PlaybackCoordinatorTests {
   }
 
   func testTrialReminderFitsBetweenSkipHintsAndNeverTakesTheNextEpisodePress() async throws {
-    let (screen, container) = try await shortTrialScreen(credits: 43)
+    let (screen, container) = try await shortTrialScreen(credits: 46)
     skipClock(screen, 27)
     XCTAssertEqual(screen.segments.action?.segment.introSkipTarget, 28)
     skipClock(screen, 32.5)
@@ -52785,16 +52884,17 @@ extension PlaybackCoordinatorTests {
     let closed = ContinuousClock.now
     screen.trialReminder.countdownDidEnd(at: closed)
     // 提示刚结束就快进到片尾，订阅宽限期不能截走下一集的双击。
-    skipClock(screen, 43)
+    skipClock(screen, 46)
     XCTAssertEqual(screen.segments.action?.nextID, "e-s2e4")
+    try showSkipHint(screen)
     reminderPress(container, at: closed + .milliseconds(150))
     XCTAssertNil(screen.trialReminder.editing)
     try await waitUntil { screen.session.item.id == "e-s2e4" }
   }
 
   func testTrialReminderSkipsShortEpisodeWithoutRoomBetweenHints() async throws {
-    let (screen, _) = try await shortTrialScreen(credits: 42)
-    for position in [30, 32, 33, 37, 42, 58] { skipClock(screen, Double(position)) }
+    let (screen, _) = try await shortTrialScreen(credits: 45)
+    for position in [30, 32, 33, 37, 45, 58] { skipClock(screen, Double(position)) }
     try await Task.sleep(for: .milliseconds(100))
     XCTAssertNil(screen.trialReminder.visibleOffer)
     XCTAssertEqual(screen.segments.action?.nextID, "e-s2e4")
@@ -52906,7 +53006,7 @@ extension PlaybackCoordinatorTests {
     let restarted = ContinuousClock.now
     reminder.canDisplay = true
     XCTAssertEqual(reminder.visibleOffer, offer)
-    for _ in 0..<700 where reminder.visibleOffer != nil { try await Task.sleep(for: .milliseconds(10)) }
+    for _ in 0..<1000 where reminder.visibleOffer != nil { try await Task.sleep(for: .milliseconds(10)) }
     XCTAssertNil(reminder.visibleOffer)
     XCTAssertGreaterThanOrEqual(ContinuousClock.now - restarted, .seconds(TrialSubscribeReminder.countdownSeconds))
     XCTAssertFalse(trial.remindsSubscription(episodeKey: offer.episodeKey, seasonKey: offer.seasonKey))
@@ -53121,6 +53221,7 @@ extension PlaybackCoordinatorTests {
   func testSkipCancelAndNoNextEpisodeKeepNormalPlayButton() async throws {
     let (screen, container) = try await embySkipScreen()
     skipClock(screen, 25)
+    try showSkipHint(screen)
     let first = PlaybackPress()
     let second = PlaybackPress()
     container.pressesBegan([first], with: nil)
@@ -53410,7 +53511,7 @@ extension PlaybackCoordinatorTests {
     skipClock(screen, 5)
     XCTAssertNil(screen.segments.action)
     screen.session.scope.apiService?.accountData.setString("manual", for: .skipIntro)
-    XCTAssertNotNil(screen.segments.action)
+    try showSkipHint(screen)
     container.handlePlayPauseBegan()
     container.handlePlayPauseEnded()
     XCTAssertEqual(screen.playbackRequestStatus, .playing)
@@ -53452,6 +53553,7 @@ extension PlaybackCoordinatorTests {
       skipClock(screen, 2.1)
       XCTAssertNotNil(screen.segments.action)
       if savedSeries {
+        try showSkipHint(screen)
         container.handlePlayPauseBegan()
         container.handlePlayPauseEnded()
         XCTAssertTrue(container.isHandlingPlayPause)
@@ -53586,6 +53688,7 @@ extension PlaybackCoordinatorTests {
     let queue = try XCTUnwrap(screen.queue as? MoviePilotEpisodeQueue)
     queue.nextItem = PlaybackIntent(item: BaseItemDto(id: "e2"))
     skipClock(screen, 1330)
+    try showSkipHint(screen)
     container.handlePlayPauseBegan()
     container.handlePlayPauseEnded()
     XCTAssertTrue(container.isHandlingPlayPause)
@@ -53622,6 +53725,7 @@ extension PlaybackCoordinatorTests {
     screen.segments.perform(action)
     XCTAssertEqual(screen.state, .playback)
     queue.nextItem = PlaybackIntent(item: BaseItemDto(id: "e3"))
+    try showSkipHint(screen)
     for _ in 0..<2 {
       container.handlePlayPauseBegan()
       container.handlePlayPauseEnded()

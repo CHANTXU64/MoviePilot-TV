@@ -591,7 +591,12 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     stub.setLatestResult(server: "emby", .success)
     await viewModel.refreshData()
     viewModel.selectedLatestMediaServer = "emby"
-    XCTAssertFalse(viewModel.latestMedia.isEmpty)
+    let oldLatest = try XCTUnwrap(viewModel.latestMedia.first)
+    let oldResume = try XCTUnwrap(viewModel.continueWatching.first)
+    let original = try embyDestination(service)
+    XCTAssertEqual(oldLatest.homeDestination, original)
+    XCTAssertEqual(viewModel.continueWatchingAction(for: oldResume, server: "emby"),
+      .play(.serverEpisode(serverName: "emby", itemID: "e1", destination: original)))
     let latestReads = requestCount(path: "/api/v1/mediaserver/latest")
     stub.setServersBody(
       #"{"value":[{"name":"emby","type":"emby","enabled":true,"config":{"host":"http://new.local","apikey":"new"}}]}"#)
@@ -599,6 +604,14 @@ final class HomeContinueWatchingRowTests: XCTestCase {
     XCTAssertEqual(requestCount(path: "/api/v1/mediaserver/latest"), latestReads + 1)
     XCTAssertEqual(viewModel.latestMedia.map(\.title), ["Emby Latest"])
     XCTAssertEqual(viewModel.latestMediaServers, ["emby"])
+    let replacement = try embyDestination(service)
+    XCTAssertNotEqual(replacement, original)
+    XCTAssertEqual(viewModel.latestMedia.first?.homeDestination, replacement)
+    let fresh = try XCTUnwrap(viewModel.continueWatching.first)
+    XCTAssertEqual(oldResume.id, fresh.id)
+    XCTAssertEqual(viewModel.continueWatchingAction(for: oldResume, server: "emby"), .detail)
+    XCTAssertEqual(viewModel.continueWatchingAction(for: fresh, server: "emby"),
+      .play(.serverEpisode(serverName: "emby", itemID: "e1", destination: replacement)))
     await viewModel.refreshContinueWatching()
     XCTAssertEqual(requestCount(path: "/api/v1/mediaserver/latest"), latestReads + 1, "目录未变时不重复读另一行")
   }

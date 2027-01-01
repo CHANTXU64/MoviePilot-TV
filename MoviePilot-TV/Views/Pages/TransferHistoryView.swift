@@ -2,7 +2,8 @@ import SwiftUI
 
 struct TransferHistoryView: View {
   @EnvironmentObject private var apiService: APIService
-  static let initialMountedRowCount = 3
+  /// 没有概览和下载任务时，一屏最多露出 4 行。
+  static let initialMountedRowCount = 4
 
   @ObservedObject var viewModel: TransferHistoryViewModel
   private let isSelected: Bool

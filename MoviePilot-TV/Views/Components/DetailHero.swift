@@ -1,5 +1,16 @@
 import SwiftUI
 
+extension NotificationManager {
+  /// 收藏和已看共用首屏反馈。离开后即使又回到同一页，也不再显示上次操作的提示。
+  func detailSuccess(on navigation: ImageNavigationCoordinator, routeID: UUID) -> (String) -> Void {
+    let token = navigation.sourceToken()
+    return { [weak navigation] message in
+      guard let navigation, navigation.topEntryID == routeID, navigation.isCurrent(token) else { return }
+      self.show(message: message, type: .success)
+    }
+  }
+}
+
 /// 首屏右侧的一行演职员，例如「主演  甲, 乙」。
 struct DetailHeroCredit: Identifiable, Equatable {
   let id: String
@@ -7,7 +18,7 @@ struct DetailHeroCredit: Identifiable, Equatable {
   let names: String
 }
 
-/// 详情页首屏：左下是片名、简介和按钮行，右下是演职员。
+/// 详情页首屏：左边是片名和简介，右边是演职员，按钮在它们下面独占一整行。
 ///
 /// 只负责排布和加载占位；没有内容的行不占位置，有哪些按钮由页面决定。
 struct DetailHero<Buttons: View>: View {
@@ -31,21 +42,29 @@ struct DetailHero<Buttons: View>: View {
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   var body: some View {
-    HStack(alignment: .bottom, spacing: 0) {
-      mainColumn
-        .padding(.bottom, 40)
-        .frame(maxWidth: UIScreen.main.bounds.width * 0.62, alignment: .leading)
-        .animation(.easeInOut(duration: 0.3), value: isLoading)
+    VStack(alignment: .leading, spacing: 20) {
+      HStack(alignment: .bottom, spacing: 0) {
+        mainColumn
+          .frame(maxWidth: UIScreen.main.bounds.width * 0.62, alignment: .leading)
 
-      Spacer()
+        Spacer()
 
-      creditsColumn
-        .animation(.easeInOut(duration: 0.3), value: isLoading)
-        // 演员分页补位晚到时淡入一次，不直接跳变；Reduce Motion 下保持静态。
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: credits)
-        .padding(.bottom, 40)
-        .frame(width: 480, alignment: .leading)
+        creditsColumn
+          // 演员分页补位晚到时淡入一次，不直接跳变；Reduce Motion 下保持静态。
+          .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: credits)
+          .frame(width: 480, alignment: .leading)
+      }
+
+      if isVerifyingSignIn {
+        Label("正在验证登录状态…", systemImage: AppSymbol.account)
+          .font(.caption).foregroundStyle(.secondary)
+      }
+      // 按钮文字一律单行：按钮多时宁可截断，也不折成两行撑高按钮。
+      buttons
+        .lineLimit(1)
     }
+    .animation(reduceMotion ? nil : .easeInOut(duration: 0.3), value: isLoading)
+    .padding(.bottom, 40)
   }
 
   private var mainColumn: some View {
@@ -101,14 +120,6 @@ struct DetailHero<Buttons: View>: View {
           .frame(maxWidth: 740, alignment: .leading)
           .transition(.opacity)
       }
-
-      if isVerifyingSignIn {
-        Label("正在验证登录状态…", systemImage: AppSymbol.account)
-          .font(.caption).foregroundStyle(.secondary)
-      }
-      // 按钮文字一律单行：按钮多时宁可截断，也不折成两行撑高按钮。
-      buttons
-        .lineLimit(1)
     }
   }
 
