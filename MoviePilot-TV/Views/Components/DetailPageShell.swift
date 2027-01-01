@@ -148,8 +148,10 @@ struct DetailPageShell<Hero: View, Rows: View>: View {
   let focusedRow: FocusState<String?>.Binding
   var rowEntry: DetailRowEntry?
 
-  /// 首焦点落到哪个按钮：第一个实际显示的主要按钮。
+  /// 首焦点落到哪个按钮。播放占位和播放选项能否接焦点由页面单独给出。
   let preferredButton: () -> DetailHeaderButton
+  let showsPlayButton: Bool
+  let hasPlaybackOptions: Bool
   /// 播放结束时「播放」是否还在，不在就把焦点交给系统。
   let canReturnToPlay: () -> Bool
   /// 第二页有哪些行。完整资料到达前给 nil，不挂载任何行。
@@ -176,8 +178,9 @@ struct DetailPageShell<Hero: View, Rows: View>: View {
   @FocusState private var isContentFocused: Bool
 
   private var isHeaderFocused: Bool {
-    // 播放占位撤销时，旧焦点值可能还在。先让首屏剩余按钮接住焦点。
-    if focusedButton.wrappedValue == .play { return preferredButton() == .play }
+    // 播放占位或选项撤销时，旧焦点值可能还在。先让首屏剩余按钮接住焦点。
+    if focusedButton.wrappedValue == .play { return showsPlayButton }
+    if focusedAccessory.wrappedValue == .playbackOptions { return hasPlaybackOptions }
     return focusedButton.wrappedValue != nil || focusedAccessory.wrappedValue != nil
   }
 
@@ -270,6 +273,10 @@ struct DetailPageShell<Hero: View, Rows: View>: View {
       },
       match: { $0 == .detailHeader(routeID: routeID) ? .play : nil }
     )
+    // 首选按钮接住焦点就结束交接，不能等下一帧再确认，否则会覆盖用户紧接着的横移。
+    .onChange(of: needsHeroReturn && hasClaimedFocus) { _, returned in
+      if returned { needsHeroReturn = false }
+    }
     // 普通推入时先请求一次，转场中没接住才补写。直达时只在转场完成后交接。
     .background(InitialFocusAction(
       isEnabled: shouldClaimFocus,
@@ -279,6 +286,7 @@ struct DetailPageShell<Hero: View, Rows: View>: View {
         didReceiveInitialFocus = true
         needsHeroReturn = false
       },
+      onAttemptsExhausted: { needsHeroReturn = false },
       action: {
         guard !isContentFocused, needsHeroReturn || focusedAccessory.wrappedValue == nil else { return }
         focusedButton.wrappedValue = preferredButton()
@@ -342,9 +350,13 @@ struct DetailPageShell<Hero: View, Rows: View>: View {
     }
     // 监听挂在常驻的页容器上。最后一行撤掉时，行容器和它的焦点可能都已经消失。
     .onChange(of: showsContentPage && layout.firstVisibleRow.isEmpty) { _, empty in
-      guard empty else { return }
-      rowScroll.cancel()
-      needsHeroReturn = true
+      // 回到首屏后仍需确认首选按钮。仍在第二页且有行补回时才取消这次返顶。
+      if empty {
+        rowScroll.cancel()
+        needsHeroReturn = true
+      } else if showsContentPage {
+        needsHeroReturn = false
+      }
     }
     .onChange(of: isHeroFocused) { _, focused in
       guard focused else { return }
@@ -377,7 +389,7 @@ struct DetailPageShell<Hero: View, Rows: View>: View {
   private func scheduleScroll(
     _ destination: DetailScrollDestination, proxy: ScrollViewProxy, waitForIdle: Bool = false
   ) {
-    rowScroll.schedule(waitForIdle: waitForIdle) {
+    rowScroll.schedulePageMove(waitForIdle: waitForIdle) {
       guard !imageLifecycle.isRemoved, scenePhase == .active else { return }
       let firstRow = contentLayout()?.firstVisibleRow ?? ""
       var target = destination

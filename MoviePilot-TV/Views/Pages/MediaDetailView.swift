@@ -492,6 +492,8 @@ struct MediaDetailView: View {
       focusedRow: $focusedContentRow,
       rowEntry: contentFocusRequest,
       preferredButton: { preferredHeaderFocus },
+      showsPlayButton: showsHeaderPlay,
+      hasPlaybackOptions: playbackOptionsTarget != nil,
       canReturnToPlay: { viewModel.displayedPlaybackTarget != nil },
       // 第二页等完整详情应用后再挂载，避免剧集行用卡片数据提前查询。
       contentLayout: { viewModel.hasAppliedFullDetail ? contentLayout : nil },
@@ -1274,9 +1276,13 @@ struct MediaDetailView: View {
       apiService, media: viewModel.detail, known: viewModel.movieDisc, serverTarget: selected ?? viewModel.movieServerTarget)
   }
 
+  private var playbackOptionsTarget: PlaybackTarget? {
+    viewModel.detail.type == "电影" ? viewModel.displayedPlaybackTarget : nil
+  }
+
   @ViewBuilder
   private var playbackOptionsButton: some View {
-    let playbackTarget = viewModel.displayedPlaybackTarget
+    let playbackTarget = playbackOptionsTarget
     // 剧在集列表里逐集选。
     if viewModel.detail.type == "电影" {
       Button {

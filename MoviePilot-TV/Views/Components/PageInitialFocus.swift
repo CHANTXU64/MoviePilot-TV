@@ -24,6 +24,7 @@ struct InitialFocusAction: View {
   let isEnabled: Bool
   var contentFocusMatches = true
   let onContentFocus: () -> Void
+  var onAttemptsExhausted: (() -> Void)? = nil
   let action: () -> Void
   @State private var visible = false
 
@@ -34,6 +35,7 @@ struct InitialFocusAction: View {
       contentFocusMatches: contentFocusMatches,
       onContentFocus: onContentFocus,
       maximumAttempts: 90, // 正常 30 帧/秒下约 3 秒，转场和遮挡期间不占用次数。
+      onAttemptsExhausted: onAttemptsExhausted,
       action: action
     )
     .onAppear { visible = true }

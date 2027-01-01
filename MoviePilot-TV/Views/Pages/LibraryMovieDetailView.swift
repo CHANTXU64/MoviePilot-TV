@@ -113,6 +113,8 @@ struct LibraryMovieDetailView: View {
       isContentLoading: false, title: model.title,
       showsContentPage: $contentPage, focusedButton: $button, focusedAccessory: $accessory, focusedRow: $focusedRow,
       preferredButton: { showsPlayButton ? .play : .otherInfo },
+      showsPlayButton: showsPlayButton,
+      hasPlaybackOptions: playbackOptionsTarget != nil,
       canReturnToPlay: { showsPlayButton },
       contentLayout: { layout }
     ) {
@@ -223,6 +225,10 @@ struct LibraryMovieDetailView: View {
 
   private var showsPlayButton: Bool { waitingForEpisode || model.playbackTarget != nil }
 
+  private var playbackOptionsTarget: PlaybackTarget? {
+    model.standalone == nil ? model.playbackTarget : nil
+  }
+
   private var hero: some View {
     DetailHero(
       title: model.title, primaryFacts: model.facts, overview: model.detail?.overview,
@@ -240,7 +246,7 @@ struct LibraryMovieDetailView: View {
           .accessibilityLabel(playLabel?.accessibilityLabel ?? (waitingForEpisode ? "正在读取剧集" : "播放"))
           .focused($button, equals: .play)
         }
-        if model.standalone == nil, let target = model.playbackTarget {
+        if let target = playbackOptionsTarget {
           Button {
             if case .libraryEpisode(let entry, _) = target {
               episodeSheet = EpisodeSheet(id: entry.id, focus: .detailHeader(routeID: routeID))
