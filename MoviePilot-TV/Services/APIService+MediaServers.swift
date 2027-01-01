@@ -86,7 +86,7 @@ extension APIService {
   /// - 应用场景: 获取已配置的媒体服务器（Emby/Jellyfin/Plex）列表。该接口是首页仪表盘展示“最新入库”、“正在播放”及“媒体库统计”的基础数据源。
   func fetchMediaServers() async throws -> [MediaServerConf] {
     // API returns { data: { value: [...] } }；上游把 name/type 声明为可选，列表逐条容错。
-    let data = try await bearerRequest(endpoint: "/system/setting/MediaServers")
+    let data = try await bearerRequest(endpoint: "/system/setting/MediaServers", semantics: .freshRead)
     let config = try await decodeOrUnwrap(MediaServerConfigList.self, from: data)
     return config.value
   }
@@ -101,6 +101,12 @@ extension APIService {
       guard let self else { throw CancellationError() }
       return try await self.fetchMediaServers()
     }
+  }
+
+  /// 管理员读取内置库时，临时故障允许沿用旧列表，但下一轮轮询仍要核实。
+  var playbackServerConfigNeedsRetry: Bool {
+    (canRequestSuperUserEndpoints && mediaServerConfigCache.isRefreshFallback(for: "MediaServers"))
+      || ((!canRequestSuperUserEndpoints || supportsLocalMediaServer) && mediaServerConfigCache.isRefreshFallback(for: "clients"))
   }
 
   /// 外部配置只从管理员配置接口取，内置库只从已确认的标准版客户端名单补齐。
@@ -183,7 +189,7 @@ extension APIService {
       mediaServerConfigCache, key: "clients", forceRefresh: forceRefresh
     ) { [weak self] in
       guard let self else { throw CancellationError() }
-      let data = try await self.bearerRequest {
+      let data = try await self.bearerRequest(semantics: .freshRead) {
         guard self.playbackAvailability.canReadMediaRows else { throw CancellationError() }
         return "/mediaserver/clients"
       }
@@ -207,7 +213,7 @@ extension APIService {
   /// - 应用场景: 首页仪表盘展示最近添加的影片
   func fetchMediaServerLatest(server: String) async throws -> [MediaServerPlayItem] {
     let requestedAt = ContinuousClock.now
-    let data = try await bearerRequest {
+    let data = try await bearerRequest(semantics: .freshRead) {
       guard self.accessPolicy.canReadLatestMedia, self.usesMediaServer(server) else { throw CancellationError() }
       return try self.buildEndpoint(path: "/mediaserver/latest", params: ["server": server])
     }

@@ -21491,6 +21491,8 @@ extension PlaybackCoordinatorTests {
     defer { api.invalidate() }
     let home = HomeViewModel(apiService: api)
     let favorites = api.sessionScope.favorites
+    let start = Date()
+    api.mediaServerCacheTimeForTesting = start
     func poll(favorite: Bool, tmdb: String) async {
       PlaybackURLProtocol.stub.configure {
         $0.mediaDetails["/api/v1/mediaserver/latest"] =
@@ -21525,21 +21527,99 @@ extension PlaybackCoordinatorTests {
       menuChanged.withLock { $0 = true }
     }
     XCTAssertEqual(title, "取消收藏")
+    api.mediaServerCacheTimeForTesting = start.addingTimeInterval(3599)
     await poll(favorite: true, tmdb: "222")
-    XCTAssertGreaterThan(embyItemReadCount(), reads)
+    XCTAssertEqual(embyItemReadCount(), reads)
     XCTAssertTrue(favorites.conflictsWithList(target, listed: false, requestedAt: before), "同值回包仍应更新收藏核对时间")
     XCTAssertEqual(homeChanges, 0)
     XCTAssertFalse(menuChanged.withLock { $0 })
 
+    api.mediaServerCacheTimeForTesting = start.addingTimeInterval(3601)
     await poll(favorite: true, tmdb: "333")
+    XCTAssertEqual(embyItemReadCount(), reads + 1, "外部重新刮削在到期后可见，命中不续期")
     XCTAssertGreaterThan(homeChanges, 0)
     XCTAssertEqual(home.libraryLink(for: item, server: "emby")?.tmdbID, 333)
     XCTAssertFalse(menuChanged.withLock { $0 })
 
     await poll(favorite: false, tmdb: "333")
+    XCTAssertEqual(embyItemReadCount(), reads + 1, "收藏变化仍发布，但不用查编号")
     XCTAssertTrue(menuChanged.withLock { $0 })
     XCTAssertEqual(favorites.presentation(of: target, listed: item.favorite)?.title, "收藏")
     XCTAssertEqual(home.latestMedia.first?.favorite, false)
+  }
+
+  func testLatestPollingKeepsIdenticalBatchInFlightAndExplicitRefreshRechecks() async throws {
+    let (home, own, _) = try await makeLatestCardHome(listsLatestItems: false)
+    await home.waitForLatestLinksForTesting()
+    let gate = DispatchSemaphore(value: 0)
+    defer { gate.signal() }
+    let before = embyItemReadCount()
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaDetails["/api/v1/mediaserver/latest"] =
+        #"[{"id":"731","item_id":"731","title":"测试电影","type":"电影","server_type":"emby"}]"#
+      $0.batchItemsGate = gate
+    }
+    await home.refreshData(includeContinueWatching: false)
+    try await waitUntil { self.embyItemReadCount() > before }
+    PlaybackURLProtocol.stub.configure { $0.batchItemsGate = nil }
+    await home.refreshData(includeContinueWatching: false)
+    gate.signal()
+    await home.waitForLatestLinksForTesting()
+    XCTAssertEqual(embyItemReadCount(), before + 1)
+    XCTAssertEqual(home.libraryLink(for: own, server: "a")?.tmdbID, 222)
+    PlaybackURLProtocol.stub.configure { $0.items["\(Self.lan)|731"] = Self.movie(id: "731", tmdb: "333") }
+    await home.refreshData()
+    await home.waitForLatestLinksForTesting()
+    XCTAssertEqual(embyItemReadCount(), before + 2)
+    XCTAssertEqual(home.libraryLink(for: own, server: "a")?.tmdbID, 333)
+  }
+
+  func testLatestPollingBatchesOnlyAddedChangedExpiredAndOmittedItems() async throws {
+    let (home, _, _) = try await makeLatestCardHome(listsLatestItems: false)
+    await home.waitForLatestLinksForTesting()
+    let api = try XCTUnwrap(services.last)
+    let start = Date()
+    let stub = PlaybackURLProtocol.stub
+    func batchIDs() -> [String] {
+      stub.requests().compactMap {
+        guard $0.url.host == Self.lan, $0.url.path.hasSuffix("/Items") else { return nil }
+        return URLComponents(url: $0.url, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "Ids" }?.value
+      }
+    }
+    func poll(_ seconds: TimeInterval, _ ids: [String], renamed: Bool = false) async {
+      api.mediaServerCacheTimeForTesting = start.addingTimeInterval(seconds)
+      let cards = ids.map { id in
+        let title = id == "731" && renamed ? "新标题" : id
+        return #"{"id":"\#(id)","item_id":"\#(id)","title":"\#(title)","type":"电影","server_type":"emby"}"#
+      }
+      stub.configure { $0.mediaDetails["/api/v1/mediaserver/latest"] = "[\(cards.joined(separator: ","))]" }
+      await home.refreshData(includeContinueWatching: false)
+      await home.waitForLatestLinksForTesting()
+    }
+
+    await poll(0, ["731"])
+    let first = batchIDs().count
+    XCTAssertEqual(batchIDs().last, "731")
+    await poll(10, ["800", "731"])
+    XCTAssertEqual(batchIDs().last, "800")
+    await poll(20, ["731", "800"])
+    XCTAssertEqual(batchIDs().count, first + 1, "排序变化不重读")
+    await poll(30, ["731", "800", "901"])
+    XCTAssertEqual(batchIDs().last, "901")
+    stub.configure { $0.items["\(Self.lan)|901"] = Self.movie(id: "901", tmdb: "901") }
+    await poll(40, ["731", "800", "901"])
+    XCTAssertEqual(batchIDs().count, first + 3, "漏项下轮重查")
+    XCTAssertEqual(batchIDs().last, "901")
+    stub.configure { $0.items["\(Self.lan)|800"] = Self.movie(id: "800", tmdb: "800") }
+    await poll(71, ["731", "800", "901"])
+    XCTAssertEqual(batchIDs().last, "800", "已返回但尚未刮削的卡片单独过期")
+    let matched = try XCTUnwrap(home.latestMedia.first { $0.item_id?.value == "800" })
+    XCTAssertEqual(home.libraryLink(for: matched, server: "a")?.tmdbID, 800)
+    stub.configure { $0.items["\(Self.lan)|731"] = Self.movie(id: "731", tmdb: "333") }
+    await poll(81, ["731", "800", "901"], renamed: true)
+    XCTAssertEqual(batchIDs().last, "731")
+    XCTAssertEqual(home.libraryLink(for: try XCTUnwrap(home.latestMedia.first), server: "a")?.tmdbID, 333)
+    XCTAssertEqual(titleSearchCount(), 0)
   }
 
   /// 读列表时一起读好的结果：确认与否和现读一致，按下时不再读条目。
@@ -30101,6 +30181,7 @@ private final class PlaybackStub: @unchecked Sendable {
     var rejectedKeyGate: DispatchSemaphore?
     var certificateGate: DispatchSemaphore?
     var itemGate: DispatchSemaphore?
+    var batchItemsGate: DispatchSemaphore?
     var refreshGate: DispatchSemaphore?
     var refreshStatus = 204
     var rejectedKeys: Set<String> = []
@@ -30412,7 +30493,7 @@ private final class PlaybackURLProtocol: URLProtocol {
         if scenario.stallCopyLookup { return }
         // 一次读多个条目：不在这台服务器上的不返回。
         let found = ids.compactMap { scenario.items["\(host)|\($0)"] }
-        respond(200, #"{"Items":[\#(found.joined(separator: ","))]}"#)
+        respond(200, #"{"Items":[\#(found.joined(separator: ","))]}"#, after: scenario.batchItemsGate)
         return
       }
       let keys = query.first { $0.name == "AnyProviderIdEquals" }?.value?.split(separator: ",") ?? []

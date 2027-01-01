@@ -40,6 +40,38 @@ final class LibraryCardResolver: ObservableObject {
     let id: String
   }
 
+  enum BatchSource { case library, refresh, poll }
+
+  /// 最近添加没有刮削修订号。只比较作品线索，收藏、观看进度和临时图片地址不影响编号。
+  private struct CardIdentity: Equatable {
+    let server: UUID
+    let instance: String?
+    let rawID: String?
+    let title: String
+    let subtitle: String?
+    let year: String?
+    let type: String?
+    let kind: String?
+
+    init(_ item: MediaServerPlayItem, on server: PlaybackServer) {
+      self.server = server.identity
+      instance = item.server_id?.value
+      rawID = item.raw_id?.value
+      title = item.title
+      subtitle = item.subtitle
+      year = item.year
+      type = item.type
+      kind = item.item_type
+    }
+  }
+
+  private struct LatestCheck {
+    let identity: CardIdentity
+    let expires: Date
+  }
+  // 每台服务器只跟踪上一次成功返回的最近添加行。链接仍以 batchItems 的最新结果为准。
+  private var latestChecks: [String: [String: LatestCheck]] = [:]
+
   private let api: APIService
   /// 批量读取的原始结论与卡片的展示结果分开。单条详情的有效期由连接自己控制。
   private struct BatchItem {
@@ -63,6 +95,7 @@ final class LibraryCardResolver: ObservableObject {
     func keep(_ key: Key) -> Bool { servers?.contains(key.server) == false }
     links = links.filter { keep($0.key) }
     batchItems = batchItems.filter { keep($0.key) }
+    latestChecks = latestChecks.filter { servers?.contains($0.key) == false }
   }
 
   func discardUnconfirmed(where rejected: (LibraryItemLink?) -> Bool) {
@@ -103,19 +136,51 @@ final class LibraryCardResolver: ObservableObject {
     return .detail(tmdbID: id, mediaType: input.type ?? "")
   }
 
-  /// 一次读一批卡片在服务器上的编号，没读到时返回 false。
-  func preload(_ cards: [(id: String, item: MediaServerPlayItem)], on server: PlaybackServer) async -> Bool {
+  /// 列表照常读，只有轮询允许跳过刚核实过的条目。失败和批查漏项不标记为已核实。
+  func preload(
+    _ cards: [(id: String, item: MediaServerPlayItem)], on server: PlaybackServer, source: BatchSource
+  ) async -> Bool {
     let session = api.sessionSnapshot()
-    guard !cards.isEmpty, isCurrent(server, session: session) else { return false }
+    guard isCurrent(server, session: session) else { return false }
+    let now = api.mediaServerCacheTime
+    var pending = cards
+    if source != .library {
+      let previous = latestChecks[server.name] ?? [:]
+      var kept: [String: LatestCheck] = [:]
+      var seen = Set<String>()
+      pending = cards.filter { card in
+        guard seen.insert(card.id).inserted else { return false }
+        guard let check = previous[card.id] else { return true }
+        let key = Key(server: server.name, id: card.id)
+        guard check.identity == CardIdentity(card.item, on: server) else {
+          // 条目号可能被复用。新查失败也不能再凭旧编号跳转。
+          batchItems[key] = nil
+          if links[key] != nil { links[key] = nil }
+          return true
+        }
+        guard source == .poll, now < check.expires else { return true }
+        kept[card.id] = check
+        return false
+      }
+      latestChecks[server.name] = kept
+    }
+    guard !pending.isEmpty else { return true }
     let coordinator = api.sessionScope.playbackCoordinator
-    guard let raw = await coordinator.libraryCardItems(server: server, itemIDs: cards.map(\.id)),
+    guard let raw = await coordinator.libraryCardItems(server: server, itemIDs: pending.map(\.id)),
       isCurrent(server, session: session) else { return false }
     var updated = links
-    for card in cards {
+    for card in pending {
       let key = Key(server: server.name, id: card.id)
       let item = raw[key.id]
       let link = item.flatMap { LibraryItemLink(item: $0) }
       batchItems[key] = link.map { BatchItem(link: $0, addedAt: item?.addedAt) }
+      if source != .library, item != nil {
+        // 确认的作品编号按小时重验。暂未刮到编号或实际是单集时，一分钟后再查（约六轮）。
+        latestChecks[server.name, default: [:]][card.id] = LatestCheck(
+          identity: CardIdentity(card.item, on: server), expires: now.addingTimeInterval(link?.tmdbID == nil ? 60 : 3600))
+      } else {
+        latestChecks[server.name]?[card.id] = nil
+      }
       // 列表可能省略条目类型。单集的编号不能判断所属剧是否已匹配。
       if item?.kind == .episode { continue }
       if link == .libraryOnly {
@@ -192,6 +257,8 @@ final class LibraryCardResolver: ObservableObject {
     }
 
     if let result = confirmed() { return result }
+    // 手动识别可能只得到片名匹配。下一轮要让服务器刚刮到的编号及时纠正它。
+    if trigger.refreshesServerItem { latestChecks[server.name]?[key.id] = nil }
     var addedAt = batchItems[key]?.addedAt
     if resume || item.needsSeriesTitle || item.playbackKind == .episode ||
       (item.isMovieOrSeries && !api.playbackAvailability.isEnabled()) {

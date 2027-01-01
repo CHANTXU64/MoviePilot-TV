@@ -733,7 +733,7 @@ final class PlaybackServerPool {
       guard server.type.lowercased() == "emby", catalog.servers.filter({ $0.name == server.name }).count == 1 else {
         return nil
       }
-      // 首页后台刷新只强制重读服务器列表，直连核实沿用连接有效期。
+      // 首页即使强制重读服务器列表，直连核实仍沿用连接有效期。
       return verifyConnection(server, proxy: proxy, forceRefresh: forceRefresh && waitForConnections)
     }
     if waitForConnections {

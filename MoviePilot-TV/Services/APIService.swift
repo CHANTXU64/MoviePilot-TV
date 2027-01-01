@@ -406,8 +406,15 @@ class APIService: ObservableObject {
       cancelsAbandonedLoads: true, now: downloadClientsCacheClock)
   }()
   /// 媒体服务器配置含密钥，只在内存里保存；读取不续期，到期后重新读取。播放失败时另行强制核对。
-  let mediaServerConfigCache = CoalescingCache<String, [MediaServerConf]>(
-    ttl: 300, capacity: 2, renewsTTLOnAccess: false)
+  private(set) lazy var mediaServerConfigCache = CoalescingCache<String, [MediaServerConf]>(
+    ttl: 300, capacity: 2, renewsTTLOnAccess: false, now: { [weak self] in self?.mediaServerCacheTime ?? Date() })
+
+  var mediaServerCacheTime: Date {
+    #if TESTING
+      if let mediaServerCacheTimeForTesting { return mediaServerCacheTimeForTesting }
+    #endif
+    return Date()
+  }
   /// TMDB 的 key、接口地址和代理（单集对应补查用），同样只在内存里，读取不续期。
   let tmdbAccessCache = CoalescingCache<String, TmdbAccessSettings>(ttl: 300, capacity: 1, renewsTTLOnAccess: false)
 
@@ -475,6 +482,7 @@ class APIService: ObservableObject {
     /// 测试用：会话作用域里的播放协调器由测试创建（连媒体服务器、查 TMDB 走测试替身），详情页等经 `sessionScope` 拿到的就是它。
     var makePlaybackCoordinatorForTesting: (@MainActor (APIService) -> PlaybackCoordinator)?
     var episodeTrialDownloadClientsCacheClock: () -> Date = Date.init
+    var mediaServerCacheTimeForTesting: Date?
     var authenticationRetryDelaysForTesting: [TimeInterval]? {
       get { authRecovery.delaysForTesting }
       set { authRecovery.delaysForTesting = newValue }
