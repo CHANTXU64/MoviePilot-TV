@@ -242,6 +242,8 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
   private var sentHeaders: [String: String]?
   private var retriedAuthorization = false
   private var receivedData = false
+  // 重开后的第一个请求也已有可恢复的位置。首次打开和辅助指针保留原重连上限。
+  private var resumingTrial = false
   private var recovery = Recovery()
   private var requestStart: Int64 = 0
   private var redirects = 0
@@ -261,7 +263,9 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
   private var suspended = false
   struct TrialWait: Equatable, Sendable {
     enum Reason: String, Sendable {
-      case pending, moving, qbMoving, gone
+      case pending, moving, qbMoving, gone, network
+
+      var isRelocation: Bool { self == .moving || self == .qbMoving || self == .gone }
 
       init?(response: HTTPURLResponse) {
         switch (response.statusCode, response.value(forHTTPHeaderField: "X-Trial-State")) {
@@ -275,6 +279,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
     let reason: Reason
     let offset: Int64
     let began: ContinuousClock.Instant
+    var retryAfter: Date? = nil
   }
 
   private var waiting: TrialWait?
@@ -292,12 +297,14 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
   init(
     url: URL, headers: [String: String], cookieVault: ResourceCookieVault? = nil,
     probeDisc: Bool, otherVersionSizes: Set<Int64> = [], sharedByteLimit: Int = 0, boundsInitialFetch: Bool = false,
-    strmPolicy: SourceOpenPolicy? = nil, trialLength: Int64? = nil, diagnostics: PlaybackDiagnostics? = nil,
+    strmPolicy: SourceOpenPolicy? = nil, trialLength: Int64? = nil, resumingTrial: Bool = false,
+    diagnostics: PlaybackDiagnostics? = nil,
     refused: Renewal? = nil
   ) {
     source = Source(url: url, headers: headers, cookieVault: cookieVault, otherVersionSizes: otherVersionSizes,
       strmPolicy: strmPolicy, trialLength: trialLength, diagnostics: diagnostics, refused: refused)
     length = trialLength
+    self.resumingTrial = resumingTrial
     readRole = PlaybackSourceSample.protectedRead
     openingSTRM = strmPolicy
     self.boundsInitialFetch = boundsInitialFetch
@@ -493,8 +500,29 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
   }
 
   private func reconnect(retryAfter: Date? = nil) -> Bool {
-    guard (receivedData && seekable) || source.trialLength != nil, position + Int64(buffer.count) != length,
-      let after = recovery.next(retryAfter: retryAfter) else { return false }
+    let offset = position + Int64(buffer.count)
+    guard (receivedData && seekable) || source.trialLength != nil, offset != length else { return false }
+    if source.trialLength != nil, readRole == PlaybackSourceSample.protectedRead,
+      receivedData || resumingTrial || source.trialRead != nil {
+      // 从尚未收到的第一个字节续取。暂时失联不代表分片缺失，不能触发跳段。
+      let now = Date()
+      let retry = retryAfter ?? now
+      guard retry.timeIntervalSince(now) <= 300 else { return false }
+      // 网络错误没有提供新的文件状态，不能中断同一断点的整理交接或重置其时限。
+      if let current = waiting, current.offset == offset,
+        current.reason == .network || (source.trialRead == nil && current.reason.isRelocation) {
+        waiting?.retryAfter = retryAfter
+      } else {
+        waiting = TrialWait(reason: .network, offset: offset, began: .now, retryAfter: retryAfter)
+      }
+      recovery.deadline = nil
+      recovery.attempts += 1
+      let backoff = DiscError.retryDelay(recovery.attempts).seconds
+      state = .waitingForTrial(until: max(now.addingTimeInterval(backoff), retry))
+      condition.broadcast()
+      return true
+    }
+    guard let after = recovery.next(retryAfter: retryAfter) else { return false }
     state = .reconnecting(after: after)
     condition.broadcast()
     return true
@@ -503,15 +531,21 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
   /// 首次探测和后续读取都在这里等待。只有新的调用可以复用取消后的指针，正在等待的调用立即退出。
   private func readTrial(_ read: @escaping TrialRead, at offset: Int64) {
     state = .readingTrial(Task { [weak self] in
-      let data = try? await read(offset)
+      let result: Result<Data, Error>
+      do { result = .success(try await read(offset)) }
+      catch { result = .failure(error) }
       guard let self else { return }
       condition.withLock {
         guard !Task.isCancelled, case .readingTrial = state else { return }
         state = .idle
-        guard let data, !data.isEmpty, let length, data.count <= length - offset else {
+        // MP 整理文件一次读取的重试用尽后，主播放仍能等原断点。校验失败或撤权立即停止。
+        if case .failure(let error) = result, readRole == PlaybackSourceSample.protectedRead,
+          DiscError.canRetryRead(error), reconnect() { return }
+        guard case .success(let data) = result, !data.isEmpty, let length, data.count <= length - offset else {
           fail(.sourceOpenFailed)
           return
         }
+        recovery = Recovery()
         receivedData = true
         waiting = nil
         bytesReceived += Int64(data.count)
@@ -827,8 +861,8 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
         return false
       default:
         source.window = nil
-        let retryable = [502, 503, 504].contains(http.statusCode)
-          || (source.trialLength != nil && [408, 429].contains(http.statusCode))
+        let retryable = source.trialLength != nil ? TrialStream.canRetry(status: http.statusCode)
+          : [502, 503, 504].contains(http.statusCode)
         if retryable, source.trialLength == nil || http.value(forHTTPHeaderField: "X-Trial-State") == nil,
           reconnect(retryAfter: APIService.retryDate(http)) {
           return false

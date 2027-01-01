@@ -66,22 +66,25 @@ nonisolated struct TrialStream: Sendable {
     return URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
   }()
 
-  /// 只用于同一张票的续期和原位探测。认证拒绝、错误范围和内容不符都直接交给调用方。
-  @MainActor static func retry<T>(for seconds: TimeInterval,
+  static func canRetry(status: Int) -> Bool {
+    [408, 429, 502, 503, 504].contains(status)
+  }
+
+  /// 续票受旧票有效期限制。原位探测由播放会话控制，换票、撤权和退出都由下一次检查处理。
+  @MainActor static func retry<T>(for seconds: TimeInterval? = nil,
     _ operation: (TimeInterval) async throws -> T) async throws -> T {
-    let deadline = ContinuousClock.now.advanced(by: .seconds(seconds))
+    let deadline = seconds.map { ContinuousClock.now.advanced(by: .seconds($0)) }
     var attempt = 0
     while true {
       try Task.checkCancellation()
-      let remaining = ContinuousClock.now.duration(to: deadline)
-      guard remaining > .zero else { throw URLError(.timedOut) }
-      let timeout = Double(remaining.components.seconds) + Double(remaining.components.attoseconds) / 1e18
+      let timeout = deadline.map { ContinuousClock.now.duration(to: $0).seconds } ?? 300
+      guard timeout > 0 else { throw URLError(.timedOut) }
       do { return try await operation(min(5, timeout)) }
       catch {
         try Task.checkCancellation()
         var delay = DiscError.retryDelay(attempt + 1)
         if case APIError.httpStatus(let status, _, let after) = error {
-          guard [408, 429, 502, 503, 504].contains(status) else { throw error }
+          guard canRetry(status: status) else { throw error }
           if let after {
             let wait = after.timeIntervalSinceNow
             guard wait < timeout else { throw error }
@@ -89,7 +92,7 @@ nonisolated struct TrialStream: Sendable {
           }
         } else if !DiscError.transientNetwork(error) { throw error }
         let wake = ContinuousClock.now.advanced(by: delay)
-        guard wake < deadline else { throw error }
+        if let deadline, wake >= deadline { throw error }
         attempt += 1
         try await Task.sleep(until: wake, clock: .continuous)
       }

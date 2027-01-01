@@ -1192,7 +1192,8 @@ final class AetherPlayer {
                 boundsInitialFetch: options.boundsResumedHeadFetch && (startTime ?? 0) > 0
                   && !options.isLive && !options.heldSourceConnection,
                 strmPolicy: payload.checksSTRMRedirects ? options.sourceOpenPolicy : nil,
-                trialLength: payload.trialLength, diagnostics: self?.active.diagnostics,
+                trialLength: payload.trialLength, resumingTrial: payload.trialLength != nil && startTime != nil,
+                diagnostics: self?.active.diagnostics,
                 refused: self?.videoRenewal(for: loadGeneration))
               if let read = self?.trialRead { self?.active.videoReader?.useTrialFile(read) }
               self?.active.videoReader?.observeReconnections { [weak self] reconnecting in

@@ -18,7 +18,8 @@ final class TrialPlayback {
   private var duration: Double = 0
   private var registeredSecrets: [String] = []
   private(set) var state = State.opening
-  private(set) var paused = false
+  private var pausedSince: ContinuousClock.Instant?
+  var paused: Bool { pausedSince != nil }
   private(set) var budget = TrialSkipBudget()
   private(set) var attempts = 0
   private var lastPicture: Int64?
@@ -28,9 +29,10 @@ final class TrialPlayback {
   private(set) var renewalRetry: ContinuousClock.Instant?
   private var relocationWait: ProtectedVideoReader.TrialWait? {
     guard !stopped, player.trialRead == nil, let wait = probeWait ?? player.trialWait,
-      wait.reason != .pending else { return nil }
+      wait.reason.isRelocation else { return nil }
     return wait
   }
+  var waitingForNetwork: Bool { (probeWait ?? player.trialWait)?.reason == .network }
   var transferOffset: Int64? { relocationWait?.offset }
   var relocation: ProtectedVideoReader.TrialWait.Reason? {
     relocationWait?.reason ?? (renewalRetry == nil ? nil : .moving)
@@ -84,10 +86,10 @@ final class TrialPlayback {
 
   func setPaused(_ value: Bool) {
     guard value != paused, !stopped else { return }
-    paused = value
+    pausedSince = value ? .now : nil
     lastPicture = nil
     if value { player.pause() }
-    else if state != .verifying, !heldForGap { player.play() }
+    else if state != .verifying, !heldForGap, probeWait == nil { player.play() }
   }
 
   func stop() {
@@ -115,12 +117,13 @@ final class TrialPlayback {
         if player.status == .failed { state = .failed; return }
         if player.status == .ended { state = .ended; return }
         if !player.hasFirstFrame {
-          if !paused, let wait = player.trialWait, player.trialRead == nil {
+          if let wait = player.trialWait, player.trialRead == nil || wait.reason == .network {
             let elapsed = wait.began.duration(to: .now)
             if let reopening, elapsed >= .seconds(6) {
               // 重开时解封装可能需要另一片，始终回到上一次真实出画的位置。
               try await waitOutsidePlayer(at: wait.offset, anchor: reopening.anchor, settings: reopening.settings)
-            } else if reopening == nil, relocation == nil, wait.reason == .pending, elapsed > .seconds(12) {
+            } else if !paused, reopening == nil, relocation == nil,
+              wait.reason == .pending || wait.reason == .network, elapsed > .seconds(12) {
               state = .failed
               return
             }
@@ -132,9 +135,18 @@ final class TrialPlayback {
           reopening = nil
           state = .playing
         }
-        guard !paused, !player.isSeeking else { lastPicture = nil; continue }
+        guard !player.isSeeking else { lastPicture = nil; continue }
         guard let clock = player.trialClock else { continue }
         let picture = Int64((clock.picture * 1000).rounded(.down))
+        if let pausedSince {
+          // 暂停不会取消 AVPlayer 的回环分段请求。缺口处及时退役旧载入，保留暂停和音轨选择。
+          if player.trialVideoRoute == .loopback, let wait = player.trialWait,
+            player.trialRead == nil || wait.reason == .network, picture > 0, clock.buffered - clock.picture < 0.5,
+            max(pausedSince, wait.began).duration(to: .now) >= .seconds(6) {
+            try await waitOutsidePlayer(at: wait.offset, anchor: picture, settings: player.restartSettings)
+          }
+          continue
+        }
         if let previous = lastPicture, picture > previous {
           if picture - previous < 1000 { budget.advance(by: picture - previous) }
           lastAdvance = .now
@@ -230,8 +242,8 @@ final class TrialPlayback {
     }
     var challenged = false
     do {
-      return try await TrialStream.retry(for: 30) { timeout in
-        guard !stopped, player.trialRead == nil else { return nil }
+      return try await TrialStream.retry { timeout in
+        guard !stopped, !paused, player.trialRead == nil else { return nil }
         let sent = stream.ticket
         do {
           return try await stream.retryDelay(at: offset, minimum: minimum, timeout: timeout, onWait: observe)
@@ -274,17 +286,24 @@ final class TrialPlayback {
     defer { probeWait = nil }
     while !stopped {
       try Task.checkCancellation()
-      if paused {
+      if paused || (player.trialRead == nil && (probeWait?.retryAfter?.timeIntervalSinceNow ?? 0) > 0) {
         try await Task.sleep(for: .milliseconds(200))
         continue
       }
-      let delay = try await probeDelay(at: offset, minimum: minimum)
-      try Task.checkCancellation()
-      guard !stopped else { return }
-      if let delay, player.trialRead == nil {
+      if let read = player.trialRead, probeWait?.reason == .network {
+        // 交接后只能从已授权的整理文件验证原断点，不能再使用已经退役的插件票据。
+        do { _ = try await read(offset) }
+        catch {
+          guard DiscError.canRetryRead(error) else { throw error }
+          try await Task.sleep(for: .seconds(1))
+          continue
+        }
+      } else if let delay = try await probeDelay(at: offset, minimum: minimum), player.trialRead == nil {
         try await Task.sleep(for: .seconds(delay))
         continue
       }
+      try Task.checkCancellation()
+      guard !stopped else { return }
       guard !paused else { continue }
       reopening = (anchor, settings)
       state = .opening

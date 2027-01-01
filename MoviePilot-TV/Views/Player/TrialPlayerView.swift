@@ -23,7 +23,7 @@ struct TrialPlayerView: View {
         } else if let playback, playback.state != .playing, playback.relocation != nil {
           ProgressView("正在等待文件整理").foregroundStyle(.white)
         } else if playback?.state == .waiting {
-          ProgressView("正在等待下载").foregroundStyle(.white)
+          ProgressView(playback?.waitingForNetwork == true ? "正在等待网络恢复" : "正在等待下载").foregroundStyle(.white)
         } else if playback?.state != .playing {
           ProgressView("正在准备试看").foregroundStyle(.white)
         }
