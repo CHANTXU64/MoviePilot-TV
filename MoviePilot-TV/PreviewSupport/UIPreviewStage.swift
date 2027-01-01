@@ -23,8 +23,13 @@
       let keychain = UIPreviewKeychain(isBroken: scene.isKeychainBroken)
       UIPreviewBackend.use([])
       let signIn = Self.makeManager(keychain)
+      // 每个账号登录后，头像由账号列表存进本机，重新打开时才像平时那样都有。
+      let accountList = SessionAccountBook(manager: signIn)
       for account in scene.accounts {
         _ = try await signIn.login(username: account, password: "preview", serverURL: UIPreviewBackend.serverURL)
+        for _ in 0..<40 where accountList.accounts.contains(where: { $0.loginName == account && $0.avatar == nil }) {
+          try await Task.sleep(for: .milliseconds(50))
+        }
         if scene.signedOut.contains(account) { signIn.logout() }
       }
       scene.prepare(signIn.current.accountData)
@@ -33,11 +38,14 @@
       accountBook = SessionAccountBook(manager: manager)
       manager.accountData.searchSuggestions.activate(manager.current.accountData.searchAccount?.key)
       viewModel = ContentViewModel(manager: manager)
-      switch scene.opening {
+      selectTab(for: scene.opening)
+    }
+
+    private func selectTab(for opening: UIPreviewScene.Opening) {
+      switch opening {
       case .tab(let tab): viewModel.selectedTab = tab
       case .page: viewModel.selectedTab = .recommend
-      case .settings: viewModel.selectedTab = .system
-      case .sheet where scene.group == .status: viewModel.selectedTab = .status
+      case .sheet(let page, _): selectTab(for: page)
       default: break
       }
     }
@@ -52,25 +60,35 @@
 
     /// 界面出来以后再打开二级页和面板、替用户点几步，和用户自己点进去的顺序一致。
     private func open() async {
-      while viewModel.isPreparingStartupSession, !Task.isCancelled { try? await Task.sleep(for: .milliseconds(50)) }
+      let start = ContinuousClock.now
+      while viewModel.isPreparingStartupSession, !Task.isCancelled {
+        // 停在第一个画面的场景可能就是要看核对账号时的等待。App 最多等五秒，所以马上就截。
+        if case .launch = scene.opening, scene.steps.isEmpty, start.duration(to: .now) > .seconds(1.2) { return UIPreviewReport.finish() }
+        try? await Task.sleep(for: .milliseconds(50))
+      }
       try? await Task.sleep(for: .milliseconds(300))
       guard !Task.isCancelled else { return }
-      switch scene.opening {
+      await open(scene.opening)
+      try? await Task.sleep(for: .seconds(1))
+      await UIPreviewHand.perform(scene.steps, in: viewModel)
+      if !Task.isCancelled { UIPreviewReport.finish() }
+    }
+
+    private func open(_ opening: UIPreviewScene.Opening) async {
+      switch opening {
       case .launch: break
       // 服务器版本和登录时不同等情况下 App 会重建会话、回到首页。
       case .tab(let tab): viewModel.selectedTab = tab
-      case .settings(let page): viewModel.openSettings(page)
       case .page(let push):
         push(viewModel.recommendNavigation)
         await UIPreviewHand.waitForPageFocus()
       case .accountForm(let mode): viewModel.accountForm = AccountFormRequest(mode: mode)
       case .play(let start): start(manager.current.sessionScope.playbackCoordinator)
-      case .sheet(let content):
+      case .sheet(let page, let content):
+        await open(page)
         try? await Task.sleep(for: .seconds(1))
         sheet = Sheet(content: content(manager.current))
       }
-      try? await Task.sleep(for: .seconds(1))
-      await UIPreviewHand.perform(scene.steps)
     }
 
     private static func makeManager(_ keychain: UIPreviewKeychain) -> SessionManager {
@@ -79,7 +97,7 @@
         searchSuggestionURL: SearchSuggestionStore.defaultStorageURL, retainsAccounts: true)
     }
 
-    /// 只清预览 App 自己的偏好，每个场景都从刚装好的样子开始。
+    /// 只清预览 App 自己的偏好，每个场景都从刚装好的样子开始。存在 Caches 里的在 App 打开时清。
     private static func resetPreferences() {
       guard UIPreviewMode.isEnabled, let identifier = Bundle.main.bundleIdentifier else { return }
       UserDefaults.standard.removePersistentDomain(forName: identifier)

@@ -18,10 +18,12 @@
         }
       }
       .task {
+        UIPreviewReport.writeCatalog(UIPreviewScene.catalog.map { ["id": $0.id, "group": $0.group.rawValue, "title": $0.title, "chapter": $0.chapter] })
         // tvOS 18 关掉全屏面板后会再走一次这里。
         guard stage == nil, let id = UIPreviewMode.launchSceneID else { return }
-        guard let scene = UIPreviewScene.all.first(where: { $0.id == id }) else {
+        guard let scene = UIPreviewScene.catalog.first(where: { $0.id == id }) else {
           failure = "没有这个场景：\(id)"
+          UIPreviewReport.problem("没有这个场景：\(id)")
           return
         }
         open(scene)
@@ -35,12 +37,14 @@
 
     private func open(_ scene: UIPreviewScene) {
       lastSceneID = scene.id
+      UIPreviewReport.begin(scene.id)
       Task {
         do {
           stage = try await UIPreviewStage(scene)
           failure = nil
         } catch {
           failure = "\(scene.title) 打不开：\(error.localizedDescription)"
+          UIPreviewReport.problem("打不开：\(error)")
         }
       }
     }
@@ -58,7 +62,7 @@
           if let failure { Text(failure).foregroundStyle(.red) }
           ForEach(UIPreviewScene.Group.allCases, id: \.self) { group in
             Section(group.rawValue) {
-              ForEach(UIPreviewScene.all.filter { $0.group == group }) { scene in
+              ForEach(UIPreviewScene.catalog.filter { $0.group == group }) { scene in
                 Button {
                   onSelect(scene)
                 } label: {

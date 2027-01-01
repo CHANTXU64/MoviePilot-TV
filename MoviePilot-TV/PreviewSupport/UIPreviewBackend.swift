@@ -43,7 +43,6 @@
     case failure(URLError.Code)
     /// 一直不回，用来看加载中的样子。
     case never
-    indirect case delayed(Double, UIPreviewReply)
     /// 第一次照默认的回，之后都用这个，用来看刷新失败的样子。
     indirect case afterFirst(UIPreviewReply)
     /// 只有第一次用这个，之后照默认的回，用来看一件事做完以后的样子。
@@ -104,6 +103,7 @@
 
     /// 接管系统两种默认会话配置，之后创建的会话都不会访问真实网络。
     static func install() {
+      UIPreviewMode.clearCaches()
       for (original, replacement) in [
         (#selector(getter: URLSessionConfiguration.default), #selector(URLSessionConfiguration.uiPreviewDefault)),
         (#selector(getter: URLSessionConfiguration.ephemeral), #selector(URLSessionConfiguration.uiPreviewEphemeral)),
@@ -141,7 +141,7 @@
       let reply = request.endpoint == nil
         ? UIPreviewEmby.reply(to: request) : UIPreviewMoviePilot.reply(to: request)
       if let reply { return reply }
-      Logger.warning("[UI 预览] 没有准备这个接口的回包：\(request.method) \(request.url.absoluteString)")
+      UIPreviewReport.problem("没有准备这个接口的回包：\(request.method) \(request.url.absoluteString)")
       return .http(404, "Not Found")
     }
   }
@@ -196,8 +196,6 @@
         whileActive { $0.urlProtocol(self, didFailWithError: URLError(code, userInfo: [NSLocalizedDescriptionKey: text])) }
       case .never, .afterFirst, .onlyFirst, .cutOff:
         break
-      case .delayed(let seconds, let next):
-        after(seconds) { self.send(next, for: request) }
       }
     }
 
@@ -236,10 +234,9 @@
     private func send(_ data: Data, _ bounds: Range<Int>, readable: Double) {
       let end = Self.end(of: data, readable: readable)
       guard bounds.upperBound > end, !Self.isIndex(bounds, of: data) else { return finish(with: data.subdata(in: bounds)) }
-      whileActive {
-        $0.urlProtocol(self, didLoad: data.subdata(in: bounds.lowerBound..<end))
-        $0.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
-      }
+      whileActive { $0.urlProtocol(self, didLoad: data.subdata(in: bounds.lowerBound..<end)) }
+      // 紧接着报错，系统会把刚给的数据一起丢掉。
+      after(1) { self.whileActive { $0.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost)) } }
     }
 
     private static func end(of data: Data, readable: Double) -> Int { Int(Double(data.count) * readable) }

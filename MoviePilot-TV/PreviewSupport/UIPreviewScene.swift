@@ -16,28 +16,32 @@
       case status = "状态"
       case settings = "设置"
       case sheets = "面板"
+      /// 截图脚本按这个名字找，清单在 `UIPreviewDocs.swift`。
+      case docs = "文档配图"
     }
 
-    enum Opening {
+    indirect enum Opening {
       /// 停在 App 自己决定的第一个画面。
       case launch
       case tab(ContentViewModel.Tab)
-      case settings(SystemSettingsPage)
       case page((ImageNavigationCoordinator) -> Void)
       case accountForm(AccountSignInView.Mode)
       case play((PlaybackCoordinator) -> Void)
-      case sheet((APIService) -> AnyView)
+      /// 面板和它底下的画面。
+      case sheet(over: Opening = .tab(.home), (APIService) -> AnyView)
     }
 
-    let id: String
-    let group: Group
-    let title: String
+    private(set) var id: String
+    private(set) var group: Group
+    private(set) var title: String
+    /// 文档配图属于文档的哪一章。
+    private(set) var chapter = ""
     let opening: Opening
     /// 依次登录，最后一个是当前账号。
     let accounts: [String]
     let overrides: [UIPreviewOverride]
     /// 打开以后再替用户点的几步。
-    let steps: [UIPreviewStep]
+    private(set) var steps: [UIPreviewStep]
     /// 登录之后、重新打开之前要改的本机设置。
     let prepare: (AccountDataScope) -> Void
     /// 登录后又退出的账号，打开时要重新输入密码。
@@ -68,6 +72,14 @@
     func withBrokenKeychain() -> Self {
       var scene = self
       scene.isKeychainBroken = true
+      return scene
+    }
+
+    /// 同一个画面换个编号，给文档配图用。
+    func figure(_ name: String, _ caption: String, chapter: String, then more: [UIPreviewStep]) -> Self {
+      var scene = self
+      (scene.id, scene.group, scene.title, scene.chapter) = ("doc." + name, .docs, caption, chapter)
+      scene.steps += more
       return scene
     }
 

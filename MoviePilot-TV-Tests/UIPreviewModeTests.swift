@@ -12,9 +12,19 @@ final class UIPreviewModeTests: XCTestCase {
     XCTAssertFalse(protocols.contains { $0 == UIPreviewURLProtocol.self })
   }
 
+  /// 文档配图从场景里挑，写错场景编号时一取清单就停下。
   func testSceneIDsAreUnique() {
-    let ids = UIPreviewScene.all.map(\.id)
+    let ids = UIPreviewScene.catalog.map(\.id)
     XCTAssertEqual(Set(ids).count, ids.count)
+  }
+
+  /// 首页、详情页、订阅和收藏都按同一份入库和进度说话。
+  func testLibraryProgressIsPossible() throws {
+    for id in UIPreviewLibrary.inLibrary { XCTAssertNotNil(UIPreviewLibrary.title(id), "\(id)") }
+    for (id, episode) in UIPreviewLibrary.watching {
+      let title = try XCTUnwrap(UIPreviewLibrary.title(id))
+      XCTAssertLessThanOrEqual(episode.1, UIPreviewLibrary.episodesInLibrary(title, season: episode.0), title.title)
+    }
   }
 
   /// 二级页的参数由正式模型解码，字段改名或类型变化时在这里就能发现。
