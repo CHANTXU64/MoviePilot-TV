@@ -42,6 +42,11 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
     didSet { if runsClock != oldValue { syncClock() } }
   }
 
+  /// 设置里的「聚焦增强显示」。
+  var emphasizesFocus = true {
+    didSet { if emphasizesFocus != oldValue { reconfigureVisibleCells() } }
+  }
+
   /// 不把安全区告诉格子：节目单有意铺到屏幕底部，否则最下面一行的内容会被安全区挤扁。
   private final class EdgeToEdgeCollectionView: UICollectionView {
     nonisolated deinit {}
@@ -560,6 +565,7 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
   }
 
   private func configure(_ cell: UICollectionViewCell, at indexPath: IndexPath) {
+    (cell as? LiveGuideFocusCell)?.emphasizesFocus = emphasizesFocus
     switch cell {
     case let cell as LiveGuideProgramCell:
       guard indexPath.section < rows.count, indexPath.item < rows[indexPath.section].cells.count else { return }
@@ -608,6 +614,7 @@ struct LiveGuideContainer: UIViewControllerRepresentable {
   let onShowDetails: (LiveTVChannel, LiveTVProgram?) -> Void
   let onShowReplay: (LiveTVChannel) -> Void
   let onConfirmStop: (LiveTVRecordingStop) -> Void
+  var focusEmphasis = FocusEmphasisSetting()
 
   final class Coordinator {
     nonisolated deinit {}
@@ -639,6 +646,7 @@ struct LiveGuideContainer: UIViewControllerRepresentable {
     coordinator.onShowReplay = onShowReplay
     coordinator.onConfirmStop = onConfirmStop
     controller.runsClock = isActive
+    controller.emphasizesFocus = focusEmphasis.isActive
     if coordinator.returnCount != returnCount {
       coordinator.returnCount = returnCount
       controller.prepareForReturnFromPlayer()

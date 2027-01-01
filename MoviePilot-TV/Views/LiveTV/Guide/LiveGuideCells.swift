@@ -5,9 +5,10 @@
 //
 // 修改（CHANTXU64，2026-12）：
 // - 格子改用 UIKit 直接画：短节目多的时候一屏有两百多个格子，每个都托管一份 SwiftUI 太重。
-// - 聚焦统一为白底黑字；加上分类格子；台标用 Kingfisher 加载。
+// - 聚焦效果和 App 里的文字卡片一致；加上分类格子；台标用 Kingfisher 加载。
 
 import Kingfisher
+import SwiftUI
 import UIKit
 
 /// 节目单页面显示的时间。
@@ -46,20 +47,33 @@ enum LiveTVTimeText {
   }
 }
 
-/// 圆角底色随焦点变化的格子；子类在 `updateColors` 里改自己的文字颜色。
+/// 圆角底色随焦点变化的格子，聚焦时和 App 里的文字卡片（`TextCardFocusAppearance`）一样提亮、描白边、略微变大。
 class LiveGuideFocusCell: UICollectionViewCell {
   nonisolated deinit {}
 
-  let plate = UIView()
-  let titleLabel = UILabel()
-  var restingFill = UIColor.white.withAlphaComponent(0.08) { didSet { updateColors() } }
+  /// 文字卡片聚焦时 30% 白叠在页面底色上的颜色。用不透明的，当前时间线不会从字后面透出来。
+  private static let focusedFill = UIColor(red: 0.37, green: 0.38, blue: 0.41, alpha: 1)
+  /// 底色块离格子边的距离，相邻格子之间留出缝。聚焦时撑满整格。
+  private static let plateInsets = UIEdgeInsets(top: 4, left: 2, bottom: 4, right: 2)
 
-  /// 底色块离格子边的距离，相邻格子之间留出缝。
-  class var plateInsets: UIEdgeInsets { UIEdgeInsets(top: 4, left: 2, bottom: 4, right: 2) }
+  let titleLabel = UILabel()
+  var restingFill = UIColor.white.withAlphaComponent(TextCardFocusAppearance.fillOpacity) {
+    didSet { updateFill() }
+  }
+  /// 「聚焦增强显示」，关掉后聚焦时不描边。
+  var emphasizesFocus = true { didSet { if emphasizesFocus != oldValue { updateRing() } } }
+  /// 左边滚出屏幕的宽度。
+  var hiddenWidth: CGFloat = 0 { didSet { if hiddenWidth != oldValue { setNeedsLayout() } } }
+
+  private let plate = UIView()
+  /// 一屏有两百多个格子，第一次聚焦时才加。
+  private var ring: LiveGuideFocusRing?
+
+  /// 没聚焦时底色块露在屏幕里的部分。文字按它排，聚焦时不跟着动。
+  var plateArea: CGRect { visiblePart(of: contentView.bounds.inset(by: Self.plateInsets)) }
 
   override init(frame: CGRect) {
     super.init(frame: frame)
-    plate.layer.cornerRadius = 12
     plate.layer.cornerCurve = .continuous
     contentView.addSubview(plate)
     contentView.clipsToBounds = true
@@ -68,7 +82,8 @@ class LiveGuideFocusCell: UICollectionViewCell {
     titleLabel.numberOfLines = 2
     isAccessibilityElement = true
     accessibilityTraits = .button
-    updateColors()
+    titleLabel.textColor = .white
+    updateFill()
   }
 
   @available(*, unavailable)
@@ -76,17 +91,75 @@ class LiveGuideFocusCell: UICollectionViewCell {
 
   override func layoutSubviews() {
     super.layoutSubviews()
-    plate.frame = contentView.bounds.inset(by: Self.plateInsets)
+    layoutPlate()
   }
 
   override func didUpdateFocus(in context: UIFocusUpdateContext, with coordinator: UIFocusAnimationCoordinator) {
     super.didUpdateFocus(in: context, with: coordinator)
-    coordinator.addCoordinatedAnimations { self.updateColors() }
+    if isFocused, ring == nil {
+      let ring = LiveGuideFocusRing(frame: plate.bounds)
+      ring.alpha = 0
+      ring.radius = plate.layer.cornerRadius
+      plate.addSubview(ring)
+      ring.layoutIfNeeded()
+      self.ring = ring
+    }
+    coordinator.addCoordinatedAnimations {
+      self.updateFill()
+      self.updateRing()
+      self.layoutPlate()
+      self.ring?.layoutIfNeeded()
+    }
   }
 
-  func updateColors() {
-    plate.backgroundColor = isFocused ? .white : restingFill
-    titleLabel.textColor = isFocused ? .black : .white
+  private func layoutPlate() {
+    plate.frame = isFocused ? visiblePart(of: contentView.bounds) : plateArea
+    let radius = min(TextCardFocusAppearance.cornerRadius, plate.bounds.width / 2, plate.bounds.height / 2)
+    plate.layer.cornerRadius = radius
+    ring?.radius = radius
+    ring?.frame = plate.bounds
+  }
+
+  private func visiblePart(of rect: CGRect) -> CGRect {
+    let hidden = min(rect.width, max(0, hiddenWidth - rect.minX))
+    return CGRect(x: rect.minX + hidden, y: rect.minY, width: rect.width - hidden, height: rect.height)
+  }
+
+  private func updateFill() { plate.backgroundColor = isFocused ? Self.focusedFill : restingFill }
+
+  private func updateRing() { ring?.alpha = isFocused && emphasizesFocus ? 1 : 0 }
+}
+
+/// 和 `focusEmphasisRing` 一样的描边：外圈白，内侧一条黑色细线。
+private final class LiveGuideFocusRing: UIView {
+  nonisolated deinit {}
+
+  private let innerLine = UIView()
+  var radius: CGFloat = 0 {
+    didSet {
+      layer.cornerRadius = radius
+      innerLine.layer.cornerRadius = max(0, radius - FocusEmphasis.lineWidth)
+    }
+  }
+
+  override init(frame: CGRect) {
+    super.init(frame: frame)
+    isUserInteractionEnabled = false
+    layer.cornerCurve = .continuous
+    layer.borderWidth = FocusEmphasis.lineWidth
+    layer.borderColor = UIColor.white.cgColor
+    innerLine.layer.cornerCurve = .continuous
+    innerLine.layer.borderWidth = FocusEmphasis.innerLineWidth
+    innerLine.layer.borderColor = UIColor.black.withAlphaComponent(FocusEmphasis.innerLineOpacity).cgColor
+    addSubview(innerLine)
+  }
+
+  @available(*, unavailable)
+  required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+  override func layoutSubviews() {
+    super.layoutSubviews()
+    innerLine.frame = bounds.insetBy(dx: FocusEmphasis.lineWidth, dy: FocusEmphasis.lineWidth)
   }
 }
 
@@ -97,11 +170,8 @@ final class LiveGuideProgramCell: LiveGuideFocusCell {
   /// 短节目的格子放不下字，留空，看上面的信息条。
   private static let minimumTitleWidth: CGFloat = 56
   private static let markSize: CGFloat = 14
-  private var isGap = false
   /// 会录或正在录的节目，名字前有个红点。
   private let recordMark = UIView()
-  /// 左边滚出屏幕的宽度。
-  var hiddenWidth: CGFloat = 0 { didSet { if hiddenWidth != oldValue { setNeedsLayout() } } }
 
   override init(frame: CGRect) {
     super.init(frame: frame)
@@ -112,23 +182,21 @@ final class LiveGuideProgramCell: LiveGuideFocusCell {
   }
 
   func configure(_ entry: LiveGuideCell, isAiring: Bool, isRecording: Bool) {
-    isGap = entry.program == nil
+    let isGap = entry.program == nil
     if recordMark.isHidden == isRecording {
       recordMark.isHidden = !isRecording
       setNeedsLayout()
     }
     titleLabel.text = entry.program?.title ?? "暂无节目信息"
-    restingFill = .white.withAlphaComponent(isGap ? 0.04 : isAiring ? 0.2 : 0.08)
+    titleLabel.textColor = .white.withAlphaComponent(isGap ? 0.4 : 1)
+    restingFill = .white.withAlphaComponent(isGap ? 0.04 : isAiring ? 0.16 : TextCardFocusAppearance.fillOpacity)
     accessibilityLabel = entry.program.map { "\($0.title)，\(LiveTVTimeText.range($0))\(isRecording ? "，录制" : "")" }
       ?? "暂无节目信息"
   }
 
   override func layoutSubviews() {
     super.layoutSubviews()
-    var area = plate.frame
-    let hidden = min(area.width, max(0, hiddenWidth - area.minX))
-    area.origin.x += hidden
-    area.size.width -= hidden
+    let area = plateArea
     let markWidth = recordMark.isHidden ? 0 : Self.markSize + 10
     let inset: CGFloat = area.width < 115 ? 7 : 14
     let isWideEnough = area.width >= Self.minimumTitleWidth + inset * 2 + markWidth
@@ -141,11 +209,6 @@ final class LiveGuideProgramCell: LiveGuideFocusCell {
     titleLabel.frame = isWideEnough ? title : .zero
     titleLabel.isHidden = !isWideEnough
   }
-
-  override func updateColors() {
-    super.updateColors()
-    if isGap, !isFocused { titleLabel.textColor = .white.withAlphaComponent(0.4) }
-  }
 }
 
 final class LiveGuideChannelCell: LiveGuideFocusCell {
@@ -154,7 +217,6 @@ final class LiveGuideChannelCell: LiveGuideFocusCell {
   static let reuseID = "LiveGuideChannelCell"
   private static let logoSize = CGSize(width: 84, height: 56)
 
-  /// 台标多是给深色背景做的，聚焦后底色变白也一直垫着深色。
   private let logoPlate = UIView()
   private let logoView = UIImageView()
   private let fallback = UILabel()
@@ -163,7 +225,8 @@ final class LiveGuideChannelCell: LiveGuideFocusCell {
 
   override init(frame: CGRect) {
     super.init(frame: frame)
-    logoPlate.backgroundColor = UIColor(red: 0.13, green: 0.17, blue: 0.22, alpha: 1)
+    restingFill = .clear
+    logoPlate.backgroundColor = LiveTVLogo.plateColor
     fallback.textAlignment = .center
     fallback.font = .systemFont(ofSize: 25, weight: .semibold)
     fallback.textColor = .white.withAlphaComponent(0.86)
@@ -174,10 +237,10 @@ final class LiveGuideChannelCell: LiveGuideFocusCell {
     logoView.contentMode = .scaleAspectFit
     logoView.tintColor = .white.withAlphaComponent(0.4)
     favoriteView.contentMode = .scaleAspectFit
+    favoriteView.tintColor = .systemRed
     logoPlate.addSubview(logoView)
     contentView.addSubview(logoPlate)
     contentView.addSubview(favoriteView)
-    updateColors()
   }
 
   func configure(_ channel: LiveTVChannel, isFavorite: Bool) {
@@ -203,7 +266,8 @@ final class LiveGuideChannelCell: LiveGuideFocusCell {
 
   override func layoutSubviews() {
     super.layoutSubviews()
-    let area = plate.frame.insetBy(dx: 14, dy: 0)
+    let plate = plateArea
+    let area = plate.insetBy(dx: 14, dy: 0)
     logoPlate.frame = CGRect(
       x: area.minX, y: area.midY - Self.logoSize.height / 2, width: Self.logoSize.width, height: Self.logoSize.height)
     logoView.frame = logoPlate.bounds.insetBy(dx: 6, dy: 6)
@@ -212,13 +276,8 @@ final class LiveGuideChannelCell: LiveGuideFocusCell {
     favoriteView.frame = CGRect(x: area.maxX - favoriteWidth, y: area.midY - 12, width: favoriteWidth, height: 24)
     let titleX = logoPlate.frame.maxX + 14
     titleLabel.frame = CGRect(
-      x: titleX, y: plate.frame.minY + 4, width: max(0, favoriteView.frame.minX - titleX - (favoriteWidth > 0 ? 8 : 0)),
-      height: plate.frame.height - 8)
-  }
-
-  override func updateColors() {
-    super.updateColors()
-    favoriteView.tintColor = isFocused ? .black : .systemRed
+      x: titleX, y: plate.minY + 4, width: max(0, favoriteView.frame.minX - titleX - (favoriteWidth > 0 ? 8 : 0)),
+      height: plate.height - 8)
   }
 }
 
@@ -234,14 +293,14 @@ final class LiveGuideCategoryCell: LiveGuideFocusCell {
 
   func configure(_ title: String, isCurrent: Bool) {
     titleLabel.text = title
-    restingFill = isCurrent ? .white.withAlphaComponent(0.2) : .clear
+    restingFill = isCurrent ? .white.withAlphaComponent(0.16) : .clear
     accessibilityLabel = title
     accessibilityTraits = isCurrent ? [.button, .selected] : .button
   }
 
   override func layoutSubviews() {
     super.layoutSubviews()
-    titleLabel.frame = plate.frame.insetBy(dx: 18, dy: 0)
+    titleLabel.frame = plateArea.insetBy(dx: 18, dy: 0)
   }
 }
 

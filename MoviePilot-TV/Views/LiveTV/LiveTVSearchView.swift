@@ -31,7 +31,7 @@ struct LiveTVSearchView: View {
               LiveTVSearchCard(channel: channel, program: store.program(on: channel.id, at: context.date))
             }
           }
-          .buttonStyle(.card)
+          .buttonStyle(TextCardButtonStyle(emphasizesFocus: true))
         }
       }
       .padding(.vertical, 40)

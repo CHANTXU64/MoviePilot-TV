@@ -3,6 +3,9 @@ import SwiftUI
 
 /// 台标。多数台标是给深色背景做的，固定垫深色底，聚焦成白底时也看得清。
 struct LiveTVLogo: View {
+  /// 底块的颜色，节目单里的台标也用它。
+  static let plateColor = UIColor(white: 0.16, alpha: 1)
+
   let url: URL?
   let size: CGSize
   var name: String?
@@ -41,7 +44,7 @@ struct LiveTVLogo: View {
       .padding(inset ?? size.height * 0.1)
       .frame(width: size.width, height: size.height)
       .background(
-        Color(red: 0.13, green: 0.17, blue: 0.22),
+        Color(uiColor: Self.plateColor),
         in: RoundedRectangle(cornerRadius: cornerRadius ?? size.height * 0.14, style: .continuous))
       .accessibilityHidden(true)
   }

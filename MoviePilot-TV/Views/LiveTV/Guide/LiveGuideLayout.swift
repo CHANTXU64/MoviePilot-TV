@@ -83,7 +83,7 @@ final class LiveGuideLayout: UICollectionViewLayout {
       forDecorationViewOfKind: Self.slotLineKind, with: IndexPath(item: slot, section: 0))
     attributes.frame = CGRect(
       x: CGFloat(slot) * LiveGuideMetrics.slotWidth, y: 0, width: 1, height: contentHeight)
-    attributes.zIndex = -1
+    attributes.zIndex = -2
     return attributes
   }
 
@@ -92,7 +92,8 @@ final class LiveGuideLayout: UICollectionViewLayout {
     let attributes = UICollectionViewLayoutAttributes(
       forDecorationViewOfKind: Self.nowLineKind, with: IndexPath(item: 0, section: 0))
     attributes.frame = CGRect(x: nowX - 1, y: 0, width: 2, height: contentHeight)
-    attributes.zIndex = 3
+    // 放在格子后面，不压住节目名。
+    attributes.zIndex = -1
     return attributes
   }
 }
