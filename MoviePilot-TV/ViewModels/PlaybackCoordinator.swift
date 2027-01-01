@@ -2930,6 +2930,16 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   // MARK: - 播放
 
+  private var accountTrackStore: TrackMemoryStore {
+    apiService.map { TrackMemoryStore(accountData: $0.accountData) } ?? .disabled
+  }
+
+  /// 复用播放作用域与播放器界面，生命周期和备用线路由预告片页面管理。
+  func trailerSession(for plan: TrailerPlan, route: PlaybackRoute, origin: TrailerPlan.Origin) -> PlaybackSession {
+    PlaybackSession(prepared: plan.prepare(route, origin: origin), startPosition: 0, reporter: reporter,
+      trackStore: accountTrackStore, startup: PlaybackStartup(requested: .now))
+  }
+
   private func start(
     _ prepared: PreparedPlayback, target: PlaybackTarget, requested: ContinuousClock.Instant,
     prewarm: PlaybackPrewarmState?
@@ -2941,7 +2951,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     }
     let session = PlaybackSession(
       prepared: prepared, startPosition: prepared.resumePosition ?? 0, reporter: reporter,
-      trackStore: apiService.map { TrackMemoryStore(accountData: $0.accountData) } ?? .disabled,
+      trackStore: accountTrackStore,
       versionStore: scope.versionStore,
       startup: PlaybackStartup(requested: requested, prewarm: prewarm))
     session.bindingNotice = { [weak self] connection in

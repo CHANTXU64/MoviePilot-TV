@@ -334,7 +334,8 @@ final class PlaybackSession: Identifiable {
 
   private func registerSecrets(_ payload: PlaybackPayload) {
     let previous = registeredLogSecrets
-    registeredLogSecrets = PlaybackEngineLog.register(secretsIn: payload, routeKind: currentRoute.kind)
+    registeredLogSecrets = PlaybackEngineLog.register(
+      secretsIn: payload, routeKind: currentRoute.kind, redactPath: connection is TrailerConnection)
     PlaybackEngineLog.unregister(previous)
   }
 
@@ -433,11 +434,17 @@ final class PlaybackSession: Identifiable {
     trackStore.rememberVideoScale(scale, for: identity.key, serverKey: identity.serverKey)
   }
 
+  var trackSettings: TrackSettings {
+    var settings = trackStore.settings
+    if connection is TrailerConnection { settings.audio = .automatic }
+    return settings
+  }
+
   private func trackSelection(forMainTitle: Bool) -> TrackSelectionPolicy {
     let identity = forMainTitle ? mainTrackIdentity : nil
     return TrackSelectionPolicy(
       source: forMainTitle && prepared.stream.discAttempt?.independent != true ? mediaSource : nil,
-      settings: trackStore.settings,
+      settings: trackSettings,
       memory: trackStore.memory(for: identity?.key, serverKey: identity?.serverKey),
       originalLanguage: prepared.moviePilot?.originalLanguage,
       hasDiscImageRoute: prepared.stream.allRoutes.contains {

@@ -802,6 +802,7 @@ final class AetherPlayer {
   /// 初始选轨已结束，包括指定轨道不可用、已回退的情况。
   var didConfirmInitialTracks: Bool { active.didConfirmInitialTracks }
   @ObservationIgnored private let engine = AetherEngine()
+  @ObservationIgnored private weak var trailerCaptions: TrailerCaptions?
   private let upscaleSupported: Bool
   @ObservationIgnored weak var routeCredentials: (any PlaybackRouteCredentials)?
   @ObservationIgnored var subtitleFiles: PlaybackSubtitleFiles?
@@ -996,6 +997,13 @@ final class AetherPlayer {
   /// 收播放位置（约每秒 10 次）。
   func observePosition(_ handler: @escaping @MainActor (Double) -> Void) -> AnyCancellable {
     positions.sink { handler($0) }
+  }
+
+  func bindTrailerCaptions(_ captions: TrailerCaptions) -> AnyCancellable {
+    trailerCaptions = captions
+    return engine.$currentAVPlayerItem.sink { [weak captions] item in
+      captions?.attach(to: item)
+    }
   }
 
   private func emit(_ event: Event) {
@@ -1474,6 +1482,10 @@ final class AetherPlayer {
   /// 「每次跳转落点补读 15 秒」的角色，也不是零成本。刚拖到负值的头几句仍可能要等读器追上。
   func setSubtitleDelay(_ seconds: Double) {
     let clamped = min(max(seconds, -Self.subtitleOffsetLimit), Self.subtitleOffsetLimit)
+    if let trailerCaptions, !trailerCaptions.usesNative {
+      trailerCaptions.setDelay(clamped)
+      return
+    }
     subtitles.delay = clamped
 
     let advance = clamped < 0 ? Self.subtitleOffsetLimit : 0
@@ -2103,6 +2115,12 @@ final class AetherPlayer {
     refreshASSSubtitleRendering()
   }
 
+  /// 预告片的 HLS 轨道可能晚于载入完成。沿用正片的语言、强制轨和默认轨规则。
+  func selectNativeTrailerSubtitle() {
+    guard trailerCaptions?.usesNative == true, active.isReturned else { return }
+    applySubtitle(.automatic(excluding: []), on: engine)
+  }
+
   /// 跳到 `seconds`，等跳转落定（或被拒、卡住、被取代）后返回是否成功。一次只等一个跳转。
   func seek(to seconds: Double, discChapterID: Int? = nil) async -> Bool {
     #if TESTING
@@ -2251,10 +2269,7 @@ final class AetherPlayer {
         time, status: player.status, hasFirstFrame: player.active.hasFirstFrame,
         isSeeking: player.active.isSeeking, isBuffering: engine.isBuffering)
     }
-    receive(engine.clock.$sourceTime) { player, time in
-      player.latestSourceTime = time
-      player.subtitles.update(time: time)
-    }
+    receive(engine.clock.$sourceTime) { $0.sourceTimeDidChange($1) }
     receive(signals.subtitleCues) { player, cues in
       player.latestSubtitleCues = cues
       if !cues.isEmpty { player.hasOverlaySubtitleDelivery = true }
@@ -2299,6 +2314,7 @@ final class AetherPlayer {
     }
     receive(signals.activeSubtitleTrackIndex ?? engine.$activeSubtitleTrackIndex.eraseToAnyPublisher()) { [weak engine] player, id in
       guard let engine else { return }
+      if player.trailerCaptions != nil { player.scheduleUpdate() }
       if let id, !player.active.deferredSubtitles.isEmpty {
         if let menu = player.active.registrations.first(where: { $0.value.engineID == id })?.key {
           player.subtitleTrackDidChange(menu, on: engine)
@@ -2363,6 +2379,13 @@ final class AetherPlayer {
   func audioDeliveryDidChange(_ delivery: AudioDelivery) {
     let dropped = delivery == .droppedNoPipeline
     if presentation.hasDroppedAudio != dropped { presentation.hasDroppedAudio = dropped }
+  }
+
+  /// 跳转时画面可能仍停在上一帧，字幕跟随引擎的片源时钟。
+  func sourceTimeDidChange(_ time: Double) {
+    latestSourceTime = time
+    subtitles.update(time: time)
+    trailerCaptions?.update(time: time)
   }
 
   /// 跳转目标照常给进度条。引擎可能先发布 deferred 目标再发「开始」，观看记录从请求发出时就开始等。
@@ -2480,6 +2503,8 @@ final class AetherPlayer {
       active.reloadState = nil
       setSubtitleDelay(reload.subtitleDelay)
       applySubtitle(reload.subtitle, on: engine)
+    } else if trailerCaptions?.usesNative == false {
+      closeSubtitles(on: engine)
     } else if case .automatic = active.subtitleIntent {
       applySubtitle(active.subtitleIntent, on: engine)
     }

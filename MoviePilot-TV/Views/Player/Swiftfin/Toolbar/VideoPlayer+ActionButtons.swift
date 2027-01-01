@@ -46,13 +46,13 @@ extension VideoPlayer.PlaybackControls.Toolbar {
             if !mediaSession.playbackState.showsAudioButton {
                 filteredButtons.removeAll(equalTo: .audio)
             }
-            if !mediaSession.playbackState.showsSubtitleButton {
+            if !mediaSession.showsSubtitleButton {
                 filteredButtons.removeAll(equalTo: .subtitles)
             }
             if mediaSession.enginePlayer.audioTracks.isEmpty {
                 filteredButtons.removeAll(equalTo: .audioOffset)
             }
-            if mediaSession.enginePlayer.subtitleTracks.isEmpty {
+            if mediaSession.subtitleAdjustment == nil {
                 filteredButtons.removeAll(equalTo: .subtitleOffset)
             }
 
