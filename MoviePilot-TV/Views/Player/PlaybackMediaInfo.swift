@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 
 /// 「媒体信息」面板显示的内容，读一次播放器得到一份。
-/// 都是写好的文字：每秒读一次，文字没变时整份相等，界面不重算。读不到的项为 nil，界面不显示那一项。
+/// 都是写好的文字：每秒读一次，文字没变时整份相等，界面不重算。不适用的项为 nil，等待采样的读数用「—」占位。
 nonisolated struct PlaybackMediaInfo: Equatable {
   struct Video: Equatable {
     /// 清晰度和动态范围，如「4K 杜比视界」。
@@ -94,6 +94,7 @@ nonisolated struct PlaybackMediaInfo: Equatable {
 
   var waitingForReadings: Self {
     var info = self
+    if bitrate != nil { info.bitrate = "—" }
     if downloadSpeed != nil { info.downloadSpeed = "—" }
     if localThroughput != nil { info.localThroughput = "—" }
     return info
@@ -137,15 +138,19 @@ nonisolated struct PlaybackMediaInfo: Equatable {
 
 nonisolated extension PlaybackMediaInfo {
   @MainActor mutating func setTransfer(
-    route: VideoRoute, transfer: Transfer, readerBytes: Int64? = nil, cachedBytes: Int64?,
-    hits: UInt64?, misses: UInt64?
+    route: VideoRoute, isNetworkSource: Bool, transfer: Transfer, readerBytes: Int64? = nil,
+    cachedBytes: Int64?, hits: UInt64?, misses: UInt64?, at time: ContinuousClock.Instant = .now
   ) {
-    let rates = transfer.rates(for: route)
-    let bytesFetched = readerBytes ?? transfer.bytesFetched(for: route)
-    downloadSpeed = bytesFetched != nil || route == .remoteBypass ? Self.bitrate(rates.download) ?? "—" : nil
+    // 引擎就绪和首份采样可以分开发生，按取流方式决定哪些行适用。
+    let hasCache = route == .loopback || route == .software
+    let hasDownload = isNetworkSource && (hasCache || route == .remoteBypass)
+    let rates = transfer.rates(for: route, at: time)
+    let readerTotal = route == .remoteBypass ? nil : readerBytes
+    let bytesFetched = readerTotal ?? transfer.bytesFetched(for: route)
+    downloadSpeed = hasDownload ? Self.bitrate(rates.download) ?? "—" : nil
     localThroughput = route == .loopback ? Self.bitrate(rates.local) ?? "—" : nil
-    sourceBytes = bytesFetched.flatMap { $0 > 0 ? $0.formattedBytes() : nil }
-    cacheSize = cachedBytes.flatMap { $0 >= 0 ? $0.formattedBytes() : nil }
+    sourceBytes = hasDownload ? bytesFetched.flatMap { $0 > 0 ? $0.formattedBytes() : nil } ?? "—" : nil
+    cacheSize = hasCache ? cachedBytes.flatMap { $0 >= 0 ? $0.formattedBytes() : nil } ?? "—" : nil
     cacheHits = nil
     if route == .software, let hits, let misses, hits <= UInt64.max - misses, hits + misses > 0 {
       cacheHits = "跳转命中 \(hits)/\(hits + misses)"

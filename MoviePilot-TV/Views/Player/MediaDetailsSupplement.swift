@@ -193,23 +193,20 @@ struct MediaDetailsFullContent: View {
   }
 
   var body: some View {
-    let video = Self.videoRows(info)
-    let live = Self.liveRows(info)
-    // 七行恰好用满简介海报高度，三栏用相同行距让文字基线对齐。
-    let spacing: CGFloat = max(video.count, live.count) > 6 ? 0 : 4
     HStack(alignment: .top, spacing: 40) {
-      column(video, spacing: spacing)
+      column(Self.videoRows(info))
         .frame(width: Self.videoColumnWidth)
-      column(Self.audioRows(info), spacing: spacing)
-      column(live, spacing: spacing)
+      column(Self.audioRows(info))
+      column(Self.liveRows(info))
         .frame(width: Self.liveColumnWidth)
     }
     .font(.caption)
     .monospacedDigit()
   }
 
-  private func column(_ rows: [Row], spacing: CGFloat) -> some View {
-    Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 20, verticalSpacing: spacing) {
+  private func column(_ rows: [Row]) -> some View {
+    // 三栏都按七行预留的空间排版，某一栏增加读数时不移动其他栏。
+    Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 20, verticalSpacing: 0) {
       ForEach(rows) { row in
         GridRow {
           Text(row.title)

@@ -681,7 +681,7 @@ final class ProtectedVideoReaderTests: XCTestCase {
     for _ in 0..<500 where !player.isPlaybackReady { try await Task.sleep(for: .milliseconds(20)) }
     XCTAssertTrue(player.isPlaybackReady)
     XCTAssertEqual(player.audioTracks.count, 2)
-    XCTAssertNotNil(player.readMediaInfo()?.sourceBytes, "自定义读取器的源端字节数应传给媒体信息面板")
+    XCTAssertNotEqual(try XCTUnwrap(player.readMediaInfo()?.sourceBytes), "—", "自定义读取器的源端字节数应传给媒体信息面板")
     XCTAssertNotNil(player.readMediaInfo()?.downloadSpeed)
     let sought = await player.seek(to: 2)
     XCTAssertTrue(sought)
@@ -1179,9 +1179,11 @@ extension ProtectedVideoReaderTests {
     XCTAssertNil(failure)
     XCTAssertTrue(player.isPlaybackReady)
     XCTAssertGreaterThanOrEqual(calls.all.count, 2)
-    for _ in 0..<100 where player.readMediaInfo()?.sourceBytes == nil { try await Task.sleep(for: .milliseconds(20)) }
+    for _ in 0..<100 where (player.readMediaInfo()?.sourceBytes ?? "—") == "—" {
+      try await Task.sleep(for: .milliseconds(20))
+    }
     let info = try XCTUnwrap(player.readMediaInfo())
-    XCTAssertNotNil(info.sourceBytes, "断线恢复后仍能读到主片源累计字节")
+    XCTAssertNotEqual(try XCTUnwrap(info.sourceBytes), "—", "断线恢复后仍能读到主片源累计字节")
     XCTAssertNotNil(info.downloadSpeed)
     if protected {
       XCTAssertEqual(lines.filter { $0.contains("片源中断，正在重连") }.count, 1)

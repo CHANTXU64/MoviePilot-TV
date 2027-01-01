@@ -510,7 +510,7 @@ final class AetherPlayer {
       options.ewaLanczos = EWALanczosSettings()
     }
     options.upscaleYieldsToAtmos = upscaling && tuning.preferAtmos
-    if let url = payload.url, let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme) {
+    if let url = payload.url, payload.isNetworkSource {
       if payload.firstByteTimeout != nil || payload.sizeProbeTimeout != nil {
         let defaults = options.sourceOpenPolicy
         options.sourceOpenPolicy = .init(
@@ -2194,10 +2194,10 @@ final class AetherPlayer {
         player.active.transfer = .init()
         return
       }
-      let bytes = player.active.payload?.url?.isFileURL == true
-        ? nil : player.active.readerBytes ?? telemetry.demuxerBytesFetched
+      let bytes = player.active.payload?.isNetworkSource == true
+        ? player.active.readerBytes ?? telemetry.demuxerBytesFetched : nil
       player.active.transfer.record(
-        route: player.engine.videoRoute, sourceBytes: bytes, playerBytes: telemetry.networkTransferredBytes)
+        route: player.active.videoRoute, sourceBytes: bytes, playerBytes: telemetry.networkTransferredBytes)
     }
     receive(signals.maxSupportedRate) { player, limit in
       let minimum = Self.defaultRates.lowerBound
@@ -2689,7 +2689,7 @@ final class AetherPlayer {
 
   /// 片源参数和播放状况，界面显示时每秒读一次。没就绪时为 nil：引擎还停在上一条目或正在重建，读数不属于当前画面。
   func readMediaInfo() -> PlaybackMediaInfo? {
-    guard isPlaybackReady else { return nil }
+    guard isPlaybackReady, active.hasVideoRoute, let payload = active.payload else { return nil }
     typealias Info = PlaybackMediaInfo
     var info = Info()
 
@@ -2734,19 +2734,23 @@ final class AetherPlayer {
     info.subtitleTrackCount = subtitleTracks.count
 
     let telemetry = engine.liveTelemetry
-    info.bitrate = Info.bitrate(telemetry?.instantBitrateMbps.map { $0 * 1_000_000 })
+    if active.videoRoute != .audio {
+      info.bitrate = Info.bitrate(telemetry?.instantBitrateMbps.map { $0 * 1_000_000 }) ?? "—"
+      info.droppedFrames = telemetry?.droppedFrameCount.map { "\($0)" } ?? "—"
+    }
     info.buffered = Info.buffered(until: engine.clock.bufferedPosition, from: engine.clock.currentTime)
     info.setTransfer(
-      route: engine.videoRoute, transfer: active.transfer, readerBytes: active.readerBytes, cachedBytes: telemetry?.cachedBytes,
-      hits: telemetry?.softwareCacheSeekHits, misses: telemetry?.softwareCacheSeekMisses)
-    info.droppedFrames = telemetry?.droppedFrameCount.map { "\($0)" }
+      route: active.videoRoute, isNetworkSource: payload.isNetworkSource, transfer: active.transfer,
+      readerBytes: active.readerBytes, cachedBytes: telemetry?.cachedBytes, hits: telemetry?.softwareCacheSeekHits,
+      misses: telemetry?.softwareCacheSeekMisses)
     info.memory = Info.memory(Info.memoryFootprint())
     return info
   }
 
   #if TESTING
     var engineAudioDelayForTesting: Double { engine.audioDelaySeconds }
-    var sampledSourceBytesForTesting: Int64? { active.transfer.bytesFetched(for: engine.videoRoute) }
+    var hasTelemetryForTesting: Bool { engine.liveTelemetry != nil }
+    var sampledSourceBytesForTesting: Int64? { active.transfer.bytesFetched(for: active.videoRoute) }
 
     /// 模拟引擎重建管线时清空激活字幕轨，保留用户的字幕选择。
     func clearEngineSubtitleForTesting() { engine.clearSubtitle() }

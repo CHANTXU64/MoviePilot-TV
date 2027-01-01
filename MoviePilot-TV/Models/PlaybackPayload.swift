@@ -46,6 +46,14 @@ nonisolated struct PlaybackPayload: Sendable, Equatable {
     return nil
   }
 
+  /// MoviePilot 蓝光目录经网络分段读取，没有单一的视频 URL。
+  var isNetworkSource: Bool {
+    switch media {
+    case .url(let url, _): ["http", "https"].contains(url.scheme?.lowercased() ?? "")
+    case .discDirectory: true
+    }
+  }
+
   /// 服务器可能只在容器或最终选中的线路地址上标明播放列表。
   static func isPlaylist(container: String?, url: URL? = nil) -> Bool {
     ["m3u8", "m3u", "hls"].contains(container?.lowercased() ?? "")

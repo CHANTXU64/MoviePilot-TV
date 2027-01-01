@@ -1,3 +1,4 @@
+import struct AetherEngine.LoadOptions
 import Combine
 import Observation
 import SwiftUI
@@ -3614,6 +3615,23 @@ extension AccountSwitchingTests {
     }.value
     let sample = try XCTUnwrap(BluRayPlaybackTests.sampleDiscFiles()["bdmv/stream/00001.m2ts"]?.bytes)
     XCTAssertEqual(result, sample.subdata(in: offset..<(offset + 188)), "\(String(describing: directory.failure.error))")
+  }
+
+  func testNetworkReadAheadForMoviePilotDiscDirectory() async throws {
+    let manager = launch()
+    defer { manager.current.invalidate() }
+    let disc = try await playableMemberDisc(manager)
+    defer { disc.revoke() }
+    let payload = PlaybackPayload(media: .discDirectory(disc), origin: .library(container: "bluray"))
+    XCTAssertNil(payload.url)
+    XCTAssertTrue(payload.isNetworkSource)
+    for (setting, expected): (PlaybackTuning.ReadAhead, Int?) in [(.automatic, nil), (.tenMinutes, 150)] {
+      let options = AetherPlayer.makeLoadOptions(payload: payload, preferences: .init(), matchContentEnabled: false,
+        tuning: .init(readAhead: setting))
+      XCTAssertEqual(options.forwardBufferSegments, expected)
+      XCTAssertTrue(options.vodStartsPromptly)
+      XCTAssertNil(options.sessionCacheByteBudget)
+    }
   }
 
   func testMemberDiscFullWindowContinuesWithOneValidationAndSeekChecksAgain() async throws {
