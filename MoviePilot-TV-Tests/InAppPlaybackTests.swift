@@ -10,6 +10,7 @@ import Combine
 import CoreGraphics
 import Network
 import Observation
+import os
 import SwiftUI
 import XCTest
 
@@ -21382,6 +21383,68 @@ extension PlaybackCoordinatorTests {
       guessedTarget.libraryJumpSnapshot?.isConfirmedByNavigation, false,
       "按片名识别的作品可能是另一部同名作品，卡片链接要等详情页核对")
     XCTAssertEqual(guessedTarget.libraryItemHint, MediaServerItemRef(itemID: "800", server: "a", origin: origin))
+  }
+
+  func testLatestPollingReconcilesFavoritesAndEmbyLinksWithoutRefreshingUnchangedMenu() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let key = PlaybackPreferences.moviePilotOnlyKey
+    let previous = UserDefaults.standard.object(forKey: key)
+    UserDefaults.standard.set(false, forKey: key)
+    defer { UserDefaults.standard.set(previous, forKey: key) }
+    configureBinding(Self.validBinding, version: "v3.4.0")
+    let api = makeSessionOwnedPlaybackService()
+    defer { api.invalidate() }
+    let home = HomeViewModel(apiService: api)
+    let favorites = api.sessionScope.favorites
+    func poll(favorite: Bool, tmdb: String) async {
+      PlaybackURLProtocol.stub.configure {
+        $0.mediaDetails["/api/v1/mediaserver/latest"] =
+          #"[{"id":"m1","item_id":"m1","server_id":"srv","server_type":"emby","type":"电影","title":"测试电影","favorite":\#(favorite)}]"#
+        $0.items["\(Self.lan)|m1"] = Self.movie(id: "m1", tmdb: tmdb)
+      }
+      await home.refreshData(includeContinueWatching: false)
+      await home.waitForLatestLinksForTesting()
+    }
+
+    await poll(favorite: true, tmdb: "222")
+    let item = try XCTUnwrap(home.latestMedia.first)
+    let card = LibraryCardFocus(item: item, server: "emby", origin: home.mediaServerDestination(named: "emby"))
+    let target = try XCTUnwrap(card.favoriteTarget(using: api))
+    XCTAssertEqual(home.libraryLink(for: item, server: "emby")?.tmdbID, 222)
+    // 已在详情页读取过的收藏才会随列表回包核对。
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaDetails["/api/v1/mediaserver/favorites/status"] = #"{"success":true,"data":true}"#
+    }
+    await favorites.refresh(target)
+    XCTAssertEqual(favorites.status(of: target), .known(true))
+
+    let reads = embyItemReadCount()
+    let before = ContinuousClock.now
+    var homeChanges = 0
+    let observation = home.objectWillChange.sink { homeChanges += 1 }
+    defer { observation.cancel() }
+    let menuChanged = OSAllocatedUnfairLock(initialState: false)
+    let title = withObservationTracking {
+      favorites.presentation(of: target, listed: item.favorite)?.title
+    } onChange: {
+      menuChanged.withLock { $0 = true }
+    }
+    XCTAssertEqual(title, "取消收藏")
+    await poll(favorite: true, tmdb: "222")
+    XCTAssertGreaterThan(embyItemReadCount(), reads)
+    XCTAssertTrue(favorites.conflictsWithList(target, listed: false, requestedAt: before), "同值回包仍应更新收藏核对时间")
+    XCTAssertEqual(homeChanges, 0)
+    XCTAssertFalse(menuChanged.withLock { $0 })
+
+    await poll(favorite: true, tmdb: "333")
+    XCTAssertGreaterThan(homeChanges, 0)
+    XCTAssertEqual(home.libraryLink(for: item, server: "emby")?.tmdbID, 333)
+    XCTAssertFalse(menuChanged.withLock { $0 })
+
+    await poll(favorite: false, tmdb: "333")
+    XCTAssertTrue(menuChanged.withLock { $0 })
+    XCTAssertEqual(favorites.presentation(of: target, listed: item.favorite)?.title, "收藏")
+    XCTAssertEqual(home.latestMedia.first?.favorite, false)
   }
 
   /// 读列表时一起读好的结果：确认与否和现读一致，按下时不再读条目。

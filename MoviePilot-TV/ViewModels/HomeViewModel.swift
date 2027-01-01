@@ -86,6 +86,9 @@ class HomeViewModel: ObservableObject {
   var inAppPlayableServers: Set<String> { mediaCatalog?.playableNames ?? [] }
   private let cardResolver: LibraryCardResolver
   private var libraryLinksTask: Task<Void, Never>?
+  #if TESTING
+    func waitForLatestLinksForTesting() async { await libraryLinksTask?.value }
+  #endif
   /// 「最近添加」里海报读不出来的条目改用的 TMDB 海报，键见 `itemKey`。
   private var posterFallbacks = ImageFallbackStore<PosterRequestIdentity>()
   /// 「继续观看」里剧照读不出来的条目改用的 TMDB 背景图（详情页同一张），键见 `itemKey`。
@@ -239,7 +242,7 @@ class HomeViewModel: ObservableObject {
     await refreshData()
 
     guard !Task.isCancelled else { return }
-    isLoading = false
+    publishIfChanged(\.isLoading, false)
   }
 
   /// 刷新首页数据：两个板块并发、各自发布结果，互不阻塞。
