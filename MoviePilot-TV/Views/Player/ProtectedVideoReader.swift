@@ -9,13 +9,17 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
 
   /// 主播放和辅助指针共用一轮认证。状态只在 Source.condition 内访问。
   private final class AuthorizationWait: @unchecked Sendable {
-    let deadline = Date().addingTimeInterval(MediaServerHTTP.videoAuthorizationTimeout)
+    let deadline: Date
     private let offset: Int64
     private var task: Task<Void, Never>?
     var active = false
     private var finishedAt: Date?
 
-    init(offset: Int64) { self.offset = offset }
+    init(offset: Int64, trial: Bool) {
+      self.offset = offset
+      // 试看遇到已轮换的旧票时要能等完同一轮提前续期。
+      deadline = Date().addingTimeInterval(trial ? TrialStream.renewalLead + 5 : MediaServerHTTP.videoAuthorizationTimeout)
+    }
     deinit { task?.cancel() }
 
     var finished: Bool { finishedAt != nil }
@@ -156,7 +160,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
     case cancelled
   }
 
-  /// 已经收到数据的读指针才原位恢复。退避和等待重连响应共用预算，保留最后一次请求的时间。
+  /// 试看从第一个 Range 就能按已知长度重试，普通播放须先收到数据。退避和重连共用预算。
   private struct Recovery {
     static let delays: [TimeInterval] = [0, 0.5, 1, 2, 2.5, 3]
     static let budget: TimeInterval = 10
@@ -256,7 +260,18 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
   private var buffer = Data()
   private var suspended = false
   struct TrialWait: Equatable, Sendable {
-    enum Reason: String, Sendable { case pending, moving, gone }
+    enum Reason: String, Sendable {
+      case pending, moving, qbMoving, gone
+
+      init?(response: HTTPURLResponse) {
+        switch (response.statusCode, response.value(forHTTPHeaderField: "X-Trial-State")) {
+        case (410, "gone"): self = .gone
+        case (503, "pending"): self = .pending
+        case (503, "moving"): self = response.value(forHTTPHeaderField: "X-Trial-Move") == "qb" ? .qbMoving : .moving
+        default: return nil
+        }
+      }
+    }
     let reason: Reason
     let offset: Int64
     let began: ContinuousClock.Instant
@@ -478,7 +493,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
   }
 
   private func reconnect(retryAfter: Date? = nil) -> Bool {
-    guard receivedData, seekable, position + Int64(buffer.count) != length,
+    guard (receivedData && seekable) || source.trialLength != nil, position + Int64(buffer.count) != length,
       let after = recovery.next(retryAfter: retryAfter) else { return false }
     state = .reconnecting(after: after)
     condition.broadcast()
@@ -562,7 +577,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
         } else if let renew = source.refused {
           // 与下一次读取共用同一把锁，迟到的 401 可直接使用新头。若新头又被撤销，加入真正的续期。
           let wait = source.renewal.flatMap { $0.reusable(at: requestStart) ? $0 : nil }
-            ?? AuthorizationWait(offset: requestStart)
+            ?? AuthorizationWait(offset: requestStart, trial: source.trialLength != nil)
           source.renewal = wait
           wait.join(sent: sent, current: sent == headers, condition: condition, renew: renew)
           state = .renewing(sent: sent, wait)
@@ -726,10 +741,6 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
     return false
   }
 
-  private static func trialReason(_ response: HTTPURLResponse) -> TrialWait.Reason? {
-    response.value(forHTTPHeaderField: "X-Trial-State").flatMap(TrialWait.Reason.init(rawValue:))
-  }
-
   private func validatedRange(_ http: HTTPURLResponse, startingAt start: Int64) -> (last: Int64, total: Int64)? {
     guard http.statusCode == 206, let range = http.value(forHTTPHeaderField: "Content-Range"),
       let fields = range.wholeMatch(of: /(?i:bytes) (\d+)-(\d+)\/(\d+)/),
@@ -752,8 +763,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
         if probingRange { finishRangeCheck() } else { fail(.sourceOpenFailed) }
         return false
       }
-      if source.trialLength != nil, let reason = Self.trialReason(http),
-        http.statusCode == (reason == .gone ? 410 : 503) {
+      if source.trialLength != nil, let reason = TrialWait.Reason(response: http) {
         // 已标识的缺块和搬移不是网关故障，不进入通用重试、告警或失败回调。
         traces[dataTask.taskIdentifier] = nil
         guard readRole == PlaybackSourceSample.protectedRead else {
@@ -762,7 +772,12 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
           stop()
           return false
         }
-        waiting = TrialWait(reason: reason, offset: position, began: waiting?.began ?? .now)
+        // 票据已经通过本轮认证。长时间缺块或搬移期间可能还会轮换下一张票。
+        retriedAuthorization = false
+        recovery = Recovery()
+        reconnecting = false
+        let began = waiting.flatMap { $0.reason == reason ? $0.began : nil } ?? .now
+        waiting = TrialWait(reason: reason, offset: position, began: began)
         let now = Date()
         let retry = APIService.retryDate(http) ?? now.addingTimeInterval(1)
         state = .waitingForTrial(until: max(now.addingTimeInterval(0.25), retry))
@@ -811,14 +826,18 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
         fail(.sourceFabricatesRanges)
         return false
       default:
-        waiting = nil
         source.window = nil
-        if [502, 503, 504].contains(http.statusCode), reconnect(retryAfter: APIService.retryDate(http)) {
+        let retryable = [502, 503, 504].contains(http.statusCode)
+          || (source.trialLength != nil && [408, 429].contains(http.statusCode))
+        if retryable, source.trialLength == nil || http.value(forHTTPHeaderField: "X-Trial-State") == nil,
+          reconnect(retryAfter: APIService.retryDate(http)) {
           return false
         }
         if http.statusCode == 401, !retriedAuthorization, let sentHeaders, source.refused != nil, let url = http.url,
           MediaServerBaseURL.Origin(url) == MediaServerBaseURL.Origin(source.url) {
           // 旧请求迟到的 401 只重读，不挑战刚换好的凭据。重试仍被拒绝时交给播放器。
+          // 试看换票有独立时限，不能被之前的网络重连截短。
+          if source.trialLength != nil { recovery = Recovery() }
           retriedAuthorization = true
           state = .renewing(sent: sentHeaders, nil)
           return false

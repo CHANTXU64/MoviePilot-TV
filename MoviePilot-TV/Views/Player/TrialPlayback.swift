@@ -11,6 +11,11 @@ final class TrialPlayback {
 
   let player = AetherPlayer()
   private var stream: TrialStream
+  private let selection: TrackSelectionPolicy
+  private var reopening: (anchor: Int64, settings: AetherPlayer.RestartSettings)?
+  private var lastResumeMS: Int64?
+  private var prebufferSeconds = 3
+  private var duration: Double = 0
   private var registeredSecrets: [String] = []
   private(set) var state = State.opening
   private(set) var paused = false
@@ -47,8 +52,15 @@ final class TrialPlayback {
   private var stopped = false
   private var running = false
 
-  init(stream: TrialStream) {
+  init(stream: TrialStream, trackStore: TrackMemoryStore = .disabled) {
     self.stream = stream
+    // 只读取当前账号的默认设置。试看文件不绑定正式片源，也不写回作品的选轨记忆。
+    selection = TrackSelectionPolicy(settings: trackStore.settings)
+  }
+
+  var waitingForTransfer: Bool {
+    guard !paused, !stopped, player.trialRead == nil else { return false }
+    return state == .waiting || (state == .opening && !player.hasFirstFrame && player.trialWait != nil)
   }
 
   var surface: some View {
@@ -95,7 +107,7 @@ final class TrialPlayback {
       PlaybackEngineLog.unregister(registeredSecrets)
       registeredSecrets.removeAll()
     }
-    player.load(stream.payload, startTime: nil, selection: .init(), autoplay: !paused)
+    player.load(stream.payload, startTime: nil, selection: selection, autoplay: !paused)
     do {
       while !stopped {
         try await Task.sleep(for: .milliseconds(100))
@@ -103,14 +115,23 @@ final class TrialPlayback {
         if player.status == .failed { state = .failed; return }
         if player.status == .ended { state = .ended; return }
         if !player.hasFirstFrame {
-          if relocation == nil, let wait = player.trialWait, wait.reason == .pending,
-            wait.began.duration(to: .now) > .seconds(12) {
-            state = .failed
-            return
+          if !paused, let wait = player.trialWait, player.trialRead == nil {
+            let elapsed = wait.began.duration(to: .now)
+            if let reopening, elapsed >= .seconds(6) {
+              // 重开时解封装可能需要另一片，始终回到上一次真实出画的位置。
+              try await waitOutsidePlayer(at: wait.offset, anchor: reopening.anchor, settings: reopening.settings)
+            } else if reopening == nil, relocation == nil, wait.reason == .pending, elapsed > .seconds(12) {
+              state = .failed
+              return
+            }
           }
           continue
         }
-        if state == .opening { state = .playing }
+        if player.duration.isFinite, player.duration > 0 { duration = player.duration }
+        if state == .opening {
+          reopening = nil
+          state = .playing
+        }
         guard !paused, !player.isSeeking else { lastPicture = nil; continue }
         guard let clock = player.trialClock else { continue }
         let picture = Int64((clock.picture * 1000).rounded(.down))
@@ -182,7 +203,7 @@ final class TrialPlayback {
     heldForGap = false
     state = .verifying
     player.setTrialMuted(true)
-    player.load(stream.payload, startTime: Double(target) / 1000, selection: .init(), restarting: settings)
+    player.load(stream.payload, startTime: Double(target) / 1000, selection: selection, restarting: settings)
     let started = ContinuousClock.now
     while started.duration(to: .now) < .seconds(8) {
       try await Task.sleep(for: .milliseconds(50))
@@ -203,26 +224,49 @@ final class TrialPlayback {
   }
 
   /// 单字节探测可能恰好遇到提前续期。已换票时直接重读，否则和主读取共用一次续期。
-  func probeDelay(at offset: Int64) async throws -> TimeInterval? {
-    let sent = stream.ticket
+  func probeDelay(at offset: Int64, minimum: Int64 = 1) async throws -> TimeInterval? {
     let observe: @MainActor @Sendable (ProtectedVideoReader.TrialWait.Reason) -> Void = { [weak self] reason in
       self?.probeWait = .init(reason: reason, offset: offset, began: .now)
     }
+    var challenged = false
     do {
-      return try await stream.retryDelay(at: offset, onWait: observe)
-    } catch let error as URLError where error.code == .userAuthenticationRequired {
-      try Task.checkCancellation()
-      guard !stopped, player.trialRead == nil else { return nil }
-      if stream.ticket == sent { await player.trialRenewal?(["X-Trial-Ticket": sent]) }
-      try Task.checkCancellation()
-      guard !stopped, player.trialRead == nil else { return nil }
-      guard stream.ticket != sent else { throw error }
-      return try await stream.retryDelay(at: offset, onWait: observe)
+      return try await TrialStream.retry(for: 30) { timeout in
+        guard !stopped, player.trialRead == nil else { return nil }
+        let sent = stream.ticket
+        do {
+          return try await stream.retryDelay(at: offset, minimum: minimum, timeout: timeout, onWait: observe)
+        } catch let error as URLError where error.code == .userAuthenticationRequired && !challenged {
+          try Task.checkCancellation()
+          guard !stopped, player.trialRead == nil else { return nil }
+          if stream.ticket == sent { await player.trialRenewal?(["X-Trial-Ticket": sent]) }
+          try Task.checkCancellation()
+          guard !stopped, player.trialRead == nil else { return nil }
+          guard stream.ticket != sent else { throw error }
+          challenged = true
+          return try await stream.retryDelay(at: offset, minimum: minimum, timeout: timeout, onWait: observe)
+        }
+      }
+    } catch {
+      guard player.trialRead == nil else { return nil }
+      throw error
     }
+  }
+
+  /// 按平均码率估算连续下载量，短时间反复断供时逐步增加。临近片尾只等剩下的字节。
+  private func prebuffer(at offset: Int64, anchor: Int64) -> Int64 {
+    if let previous = lastResumeMS, anchor >= previous, anchor - previous < 10_000 {
+      prebufferSeconds = min(8, prebufferSeconds + 2)
+    } else {
+      prebufferSeconds = 3
+    }
+    lastResumeMS = anchor
+    let bytes = duration > 0 ? Double(stream.size) / duration * Double(prebufferSeconds) : Double(1 << 20)
+    return min(stream.size - offset, max(1, Int64(min(bytes.rounded(.up), Double(32 << 20)))))
   }
 
   private func waitOutsidePlayer(at offset: Int64, anchor: Int64, settings: AetherPlayer.RestartSettings) async throws {
     heldForGap = false
+    let minimum = prebuffer(at: offset, anchor: anchor)
     probeWait = player.trialWait
     player.stop(keepsDisplayMode: true)
     state = .waiting
@@ -234,23 +278,18 @@ final class TrialPlayback {
         try await Task.sleep(for: .milliseconds(200))
         continue
       }
-      var delay: TimeInterval?
-      if player.trialRead == nil {
-        do {
-          delay = try await probeDelay(at: offset)
-        } catch {
-          guard player.trialRead != nil else { throw error }
-        }
-      }
+      let delay = try await probeDelay(at: offset, minimum: minimum)
       try Task.checkCancellation()
       guard !stopped else { return }
       if let delay, player.trialRead == nil {
         try await Task.sleep(for: .seconds(delay))
         continue
       }
+      guard !paused else { continue }
+      reopening = (anchor, settings)
       state = .opening
       player.setTrialMuted(false)
-      player.load(stream.payload, startTime: Double(anchor) / 1000, selection: .init(),
+      player.load(stream.payload, startTime: Double(anchor) / 1000, selection: selection,
         autoplay: !paused, restarting: settings)
       return
     }

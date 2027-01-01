@@ -4646,6 +4646,36 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }
   }
 
+  func testTrialRenewalReusesRequestAfterTimeoutAndUnavailableButStopsOnDenial() async throws {
+    try await withService { api, _, _, _ in
+      api.settingsForTesting?.BACKEND_VERSION = "v3.4.1"
+      let target = TrialStreamClient.Target(history_id: 2, subscription_id: 81, created_at: FakeMoviePilot.subscribedAt,
+        media_source: "themoviedb", media_id: "91", season: 2, episode: 5, episode_group: nil, downloader: "fixture-client")
+      let offer = TrialStreamClient.Offer(key: "episode", target: target, source: "fixture-src", size: 9000,
+        credential: api.session.credentialID, snapshot: api.sessionSnapshot())
+      let lease = try await TrialStreamClient.open(api, offer: offer)
+      let session = TrialTicketSession(api: api, offer: offer, lease: lease)
+      let player = TrialPlayback(stream: lease.stream)
+      defer { player.stop(); session.cancel() }
+      backend.failRenewals([0, 503])
+      try await session.refresh(player)
+      XCTAssertEqual(session.lease.stream.ticket, "rotated")
+      XCTAssertEqual(backend.renewalRequests.count, 3)
+      XCTAssertEqual(Set(backend.renewalRequests).count, 1)
+      for status in [401, 403] {
+        let before = backend.renewalRequests.count
+        backend.failRenewals([status])
+        do {
+          try await session.refresh(player)
+          XCTFail("登录失效后不能继续续期")
+        } catch {
+          XCTAssertEqual(backend.renewalRequests.count, before + 1)
+        }
+      }
+      XCTAssertEqual(Set(backend.renewalRequests).count, 3)
+    }
+  }
+
   func testVisiblePageFollowsTheDownloadEveryFewSecondsAndTheBackgroundSlower() async throws {
     // 搜索、整理和入库状态在页面上快速推进，离开页面后继续确认入库。
     let sleeper = ScriptedSleeper(polls: [
@@ -5224,6 +5254,10 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   private var omitsBatchIDOnSearch = false
   private var requests: [String] = []
   private var allRequests: [String] = []
+  private var renewalFailures: [Int] = []
+  private var renewalIDs: [String] = []
+  var renewalRequests: [String] { lock.withLock { renewalIDs } }
+  func failRenewals(_ errors: [Int]) { lock.withLock { renewalFailures = errors } }
   private var deniesTrialPlugin = false
   func rejectTrialPlugin() { lock.withLock { deniesTrialPlugin = true } }
   private var scheduled: [String] = []
@@ -5361,6 +5395,8 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       requests = []
       allRequests = []
       deniesTrialPlugin = false
+      renewalFailures = []
+      renewalIDs = []
       authorizations = [:]
       scheduled = []
       totalRequests = 0
@@ -5648,6 +5684,14 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
     case ("POST", "plugin/TrialStream/open"):
       let value = try body(request)
       let renewing = value["session_id"] as? String == "session"
+      if renewing {
+        if let id = value["request_id"] as? String { renewalIDs.append(id) }
+        if !renewalFailures.isEmpty {
+          let code = renewalFailures.removeFirst()
+          if code == 0 { throw URLError(.timedOut) }
+          throw FakeHTTPStatus(code: code, detail: "临时不可用")
+        }
+      }
       return ["source_id": "fixture-src", "size_bytes": 9000, "session_id": "session", "video_stream_index": 0,
         "ticket": renewing ? "rotated" : "initial", "expires_at": Int(Date().timeIntervalSince1970) + 300] as [String: Any]
     case ("GET", "user/current") where searchProbeStatus != nil:

@@ -101,7 +101,7 @@ struct TrialPlayerView: View {
       let first = try await TrialStreamClient.open(api, offer: offer)
       try Task.checkCancellation()
       guard !exited, service.streamOffer(offer.key) == offer, phase == .active else { end(); return }
-      let current = TrialPlayback(stream: first.stream)
+      let current = TrialPlayback(stream: first.stream, trackStore: TrackMemoryStore(accountData: api.accountData))
       playback = current
       let session = TrialTicketSession(api: api, offer: offer, lease: first)
       tickets = session

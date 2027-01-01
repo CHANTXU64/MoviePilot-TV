@@ -2587,7 +2587,7 @@ struct SystemView: View {
     case .episodeTrialRule:
       return "试看一集时使用的站点、规则组和下载设置。"
     case .trialStreaming:
-      return "需要 MP 端的 TV 边下边播插件。仅用于本人新建的 qB 单集任务，自动跳过小缺口。长按重新检查。"
+      return "需要在 MoviePilot 安装「边下边播」插件。仅支持自己新发起、用 qBittorrent 下载的单集试看。小段缺失会自动跳过，缺失较多时等待下载。开启后可长按重新检查。"
     case .mediaSourceSelection:
       return pageDescription(for: .mediaSourceSelection)
     case .siteSelection:

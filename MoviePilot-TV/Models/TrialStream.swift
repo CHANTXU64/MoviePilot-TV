@@ -2,6 +2,7 @@ import Foundation
 
 /// 一次已核实的打开回执。端点来自 TV 上配置的插件根地址，不接受服务端返回的任意 URL。
 nonisolated struct TrialStream: Sendable {
+  static let renewalLead: TimeInterval = 45
   let endpoint: URL
   let sourceID: String
   let ticket: String
@@ -65,12 +66,42 @@ nonisolated struct TrialStream: Sendable {
     return URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
   }()
 
+  /// 只用于同一张票的续期和原位探测。认证拒绝、错误范围和内容不符都直接交给调用方。
+  @MainActor static func retry<T>(for seconds: TimeInterval,
+    _ operation: (TimeInterval) async throws -> T) async throws -> T {
+    let deadline = ContinuousClock.now.advanced(by: .seconds(seconds))
+    var attempt = 0
+    while true {
+      try Task.checkCancellation()
+      let remaining = ContinuousClock.now.duration(to: deadline)
+      guard remaining > .zero else { throw URLError(.timedOut) }
+      let timeout = Double(remaining.components.seconds) + Double(remaining.components.attoseconds) / 1e18
+      do { return try await operation(min(5, timeout)) }
+      catch {
+        try Task.checkCancellation()
+        var delay = DiscError.retryDelay(attempt + 1)
+        if case APIError.httpStatus(let status, _, let after) = error {
+          guard [408, 429, 502, 503, 504].contains(status) else { throw error }
+          if let after {
+            let wait = after.timeIntervalSinceNow
+            guard wait < timeout else { throw error }
+            if wait > 0 { delay = max(delay, .seconds(wait)) }
+          }
+        } else if !DiscError.transientNetwork(error) { throw error }
+        let wake = ContinuousClock.now.advanced(by: delay)
+        guard wake < deadline else { throw error }
+        attempt += 1
+        try await Task.sleep(until: wake, clock: .continuous)
+      }
+    }
+  }
+
   /// 旧读取器已退役后，只探测原缺失的一个字节。禁止从下一段取数冒充补齐。
-  func retryDelay(at offset: Int64,
+  func retryDelay(at offset: Int64, minimum: Int64 = 1, timeout: TimeInterval = 5,
     onWait: @MainActor @Sendable (ProtectedVideoReader.TrialWait.Reason) -> Void = { _ in }
   ) async throws -> TimeInterval? {
     guard offset >= 0, offset < size else { throw URLError(.badURL) }
-    var request = URLRequest(url: endpoint.appendingPathComponent("stream"), timeoutInterval: 5)
+    var request = URLRequest(url: endpoint.appendingPathComponent("stream"), timeoutInterval: timeout)
     request.setValue(ticket, forHTTPHeaderField: "X-Trial-Ticket")
     request.setValue("bytes=\(offset)-\(offset)", forHTTPHeaderField: "Range")
     request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
@@ -78,16 +109,14 @@ nonisolated struct TrialStream: Sendable {
     defer { bytes.task.cancel() }
     guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
     if http.statusCode == 401 { throw URLError(.userAuthenticationRequired) }
-    if http.statusCode == 410, http.value(forHTTPHeaderField: "X-Trial-State") == "gone" {
-      await onWait(.gone)
-      return 1
-    }
-    if http.statusCode == 503, let state = http.value(forHTTPHeaderField: "X-Trial-State"),
-      state == "pending" || state == "moving" {
-      await onWait(state == "moving" ? .moving : .pending)
+    if let reason = ProtectedVideoReader.TrialWait.Reason(response: http) {
+      await onWait(reason)
       let seconds = APIService.retryDate(http)?.timeIntervalSinceNow ?? 1
       guard seconds <= 300 else { throw URLError(.badServerResponse) }
       return max(0.25, seconds)
+    }
+    if http.statusCode != 206, http.value(forHTTPHeaderField: "X-Trial-State") == nil {
+      throw APIError.httpStatus(statusCode: http.statusCode, message: nil, retryAfter: APIService.retryDate(http))
     }
     guard http.statusCode == 206, http.expectedContentLength == 1,
       http.value(forHTTPHeaderField: "Content-Range") == "bytes \(offset)-\(offset)/\(size)",
@@ -95,6 +124,14 @@ nonisolated struct TrialStream: Sendable {
     else { throw URLError(.badServerResponse) }
     var iterator = bytes.makeAsyncIterator()
     guard try await iterator.next() != nil else { throw URLError(.cannotDecodeContentData) }
+    // 连续长度仅作何时重开的提示。实际读取仍由插件逐片校验，老插件沿用单字节判断。
+    if let raw = http.value(forHTTPHeaderField: "X-Trial-Contiguous-Bytes") {
+      guard let ready = Int64(raw), ready >= 0, ready <= size - offset else { throw URLError(.badServerResponse) }
+      if ready < min(minimum, size - offset) {
+        await onWait(.pending)
+        return 1
+      }
+    }
     return nil
   }
 

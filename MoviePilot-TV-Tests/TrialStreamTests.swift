@@ -20,7 +20,10 @@ private nonisolated final class TrialFixture: Sendable {
   let reason: String
   let resumeMS: Int64?
 
-  init(_ data: Data, missing: Range<Int>, reason: String = "pending", resumeMS: Int64? = nil) {
+  let ttl: Int
+
+  init(_ data: Data, missing: Range<Int>, reason: String = "pending", resumeMS: Int64? = nil, ttl: Int = 300) {
+    self.ttl = ttl
     self.data = data
     self.reason = reason
     self.resumeMS = resumeMS
@@ -41,7 +44,7 @@ private nonisolated final class TrialFixture: Sendable {
         !request.lowercased().contains("x-trial-ticket") else { return response("403 Forbidden") }
       let json = "Content-Type: application/json\r\n"
       if request.hasPrefix("POST \(api)plugin/TrialStream/open ") {
-        let receipt = #"{"source_id":"sample","session_id":"session","ticket":"fixture-ticket","video_stream_index":0,"size_bytes":\#(data.count),"expires_at":\#(Int(Date().timeIntervalSince1970)+300),"handoff":true}"#
+        let receipt = #"{"source_id":"sample","session_id":"session","ticket":"fixture-ticket","video_stream_index":0,"size_bytes":\#(data.count),"expires_at":\#(Int(Date().timeIntervalSince1970)+ttl),"handoff":true}"#
         return response("200 OK", json, Data(receipt.utf8))
       }
       if request.hasPrefix("POST \(api)plugin/TrialStream/handoff ") {
@@ -241,6 +244,158 @@ final class TrialStreamTests: XCTestCase {
     }
     XCTAssertEqual(calls, 2)
     XCTAssertEqual(fixture.requests.count, 3)
+  }
+
+  func testRetiredProbeRecoversFromTemporary503AtSameOffset() async throws {
+    let calls = OSAllocatedUnfairLock(initialState: [String]())
+    let fixture = TrialFixture(Data(0...15), missing: 12..<16)
+    let server = try await PlaybackHTTPFixture.start { request in
+      let count = calls.withLock { $0.append(request); return $0.count }
+      if count == 1 {
+        return Data("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+      }
+      return fixture.respond(request)
+    }
+    defer { server.cancel() }
+    let playback = try TrialPlayback(stream: source(server, size: 16))
+    defer { playback.stop() }
+    let delay = try await playback.probeDelay(at: 4)
+    XCTAssertNil(delay)
+    let requests = calls.withLock { $0 }
+    XCTAssertEqual(requests.count, 2)
+    XCTAssertTrue(requests.allSatisfy { $0.lowercased().contains("range: bytes=4-4") })
+  }
+
+  func testTransferBudgetExcludesBufferedAndPausedTimeButBoundsRepeatedMoves() throws {
+    var budget = TrialTicketSession.TransferBudget()
+    let began = ContinuousClock.now
+    for t in [0, 65, 100] {
+      try budget.update(at: began.advanced(by: .seconds(t)), waiting: false, moving: false)
+    }
+    try budget.update(at: began.advanced(by: .seconds(101)), waiting: true, moving: false)
+    try budget.update(at: began.advanced(by: .seconds(121)), waiting: true, moving: true)
+    try budget.update(at: began.advanced(by: .seconds(241)), waiting: true, moving: false)
+    try budget.update(at: began.advanced(by: .seconds(242)), waiting: false, moving: false)
+    try budget.update(at: began.advanced(by: .seconds(442)), waiting: true, moving: false)
+    XCTAssertThrowsError(try budget.update(at: began.advanced(by: .seconds(452)), waiting: true, moving: false))
+  }
+
+  func testProbeUsesContiguousBytesAndHonorsEndOfFileAndDenial() async throws {
+    let calls = OSAllocatedUnfairLock(initialState: 0)
+    let server = try await PlaybackHTTPFixture.start { _ in
+      let n = calls.withLock { $0 += 1; return $0 }
+      if n == 3 {
+        return Data("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+      }
+      let hint = n == 1 ? 1 : 12
+      return Data("HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nContent-Range: bytes 4-4/16\r\nX-Trial-Contiguous-Bytes: \(hint)\r\nConnection: close\r\n\r\nx".utf8)
+    }
+    defer { server.cancel() }
+    let playback = try TrialPlayback(stream: source(server, size: 16))
+    defer { playback.stop() }
+    let short = try await playback.probeDelay(at: 4, minimum: 8)
+    XCTAssertNotNil(short)
+    let ready = try await playback.probeDelay(at: 4, minimum: 1000)
+    XCTAssertNil(ready)
+    do {
+      _ = try await playback.probeDelay(at: 4)
+      XCTFail("撤权不重试")
+    } catch APIError.httpStatus(403, _, _) {}
+    XCTAssertEqual(calls.withLock { $0 }, 3)
+  }
+
+  func testTrialRenewalOutlastsTransientRangeFailure() async throws {
+    let requests = OSAllocatedUnfairLock(initialState: [String]())
+    let server = try await PlaybackHTTPFixture.start { request in
+      let attempt = requests.withLock { $0.append(request.lowercased()); return $0.count }
+      if attempt == 1 {
+        return Data("HTTP/1.1 503 Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+      }
+      if request.lowercased().contains("x-trial-ticket: replacement") {
+        return Data("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/1\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx".utf8)
+      }
+      return Data("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+    }
+    defer { server.cancel() }
+    let stream = try source(server, size: 1)
+    let target = OSAllocatedUnfairLock<ProtectedVideoReader?>(initialState: nil)
+    let reader = try ProtectedVideoReader(url: XCTUnwrap(stream.payload.url), headers: stream.payload.headers,
+      probeDisc: false, trialLength: 1) { _ in
+        do { try await Task.sleep(for: .seconds(11)) } catch { return }
+        target.withLock { $0 }?.update(headers: ["X-Trial-Ticket": "replacement"])
+      }
+    target.withLock { $0 = reader }
+    defer { target.withLock { $0 = nil }; reader.retire() }
+    let byte = await Task.detached {
+      var value: UInt8 = 0
+      return reader.read(&value, size: 1) == 1 ? value : nil
+    }.value
+    XCTAssertEqual(byte, 120)
+    XCTAssertNil(reader.failure)
+    let sent = requests.withLock { $0 }
+    XCTAssertEqual(sent.count, 3)
+    XCTAssertTrue(sent.allSatisfy { $0.contains("range: bytes=0-") })
+  }
+
+  func testTrialAuthorizationResetsOnlyAfterAuthenticatedWait() async throws {
+    for reason in ["pending", "moving", ""] {
+      let requests = OSAllocatedUnfairLock(initialState: [String]())
+      let server = try await PlaybackHTTPFixture.start { request in
+        let attempt = requests.withLock { $0.append(request.lowercased()); return $0.count }
+        if attempt == 2, !reason.isEmpty {
+          return Data("HTTP/1.1 503 Waiting\r\nX-Trial-State: \(reason)\r\nX-Trial-Move: qb\r\nRetry-After: 0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+        }
+        if request.lowercased().contains("x-trial-ticket: ticket-2") {
+          return Data("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/1\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx".utf8)
+        }
+        return Data("HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+      }
+      defer { server.cancel() }
+      let stream = try source(server, size: 1)
+      let target = OSAllocatedUnfairLock<ProtectedVideoReader?>(initialState: nil)
+      let reader = try ProtectedVideoReader(url: XCTUnwrap(stream.payload.url), headers: stream.payload.headers,
+        probeDisc: false, trialLength: 1) { sent in
+          let next = sent["X-Trial-Ticket"] == "fixture-ticket" ? "ticket-1" : "ticket-2"
+          target.withLock { $0 }?.update(headers: ["X-Trial-Ticket": next])
+        }
+      target.withLock { $0 = reader }
+      defer { target.withLock { $0 = nil }; reader.retire() }
+      let count = await Task.detached {
+        var byte: UInt8 = 0
+        return reader.read(&byte, size: 1)
+      }.value
+      if reason.isEmpty {
+        XCTAssertEqual(count, -1)
+        XCTAssertEqual(reader.failure?.underlyingCode, 401)
+        XCTAssertEqual(requests.withLock { $0.count }, 2)
+      } else {
+        XCTAssertEqual(count, 1, reason)
+        XCTAssertNil(reader.failure)
+        XCTAssertEqual(requests.withLock { $0.count }, 4)
+      }
+    }
+  }
+
+  func testTrialFirstRangeRecoversFromPlain503WithoutInventingAHole() async throws {
+    let calls = OSAllocatedUnfairLock(initialState: 0)
+    let fixture = TrialFixture(Data(0...15), missing: 12..<16)
+    let server = try await PlaybackHTTPFixture.start { request in
+      if calls.withLock({ $0 += 1; return $0 == 1 }) {
+        return Data("HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+      }
+      return fixture.respond(request)
+    }
+    defer { server.cancel() }
+    let reader = try reader(source(server, size: 16))
+    defer { reader.retire() }
+    let value = await Task.detached {
+      var byte: UInt8 = 99
+      return reader.read(&byte, size: 1) == 1 ? byte : nil
+    }.value
+    XCTAssertEqual(value, 0)
+    XCTAssertNil(reader.failure)
+    XCTAssertNil(reader.trialWait)
+    XCTAssertEqual(calls.withLock { $0 }, 2)
   }
 
   func testPendingAndMovingResumeAtExactByteWithoutPrematureEOF() async throws {
@@ -486,6 +641,48 @@ extension TrialStreamTests {
     XCTAssertNil(playback.player.trialRead)
   }
 
+  func testTransferWaitExcludesPauseAndGivesConfirmedMoveMoreTime() async throws {
+    let persistence = APIServicePersistenceSnapshot.capture()
+    defer { persistence.restore() }
+    for confirmed in [false, true] {
+      let fixture = TrialFixture(Data(repeating: 1, count: 64), missing: 0..<64, reason: "moving")
+      let server = try await PlaybackHTTPFixture.start(responseForRequest: { request in
+        if request.contains("/handoff ") {
+          let body = #"{"state":"waiting"}"#
+          return Data("HTTP/1.1 200 OK\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)".utf8)
+        }
+        if confirmed && request.contains("/stream ") {
+          return Data("HTTP/1.1 503 Moving\r\nX-Trial-State: moving\r\nX-Trial-Move: qb\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+        }
+        return fixture.respond(request)
+      }, beforeClosing: { try? await Task.sleep(for: .milliseconds(100)) })
+      defer { server.cancel() }
+      let target = TrialStreamClient.Target(history_id: 8, subscription_id: 9, created_at: "2026-01-01 10:00:00",
+        media_source: "themoviedb", media_id: "1", season: 1, episode: 4, episode_group: nil, downloader: "fixture")
+      let session = try await openTransfer(port: XCTUnwrap(server.port?.rawValue), target: target,
+        source: "sample", size: 64)
+      let playback = TrialPlayback(stream: session.lease.stream)
+      let task = Task { await playback.run() }
+      defer { session.cancel(); task.cancel(); playback.stop() }
+      for _ in 0..<100 where playback.relocation == nil { try await Task.sleep(for: .milliseconds(25)) }
+      XCTAssertEqual(playback.transferOffset, 0)
+      let began = ContinuousClock.now
+      playback.setPaused(true)
+      try await session.maintain(playback, now: began)
+      try await session.maintain(playback, now: began.advanced(by: .seconds(65)))
+      playback.setPaused(false)
+      try await session.maintain(playback, now: began.advanced(by: .seconds(70)))
+      if confirmed { try await session.maintain(playback, now: began.advanced(by: .seconds(190))) }
+      do {
+        try await session.maintain(playback, now: began.advanced(by: .seconds(confirmed ? 670 : 100)))
+        XCTFail("故障不能无限等待")
+      } catch let error as URLError {
+        XCTAssertEqual(error.code, .fileDoesNotExist)
+      }
+      XCTAssertNil(playback.player.trialRead)
+    }
+  }
+
   func testHandoffLimitsStorage500ToOriginalDeadlineAndRejectsDeniedAccess() async throws {
     let persistence = APIServicePersistenceSnapshot.capture()
     defer { persistence.restore() }
@@ -584,6 +781,79 @@ extension TrialStreamTests {
     XCTAssertNil(playback.player.trialRead)
   }
 
+  func testTransferClockIncludesRenewalButExcludesPauseDuringIt() async throws {
+    let persistence = APIServicePersistenceSnapshot.capture()
+    defer { persistence.restore() }
+    let target = TrialStreamClient.Target(history_id: 8, subscription_id: 9, created_at: "2026-01-01 10:00:00",
+      media_source: "themoviedb", media_id: "1", season: 1, episode: 4, episode_group: nil, downloader: "fixture")
+    for pause in [false, true] {
+      let fixture = TrialFixture(Data(repeating: 1, count: 64), missing: 0..<64, reason: "moving", ttl: 40)
+      let opens = OSAllocatedUnfairLock(initialState: 0)
+      let gate = DispatchSemaphore(value: 0)
+      let server = try await PlaybackHTTPFixture.start(responseForRequest: { request in
+        if request.contains("/open "), opens.withLock({ $0 += 1; return $0 == 3 }) {
+          _ = gate.wait(timeout: .now() + 4)
+        }
+        return fixture.respond(request)
+      }, beforeClosing: { try? await Task.sleep(for: .milliseconds(100)) })
+      defer { gate.signal(); server.cancel() }
+      let session = try await openTransfer(port: XCTUnwrap(server.port?.rawValue), target: target, source: "sample", size: 64)
+      let playback = TrialPlayback(stream: session.lease.stream)
+      let task = Task { await playback.run() }
+      defer { session.cancel(); task.cancel(); playback.stop() }
+      for _ in 0..<100 where playback.relocation == nil { try await Task.sleep(for: .milliseconds(25)) }
+      XCTAssertEqual(playback.relocation, .moving)
+      let began = ContinuousClock.now
+      try await session.maintain(playback, now: began)
+      let pending = Task { try await session.maintain(playback, now: began.advanced(by: .seconds(29))) }
+      defer { pending.cancel() }
+      for _ in 0..<100 where opens.withLock({ $0 }) < 3 { try await Task.sleep(for: .milliseconds(10)) }
+      XCTAssertEqual(opens.withLock { $0 }, 3)
+      if pause { playback.setPaused(true) }
+      try await Task.sleep(for: .milliseconds(1500))
+      if pause { playback.setPaused(false) }
+      gate.signal()
+      if pause {
+        try await pending.value
+        XCTAssertNotNil(playback.player.trialRead)
+      } else {
+        do {
+          try await pending.value
+          XCTFail("续票不能延长未确认搬移的时限")
+        } catch let error as URLError {
+          XCTAssertEqual(error.code, .fileDoesNotExist)
+        }
+        XCTAssertNil(playback.player.trialRead)
+      }
+    }
+  }
+
+  func testRenewalHonors503RetryAfterBeyondRemainingLease() async throws {
+    let persistence = APIServicePersistenceSnapshot.capture()
+    defer { persistence.restore() }
+    let fixture = TrialFixture(Data(repeating: 1, count: 64), missing: 0..<64)
+    let opens = OSAllocatedUnfairLock(initialState: 0)
+    let server = try await PlaybackHTTPFixture.start { request in
+      if request.contains("/open "), opens.withLock({ $0 += 1; return $0 == 2 }) {
+        return Data("HTTP/1.1 503 Unavailable\r\nRetry-After: 1e100\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+      }
+      return fixture.respond(request)
+    }
+    defer { server.cancel() }
+    let target = TrialStreamClient.Target(history_id: 8, subscription_id: 9, created_at: "2026-01-01 10:00:00",
+      media_source: "themoviedb", media_id: "1", season: 1, episode: 4, episode_group: nil, downloader: "fixture")
+    let session = try await openTransfer(port: XCTUnwrap(server.port?.rawValue), target: target, source: "sample", size: 64)
+    let playback = TrialPlayback(stream: session.lease.stream)
+    defer { session.cancel(); playback.stop() }
+    do {
+      try await session.refresh(playback)
+      XCTFail("服务端要求等待超过剩余时限时不能立即重试")
+    } catch APIError.httpStatus(503, _, let after) {
+      XCTAssertNotNil(after)
+    }
+    XCTAssertEqual(opens.withLock { $0 }, 2)
+  }
+
   func testRenewalDetectsMoveBeforeNextRangeAndKeepsPause() async throws {
     let persistence = APIServicePersistenceSnapshot.capture()
     defer { persistence.restore() }
@@ -629,6 +899,63 @@ extension TrialStreamTests {
   func testOverBudgetCandidateWaitsAndDoesNotOverridePause() async throws {
     let (movie, data) = try XCTUnwrap(samples().first { $0.0.name == "head.mp4" })
     try await exercise(movie, data: data, hold: 2, checkPause: true)
+  }
+
+  func testReopenWaitsForContiguousBytesAndSurvivesAnotherLongGapBeforeFrame() async throws {
+    guard ProcessInfo.processInfo.environment["MPTV_TRIAL_LONG"] == "1" else {
+      throw XCTSkip("设置 MPTV_TRIAL_LONG=1 实测重开后的再次断供")
+    }
+    let (movie, data) = try XCTUnwrap(samples().first { $0.0.name == "head.mp4" })
+    let fixture = TrialFixture(data, missing: movie.offset..<(movie.offset + movie.length))
+    struct Progress {
+      var initialProbes = 0
+      var reopenedEarly = false
+      var secondGap: ContinuousClock.Instant?
+      var nextProbes = 0
+    }
+    let progress = OSAllocatedUnfairLock(initialState: Progress())
+    let server = try await PlaybackHTTPFixture.start { request in
+      let raw = fixture.respond(request)
+      guard request.hasPrefix("GET "), raw.starts(with: "HTTP/1.1 206".utf8) else { return raw }
+      guard let range = request.lowercased().split(whereSeparator: \.isNewline)
+        .first(where: { $0.hasPrefix("range: bytes=") }) else { return raw }
+      let parts = range.dropFirst("range: bytes=".count).split(separator: "-").compactMap { Int($0) }
+      let probe = parts.count == 2 && parts[0] == parts[1]
+      return progress.withLock { value in
+        if value.initialProbes < 2 {
+          guard probe, parts[0] == movie.offset else {
+            if value.initialProbes == 1 { value.reopenedEarly = true }
+            return raw
+          }
+          value.initialProbes += 1
+          let hint = value.initialProbes == 1 ? 1 : data.count - movie.offset
+          return Data("HTTP/1.1 206 Partial Content\r\nContent-Length: 1\r\nContent-Range: bytes \(movie.offset)-\(movie.offset)/\(data.count)\r\nX-Trial-Contiguous-Bytes: \(hint)\r\nConnection: close\r\n\r\n".utf8) + data[movie.offset...movie.offset]
+        }
+        if value.secondGap == nil { value.secondGap = .now }
+        if probe { value.nextProbes += 1 }
+        if let began = value.secondGap, began.duration(to: .now) < .seconds(14) {
+          return Data("HTTP/1.1 503 Service Unavailable\r\nX-Trial-State: pending\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+        }
+        return raw
+      }
+    }
+    defer { server.cancel() }
+    let suite = "TrialPreferences.\(UUID())"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let store = TrackMemoryStore(profile: "guest", defaults: defaults)
+    var settings = TrackSettings()
+    settings.audio = .mandarin
+    settings.mode = .off
+    settings.defaultTextStyle = .system("test-profile")
+    XCTAssertTrue(store.saveSettings(settings))
+    try await play(movie, stream: source(server, size: Int64(data.count)), fixture: fixture,
+      hold: 23, checkPause: false, trackStore: store)
+    let outcome = progress.withLock { $0 }
+    XCTAssertEqual(outcome.initialProbes, 2)
+    XCTAssertFalse(outcome.reopenedEarly)
+    XCTAssertGreaterThan(outcome.nextProbes, 0)
+    XCTAssertEqual(store.settings, settings)
   }
 
   func testRealPlayerResumesAfterLongGap() async throws {
@@ -709,8 +1036,9 @@ extension TrialStreamTests {
   #endif
 
   private func play(_ movie: Movie, stream: TrialStream, fixture: TrialFixture?,
-    hold: Int?, checkPause: Bool, session: TrialTicketSession? = nil) async throws {
-    let playback = TrialPlayback(stream: stream)
+    hold: Int?, checkPause: Bool, session: TrialTicketSession? = nil,
+    trackStore: TrackMemoryStore? = nil) async throws {
+    let playback = TrialPlayback(stream: stream, trackStore: trackStore ?? .disabled)
     let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
     let previous = scene.windows.first(where: \.isKeyWindow)
     let window = UIWindow(windowScene: scene)
@@ -734,8 +1062,9 @@ extension TrialStreamTests {
     let player = playback.player
     var route = VideoRoute.none
     var firstLoad: UInt64?
+    var handoffPosition: Double?
     var nextCheck = ContinuousClock.now
-    while began.duration(to: .now) < .seconds((hold ?? 0) + 30) {
+    while began.duration(to: .now) < .seconds((hold ?? 0) + (trackStore == nil ? 30 : 52)) {
       try await Task.sleep(for: .milliseconds(100))
       if player.trialVideoRoute != .none { route = player.trialVideoRoute }
       if player.trialWait?.offset == Int64(movie.offset) { hadGap = true }
@@ -746,6 +1075,7 @@ extension TrialStreamTests {
           nextCheck = .now.advanced(by: .seconds(1))
         }
         XCTAssertEqual(player.generation, firstLoad)
+        if player.trialRead != nil, handoffPosition == nil { handoffPosition = player.position }
       }
       if lastState != playback.state {
         Logger.info("[试看实验] \(movie.name) \(route.rawValue) \(playback.state) t=\(player.position) buffer=\(player.trialClock?.buffered ?? -1)")
@@ -774,6 +1104,7 @@ extension TrialStreamTests {
         }
       }
       if playback.state == .playing, player.hasFirstFrame, player.trialWait == nil,
+        session == nil || handoffPosition.map({ player.position > $0 + 0.25 }) == true,
         player.position > Double(movie.resumeMS) / 1000 + 1.5 {
         reached = true
         break
@@ -788,6 +1119,12 @@ extension TrialStreamTests {
     XCTAssertTrue(reached, summary)
     XCTAssertNotNil(initialAudio, summary)
     XCTAssertEqual(player.selectedAudioTrackID, initialAudio, summary)
+    if let trackStore {
+      XCTAssertEqual(initialAudio, 2, "首选国语应选第二条音轨")
+      XCTAssertNil(player.selectedSubtitleTrackID)
+      XCTAssertEqual(player.subtitleMode, .off)
+      XCTAssertEqual(player.subtitleStyle, trackStore.settings.subtitleStyle)
+    }
     XCTAssertEqual(playback.attempts, hold == nil && session == nil ? 1 : 0, summary)
     XCTAssertEqual(playback.budget.count, hold == nil && session == nil ? 1 : 0, summary)
     XCTAssertLessThanOrEqual(playback.budget.totalMS, 10_000, summary)

@@ -6,6 +6,8 @@ final class TrialStreamClient {
   enum Route: String {
     case capabilities, status, open, handoff
 
+    var endpoint: String { "/plugin/TrialStream/\(rawValue)" }
+
     var semantics: RequestSemantics {
       switch self {
       case .capabilities: .read
@@ -163,7 +165,17 @@ final class TrialStreamClient {
     guard api.isSessionUnchanged(from: offer.snapshot) else { throw CancellationError() }
     let request = Open(target: offer.target, source_id: offer.source, request_id: UUID().uuidString,
       session_id: previous?.sessionID)
-    let data = try await api.trialPluginRequest(.open, body: JSONEncoder().encode(request), credential: offer.credential)
+    // 响应丢失时服务端可能已换票。整轮重试复用同一请求编号和会话，不再生成新票。
+    let body = try JSONEncoder().encode(request)
+    let data: Data
+    if let previous {
+      data = try await TrialStream.retry(for: min(TrialStream.renewalLead, previous.expires.timeIntervalSinceNow)) { timeout in
+        guard api.isSessionUnchanged(from: offer.snapshot) else { throw CancellationError() }
+        return try await api.trialPluginRequest(.open, body: body, credential: offer.credential, timeout: timeout)
+      }
+    } else {
+      data = try await api.trialPluginRequest(.open, body: body, credential: offer.credential)
+    }
     let receipt = try JSONDecoder().decode(Receipt.self, from: data)
     let expires = Date(timeIntervalSince1970: Double(receipt.expires_at))
     guard receipt.source_id == offer.source, !receipt.session_id.isEmpty, receipt.size_bytes == offer.size,
@@ -233,7 +245,46 @@ final class TrialTicketSession {
   private(set) var lease: TrialStreamClient.Lease
   private var request: Task<Void, Error>?
   private var stopped = false
-  private var lostSince: ContinuousClock.Instant?
+  private var transfer = TransferBudget()
+
+  /// 持续搬移最多等十分钟。其中只有三十秒可以处于没有 qB 搬移确认的状态。
+  /// 在途请求和更换路径都不重新计时。暂停或还有画面时仍提前找整理记录。
+  struct TransferBudget {
+    private var last: ContinuousClock.Instant?
+    private var total: Duration = .zero
+    private var unconfirmed: Duration = .zero
+    private var confirmed = false
+
+    mutating func update(at now: ContinuousClock.Instant, waiting: Bool, moving: Bool) throws {
+      if waiting, let last, now > last {
+        let delta = last.duration(to: now)
+        total += delta
+        if !confirmed { unconfirmed += delta }
+      }
+      last = waiting ? now : nil
+      confirmed = moving
+      if total >= .seconds(600) || unconfirmed >= .seconds(30) {
+        throw URLError(.fileDoesNotExist)
+      }
+    }
+  }
+
+  private func checkTransfer(_ playback: TrialPlayback, at now: ContinuousClock.Instant) throws {
+    guard let reason = playback.relocation else {
+      transfer = TransferBudget()
+      return
+    }
+    try transfer.update(at: now, waiting: playback.waitingForTransfer, moving: reason == .qbMoving)
+  }
+
+  private func watchTransfer(_ playback: TrialPlayback, from start: ContinuousClock.Instant,
+    at now: ContinuousClock.Instant) async throws {
+    while !stopped {
+      try await Task.sleep(for: .milliseconds(250))
+      try checkTransfer(playback, at: now.advanced(by: start.duration(to: .now)))
+      if playback.relocation == nil, request == nil { return }
+    }
+  }
 
   init(api: APIService, offer: TrialStreamClient.Offer, lease: TrialStreamClient.Lease) {
     self.api = api
@@ -263,19 +314,35 @@ final class TrialTicketSession {
   /// 和原来的一秒续期检查共用生命周期。正常下载和普通缺块不查整理历史。
   func maintain(_ playback: TrialPlayback, now: ContinuousClock.Instant = .now) async throws {
     guard !stopped, playback.player.trialRead == nil else { return }
-    if lease.expires.timeIntervalSinceNow < 45, playback.renewalRetry.map({ $0 <= now }) ?? true {
-      try await refresh(playback)
+    let start = ContinuousClock.now
+    let renew = lease.expires.timeIntervalSinceNow < TrialStream.renewalLead
+      && (playback.renewalRetry.map({ $0 <= now }) ?? true)
+    try checkTransfer(playback, at: now)
+    guard renew || playback.relocation != nil else { return }
+
+    // 从续期开始到新文件校验完成共用一个时钟，期间暂停、恢复或 qB 搬移状态都可能变化。
+    try await withThrowingTaskGroup(of: Void.self) { group in
+      group.addTask { try await self.updateSource(playback, renew: renew, from: start, at: now) }
+      group.addTask { try await self.watchTransfer(playback, from: start, at: now) }
+      defer { group.cancelAll() }
+      do {
+        _ = try await group.next()
+      } catch {
+        // 读取器和提前续期共用的请求不属于任务组。交接超时时也要唤醒等待者。
+        request?.cancel()
+        throw error
+      }
     }
+  }
+
+  private func updateSource(_ playback: TrialPlayback, renew: Bool, from start: ContinuousClock.Instant,
+    at now: ContinuousClock.Instant) async throws {
     try Task.checkCancellation()
+    if renew { try await refresh(playback) }
+    try Task.checkCancellation()
+    try checkTransfer(playback, at: now.advanced(by: start.duration(to: .now)))
+    guard playback.relocation != nil else { return }
     let waiting = playback.transferOffset
-    guard waiting != nil || playback.renewalRetry != nil else {
-      lostSince = nil
-      return
-    }
-    // 同一次整理可能先报 moving，再报 gone。切换状态不重新计时。
-    let since = lostSince ?? now
-    lostSince = since
-    guard since.duration(to: now) < .seconds(30) else { throw URLError(.fileDoesNotExist) }
     // 续期可能在暂停或仍有缓冲时先发现文件消失，优先探测下一次取流的位置。
     guard lease.supportsHandoff, let offset = waiting ?? playback.nextOffset else { return }
     func stillNeeded() -> Bool {
@@ -283,21 +350,11 @@ final class TrialTicketSession {
       if let current = playback.transferOffset { return current == offset }
       return playback.renewalRetry != nil && waiting == nil
     }
-    let deadline = since.advanced(by: .seconds(30))
     do {
-      let prepared = try await withThrowingTaskGroup(of: ProtectedVideoReader.TrialRead?.self) { group in
-        group.addTask { [api, offer, lease] in
-          try await TrialStreamClient.handoff(api, offer: offer, lease: lease, at: offset)
-        }
-        group.addTask {
-          try await Task.sleep(until: deadline, clock: .continuous)
-          throw URLError(.fileDoesNotExist)
-        }
-        defer { group.cancelAll() }
-        return try await group.next() ?? nil
-      }
+      let prepared = try await TrialStreamClient.handoff(api, offer: offer, lease: lease, at: offset)
       try Task.checkCancellation()
       guard let read = prepared, stillNeeded() else { return }
+      try checkTransfer(playback, at: now.advanced(by: start.duration(to: .now)))
       guard api.isSessionUnchanged(from: offer.snapshot), offer.credential == api.session.credentialID,
         TrialStreamClient.eligible(api) else { throw CancellationError() }
       playback.useTrialFile(read)

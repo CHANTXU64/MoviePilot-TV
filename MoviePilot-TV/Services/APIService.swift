@@ -1016,12 +1016,13 @@ class APIService: ObservableObject {
   }
 
   /// 可选插件不参与登录恢复。复用本账号的传输和重定向限制，凭据变化后丢弃回包。
-  func trialPluginRequest(_ route: TrialStreamClient.Route, body: Data? = nil, credential: UUID) async throws -> Data {
+  func trialPluginRequest(_ route: TrialStreamClient.Route, body: Data? = nil, credential: UUID,
+    timeout: TimeInterval = 5) async throws -> Data {
     guard TrialStreamClient.eligible(self), session.credentialID == credential else { throw CancellationError() }
     let lease = currentLease()
     guard lease.token != nil else { throw CancellationError() }
-    let result = try await performRequest(endpoint: "/plugin/TrialStream/\(route.rawValue)",
-      semantics: route.semantics, body: body, timeoutInterval: 5, lease: lease, requireCurrentLease: true)
+    let result = try await performRequest(endpoint: route.endpoint,
+      semantics: route.semantics, body: body, timeoutInterval: timeout, lease: lease, requireCurrentLease: true)
     guard TrialStreamClient.eligible(self), session.credentialID == credential else { throw CancellationError() }
     // 整理交接至多带 100 万个 BT v1 分片的 Base64 摘要。
     let limit = route == .handoff ? 27 * 1024 * 1024 : 64 * 1024
@@ -1194,7 +1195,8 @@ class APIService: ObservableObject {
   ) throws -> MPAuthenticationChallenge? {
     let success = (200...299).contains(response.statusCode)
     let errorPayload = success ? nil : Self.decodeErrorPayload(from: data)
-    let failure = success ? nil : Self.httpError(response, payload: errorPayload)
+    let failure = success ? nil : Self.httpError(response, payload: errorPayload,
+      isTrialOpen: endpoint == TrialStreamClient.Route.open.endpoint)
     // 核对被限流时只记录冷却时间，不让该响应替换当前的资源 Cookie。
     if let failure, failure.retryAfter != nil,
       endpoint == "/user/current" || endpoint == "/system/global?token=moviepilot" {
@@ -1231,10 +1233,10 @@ class APIService: ObservableObject {
     throw failure
   }
 
-  private static func httpError(_ response: HTTPURLResponse, payload: ErrorPayload?) -> APIError {
+  private static func httpError(_ response: HTTPURLResponse, payload: ErrorPayload?, isTrialOpen: Bool = false) -> APIError {
     .httpStatus(
       statusCode: response.statusCode, message: payload?.localizedMessage,
-      retryAfter: response.statusCode == 429 ? retryDate(response) : nil)
+      retryAfter: response.statusCode == 429 || (isTrialOpen && response.statusCode == 503) ? retryDate(response) : nil)
   }
 
   private struct ErrorPayload: Decodable {
