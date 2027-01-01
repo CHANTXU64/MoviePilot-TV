@@ -45181,6 +45181,11 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(session.episode?.episode.tmdbEpisodeID, 22)
   }
 
+  private static func absoluteQueueExtra(date: String? = "2025-05-16") -> String {
+    let premiere = date.map { #","PremiereDate":"\#($0)""# } ?? ""
+    return #"{"Id":"extra","Type":"Episode","SeriesId":"s1","ParentIndexNumber":1,"IndexNumber":4\#(premiere)}"#
+  }
+
   private func absoluteQueue(
     _ coordinator: PlaybackCoordinator, last: Int = 3, conflict: Bool = false, remoteThird: Bool = false,
     startAtLast: Bool = false
@@ -45190,8 +45195,7 @@ extension PlaybackCoordinatorTests {
     let list = (1...last).map {
       #"{"id":\#(20 + $0),"season_number":2,"episode_number":\#($0),"air_date":"2025-05-\#(10 + $0 * 3)"}"#
     }.joined(separator: ",")
-    let extra =
-      #"{"Id":"extra","Type":"Episode","SeriesId":"s1","ParentIndexNumber":1,"IndexNumber":4,"PremiereDate":"2025-05-16"}"#
+    let extra = Self.absoluteQueueExtra()
     configureLibraryWithoutEpisodeIDs(first, following, extra)
     PlaybackURLProtocol.stub.configure {
       $0.tmdbEpisodes["/api/v1/media/groups/100"] = "[]"
@@ -45205,7 +45209,7 @@ extension PlaybackCoordinatorTests {
         $0.providerSearch["\(second)|tmdb.100"] = Self.series(id: "t1")
         $0.episodes["\(second)|t1"] = Self.embyEpisodes(following)
       }
-      if conflict { $0.items["\(Self.lan)|extra"] = extra.replacingOccurrences(of: "05-16", with: "06-10") }
+      if conflict { $0.items["\(Self.lan)|extra"] = Self.absoluteQueueExtra(date: "2025-06-10") }
     }
     let season = MoviePilotEpisode.list(
       try JSONDecoder().decode([TmdbEpisode].self, from: Data("[\(list)]".utf8)), season: 2)
@@ -45349,15 +45353,46 @@ extension PlaybackCoordinatorTests {
     XCTAssertNil(screen.consumePlaybackNotice())
   }
 
+  func testAbsoluteEpisodeManualNextCanRetryWhenDetailDateIsMissing() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let (session, screen, _) = try await absoluteQueueScreen(coordinator)
+    defer { screen.stop() }
+    let next = try XCTUnwrap(screen.queue?.nextItem)
+    let key = "\(Self.lan)|extra"
+    PlaybackURLProtocol.stub.configure { $0.items[key] = Self.absoluteQueueExtra(date: nil) }
+    screen.playNewItem(intent: next)
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(session.item.id, "current")
+    XCTAssertTrue(screen.commandError?.contains("播出日期") == true, screen.commandError ?? "没有说明日期无法核实")
+    XCTAssertNil(screen.consumePlaybackNotice())
+
+    PlaybackURLProtocol.stub.configure { $0.items[key] = Self.absoluteQueueExtra() }
+    screen.commandError = nil
+    screen.playNewItem(intent: next)
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(session.item.id, "extra")
+    XCTAssertEqual(session.episode?.episode.tmdbEpisodeID, 22)
+    XCTAssertNil(screen.commandError)
+    XCTAssertNil(screen.consumePlaybackNotice())
+  }
+
+  func testAbsoluteEpisodeEndStillContinuesWhenDetailDateIsMissing() async throws {
+    let coordinator = makeCoordinator(makeService())
+    let (session, screen, engine) = try await absoluteQueueScreen(coordinator)
+    defer { screen.stop() }
+    PlaybackURLProtocol.stub.configure { $0.items["\(Self.lan)|extra"] = Self.absoluteQueueExtra(date: nil) }
+    engine.publishTransport(.ended)
+    try await waitUntil { session.item.id != "current" || coordinator.session == nil }
+    XCTAssertEqual(session.item.id, "native")
+    XCTAssertTrue(screen.consumePlaybackNotice()?.contains("第 2 集") == true)
+  }
+
   func testAbsoluteEpisodeManualNextSkipsConflictingUnnumberedFile() async throws {
     let coordinator = makeCoordinator(makeService())
     let (session, screen, _) = try await absoluteQueueScreen(coordinator)
     defer { screen.stop() }
     let next = try XCTUnwrap(screen.queue?.nextItem)
-    PlaybackURLProtocol.stub.configure {
-      let key = "\(Self.lan)|extra"
-      $0.items[key] = $0.items[key]?.replacingOccurrences(of: "05-16", with: "06-10")
-    }
+    PlaybackURLProtocol.stub.configure { $0.items["\(Self.lan)|extra"] = Self.absoluteQueueExtra(date: "2025-06-10") }
     screen.playNewItem(intent: next)
     await coordinator.switchTaskForTesting?.value
     XCTAssertEqual(session.item.id, "native")

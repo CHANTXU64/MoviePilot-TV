@@ -3318,10 +3318,15 @@ final class EpisodeResolver {
     // 临时读不到补查结果不能作为跳到另一集的依据。
     var supplemental: EpisodeFileJudgement?
     var stale = requested.foundStale
-    if case .adjacent(_, let judgement) = gap, let detail = requested.detailForIndex {
+    var unconfirmedDate = false
+    if case .adjacent(_, let judgement) = gap, let file = judgement.file, let detail = requested.detailForIndex {
       supplemental = judgement
-      let fresh = connection.playbackDetail(detail, matching: judgement.file)
-      stale = !fresh.hasFile || ServerEpisodeIndex.admit(fresh, as: judgement) != .same
+      let fresh = connection.playbackDetail(detail, matching: file)
+      let date = judgement.recoveryDates.conflict(with: fresh)
+      stale = !ServerEpisodeIndex.matchesDirectFile(file, fresh, matchedEpisode: false)
+      if let owner = judgement.listedSeriesID, let current = fresh.seriesID, owner != current { stale = true }
+      if case .differs? = date { stale = true }
+      unconfirmedDate = !stale && date == .unknown
     }
     var refreshed = stale
     var index: ServerEpisodeIndex
@@ -3350,6 +3355,7 @@ final class EpisodeResolver {
     let availability = index.availability(of: tmdbEpisodeID)
     if case .failed(let reason) = availability { throw PlaybackError.episodeUnavailable(reason) }
     if let missingIdentity = requested.missingIdentity ?? alternate.missingIdentity { throw missingIdentity }
+    if unconfirmedDate { throw PlaybackError.episodeUnavailable("暂时无法根据播出日期确认这一集，请稍后重试") }
     let reason: PlaybackError
     switch availability {
     case .uncertain(let server, let match) where match.requiresManualConfirmation:
