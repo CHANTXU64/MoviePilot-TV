@@ -48,7 +48,8 @@ final class WatchMarkInteraction {
     guard current == item, revision == refresh, !Task.isCancelled else { return }
     let preview = try? await SessionOperation.$isBackground.withValue(true) { try await marks.read(item) }
     guard !Task.isCancelled, current == item, revision == refresh, marks.bound(item) == item else { return }
-    if let preview { loaded = preview }
+    // 单季剧必须同时确认标记范围。目录失效时，重试也要从分季开始。
+    if preview != nil || item.seriesScope != .whole { loaded = preview }
     refreshing = false
   }
 
@@ -77,23 +78,24 @@ final class WatchMarkInteraction {
     didSave: @escaping (_ result: String) -> Void = { _ in }
   ) -> WatchMarkAction {
     let preview = loaded?.target == item ? loaded : nil
+    let kind = item.seriesScope == .whole ? item.kind : (preview?.detail.kind ?? .unspecifiedTV)
     if !active && !item.fromCard && preview == nil {
-      return WatchMarkAction(kind: item.kind, title: "正在读取观看状态", icon: AppSymbol.unwatched, busy: true) {}
+      return WatchMarkAction(kind: kind, title: "正在读取观看状态", icon: AppSymbol.unwatched, busy: true) {}
     }
     let saving = marks.isSaving(item)
     // 刚恢复的那一帧还没重新选中条目，已有状态就照常显示，不闪加载图标。
     if active && (busy || saving || (!item.fromCard && current != item && preview == nil)) {
       let reading = !saving && !item.fromCard && (current != item || preview == nil)
-      return WatchMarkAction(kind: item.kind, title: reading ? "正在读取观看状态" : "正在保存观看状态",
+      return WatchMarkAction(kind: kind, title: reading ? "正在读取观看状态" : "正在保存观看状态",
         icon: AppSymbol.unwatched, busy: true) {}
     }
     guard item.fromCard || preview != nil else {
-      return WatchMarkAction(kind: item.kind, title: "重新读取观看状态", icon: AppSymbol.retry, busy: false) {
+      return WatchMarkAction(kind: kind, title: "重新读取观看状态", icon: AppSymbol.retry, busy: false) {
         self.perform(item, preview: nil, desired: nil, using: marks, didSave: didSave)
       }
     }
     let desired = item.fromCard ? listed != true : preview?.detail.played != true
-    return WatchMarkAction(kind: item.kind, title: desired ? "标为已看" : "标为未看",
+    return WatchMarkAction(kind: kind, title: desired ? "标为已看" : "标为未看",
       icon: desired ? AppSymbol.unwatched : AppSymbol.watched, busy: false) {
       guard active else { return }
       self.perform(item, preview: preview, desired: desired, using: marks, didSave: didSave)
@@ -133,7 +135,7 @@ final class WatchMarkInteraction {
       do {
         // 重试只恢复当前按钮的状态，不能替用户决定写入方向。
         guard let desired else {
-          let checked = try await marks.read(item)
+          let checked = try await marks.read(item, for: .retry)
           guard isCurrent(), revision == refresh else { return }
           loaded = checked
           return
@@ -156,7 +158,7 @@ final class WatchMarkInteraction {
           sent = true
         }
         guard isCurrent() else { return }
-        didSave(Self.savedMessage(item.kind, played: desired))
+        didSave(Self.savedMessage(checked.detail.kind ?? item.kind, played: desired))
       } catch {
         guard isCurrent(), sent || (revision == refresh && !(error is CancellationError)) else { return }
         if !sent && loaded != nil { reload() }
@@ -192,29 +194,11 @@ nonisolated struct WatchMarkLabelKey: PreferenceKey {
 }
 #endif
 
-/// 按钮要标记的条目查到了没有。没查到之前不读观看状态，也不能标记。
-enum WatchMarkLookup {
-  case done, loading
-  case failed(retry: () -> Void)
-
-  /// 还不知道改的是一季还是整部剧，不说范围。
-  fileprivate var action: WatchMarkAction? {
-    switch self {
-    case .done: nil
-    case .loading:
-      WatchMarkAction(kind: .unspecifiedTV, title: "正在读取观看状态", icon: AppSymbol.unwatched, busy: true) {}
-    case .failed(let retry):
-      WatchMarkAction(kind: .unspecifiedTV, title: "重新读取观看状态", icon: AppSymbol.retry, busy: false, perform: retry)
-    }
-  }
-}
-
 /// 操作与错误提示由页面持有，长按菜单关闭后仍可处理回执。
 private struct WatchMarkControl<Content: View>: View {
   let marks: ManualWatchMarks
   let target: WatchMarkTarget?
   var active = true
-  var lookup = WatchMarkLookup.done
   var listed: Bool?
   var didSave: (_ result: String) -> Void = { _ in }
   @ViewBuilder var content: (WatchMarkAction?) -> Content
@@ -230,12 +214,11 @@ private struct WatchMarkControl<Content: View>: View {
 
   var body: some View {
     let bound = marks.bound(target)
-    let pending = lookup.action
-    let enabled = active && pending == nil && scenePhase == .active
+    let enabled = active && scenePhase == .active
     let request = Request(target: bound, active: enabled, refresh: interaction.refresh)
     let updates = enabled && bound?.fromCard == false ? marks.coordinator?.watchStateUpdates.eraseToAnyPublisher() : nil
     let action = bound.map {
-      pending ?? interaction.action(for: $0, listed: listed, active: enabled, using: marks, didSave: didSave)
+      interaction.action(for: $0, listed: listed, active: enabled, using: marks, didSave: didSave)
     }
     return content(action)
       #if TESTING
@@ -266,7 +249,6 @@ struct WatchMarkButton: View {
   let target: WatchMarkTarget
   var compact = false
   var disabled = false
-  var lookup = WatchMarkLookup.done
   /// 详情加载失败，不会再读观看状态：留在原处灰着，不转圈。
   var unavailable = false
   /// 首屏按钮只有图标，看不出按下去做了什么，由页面提示结果。带文字的按钮成功后不提示。
@@ -274,7 +256,7 @@ struct WatchMarkButton: View {
   @Environment(\.dismiss) private var dismiss
 
   var body: some View {
-    WatchMarkControl(marks: marks, target: target, active: !disabled, lookup: lookup, didSave: { compact ? onSaved($0) : dismiss() }) { action in
+    WatchMarkControl(marks: marks, target: target, active: !disabled, didSave: { compact ? onSaved($0) : dismiss() }) { action in
       if let action {
         if compact {
           Button(action: action.perform) {

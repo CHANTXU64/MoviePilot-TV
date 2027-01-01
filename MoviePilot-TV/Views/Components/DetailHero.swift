@@ -1,5 +1,16 @@
 import SwiftUI
 
+extension NotificationManager {
+  /// 收藏和已看共用首屏反馈。离开后即使又回到同一页，也不再显示上次操作的提示。
+  func detailSuccess(on navigation: ImageNavigationCoordinator, routeID: UUID) -> (String) -> Void {
+    let token = navigation.sourceToken()
+    return { [weak navigation] message in
+      guard let navigation, navigation.topEntryID == routeID, navigation.isCurrent(token) else { return }
+      self.show(message: message, type: .success)
+    }
+  }
+}
+
 /// 首屏右侧的一行演职员，例如「主演  甲, 乙」。
 struct DetailHeroCredit: Identifiable, Equatable {
   let id: String

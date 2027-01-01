@@ -3826,6 +3826,10 @@ class APIService: ObservableObject {
     }
     let key = SessionScope.SeasonQuery(
       identity: identity, title: media.title, year: media.year, season: allSeasons ? nil : media.season)
+    return try await getMediaSeasons(query: key, forceRefresh: forceRefresh)
+  }
+
+  func getMediaSeasons(query key: SessionScope.SeasonQuery, forceRefresh: Bool = false) async throws -> [TmdbSeason] {
     return try await sessionCachedValue(
       sessionScope.mediaSeasonsCache, key: key, forceRefresh: forceRefresh,
       acceptsCachedValue: { !$0.isEmpty }
