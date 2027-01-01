@@ -540,9 +540,10 @@ final class PlaybackSession: Identifiable {
     if isItemLoaded, player?.firstFrameAt != nil { mainProgress.didShowFrame() }
     let ended = endCurrentItem(replacingWith: next, skippingCredits: skippingCredits) ?? interruption?.update
     var next = next
-    // 目录目标属于连接。换集、换版和切段后的停止上报仍需与该目标上的手动标记串行。
-    if next.playbackDestination == nil, next.connection.cacheIdentity == connection.cacheIdentity {
-      next.playbackDestination = prepared.playbackDestination
+    // 委托直连换密钥后可能重建连接，沿用新连接已核实的目标。只有同一连接能直接继承旧目标。
+    if next.playbackDestination == nil {
+      next.playbackDestination = next.connection.delegatedAuthorization?.destination
+        ?? (next.connection.cacheIdentity == connection.cacheIdentity ? prepared.playbackDestination : nil)
     }
     if case .item = operation {
       // 同一个文件可能覆盖多集，用户选中了另一集时以新的判断为准。
