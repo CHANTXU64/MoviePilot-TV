@@ -265,7 +265,8 @@ struct LibraryMovieDetailView: View {
           .focused($button, equals: .otherInfo)
         favorite
         if let target = model.watchMarkTarget {
-          WatchMarkButton(marks: api.sessionScope.watchMarks, target: target, compact: true, disabled: !active)
+          WatchMarkButton(marks: api.sessionScope.watchMarks, target: target, compact: true, disabled: !active,
+            onSaved: { notifications.show(message: $0, type: .success) })
             .focused($accessory, equals: .watchMark)
         }
         if api.accessPolicy.canViewDetails, model.isCurrent {
@@ -311,7 +312,10 @@ struct LibraryMovieDetailView: View {
         let favorites = api.sessionScope.favorites
         Task {
           guard active, card?.favoriteTarget(using: api)?.requestID == target.requestID else { return }
-          if let problem = await favorites.perform(action, on: target, card: model.headerCard), active {
+          let problem = await favorites.perform(action, on: target, card: model.headerCard) {
+            if active { notifications.show(message: $0, type: .success) }
+          }
+          if let problem, active {
             notifications.show(message: problem, type: .error)
           }
         }

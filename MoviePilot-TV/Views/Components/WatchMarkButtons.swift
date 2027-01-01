@@ -71,7 +71,7 @@ final class WatchMarkInteraction {
   /// 用按钮显示时的状态确定方向。卡片缺少观看记录时，仍可明确选择标为已看。
   func action(
     for item: WatchMarkTarget, listed: Bool? = nil, active: Bool = true, using marks: ManualWatchMarks,
-    didSave: @escaping () -> Void = {}
+    didSave: @escaping (_ result: String) -> Void = { _ in }
   ) -> WatchMarkAction {
     let preview = loaded?.target == item ? loaded : nil
     if !active && !item.fromCard && preview == nil {
@@ -96,9 +96,14 @@ final class WatchMarkInteraction {
     }
   }
 
+  /// 图标看不出改的是整部剧还是一集，提示里说清范围。
+  static func savedMessage(_ kind: WatchMarkTarget.Kind, played: Bool) -> String {
+    (kind == .series ? "整剧" : "") + (played ? "已标为已看" : "已标为未看")
+  }
+
   private func perform(
     _ item: WatchMarkTarget, preview: WatchMarkPreview?, desired: Bool?, using marks: ManualWatchMarks,
-    didSave: @escaping () -> Void
+    didSave: @escaping (_ result: String) -> Void
   ) {
     guard current == item, marks.bound(item) == item, preview == loaded, !busy, !marks.isSaving(item) else { return }
     let revision = refresh
@@ -142,7 +147,7 @@ final class WatchMarkInteraction {
           sent = true
         }
         guard isCurrent() else { return }
-        didSave()
+        didSave(Self.savedMessage(item.kind, played: desired))
       } catch {
         guard isCurrent(), sent || (revision == refresh && !(error is CancellationError)) else { return }
         if !sent && loaded != nil { reload() }
@@ -184,7 +189,7 @@ private struct WatchMarkControl<Content: View>: View {
   let target: WatchMarkTarget?
   var active = true
   var listed: Bool?
-  var didSave: () -> Void = {}
+  var didSave: (_ result: String) -> Void = { _ in }
   @ViewBuilder var content: (WatchMarkAction?) -> Content
 
   @Environment(\.scenePhase) private var scenePhase
@@ -233,10 +238,12 @@ struct WatchMarkButton: View {
   var disabled = false
   /// 详情加载失败，不会再读观看状态：留在原处灰着，不转圈。
   var unavailable = false
+  /// 首屏按钮只有图标，看不出按下去做了什么，由页面提示结果。带文字的按钮成功后不提示。
+  var onSaved: (_ result: String) -> Void = { _ in }
   @Environment(\.dismiss) private var dismiss
 
   var body: some View {
-    WatchMarkControl(marks: marks, target: target, active: !disabled, didSave: { if !compact { dismiss() } }) { action in
+    WatchMarkControl(marks: marks, target: target, active: !disabled, didSave: { compact ? onSaved($0) : dismiss() }) { action in
       if let action {
         if compact {
           Button(action: action.perform) {

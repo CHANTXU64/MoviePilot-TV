@@ -41,15 +41,20 @@ extension MediaFavorites {
     }
   }
 
-  /// 执行按钮当时显示的操作，返回要提示的失败原因。
-  func perform(_ presentation: Presentation, on itemID: FavoriteTarget, card: MediaServerPlayItem? = nil) async -> String? {
-    guard !presentation.isLoading else { return nil }
+  /// 执行按钮当时显示的操作，返回要提示的失败原因。`onSaved` 只在服务器确认后收到要提示的结果。
+  func perform(
+    _ presentation: Presentation, on itemID: FavoriteTarget, card: MediaServerPlayItem? = nil,
+    onSaved: (String) -> Void = { _ in }
+  ) async -> String? {
+    // 连按时第二下不会再提交，也不能提示成功。
+    guard !presentation.isLoading, !isSaving(itemID) else { return nil }
     guard let target = presentation.target else {
       await refresh(itemID)
       return nil
     }
     do {
       try await set(target, for: itemID, card: card)
+      onSaved(target ? "已收藏" : "已取消收藏")
       return nil
     } catch is CancellationError {
       return nil

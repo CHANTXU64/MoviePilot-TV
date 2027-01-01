@@ -179,12 +179,12 @@ final class MediaFavoritesTests: XCTestCase {
     backend.detailOverride = #"{"item_id":"m1","item_type":"Movie","title":"电影","played":false}"#
     state.select(a)
     let first = backend.holdNext("/detail")
-    state.action(for: a, using: marks) { XCTFail("旧操作不能关掉新面板") }.perform()
+    state.action(for: a, using: marks) { _ in XCTFail("旧操作不能关掉新面板") }.perform()
     try await waitUntil { self.backend.requests("/detail").count == 1 }
     state.select(b)
     state.select(a)
     let second = backend.holdNext("/detail")
-    state.action(for: a, using: marks) { XCTFail("已切换选择") }.perform()
+    state.action(for: a, using: marks) { _ in XCTFail("已切换选择") }.perform()
     try await waitUntil { self.backend.requests("/detail").count == 2 }
     first.signal()
     try await Task.sleep(for: .milliseconds(80))
@@ -195,7 +195,7 @@ final class MediaFavoritesTests: XCTestCase {
     XCTAssertFalse(state.busy)
     state.select(a)
     let leaving = backend.holdNext("/detail")
-    state.action(for: a, using: marks) { XCTFail("已离页") }.perform()
+    state.action(for: a, using: marks) { _ in XCTFail("已离页") }.perform()
     try await waitUntil { self.backend.requests("/detail").count == 3 }
     state.select(nil)
     leaving.signal()
@@ -218,7 +218,7 @@ final class MediaFavoritesTests: XCTestCase {
     state.select(target)
     await state.load(target, using: marks, revision: state.refresh)
     let check = backend.holdNext("/detail")
-    state.action(for: target, using: marks) { XCTFail("过期操作不能关闭面板") }.perform()
+    state.action(for: target, using: marks) { _ in XCTFail("过期操作不能关闭面板") }.perform()
     try await waitUntil { marks.isSaving(target) && self.backend.requests("/detail").count == 2 }
 
     // 外部刷新先完成，写入前的核对后返回。两次详情完全相同也要撤销旧操作。
@@ -230,7 +230,7 @@ final class MediaFavoritesTests: XCTestCase {
     XCTAssertTrue(backend.requests("/played").isEmpty)
     XCTAssertNil(state.problem)
     var saved = false
-    let fresh = state.action(for: target, using: marks) { saved = true }
+    let fresh = state.action(for: target, using: marks) { _ in saved = true }
     XCTAssertEqual(fresh.title, "标为已看")
     fresh.perform()
     try await waitUntil { saved }
@@ -249,7 +249,7 @@ final class MediaFavoritesTests: XCTestCase {
     state.select(target)
     await state.load(target, using: marks, revision: state.refresh)
     let check = backend.holdNext("/detail")
-    state.action(for: target, using: marks) { XCTFail("核对期间已离页") }.perform()
+    state.action(for: target, using: marks) { _ in XCTFail("核对期间已离页") }.perform()
     try await waitUntil { self.backend.requests("/detail").count == 2 }
     state.select(nil)
     check.signal()
@@ -261,7 +261,7 @@ final class MediaFavoritesTests: XCTestCase {
     let post = backend.holdNext("/played")
     state.select(target)
     await state.load(target, using: marks, revision: state.refresh)
-    state.action(for: target, using: marks) { XCTFail("旧回执不能关闭重开的面板") }.perform()
+    state.action(for: target, using: marks) { _ in XCTFail("旧回执不能关闭重开的面板") }.perform()
     try await waitUntil { self.backend.requests("/played").count == 1 }
     state.select(nil)
     state.select(target)
@@ -391,7 +391,7 @@ final class MediaFavoritesTests: XCTestCase {
     backend.detailOverride = #"{"item_id":"m1","item_type":"Movie","title":"电影","played":false}"#
     await state.load(target, using: marks, revision: state.refresh)
     var saves = 0
-    let old = state.action(for: target, using: marks) { saves += 1 }
+    let old = state.action(for: target, using: marks) { _ in saves += 1 }
     old.perform()
     try await waitUntil { saves == 1 }
     XCTAssertNil(state.loaded)
@@ -401,7 +401,7 @@ final class MediaFavoritesTests: XCTestCase {
     let read = Task { await state.load(target, using: marks, revision: state.refresh) }
     try await waitUntil { self.backend.requests("/detail").count == 3 }
     old.perform()
-    state.action(for: target, using: marks) { XCTFail("等待刷新") }.perform()
+    state.action(for: target, using: marks) { _ in XCTFail("等待刷新") }.perform()
     gate.signal()
     await read.value
     XCTAssertEqual(try XCTUnwrap(state.loaded).detail.played, true)
@@ -409,7 +409,7 @@ final class MediaFavoritesTests: XCTestCase {
     XCTAssertEqual(backend.requests("/played").count, 1)
     XCTAssertNil(state.problem)
     old.perform()
-    state.action(for: target, using: marks) { saves += 1 }.perform()
+    state.action(for: target, using: marks) { _ in saves += 1 }.perform()
     try await waitUntil { saves == 2 }
     XCTAssertEqual(backend.requests("/played").compactMap { $0.body?["played"] as? Bool }, [true, false])
   }
@@ -419,7 +419,7 @@ final class MediaFavoritesTests: XCTestCase {
     let state = WatchMarkInteraction()
     state.select(bound)
     if !bound.fromCard { await state.load(bound, using: marks, revision: state.refresh) }
-    state.action(for: bound, using: marks) { XCTFail("核对失败不能写入") }.perform()
+    state.action(for: bound, using: marks) { _ in XCTFail("核对失败不能写入") }.perform()
     try await waitUntil { !state.busy }
     return try XCTUnwrap(state.problem)
   }
@@ -434,7 +434,7 @@ final class MediaFavoritesTests: XCTestCase {
     backend.failingPaths = ["/detail"]
     await state.load(target, using: marks, revision: state.refresh)
     XCTAssertNil(state.problem)
-    state.action(for: target, using: marks) { XCTFail("读取失败不能写入") }.perform()
+    state.action(for: target, using: marks) { _ in XCTFail("读取失败不能写入") }.perform()
     try await waitUntil { !state.busy }
     let text = try XCTUnwrap(state.problem)
     XCTAssertTrue(text.contains("服务器暂时不可用"), text)
@@ -1028,7 +1028,8 @@ final class MediaFavoritesTests: XCTestCase {
     let item = WatchMarkTarget(item: local("s1"), kind: .series)
     let marks = api.sessionScope.watchMarks
     let probe = WatchButtonProbe()
-    let button = probe.observe(WatchMarkButton(marks: marks, target: item, compact: true))
+    var notices: [String] = []
+    let button = probe.observe(WatchMarkButton(marks: marks, target: item, compact: true, onSaved: { notices.append($0) }))
       .environment(\.scenePhase, .active)
     let host = UIHostingController(rootView: button)
     let window = try show(host)
@@ -1055,6 +1056,7 @@ final class MediaFavoritesTests: XCTestCase {
     XCTAssertEqual(backend.requests("/played").compactMap { $0.body?["item_id"] as? String }, ["s1", "s1"])
     XCTAssertEqual(backend.requests("/played").compactMap { $0.body?["played"] as? Bool }, [true, false])
     XCTAssertNil(host.presentedViewController)
+    try await waitUntil { notices == ["整剧已标为已看", "整剧已标为未看"] }
   }
 
   func testManualCardKindAndMovieHeaderUseLibraryIdentity() async throws {
@@ -2582,6 +2584,36 @@ final class MediaFavoritesTests: XCTestCase {
     readGate.signal()
     await read.value
     XCTAssertEqual(favorites.status(of: local("m1")), .known(true))
+  }
+
+  func testFavoriteReportsSuccessOnlyAfterTheServerConfirms() async throws {
+    let service = makeService()
+    let favorites = service.sessionScope.favorites
+    await favorites.refresh(local("m1"))
+    var notices: [String] = []
+    let add = try XCTUnwrap(favorites.presentation(of: local("m1")))
+    let gate = backend.holdNext("/favorite")
+    defer { gate.signal() }
+    let first = Task { await favorites.perform(add, on: local("m1")) { notices.append($0) } }
+    try await waitUntil { self.backend.requests("/favorite").count == 1 }
+    // 按钮还没换成「正在保存」时的第二下。
+    let repeated = await favorites.perform(add, on: local("m1")) { _ in XCTFail("没有提交，不能提示成功") }
+    XCTAssertNil(repeated)
+    XCTAssertTrue(notices.isEmpty)
+    gate.signal()
+    let problem = await first.value
+    XCTAssertNil(problem)
+    XCTAssertEqual(notices, ["已收藏"])
+
+    let remove = try XCTUnwrap(favorites.presentation(of: local("m1")))
+    backend.writeOverride = #"{"success":false,"message":"媒体库已断开"}"#
+    let failure = await favorites.perform(remove, on: local("m1")) { _ in XCTFail("失败不能提示成功") }
+    XCTAssertNotNil(failure)
+    XCTAssertEqual(notices, ["已收藏"])
+    backend.writeOverride = nil
+    let retried = await favorites.perform(remove, on: local("m1")) { notices.append($0) }
+    XCTAssertNil(retried)
+    XCTAssertEqual(notices, ["已收藏", "已取消收藏"])
   }
 
   func testGroupedSeasonCardsShareTheActualLibrarySeasonAndItsStatus() async throws {

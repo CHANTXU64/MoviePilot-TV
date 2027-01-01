@@ -1183,7 +1183,8 @@ struct MediaDetailView: View {
         favoriteButton
         if let target = viewModel.watchMarkTarget {
           WatchMarkButton(marks: apiService.sessionScope.watchMarks, target: target, compact: true,
-            disabled: !pageRequestsAllowed || isEntryLoading, unavailable: isEntryLoading && preloadTask.isDetailFailed)
+            disabled: !pageRequestsAllowed || isEntryLoading, unavailable: isEntryLoading && preloadTask.isDetailFailed,
+            onSaved: { notificationManager.show(message: $0, type: .success) })
             .focused($focusedAuxiliaryHeader, equals: .watchMark)
             .transition(.opacity)
         }
@@ -1250,7 +1251,9 @@ struct MediaDetailView: View {
         guard allowsRequests, !isEntryLoading else { return }
         let favorites = apiService.sessionScope.favorites
         Task {
-          guard let problem = await favorites.perform(presentation, on: itemID) else { return }
+          guard let problem = await favorites.perform(
+            presentation, on: itemID, onSaved: { notificationManager.show(message: $0, type: .success) })
+          else { return }
           notificationManager.show(message: problem, type: .error)
         }
       } label: {
