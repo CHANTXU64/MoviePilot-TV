@@ -4156,12 +4156,14 @@ final class MediaFavoritesTests: XCTestCase {
     backend.missing = ["e1"]
     await favorites.refresh(item.target)
     XCTAssertNil(favorites.presentation(of: item.target))
-    let action = try XCTUnwrap(favorites.presentation(of: item.target, allowsRemovingMissing: true))
+    let action = try XCTUnwrap(favorites.presentation(of: item.target, allowsRemovingMissing: true, allowsAdding: false))
     XCTAssertEqual(action.target, false)
     let problem = await favorites.perform(action, on: item.target)
     XCTAssertNil(problem)
     XCTAssertTrue(backend.favorites.isEmpty)
     XCTAssertTrue(model.paginator.items.isEmpty)
+    XCTAssertNil(favorites.presentation(of: item.target, allowsRemovingMissing: true, allowsAdding: false))
+    XCTAssertEqual(favorites.presentation(of: item.target)?.target, true)
   }
 
   func testPlexDetailUsesCatalogTypeForBothIDsAndRejectsAnotherType() async throws {

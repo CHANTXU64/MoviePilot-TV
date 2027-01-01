@@ -21,6 +21,7 @@ import Foundation
 ///   只有 `cachedValue(for:allowExpired: true)` 能读到它，供刷新期间不想让界面闪一下的调用方沿用上次的结果。
 /// - `ttlForValue`：按取到的值决定有效期，用于“查到的存多久、没查到的存多久”。返回 `nil` 表示这次结果不存，
 ///   也不会覆盖这个键已有的值；调用方照常拿到本次结果。不传时所有值都用 `ttl`。
+/// - ttlForEntry：判定还需要键时替代 ttlForValue。只在结果仍属于当前代际时执行。
 /// - `previewOnly`：只保存转换后的预览，供 `cachedValue` 展示。`value` 仍合并在途请求，但只返回本轮加载的原值。
 @MainActor
 final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
@@ -110,8 +111,7 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
     let lifetime: TimeInterval
   }
 
-  private let ttl: TimeInterval
-  private let ttlForValue: ((Value) -> TimeInterval?)?
+  private let ttlForEntry: (Key, Value) -> TimeInterval?
   private let previewOnly: ((Value) -> Value)?
   private let capacity: Int
   private let renewsTTLOnAccess: Bool
@@ -141,11 +141,14 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
     retainsExpiredValues: Bool = false,
     cancelsAbandonedLoads: Bool = false,
     ttlForValue: ((Value) -> TimeInterval?)? = nil,
+    ttlForEntry: ((Key, Value) -> TimeInterval?)? = nil,
     previewOnly: ((Value) -> Value)? = nil,
     now: @escaping () -> Date = Date.init
   ) {
-    self.ttl = ttl
-    self.ttlForValue = ttlForValue
+    self.ttlForEntry = ttlForEntry ?? { _, value in
+      if let ttlForValue { return ttlForValue(value) }
+      return ttl
+    }
     self.previewOnly = previewOnly
     self.capacity = max(1, capacity)
     self.renewsTTLOnAccess = renewsTTLOnAccess
@@ -399,12 +402,7 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
   }
 
   private func store(_ value: Value, for key: Key) -> Bool {
-    let lifetime: TimeInterval?
-    if let ttlForValue {
-      lifetime = ttlForValue(value)
-    } else {
-      lifetime = ttl
-    }
+    let lifetime = ttlForEntry(key, value)
     // 这个值不值得缓存（例如空列表）：不存，也不覆盖已有的非空值。
     guard let lifetime else {
       // 两次都读到相同的未缓存结果，仍然不入缓存，只解除刷新期间的待核实状态。

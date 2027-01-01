@@ -37170,6 +37170,148 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(mpReads.filter { $0.url.lastPathComponent == "detail" }.count, 2)
   }
 
+  func testQueuedTransferDoesNotPromoteOldLibraryOrFavoriteDetails() async throws {
+    nonisolated(unsafe) var now = Date()
+    let (coordinator, api, _) = mpPlayback(version: "v3.4.0", now: { now })
+    _ = try await mpConnection(coordinator)
+    let server = try XCTUnwrap(coordinator.favoriteCatalog?.server(named: "mp"))
+    let origin = MediaLibraryServer(name: server.name, destination: server.destination)
+    let card = MediaServerPlayItem(id: "42", title: "卡片", type: "电影", server_type: .jellyfin,
+      item_id: FlexibleString("42"), item_type: "Movie")
+    let movie = LibraryMovie(server: origin, itemID: "42", card: card, library: nil)
+    let target = try XCTUnwrap(FavoriteTarget(server: "mp", itemID: "42", serverType: .jellyfin))
+    let opened = LibraryMovieDetailModel(api: api, movie: movie)
+    await opened.load(revision: opened.detailRevision)
+    XCTAssertEqual(opened.title, "电影")
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaDetails["/api/v1/transfer/manual"] = #"{"success":true,"data":{"items":[{"state":"accepted"}]}}"#
+    }
+    let editor = ReorganizeViewModel(logIds: [42], fileItem: nil, apiService: api)
+    let submitted = await editor.submit(background: true)
+    XCTAssertTrue(submitted)
+    XCTAssertEqual(opened.detailRevision, 1)
+    await opened.load(revision: opened.detailRevision)
+    XCTAssertEqual(opened.title, "电影", "任务仍在排队，详情可继续展示")
+    let favorite = try await api.sessionScope.favorites.detail(of: target)
+    XCTAssertEqual(favorite.title, "电影")
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|42"] = Self.mpMovie.replacingOccurrences(of: "电影", with: "整理后")
+    }
+    let reopened = LibraryMovieDetailModel(api: api, movie: movie)
+    await reopened.load(revision: reopened.detailRevision)
+    XCTAssertEqual(reopened.title, "整理后", "播放详情尚未到期也不能回填旧标题")
+    now.addTimeInterval(MoviePilotMediaClient.detailTTL + 1)
+    let later = try await api.sessionScope.favorites.detail(of: target)
+    XCTAssertEqual(later.title, "整理后")
+    XCTAssertNil(later.resume_position_ms)
+    XCTAssertEqual(mpReads.filter { $0.url.lastPathComponent == "detail" }.count, 4,
+      "入队后两条路径均应重读，发现展示内容变化后恢复共享")
+    XCTAssertTrue(mpReads.allSatisfy { $0.cachePolicy == .reloadIgnoringLocalCacheData })
+    await opened.load(revision: opened.detailRevision)
+    XCTAssertEqual(opened.title, "整理后", "已打开的页面返回时也要采用最新共享结果")
+    now.addTimeInterval(10 * 60)
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|42"] = Self.mpMovie.replacingOccurrences(of: "电影", with: "全部完成")
+    }
+    await opened.load(revision: opened.detailRevision)
+    XCTAssertEqual(opened.title, "全部完成", "分批整理的中间状态不能固定 12 小时")
+    now.addTimeInterval(12 * 3600)
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|42"] = Self.mpMovie.replacingOccurrences(of: "电影", with: "最终标题")
+    }
+    await opened.load(revision: opened.detailRevision)
+    XCTAssertEqual(opened.title, "最终标题", "页面隐藏到复核期结束后也不能沿用临时快照")
+    let reads = mpReads.count
+    now.addTimeInterval(11 * 3600)
+    let reused = try await api.sessionScope.favorites.detail(of: target)
+    XCTAssertEqual(reused.title, "最终标题")
+    XCTAssertEqual(mpReads.count, reads, "未确认任务不会永久禁用缓存")
+  }
+
+  func testPartialRedoRechecksOldAndNewWorksButRetainsUnrelatedMovie() async throws {
+    nonisolated(unsafe) var now = Date()
+    let (coordinator, api, _) = mpPlayback(version: "v3.4.0", now: { now })
+    _ = try await mpConnection(coordinator)
+    let previous = try JSONDecoder().decode(TransferHistory.self, from: Data(
+      #"{"id":7,"type":"电影","status":true,"media_source":"themoviedb","media_id":101}"#.utf8))
+    let editor = ReorganizeViewModel(logIds: [7], fileItem: nil, records: [previous], apiService: api)
+    editor.form.type_name = "电影"
+    editor.selectMediaSource(.themoviedb)
+    editor.mediaId = "102"
+    PlaybackURLProtocol.stub.configure {
+      $0.mediaDetails["/api/v1/transfer/manual"] = #"{"success":false,"data":{"items":[{"state":"completed"},{"state":"accepted"},{"state":"failed"}]}}"#
+    }
+    let submitted = await editor.submit(background: true)
+    XCTAssertFalse(submitted)
+    XCTAssertTrue(editor.needsRefresh)
+    let targets = try [101, 102, 103].map { try XCTUnwrap(FavoriteTarget(server: "mp", itemID: String($0))) }
+    func serve(_ title: String) {
+      PlaybackURLProtocol.stub.configure { stub in
+        for target in targets {
+          let id = target.itemID
+          stub.browse["mp|detail|" + id] = #"{"item_id":"\#(id)","item_type":"Movie","tmdb_id":"\#(id)","title":"\#(title)"}"#
+        }
+      }
+    }
+    serve("入队")
+    for target in targets {
+      let detail = try await api.sessionScope.favorites.detail(of: target)
+      XCTAssertEqual(detail.title, "入队")
+    }
+    now.addTimeInterval(MoviePilotMediaClient.detailTTL + 1)
+    serve("整理后")
+    for target in targets {
+      let detail = try await api.sessionScope.favorites.detail(of: target)
+      XCTAssertEqual(detail.title, target.itemID == "103" ? "入队" : "整理后")
+    }
+    XCTAssertEqual(mpReads.count, 5)
+  }
+
+  func testLibraryDetailRefreshesMatchingWorkOnActivationAndRetriesFailure() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let (coordinator, api, _) = mpPlayback()
+    _ = try await mpConnection(coordinator)
+    let server = try XCTUnwrap(coordinator.favoriteCatalog?.server(named: "mp"))
+    let origin = MediaLibraryServer(name: server.name, destination: server.destination)
+    let card = MediaServerPlayItem(id: "s1", title: "片段", type: "电视剧", server_type: .jellyfin,
+      item_id: FlexibleString("s1"), item_type: "Series")
+    let movie = LibraryMovie(server: origin, itemID: "s1", card: card, library: nil)
+    let model = LibraryMovieDetailModel(api: api, movie: movie)
+    _ = try mpSeriesFixture()
+    await model.load(revision: model.detailRevision)
+    XCTAssertEqual(model.directory?.rows.map(\.id), ["e1"])
+    let alias = MediaIdentity(source: "themoviedb", mediaId: "100")
+    api.sessionScope.libraryContentChanged(.work(type: "movie", identities: [alias]))
+    api.sessionScope.libraryContentChanged(.work(type: "tv", identities: [.init(source: "themoviedb", mediaId: "101")]))
+    XCTAssertEqual(model.detailRevision, 0)
+    let listing = "mp|season-episodes|s1|season1"
+    let second = #"{"item_id":"e2","item_type":"Episode","series_id":"s1","season_number":1,"episode_number":2,"title":"第二集"}"#
+    for _ in 0..<2 {
+      api.sessionScope.libraryContentChanged(.work(type: "tv", identities: [.init(source: "douban", mediaId: "2"), alias]))
+    }
+    XCTAssertNotEqual(model.detailRevision, 0)
+    XCTAssertEqual(model.directory?.rows.map(\.id), ["e1"], "保留旧目录，不清空画面")
+    XCTAssertFalse(model.canAddEpisodeFavorite("e1"))
+    XCTAssertNil(model.playbackTarget)
+    XCTAssertEqual(mpReads.filter { $0.url.lastPathComponent == "seasons" }.count, 1)
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|s1"] = Self.mpSeries.replacingOccurrences(of: "长风渡", with: "更新标题")
+      $0.browse[listing] = "[\(Self.mpEpisode),\(second)]"
+      $0.browseStatus["mp|seasons|s1"] = 400
+    }
+    await model.load(revision: model.detailRevision)
+    XCTAssertNotNil(model.episodeError)
+    XCTAssertEqual(model.title, "更新标题")
+    XCTAssertFalse(model.canAddEpisodeFavorite("e1"))
+    PlaybackURLProtocol.stub.configure { $0.browseStatus["mp|seasons|s1"] = nil }
+    await model.load(revision: model.detailRevision)
+    await model.load(revision: model.detailRevision)
+    XCTAssertNil(model.episodeError)
+    XCTAssertEqual(model.directory?.rows.map(\.id), ["e1", "e2"])
+    XCTAssertTrue(model.canAddEpisodeFavorite("e2"))
+    XCTAssertEqual(mpReads.filter { $0.url.lastPathComponent == "seasons" }.count, 3)
+  }
+
   func testLibraryEpisodeReplacementInvalidatesSameCountDirectoryAndRefreshesOpenDetail() async throws {
     enableInAppPlaybackPreferenceForTest()
     let (coordinator, api, streams) = mpPlayback()
@@ -37252,10 +37394,12 @@ extension PlaybackCoordinatorTests {
     XCTAssertEqual(reopened.directory?.rows.map(\.id), ["e1", "e2"])
     XCTAssertTrue(reopened.directory?.partial == true)
     XCTAssertNil(reopened.playbackTarget)
+    XCTAssertFalse(reopened.canAddEpisodeFavorite("e1"))
     XCTAssertEqual(reopened.directory?.file("e1")?.resumePositionSeconds, 0)
     gate.signal()
     await task.value
     XCTAssertEqual(reopened.playbackTarget?.itemID, "e2")
+    XCTAssertTrue(reopened.canAddEpisodeFavorite("e1"))
     XCTAssertTrue(reopened.directory?.file("e1")?.watchState.completed == true)
     XCTAssertEqual(mpReads.filter { $0.url.lastPathComponent == "season-episodes" }.count, 2)
   }

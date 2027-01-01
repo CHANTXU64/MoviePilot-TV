@@ -95,7 +95,7 @@ struct LibraryMovieDetailView: View {
 
   private var progressRead: ProgressRead? {
     guard active, !model.movie.isSeries, let target = model.playbackTarget else { return nil }
-    return ProgressRead(target: target, revision: model.progressRevision)
+    return ProgressRead(target: target, revision: model.progressRevision + model.contentRevision)
   }
 
   private func retryLoading() {
@@ -106,7 +106,7 @@ struct LibraryMovieDetailView: View {
   }
 
   var body: some View {
-    let revision = retry + (model.movie.isSeries ? model.progressRevision : 0)
+    let revision = retry + model.detailRevision
     DetailPageShell(
       routeID: routeID, imageLifecycle: imageLifecycle, background: model.background(allowsRequests: allowsRequests),
       allowsRequests: allowsRequests, isHeaderLoading: model.loadingEpisodes,

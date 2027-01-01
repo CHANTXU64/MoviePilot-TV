@@ -1,5 +1,14 @@
 import Foundation
 
+extension MediaIdentity {
+  /// nil 表示没有同来源的有效编号可供比较。
+  nonisolated func matchesLibraryWork(_ ids: [String: String]) -> Bool? {
+    let key = ExternalMediaID.normalizedSource(source)
+    guard let id = ids[key], let expected = ExternalMediaID.valid(mediaId, source: key) else { return nil }
+    return id == expected
+  }
+}
+
 /// 整理和删除可能同时改变旧作品和新作品。试看则有明确的来源编号及 TMDB 别名。
 nonisolated enum LibraryContentChange: Sendable {
   case files
@@ -15,6 +24,20 @@ nonisolated enum LibraryContentChange: Sendable {
 
   func concerns(_ media: MediaInfo) -> Bool {
     concerns(MediaStatusQuery(media), tmdbID: media.tmdb_id)
+  }
+
+  /// 原生库可能尚未读到整剧资料，或者只有其他来源的编号。只有可比较的编号明确不符才跳过。
+  func concernsLibraryItem(type: String, detail: MoviePilotMediaItem?) -> Bool {
+    guard case .work(let changedType, let identities) = self else { return true }
+    guard changedType == type else { return false }
+    let ids = detail?.libraryWorkIDs ?? [:]
+    var compared = false
+    for identity in identities {
+      guard let matches = identity.matchesLibraryWork(ids) else { continue }
+      if matches { return true }
+      compared = true
+    }
+    return !compared
   }
 
   func concerns(_ query: MediaStatusQuery?, tmdbID: Int?) -> Bool {

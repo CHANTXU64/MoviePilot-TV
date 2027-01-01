@@ -3011,6 +3011,8 @@ struct TransferHistory: Codable, Identifiable {
   let title: String?
   // 类型：电影、电视剧
   let type: String?
+  private(set) var media_source: String? = nil
+  private(set) var media_id: String? = nil
   // 季Sxx
   let seasons: String?
   // 集Exx
@@ -3051,7 +3053,7 @@ struct TransferHistory: Codable, Identifiable {
   let date: String?
 
   enum CodingKeys: String, CodingKey {
-    case id, title, type, seasons, episodes, category, src, dest
+    case id, title, type, media_source, media_id, seasons, episodes, category, src, dest
     case src_storage, dest_storage, mode, status, errmsg, src_fileitem, dest_fileitem, date
     case episode_format, episode_detail, episode_offset, episode_part
   }
@@ -3063,6 +3065,8 @@ extension TransferHistory {
     id = try container.decode(Int.self, forKey: .id)
     title = try container.decodeIfPresent(String.self, forKey: .title)
     type = try container.decodeIfPresent(String.self, forKey: .type)
+    media_source = try? container.decode(String.self, forKey: .media_source)
+    media_id = (try? container.decode(FlexibleString.self, forKey: .media_id))?.value
     seasons = try container.decodeIfPresent(String.self, forKey: .seasons)
     episodes = try container.decodeIfPresent(String.self, forKey: .episodes)
     category = try container.decodeIfPresent(String.self, forKey: .category)
@@ -3094,6 +3098,8 @@ extension TransferHistory {
     id == other.id
       && title == other.title
       && type == other.type
+      && media_source == other.media_source
+      && media_id == other.media_id
       && seasons == other.seasons
       && episodes == other.episodes
       && category == other.category

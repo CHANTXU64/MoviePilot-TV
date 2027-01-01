@@ -175,8 +175,11 @@ struct LibraryEpisodeOptions: View {
           }
         }
         if let item {
-          SheetFavoriteButton(favorites: api.sessionScope.favorites, itemID: item, target: "这一集",
-            allowsRemovingMissing: saved, focus: $focusesFavorite)
+          let verified = model.canAddEpisodeFavorite(file.id)
+          if verified || saved {
+            SheetFavoriteButton(favorites: api.sessionScope.favorites, itemID: item, target: "这一集",
+              allowsRemovingMissing: saved, allowsAdding: verified, focus: $focusesFavorite)
+          }
           if !missing, let mark = model.episodeWatchMarkTarget(item, selection: selection) {
             WatchMarkButton(marks: api.sessionScope.watchMarks, target: mark)
           }

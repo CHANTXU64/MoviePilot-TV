@@ -136,6 +136,7 @@ class ReorganizeViewModel: ObservableObject {
   private var cancellables = Set<AnyCancellable>()
 
   private var logIds: [Int] = []
+  private let history: [Int: TransferHistory]
   /// 历史重做按每条记录的实际来源判断跨存储，缺省存储按本地处理。
   private let sourceStorages: [String?]
   private let explicitTargetStorage: String?
@@ -414,6 +415,7 @@ class ReorganizeViewModel: ObservableObject {
     fileItem: FileItem?,
     targetStorage: String? = nil,
     sourceStorages: [String?] = [],
+    records: [TransferHistory] = [],
     validateBeforeSubmit: (() async throws -> String?)? = nil,
     onHistoryChanged: (() -> Void)? = nil,
     sourceSession: APIServiceSessionSnapshot? = nil,
@@ -421,6 +423,7 @@ class ReorganizeViewModel: ObservableObject {
     apiService: APIService
   ) {
     self.apiService = apiService
+    history = Dictionary(records.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     self.sourceStorages = sourceStorages
     self.validateBeforeSubmit = validateBeforeSubmit
     self.onHistoryChanged = onHistoryChanged
@@ -719,7 +722,7 @@ class ReorganizeViewModel: ObservableObject {
           sending = true
           let result = try await apiService.manualTransfer(
             form: submittedForm,
-            background: background
+            background: background, previous: history[submittedForm.logid]
           )
           guard apiService.isSessionUnchanged(from: snapshot) else {
             throw CancellationError()

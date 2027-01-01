@@ -1161,6 +1161,14 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     }
   }
 
+  func notePendingTransfer(_ form: ReorganizeForm, previous: TransferHistory?) {
+    scope.items.notePendingTransfer(form, previous: previous)
+  }
+
+  func needsTransferCheck(_ detail: MoviePilotMediaItem) -> Bool {
+    scope.items.needsTransferCheck(detail)
+  }
+
   func invalidateLibraryReads(preservingPlaybackDetails: Bool = false) {
     discardLibraryIDs()
     displayDetails.invalidateAll()
@@ -1199,9 +1207,9 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
           guard let self, self.libraryMovieServer(movie)?.identity == server.identity,
             self.scope.apiService?.canBrowseLibrary(on: movie.server) == true else { throw CancellationError() }
         }
-        detail = try await client.detail(id, forceRefresh: refresh)
+        detail = try await client.detail(id, forceRefresh: refresh, forDisplay: true)
       } else {
-        detail = try await api.fetchLibraryMovie(on: movie.server, itemID: id, refresh: refresh).normalized(for: server)
+        detail = try await api.fetchLibraryMovie(on: movie.server, itemID: id, refresh: true).normalized(for: server)
       }
       try validate()
       guard let detail, matches(detail) else { throw PlaybackError.notFound }

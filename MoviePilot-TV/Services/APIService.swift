@@ -2714,8 +2714,12 @@ class APIService: ObservableObject {
     }
   }
 
-  private func invalidateTransferReads(from snapshot: APIServiceSessionSnapshot) {
-    guard isSessionUnchanged(from: snapshot) else { return }
+  private func invalidateTransferReads(
+    from snapshot: APIServiceSessionSnapshot, pending: ReorganizeForm? = nil, previous: TransferHistory? = nil
+  ) {
+    guard isSessionUnchanged(from: snapshot), backgroundLogin == nil else { return }
+    // 可能先提交整理，之后才首次进入媒体库。待核实范围也要随当前账号保留。
+    if let pending { sessionScope.playbackCoordinator.notePendingTransfer(pending, previous: previous) }
     activeSessionScope?.libraryContentChanged(.files)
   }
 
@@ -2786,7 +2790,7 @@ class APIService: ObservableObject {
   ///   - background: 是否在后台执行整理任务。`true`为后台执行，会立即返回；`false`为前台执行，会等待任务完成。
   func manualTransfer(
     form: ReorganizeForm,
-    background: Bool
+    background: Bool, previous: TransferHistory? = nil
   ) async throws -> TransferSubmissionResult {
     // 按发出写入时核实的协议接收回执，避免途中更新配置改变判定。
     let version = SessionOperation.verifiedMutation?.version ?? backendVersion
@@ -2798,11 +2802,13 @@ class APIService: ObservableObject {
       let data = try await bearerRequest(endpoint: endpoint, semantics: .mutation(method: "POST"), body: body)
       let result = try decodeTransferSubmission(data, version: version, reorganize: form.reorganize == true)
       // 部分入队也要刷新。按历史重整时，后端可能已在入队前清理旧目标。
-      if result.accepted || form.logid > 0 { invalidateTransferReads(from: snapshot) }
+      if result.accepted || form.logid > 0 {
+        invalidateTransferReads(from: snapshot, pending: result.hasUnfinishedItems ? form : nil, previous: previous)
+      }
       return result
     } catch where APIError.WriteFailure(error) == .unknown {
       // 写入可能已生效。下次读取重新核实，保留原错误供界面阻止重复提交。
-      invalidateTransferReads(from: snapshot)
+      invalidateTransferReads(from: snapshot, pending: form, previous: previous)
       throw error
     }
   }

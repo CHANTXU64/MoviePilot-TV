@@ -573,6 +573,7 @@ final class SheetOptionsTests: XCTestCase {
     XCTAssertTrue(submitted)
     XCTAssertFalse(model.showsReport)
     XCTAssertTrue(model.needsRefresh)
+    XCTAssertTrue(model.results.allSatisfy { $0.receipt.hasUnfinishedItems })
     XCTAssertEqual(refreshes, 1)
     let queries = await stub.queries("/transfer/manual")
     XCTAssertEqual(queries.map { $0["background"] }, ["true", "true"])
@@ -589,6 +590,7 @@ final class SheetOptionsTests: XCTestCase {
       XCTAssertFalse(submitted)
       XCTAssertTrue(model.showsReport)
       XCTAssertTrue(model.needsRefresh)
+      XCTAssertEqual(model.results.first?.receipt.hasUnfinishedItems, true)
     }
   }
 
@@ -701,6 +703,27 @@ final class SheetOptionsTests: XCTestCase {
         XCTAssertEqual(reads.count, unknown ? 2 : 1, path)
       }
     }
+  }
+
+  func testTransferBeforeFirstLibraryVisitProtectsFavoritesFromUnknownWrite() async throws {
+    let api = service()
+    await stub.respond("/transfer/manual", status: URLError.timedOut.rawValue)
+    let model = ReorganizeViewModel(logIds: [42], fileItem: nil, apiService: api)
+    XCTAssertFalse(api.hasSessionScopeForTesting)
+    let submitted = await model.submit(background: true)
+    XCTAssertFalse(submitted)
+    XCTAssertTrue(model.unconfirmed)
+    await stub.respond("/system/setting/MediaServers", json: #"{"value":[]}"#)
+    await stub.respond("/mediaserver/clients", json: #"[{"name":"MoviePilot Local","type":"local"}]"#)
+    _ = try await api.sessionScope.playbackCoordinator.playbackServerCatalog()
+    let target = try XCTUnwrap(FavoriteTarget(server: PlaybackServer.localName, itemID: "m1"))
+    for title in ["队列中", "已入库"] {
+      await stub.respond("/mediaserver/detail", json: #"{"item_id":"m1","title":"\#(title)"}"#)
+      let result = try await api.sessionScope.favorites.detail(of: target)
+      XCTAssertEqual(result.title, title)
+    }
+    let writes = await stub.calls(under: "/transfer/manual")
+    XCTAssertEqual(writes.count, 1, "复核只重读媒体库，不能重放整理")
   }
 
   func testLateRedoFailureDoesNotInvalidateAnotherAccount() async {
@@ -875,6 +898,7 @@ final class SheetOptionsTests: XCTestCase {
       let success = await model.submit(background: true)
       XCTAssertEqual(success, expected)
       XCTAssertEqual(model.unconfirmed, !expected)
+      if expected { XCTAssertEqual(model.results.first?.receipt.hasUnfinishedItems, true) }
     }
   }
 

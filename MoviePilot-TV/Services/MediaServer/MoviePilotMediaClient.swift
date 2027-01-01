@@ -94,6 +94,13 @@ nonisolated struct MoviePilotMediaItem: Decodable, Sendable {
     }
   }
 
+  /// 整剧用剧的编号。季和单集上的外部编号不能用来排除整剧变更。
+  var libraryWorkIDs: [String: String] {
+    guard ["movie", "series", "show"].contains(item_type.lowercased()) else { return [:] }
+    let ids = ["tmdb": tmdb_id, "douban": douban_id, "imdb": imdb_id, "tvdb": tvdb_id]
+    return discMetadata.identities(ids.compactMapValues { $0 }) ?? [:]
+  }
+
   /// 仅供展示。文件概览保留格式与轨道说明，不能把播放地址、分卷、进度或版本编号带进长期缓存。
   func presentationOnly() -> Self {
     var copy = self
@@ -446,16 +453,19 @@ struct MoviePilotMediaClient: Sendable {
     }
   }
 
-  func detail(_ id: String, timeout: TimeInterval? = nil, forceRefresh: Bool = false) async throws -> MoviePilotMediaItem? {
+  func detail(
+    _ id: String, timeout: TimeInterval? = nil, forceRefresh: Bool = false, forDisplay: Bool = false
+  ) async throws -> MoviePilotMediaItem? {
     let key = PlaybackItemCache.Key(server: server, itemID: id)
     do {
       let detail = try await browse(cached: true) {
         try await scope.items.moviePilotDetails.value(
-          for: key, forceRefresh: forceRefresh, flightGroup: panelRead?.flightGroup, validate: check
+          for: key, forceRefresh: forceRefresh, flightGroup: panelRead?.flightGroup,
+          acceptsCachedValue: { !forDisplay || !scope.items.needsTransferCheck($0) }, validate: check
         ) {
           let started = ContinuousClock.now
           let response: MoviePilotMediaItem = try await read(
-            "/mediaserver/detail", itemID: key.itemID, timeout: timeout, semantics: forceRefresh ? .freshRead : .read)
+            "/mediaserver/detail", itemID: key.itemID, timeout: timeout, semantics: forceRefresh || forDisplay ? .freshRead : .read)
           let detail = response.normalized(for: server)
           guard detail.item_id == key.itemID, detail.belongs(to: server) else {
             throw MediaServerError(server: server.name, operation: .readItem, reason: .invalidResponse)

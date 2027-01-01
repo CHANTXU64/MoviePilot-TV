@@ -53,7 +53,12 @@ struct TransferSubmissionResult {
   let items: [ManualTransferSubmission.Item]
 
   var accepted: Bool {
-    items.isEmpty ? success : items.contains { [.accepted, .completed, .retryWait, .manualReview].contains($0.state) }
+    hasUnfinishedItems || items.contains { $0.state == .completed }
+  }
+
+  /// 逐文件判断，部分受理和没有明细的旧版成功回执也不能证明文件已入库。
+  var hasUnfinishedItems: Bool {
+    items.isEmpty ? success : items.contains { [.accepted, .retryWait, .manualReview].contains($0.state) }
   }
 
   var fullyQueued: Bool {
