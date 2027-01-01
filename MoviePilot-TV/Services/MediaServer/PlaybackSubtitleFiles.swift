@@ -27,12 +27,13 @@ final class PlaybackSubtitleFiles {
     guard case .download(let id) = track.delivery, tracks.contains(track) else { throw PlaybackError.notFound }
     if let cached = files[id] { return cached }
     // 文本轨也可能包含内嵌字体，实际内容不一定是服务器标出的 SRT。
-    let data = try await connection.downloadSubtitle(track, limit: 64 * 1024 * 1024)
+    let limit = (track.formatHint == "sup" ? 128 : 64) * 1024 * 1024
+    let file = try await connection.downloadSubtitle(track, limit: limit)
     try check()
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     let local = directory.appendingPathComponent(UUID().uuidString).appendingPathExtension(track.formatHint ?? "txt")
     do {
-      try await Self.save(data, to: local)
+      try await Self.save(file, to: local)
       try check()
     } catch {
       try? FileManager.default.removeItem(at: local)
@@ -48,16 +49,16 @@ final class PlaybackSubtitleFiles {
     try? FileManager.default.removeItem(at: file)
   }
 
-  @concurrent private nonisolated static func save(_ data: Data, to url: URL) async throws {
+  @concurrent private nonisolated static func save(_ file: BoundedFileDownload.File, to url: URL) async throws {
     try Task.checkCancellation()
-    if url.pathExtension == "sup" { try validatePGS(data) }
+    if url.pathExtension == "sup" { try validatePGS(file.url) }
     try Task.checkCancellation()
-    try data.write(to: url, options: .atomic)
+    try FileManager.default.moveItem(at: file.url, to: url)
   }
 
   /// 引擎在异步解码前就激活图片轨，失败时没有回调。交付前先用同一解码器确认至少一幅图，
   /// 不依赖当前时刻有字幕。之后只检查 SUP 分段完整性，不解码整部电影的位图。
-  private nonisolated static func validatePGS(_ data: Data) throws {
+  private nonisolated static func validatePGS(_ url: URL) throws {
     let invalid = URLError(.cannotDecodeContentData)
     guard let codec = avcodec_find_decoder(AV_CODEC_ID_HDMV_PGS_SUBTITLE),
       let context = avcodec_alloc_context3(codec) else { throw invalid }
@@ -72,26 +73,36 @@ final class PlaybackSubtitleFiles {
     }
     var decoded = false
     var ended = false
-    var offset = data.startIndex
-    while offset < data.endIndex {
+    let input = try FileHandle(forReadingFrom: url)
+    defer { try? input.close() }
+    let length = try input.seekToEnd()
+    try input.seek(toOffset: 0)
+    var offset: UInt64 = 0
+    while offset < length {
       try Task.checkCancellation()
       // PG、PTS、DTS 共 10 字节。解码器从段类型和两字节大端长度开始读取。
-      guard data.endIndex - offset >= 13, data[offset] == 0x50, data[offset + 1] == 0x47 else { throw invalid }
-      offset += 10
-      let size = 3 + Int(data[offset + 1]) * 256 + Int(data[offset + 2])
-      guard size <= data.endIndex - offset else { throw invalid }
-      ended = data[offset] == 0x80
-      if !decoded {
-        guard av_new_packet(packet, Int32(size)) >= 0, let bytes = packet.pointee.data else { throw invalid }
+      guard let header = try input.read(upToCount: 13), header.count == 13,
+        header[0] == 0x50, header[1] == 0x47 else { throw invalid }
+      let size = Int(header[11]) * 256 + Int(header[12])
+      offset += UInt64(13 + size)
+      guard offset <= length else { throw invalid }
+      ended = header[10] == 0x80
+      if decoded {
+        try input.seek(toOffset: offset)
+      } else {
+        guard av_new_packet(packet, Int32(3 + size)) >= 0, let bytes = packet.pointee.data else { throw invalid }
         defer { av_packet_unref(packet) }
-        data.copyBytes(to: bytes, from: offset..<(offset + size))
+        header.copyBytes(to: bytes, from: 10..<13)
+        if size > 0 {
+          guard let payload = try input.read(upToCount: size), payload.count == size else { throw invalid }
+          payload.copyBytes(to: bytes.advanced(by: 3), count: size)
+        }
         var subtitle = AVSubtitle()
         defer { avsubtitle_free(&subtitle) }
         var gotSubtitle: Int32 = 0
         guard avcodec_decode_subtitle2(context, &subtitle, &gotSubtitle, packet) >= 0 else { throw invalid }
         decoded = gotSubtitle != 0 && subtitle.num_rects > 0
       }
-      offset += size
     }
     guard decoded && ended else { throw invalid }
   }

@@ -137,6 +137,21 @@ nonisolated enum PlaybackFailureMessage {
     case fail
   }
 
+  /// 切换线路时只说明上一条线路发生了什么。目标可能是第三方，错误原文也可能含签名地址。
+  static func routeFailureReason(_ failure: PlaybackFailure) -> String {
+    let reason: String
+    switch failure.kind.map(PlaybackErrorKind.init(rawValue:)) {
+    case .sourceRefused?:
+      if let code = failure.underlyingCode, (300...599).contains(code) { return "HTTP \(code)" }
+      reason = "请求被拒绝"
+    case .sourceRateLimited?: reason = "请求受限"
+    case .sourceCertificateRejected?: reason = "证书不受信任"
+    case .sourceOpenFailed?: reason = isNetworkFailure(failure) ? "网络连接失败" : "无法打开片源"
+    default: reason = message(for: failure)
+    }
+    return reason + (failure.underlyingCode.map { "（\($0)）" } ?? "")
+  }
+
   /// 电视直连源站失败时，媒体服务器可能仍有独立的访问权限、网络和证书信任配置。
   static func canTryNextRoute(_ failure: PlaybackFailure, fromDirectSTRM: Bool = false) -> Bool {
     guard let raw = failure.kind else { return false }

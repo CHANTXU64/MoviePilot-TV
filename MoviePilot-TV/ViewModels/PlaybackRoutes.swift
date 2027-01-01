@@ -83,6 +83,17 @@ struct PlaybackRoutes {
   private var failedToConnect = false
   private var serverFailure: PlaybackFailure?
   private var index = 0
+
+  /// 只在实际使用这条流时记录，预读和选版不算尝试直连。
+  func diagnostic(omission: STRMOmission?) -> String? {
+    guard index == 0 else { return nil }
+    if let omission { return "使用\(current.kind.diagnosticName)，跳过 STRM 直链，\(omission.rawValue)" }
+    guard routes.contains(where: { $0.kind == .strmDirect }) else { return nil }
+    let order = routes.map { $0.kind.diagnosticName }.joined(separator: " → ")
+    let reason = target != nil && !isDirectSTRM ? "，近期直连无法建连，优先使用 Emby" : ""
+    return "取流顺序 \(order)\(reason)"
+  }
+
   var current: PlaybackRoute { routes[index] }
 
   init(_ playback: PreparedPlayback, history: STRMReachability) {

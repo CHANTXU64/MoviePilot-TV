@@ -102,6 +102,49 @@ nonisolated struct PlaybackFailure: Equatable, Sendable {
   }
 }
 
+/// 仅向界面和日志交付固定文案，网络错误的原文可能包含签名地址。
+nonisolated enum SubtitleLoadFailure: Error, Equatable, Sendable {
+  case tooLarge, timeout, denied, invalid, storage, unavailable
+
+  init(_ error: Error) {
+    switch error {
+    case APIError.unauthorized, APIError.credentialsRejected, APIError.credentialsUnavailable,
+      APIError.authenticationChallenge, APIError.confirmedForbidden, APIError.httpStatus(401, _, _),
+      APIError.httpStatus(403, _, _):
+      self = .denied
+    case let recovery as AuthenticationRecoveryFailure: self.init(recovery.underlying)
+    case APIError.networkError(let cause): self.init(cause)
+    case APIError.httpStatus(408, _, _), APIError.httpStatus(504, _, _): self = .timeout
+    case let url as URLError:
+      switch url.code {
+      case .dataLengthExceedsMaximum: self = .tooLarge
+      case .timedOut: self = .timeout
+      case .cannotDecodeContentData, .zeroByteResource: self = .invalid
+      case .cannotCreateFile, .cannotWriteToFile: self = .storage
+      default: self = .unavailable
+      }
+    case is CocoaError: self = .storage
+    default: self = .unavailable
+    }
+  }
+
+  var message: String {
+    switch self {
+    case .tooLarge: "字幕文件过大，请选择其他字幕。"
+    case .timeout: "字幕下载超时，请在「字幕」菜单中重试。"
+    case .denied: "无法访问字幕，请检查登录状态和权限。"
+    case .invalid: "字幕为空或无法解码，请重试或选择其他字幕。"
+    case .storage: "无法保存字幕，请检查设备可用空间。"
+    case .unavailable: L10n.subtitleLoadFailed
+    }
+  }
+}
+
+nonisolated struct SubtitleFailureNotice: Equatable {
+  let id = UUID()
+  let reason: SubtitleLoadFailure
+}
+
 /// 一条音轨或字幕轨。
 nonisolated struct PlayerTrack: Equatable, Identifiable, Sendable {
   /// 引擎的轨道编号（文件里的流序号），选轨时交回引擎。
@@ -604,7 +647,7 @@ final class AetherPlayer {
     var needsHeaderReload = false
     /// 回前台默认暂停。用户在续期或重建期间的操作优先于引擎的过渡状态。
     var resumeIntent: Bool?
-    var downloadedSubtitle: (track: ExternalSubtitle, id: Int, file: URL?)?
+    var downloadedSubtitle: (track: ExternalSubtitle, id: Int, result: Result<URL, SubtitleLoadFailure>)?
     /// 起播耗时与首帧记录。换光盘标题沿用：首帧属于这次起播。
     var returnedAt: ContinuousClock.Instant?
     var firstFrameAt: ContinuousClock.Instant?
@@ -670,7 +713,7 @@ final class AetherPlayer {
     var selectedSubtitleTrackID: Int?
     var disabledSubtitleTrackID: Int?
     var loadingSubtitleTrackID: Int?
-    var subtitleSelectionFailure: UUID?
+    var subtitleSelectionFailure: SubtitleFailureNotice?
     var hasDroppedAudio = false
     var discTitles: [PlayerDiscTitle] = []
     #if DEBUG || TESTING
@@ -726,7 +769,7 @@ final class AetherPlayer {
     set { presentation.disabledSubtitleTrackID = newValue }
   }
   var loadingSubtitleTrackID: Int? { presentation.loadingSubtitleTrackID }
-  var subtitleSelectionFailure: UUID? { presentation.subtitleSelectionFailure }
+  var subtitleSelectionFailure: SubtitleFailureNotice? { presentation.subtitleSelectionFailure }
   var subtitleMode: TrackSettings.Mode { presentation.subtitleMode }
   var lastConfirmedSubtitleTrackID: Int? { active.subtitleIntent.confirmed?.id }
   var loadReturnedAt: ContinuousClock.Instant? { active.returnedAt }
@@ -1886,7 +1929,9 @@ final class AetherPlayer {
           self.presentation.loadingSubtitleTrackID == id, self.active.subtitleLoadID == loadID,
           engine.activeSubtitleTrackIndex == self.engineID(id), !engine.isLoadingSubtitles else { return }
         self.active.subtitleLoadID = nil
-        self.finishTextSidecar(id, delivered: delivered, on: engine)
+        // 引擎直取的字幕在网络失败和解码失败时都会返回空结果。只有本地文件已确认下载成功。
+        let failure: SubtitleLoadFailure = self.active.deferredSubtitles[id] == nil ? .unavailable : .invalid
+        self.finishTextSidecar(id, delivered: delivered, on: engine, failure: failure)
       }
       return
     }
@@ -1910,30 +1955,33 @@ final class AetherPlayer {
     subtitleFiles?.discard(track)
   }
 
-  private func finishTextSidecar(_ id: Int, delivered: Bool, on engine: AetherEngine) {
+  private func finishTextSidecar(
+    _ id: Int, delivered: Bool, on engine: AetherEngine, failure: SubtitleLoadFailure
+  ) {
     if delivered {
       confirmSubtitle(id)
       return
     }
+    diagnosticLog(.warning, "[Playback] 外挂字幕加载失败，\(failure.message)")
     discardTextSidecar(id, on: engine)
     switch active.subtitleIntent {
     case .automatic(var excluding):
       // 指定的字幕加载不出来要说一声，再照常换别的；自动选的那条换了不用说。
       if active.selection.requestedSubtitle(tracks: subtitleTracks, map: active.trackMap)?.id == id {
-        presentation.subtitleSelectionFailure = UUID()
+        presentation.subtitleSelectionFailure = .init(reason: failure)
       }
       excluding.insert(id)
       applySubtitle(.automatic(excluding: excluding), on: engine)
       return
     case .manual(_, let previous):
-      presentation.subtitleSelectionFailure = UUID()
+      presentation.subtitleSelectionFailure = .init(reason: failure)
       if let restore = previous.id, restore != id, subtitleTracks.contains(where: { $0.id == restore }) {
         applySubtitle(.restoring(previous), on: engine)
         return
       }
     case .settled:
       // 已生效的外挂字幕在管线重建（换音轨、回前台）时重载失败：提示并关闭，不回跳到更早弃用的轨道。
-      presentation.subtitleSelectionFailure = UUID()
+      presentation.subtitleSelectionFailure = .init(reason: failure)
     case .restoring:
       break
     }
@@ -1980,16 +2028,22 @@ final class AetherPlayer {
   private func downloadSubtitle(_ track: ExternalSubtitle, id: Int) {
     presentation.loadingSubtitleTrackID = id
     subtitleDownload = Task { [weak self, generation, subtitleFiles] in
-      let file = try? await subtitleFiles?.localFile(for: track)
+      let result: Result<URL, SubtitleLoadFailure>
+      do {
+        guard let subtitleFiles else { throw PlaybackError.notFound }
+        result = .success(try await subtitleFiles.localFile(for: track))
+      } catch {
+        result = .failure(SubtitleLoadFailure(error))
+      }
       guard let self, !Task.isCancelled, self.generation == generation else { return }
-      self.active.downloadedSubtitle = (track, id, file)
+      self.active.downloadedSubtitle = (track, id, result)
       self.installDownloadedSubtitleIfReady()
     }
   }
 
   /// 引擎重建完成时会恢复重建前的外挂注册表。期间只保留下载结果，待新会话就绪再登记。
   private func installDownloadedSubtitleIfReady() {
-    guard let (track, id, file) = active.downloadedSubtitle, active.isReturned,
+    guard let (track, id, result) = active.downloadedSubtitle, active.isReturned,
       isPlaybackReady, !active.isFailureReported, resumeTask == nil, !active.needsHeaderReload,
       active.pendingAudio == nil, !needsVideoRestore else { return }
     // 移除 HLS 恢复的旧编号时会同步发布清轨事件。此时仍由 subtitleDownload 持有本次选择。
@@ -1999,8 +2053,11 @@ final class AetherPlayer {
     active.downloadedSubtitle = nil
     subtitleDownload = nil
     presentation.loadingSubtitleTrackID = nil
-    guard let file else {
-      finishTextSidecar(id, delivered: false, on: engine)
+    let file: URL
+    switch result {
+    case .success(let url): file = url
+    case .failure(let reason):
+      finishTextSidecar(id, delivered: false, on: engine, failure: reason)
       return
     }
     let actual = engine.addExternalSubtitleTrack(ExternalSubtitleTrack(
@@ -2028,7 +2085,7 @@ final class AetherPlayer {
     }
     active.subtitleIntent = intent
     guard subtitleTracks.contains(where: { $0.id == id }) else {
-      finishTextSidecar(id, delivered: false, on: engine)
+      finishTextSidecar(id, delivered: false, on: engine, failure: .unavailable)
       return
     }
     cancelSubtitleDownload()

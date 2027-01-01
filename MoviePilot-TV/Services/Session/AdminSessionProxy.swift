@@ -585,14 +585,47 @@ struct EpisodeTrialLookup {
     }
   }
 
+  typealias TransferPages = TransferRecordPages<EpisodeTrialHistoryRecord>
+
+  enum TransferRead {
+    case found(EpisodeTrialHistoryRecord)
+    case empty
+    case more(TransferPages.Prefix)
+    case inconsistent
+  }
+
+  /// 分页在管理员查询边界内完成，只交付本次回执的记录和续读所需的编号。
   func transferHistory(
-    title: String?, target: EpisodeTrialTarget, hash: String
-  ) async throws -> [EpisodeTrialHistoryRecord] {
-    try await query { api in
-      try await api.fetchEpisodeTrialTransferHistory(title: title).filter {
-        $0.download_hash == hash && $0.matches(target)
-      }
+    title: String?, target: EpisodeTrialTarget, receipt: EpisodeTrialService.DownloadReceipt,
+    resume: TransferPages.Prefix?, pageLimit: Int, check: () throws -> Void
+  ) async throws -> TransferRead {
+    func matches(_ record: EpisodeTrialHistoryRecord) -> Bool {
+      guard record.download_hash == receipt.hash, record.matches(target) else { return false }
+      guard let submitted = receipt.date else { return true }
+      return record.date.map { $0 >= submitted } ?? false
     }
+    var pages = TransferPages(pageSize: APIService.episodeTrialHistoryPageSize, resuming: resume)
+    let budget = TransferRecordQuery.Budget(pageLimit)
+    while await budget.take() {
+      try check()
+      let page = pages.page
+      let batch = try await query { api in
+        try await api.fetchEpisodeTrialTransferHistory(title: title, page: page)
+      }
+      try check()
+      // 同秒记录可能跨页，只有严格早于下载时间才能停止。
+      let earlier: Bool
+      if let submitted = receipt.date, let last = batch.records.last?.date, last < submitted {
+        let stamp = /[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}/
+        earlier = submitted.wholeMatch(of: stamp) != nil && last.wholeMatch(of: stamp) != nil
+      } else { earlier = false }
+      pages.consume(batch, id: { $0.id }, keeping: matches, stopAfterPage: { earlier || !$0.isEmpty })
+      if let record = pages.records.first, record.status == true || pages.complete { return .found(record) }
+      guard pages.consistent else { return .inconsistent }
+      if pages.complete { return .empty }
+    }
+    guard let prefix = pages.prefix else { return .inconsistent }
+    return .more(prefix)
   }
 
   func queuedDownloads(

@@ -349,6 +349,9 @@ final class PlaybackSession: Identifiable {
   private func activateRoute(on player: AetherPlayer) -> PlaybackPayload {
     endRoute()
     let route = currentRoute
+    if let diagnostic = routes.diagnostic(omission: prepared.stream.strmOmission) {
+      player.diagnosticLog(.info, "[Playback] \(diagnostic)")
+    }
     var payload = route.payload
     if mainProgress.disc?.loadedAsMain == false { payload.externalSubtitles = [] }
     if let credentials = route.makeCredentials?() {
@@ -370,11 +373,13 @@ final class PlaybackSession: Identifiable {
 
   /// 只替换地址和头。首帧、上报、待写快照和本次文件的选轨都属于原播放会话。
   private func tryNextRoute(_ failure: PlaybackFailure) -> Bool {
+    let previous = currentRoute.kind
     // 中断面板取回的是新清单，重试光盘副标题也一样。盘内切标题本身不重开路由。
     guard isItemLoaded, mainProgress.isStarting, mainProgress.disc == nil || restart != nil,
       let player, player.firstFrameAt == nil,
       routes.advance(after: failure, connectionError: player.initialConnectionError(for: failure)) else { return false }
-    Logger.info("[Playback] 首帧前改用同一版本的备用线路")
+    let reason = PlaybackFailureMessage.routeFailureReason(failure)
+    player.diagnosticLog(.info, "[Playback] 首帧前切换同一版本的线路 \(previous.diagnosticName) → \(currentRoute.kind.diagnosticName)，\(reason)")
     let payload = activateRoute(on: player)
     player.retryRoute(payload)
     return true
