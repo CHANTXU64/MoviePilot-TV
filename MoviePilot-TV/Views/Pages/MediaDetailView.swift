@@ -10,7 +10,7 @@ struct MediaDetailView: View {
   @ObservedObject private var apiService: APIService
   /// 预加载任务：订阅状态、TMDB 识别、分季信息的唯一数据源
   @ObservedObject var preloadTask: MediaPreloadTask
-  /// 第二页首行就绪时回写，避免焦点提前进入尚在布局的内容区。
+  /// 预期首行加载完毕后回写。已经展示的其他行可以先接焦点。
   @Binding var isContentReady: Bool
   let routeID: UUID
   /// 本页面实例创建时呈现的媒体身份。目标交接会重建详情子树：
@@ -54,19 +54,21 @@ struct MediaDetailView: View {
   /// 默认详情入口正在确认 TMDB 目标。来源页的共享预载可能已经带回来源分季数据；
   /// 头部订阅按钮要保持加载态，目标页重新加载分季时不能出现「加载完又加载」。
   let isAwaitingDetailTarget: Bool
-  private let isContentPageLoading: Bool
+  private let isContainerLoading: Bool
   /// 播放、直接订阅等头部操作不必等第二页首行。
   private var isEntryLoading: Bool {
     MediaDetailLoadingCover.waitsForHeader(
-      contentPageLoading: isContentPageLoading, hasAppliedDetail: viewModel.hasAppliedFullDetail,
+      contentPageLoading: isContainerLoading, hasAppliedDetail: viewModel.hasAppliedFullDetail,
       awaitingTarget: isAwaitingDetailTarget, failed: preloadTask.isDetailFailed)
   }
   /// 无障碍值用：详情加载失败后 isEntryLoading 仍为 true（没拿到完整详情），但画面已显示失败，不能再读「加载中」。
   private var isEntryStillLoading: Bool { isEntryLoading && !preloadTask.isDetailFailed }
 
   private var contentEntry: MediaDetailLoadingCover.ContentEntry {
-    MediaDetailLoadingCover.contentEntry(
-      headerLoading: isEntryLoading, contentPageLoading: isContentPageLoading,
+    // 「其他信息」进当前首行，分季订阅只能进分季行。没有行时等首轮结束再提示空态。
+    let waiting = !isContentReady && (!shouldShowOtherInfo || firstVisibleRow.isEmpty)
+    return MediaDetailLoadingCover.contentEntry(
+      headerLoading: isEntryLoading, contentPageLoading: waiting,
       allowsRequests: allowsRequests, failed: preloadTask.isDetailFailed)
   }
   let entryStatusMessage: String?
@@ -464,7 +466,7 @@ struct MediaDetailView: View {
     _trailerSeason = State(initialValue: initialEpisodeSeason
       ?? MediaDetailEpisodeSeasons.initialSeason(for: detail, routeMedia: routeMedia ?? detail))
     self.presentationStyle = presentationStyle
-    self.isContentPageLoading = isEntryLoading
+    self.isContainerLoading = isEntryLoading
     self.entryStatusMessage = entryStatusMessage
     self.onEntryFocusReady = onEntryFocusReady
     self.allowsRequests = allowsRequests
@@ -482,7 +484,7 @@ struct MediaDetailView: View {
       presentationStyle: presentationStyle,
       allowsRequests: allowsRequests,
       isHeaderLoading: isEntryLoading,
-      isContentLoading: isContentPageLoading,
+      isContentLoading: isEntryLoading,
       title: viewModel.detail.cleanedTitle ?? "",
       showsContentPage: $showContentPage,
       focusedButton: $focusedButton,
@@ -552,8 +554,8 @@ struct MediaDetailView: View {
       guard allowsRequests, !imageLifecycle.isRemoved else { return }
       await viewModel.settleCardStatus()
     }
-    .onChange(of: settlingHeroButtons) { _, checking in
-      if !checking, !showsHeaderPlay, focusedButton == .play, navigationCoordinator.topEntryID == routeID {
+    .onChange(of: showsHeaderPlay) { _, showsPlay in
+      if !showsPlay, focusedButton == .play, navigationCoordinator.topEntryID == routeID {
         focusedButton = preferredHeaderFocus
       }
     }

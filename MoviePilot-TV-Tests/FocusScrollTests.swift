@@ -426,17 +426,7 @@ final class FocusScrollTests: XCTestCase {
   }
 
   private func cardsInScroll(_ scroll: UIScrollView) -> [any UIFocusItem] {
-    @MainActor func leaves(_ container: any UIFocusItemContainer, bounds: CGRect) -> [any UIFocusItem] {
-      container.focusItems(in: bounds).flatMap { item -> [any UIFocusItem] in
-        if let nested = item.focusItemContainer {
-          let children = leaves(nested, bounds: nested.coordinateSpace.bounds)
-          if !children.isEmpty { return children }
-        }
-        return [item]
-      }
-    }
-    guard let container = scroll.focusItemContainer else { return [] }
-    return leaves(container, bounds: CGRect(origin: .zero, size: scroll.contentSize))
+    CardFocusWindow.cards(in: scroll)
   }
 
   private func checkMountedCards(_ window: UIWindow, width: CGFloat, count: Int) async throws {
@@ -2261,13 +2251,49 @@ private final class FocusScrollHost<Content: View>: UIHostingController<Content>
   }
 }
 
-private final class CardFocusWindow: UIWindow {
+final class CardFocusWindow: UIWindow {
   nonisolated deinit {}
 
   weak var target: (any UIFocusItem)?
   override var preferredFocusEnvironments: [any UIFocusEnvironment] {
     if let target { return [target] }
     return super.preferredFocusEnvironments
+  }
+
+  static func cards(in scroll: UIScrollView) -> [any UIFocusItem] {
+    @MainActor func leaves(_ container: any UIFocusItemContainer, bounds: CGRect) -> [any UIFocusItem] {
+      container.focusItems(in: bounds).flatMap { item -> [any UIFocusItem] in
+        if let nested = item.focusItemContainer {
+          let children = leaves(nested, bounds: nested.coordinateSpace.bounds)
+          if !children.isEmpty { return children }
+        }
+        return [item]
+      }
+    }
+    guard let container = scroll.focusItemContainer else { return [] }
+    return leaves(container, bounds: CGRect(origin: .zero, size: scroll.contentSize))
+  }
+
+  func card(width: CGFloat) -> (any UIFocusItem)? {
+    func find(_ view: UIView) -> (any UIFocusItem)? {
+      if let scroll = view as? UIScrollView,
+        let item = Self.cards(in: scroll).first(where: { $0.canBecomeFocused && abs($0.frame.width - width) < 1 }) {
+        return item
+      }
+      for child in view.subviews {
+        if let item = find(child) { return item }
+      }
+      return nil
+    }
+    return find(self)
+  }
+
+  func focus(_ item: any UIFocusItem) {
+    target = item
+    let system = UIFocusSystem.focusSystem(for: self)
+    system?.requestFocusUpdate(to: self)
+    system?.updateFocusIfNeeded()
+    target = nil
   }
 }
 

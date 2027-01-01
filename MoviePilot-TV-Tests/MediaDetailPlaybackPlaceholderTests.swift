@@ -140,6 +140,14 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     try await checkOtherInfoEntry(.credits)
   }
 
+  func testOtherInfoCanEnterDoubanCommentsBeforePreloadedMovieCredits() async throws {
+    try await checkOtherInfoEntry(.discussion, preloaded: true, lateCast: true)
+  }
+
+  func testOtherInfoEntersDoubanCommentsWhenPreloadedMovieHasNoCredits() async throws {
+    try await checkOtherInfoEntry(.discussion, preloaded: true)
+  }
+
   func testOtherInfoCanEnterRecommendationsWithoutCredits() async throws {
     try await checkOtherInfoEntry(.recommendations)
   }
@@ -154,7 +162,7 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
 
   private enum FirstRow { case credits, recommendations, discussion, episodes }
 
-  private func checkOtherInfoEntry(_ row: FirstRow) async throws {
+  private func checkOtherInfoEntry(_ row: FirstRow, preloaded: Bool = false, lateCast: Bool = false) async throws {
     let service = makeService(version: "v3.3.10")
     service.currentUserForTesting = Token(
       access_token: "mp-token", token_type: "bearer", super_user: FlexibleBool(false),
@@ -166,24 +174,29 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     let stub = DetailPlaceholderURLProtocol.stub
     stub.configure {
       $0.holdCredits = true
-      $0.hasRecommendation = row == .recommendations || row == .discussion
+      $0.hasRecommendation = row == .recommendations || (row == .discussion && !lateCast)
       $0.cardResponse = #"[{"item_id":null,"subscribed":false}]"#
     }
     let media = MediaInfo(
       tmdb_id: 1, source: "themoviedb", title: "其他信息", type: row == .episodes ? "电视剧" : "电影")
-    let entry = ImageNavigationEntry(route: .media(media))
+    let route = preloaded ? doubanMovieTarget(using: service, title: "其他信息") : media
+    let entry = ImageNavigationEntry(route: .media(route))
     let coordinator = ImageNavigationCoordinator(
       apiService: service, initialEntry: entry, startsInitialMediaLoad: false)
     coordinator.setStackForeground(true)
-    let task = MediaPreloadTask(partialMedia: media, apiService: service)
+    let task = MediaPreloadTask(partialMedia: route, apiService: service)
+    if preloaded {
+      task.fullDetail = media
+      task.isDetailReady = true
+    }
     let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
     let previous = scene.windows.first(where: \.isKeyWindow)
-    let window = UIWindow(windowScene: scene)
+    let window = CardFocusWindow(windowScene: scene)
     let presses = PassthroughSubject<Void, Never>()
     var pressCount = 0
     let host = UIHostingController(rootView: NavigationStack {
       MediaDetailContainerView(
-        media: media, preloadTask: task, routeID: entry.id, imageLifecycle: coordinator.lifecycle(for: entry))
+        media: route, preloadTask: task, routeID: entry.id, imageLifecycle: coordinator.lifecycle(for: entry))
         .buttonStyle(DetailHeaderPress(presses: presses, onPress: { pressCount += 1 }))
     }
     .environmentObject(coordinator)
@@ -204,29 +217,49 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     let system = try XCTUnwrap(UIFocusSystem.focusSystem(for: window))
     let appeared = await waitUntil { system.focusedItem != nil }
     XCTAssertTrue(appeared)
-    task.fullDetail = media
-    task.isDetailReady = true
+    if preloaded {
+      let comments = await waitUntil { stub.requestedComments }
+      XCTAssertTrue(comments)
+      await settle()
+    } else {
+      task.fullDetail = media
+      task.isDetailReady = true
+    }
     let waiting = await waitUntil { stub.isHeld(.credits) && (system.focusedItem?.frame.width ?? 0) > 150 }
     XCTAssertTrue(waiting)
     let button = try XCTUnwrap(system.focusedItem)
-    presses.send()
-    XCTAssertEqual(pressCount, 1)
-    await settle()
-    XCTAssertTrue(system.focusedItem === button)
-    stub.release(.credits)
-    await settle()
-    XCTAssertTrue(system.focusedItem === button, "首行就绪不能自动翻页")
-    presses.send()
-    XCTAssertEqual(pressCount, 2)
-    let entered = await waitUntil { system.focusedItem != nil && system.focusedItem !== button }
-    XCTAssertTrue(entered, "再次确认应进入 \(row)")
     let width: CGFloat = switch row {
     case .credits: PersonCard.imageSize.width
     case .recommendations: MediaCard.defaultPosterSize.width
     case .discussion: DoubanDiscussionCard.cardWidth
     case .episodes: EpisodeCardLayout.stillSize.width
     }
+    if row == .credits {
+      presses.send()
+      await settle()
+      XCTAssertTrue(system.focusedItem === button, "没有任何可用行时留在首屏")
+      stub.release(.credits)
+    }
+    let available = await waitUntil { window.card(width: width) != nil }
+    XCTAssertTrue(available, "应能进入已有的 \(row)，无需等待其他行")
+    await settle()
+    XCTAssertTrue(system.focusedItem === button, "首行就绪不能自动翻页")
+    presses.send()
+    XCTAssertEqual(pressCount, row == .credits ? 2 : 1)
+    let entered = await waitUntil { system.focusedItem != nil && system.focusedItem !== button }
+    XCTAssertTrue(entered, "主动确认应进入 \(row)")
     XCTAssertEqual(try XCTUnwrap(system.focusedItem).frame.width, width, accuracy: 1)
+    if row != .credits {
+      XCTAssertTrue(stub.isHeld(.credits))
+      let selected = try XCTUnwrap(system.focusedItem)
+      stub.release(.credits)
+      if lateCast {
+        let inserted = await waitUntil { window.card(width: PersonCard.imageSize.width) != nil }
+        XCTAssertTrue(inserted)
+      }
+      await settle()
+      XCTAssertTrue(system.focusedItem === selected, "演员请求完成不能抢走当前焦点")
+    }
   }
 
   func testHeaderPrefersPlayableTargetAndSkipsMissingActions() {
@@ -251,6 +284,10 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     try await checkInitialFocus(.rejectedHint)
   }
 
+  func testPreloadedTMDBMovieKeepsHeroWhenDoubanCommentsBeatCreditsAndPlayIsRemoved() async throws {
+    try await checkInitialFocus(.doubanMovie)
+  }
+
   func testSlowBatchDoesNotTakeFocusBackWhenPlayArrivesAfterSubscription() async throws {
     try await checkInitialFocus(.slowBatch)
   }
@@ -259,7 +296,7 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     try await checkInitialFocus(.earlyDetail)
   }
 
-  private enum PlayEntry { case libraryHint, rejectedHint, fastBatch, slowBatch, earlyDetail }
+  private enum PlayEntry { case libraryHint, rejectedHint, fastBatch, slowBatch, earlyDetail, doubanMovie }
 
   private func checkInitialFocus(_ entryPoint: PlayEntry) async throws {
     let quickOpen = entryPoint == .fastBatch || entryPoint == .slowBatch || entryPoint == .earlyDetail
@@ -270,9 +307,17 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
       $0.existsResponse = entryPoint == .earlyDetail
         ? Self.existsJSON(itemID: nil) : Self.existsJSON(itemID: "m1", server: "Emby")
     }
-    let service = makeService(version: quickOpen ? "v3.3.10" : "v3.2.6")
+    let service = makeService(version: quickOpen || entryPoint == .doubanMovie ? "v3.3.10" : "v3.2.6")
     var movie = movie(title: "播放优先")
-    if quickOpen {
+    if entryPoint == .doubanMovie {
+      movie = doubanMovieTarget(using: service, title: "播放优先")
+      _ = try await service.mediaCardStatus(for: XCTUnwrap(movie.sourceCardStatusQuery))
+      stub.configure {
+        $0.holdExists = true
+        $0.holdCredits = true
+        $0.existsResponse = Self.existsJSON(itemID: nil)
+      }
+    } else if quickOpen {
       let query = try XCTUnwrap(MediaStatusQuery(movie))
       Task { _ = try? await service.mediaCardStatus(for: query) }
       let started = await waitUntil { stub.hasHeldCardStatus }
@@ -287,9 +332,13 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     coordinator.setStackForeground(true)
     let task = MediaPreloadTask(partialMedia: movie, apiService: service)
     task.isSubscribed = false
+    if entryPoint == .doubanMovie {
+      task.fullDetail = self.movie(title: "播放优先")
+      task.isDetailReady = true
+    }
     let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
     let previous = scene.windows.first(where: \.isKeyWindow)
-    let window = UIWindow(windowScene: scene)
+    let window = CardFocusWindow(windowScene: scene)
     let notifications = NotificationManager(manager: service.fixtureManager)
     var press: (() -> Void)?
     let host = UIHostingController(rootView: NavigationStack {
@@ -329,6 +378,37 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     XCTAssertTrue(entered)
     let first = try XCTUnwrap(system.focusedItem)
     XCTAssertLessThan(try XCTUnwrap(frame()).minX, 140, "首焦点应在最左侧按钮")
+    if entryPoint == .doubanMovie {
+      defer {
+        stub.release(.exists)
+        stub.release(.credits)
+      }
+      let ready = await waitUntil { stub.isHeld(.exists) && stub.isHeld(.credits) && stub.requestedComments }
+      XCTAssertTrue(ready)
+      await settle()
+      XCTAssertTrue(system.focusedItem === first)
+      XCTAssertNotNil(window.card(width: DoubanDiscussionCard.cardWidth))
+      stub.release(.exists)
+      let changed = await waitUntil {
+        system.focusedItem !== first && frame().map {
+          $0.minX < 140 && $0.midY > window.bounds.midY && $0.maxY < window.bounds.maxY
+        } == true
+      }
+      XCTAssertTrue(changed, "播放占位消失后应停在首屏最左侧按钮，实际 \(String(describing: frame()))")
+      await settle()
+      XCTAssertTrue(stub.isHeld(.credits))
+      let comment = try XCTUnwrap(window.card(width: DoubanDiscussionCard.cardWidth))
+      XCTAssertFalse(system.focusedItem === comment)
+      window.focus(comment)
+      let entered = await waitUntil { system.focusedItem === comment }
+      XCTAssertTrue(entered, "演员请求未完成也能主动下移到短评")
+      stub.release(.credits)
+      let inserted = await waitUntil { window.card(width: PersonCard.imageSize.width) != nil }
+      XCTAssertTrue(inserted)
+      await settle()
+      XCTAssertTrue(system.focusedItem === comment, "晚到的演员行不能抢走短评焦点")
+      return
+    }
     if entryPoint == .earlyDetail {
       // 完整详情补齐年份后要单独查库；让它先返回，卡片批查继续挂起。
       task.fullDetail = MediaInfo(tmdb_id: 1, source: "themoviedb", title: "播放优先", type: "电影", year: "2026")
@@ -2878,6 +2958,17 @@ final class MediaDetailPlaybackPlaceholderTests: XCTestCase {
     MediaInfo(tmdb_id: 1, source: "themoviedb", title: title, type: "电影")
   }
 
+  private func doubanMovieTarget(using service: APIService, title: String) -> MediaInfo {
+    let source = MediaInfo(tmdb_id: 1, douban_id: "1234", source: "douban", title: title, type: "电影")
+    let key = SystemViewModel.defaultOpenTMDBDetailKey
+    let saved = UserDefaults.standard.object(forKey: key)
+    defer { UserDefaults.standard.set(saved, forKey: key) }
+    UserDefaults.standard.set(true, forKey: key)
+    let target = MediaActionHandler.detailOpening(for: source, using: service).media
+    XCTAssertEqual(target.tmdbRouteOrigin?.source, "douban")
+    return target
+  }
+
   private func embySnapshot(confirmedByNavigation: Bool) -> LibraryJumpSnapshot {
     LibraryJumpSnapshot(
       server: "Emby",
@@ -3024,6 +3115,7 @@ private final class DetailPlaceholderStub: @unchecked Sendable {
   }
 
   var hasHeldCardStatus: Bool { isHeld(.card) }
+  var requestedComments: Bool { requests().contains { $0.path.hasPrefix("/api/v1/douban/interests/1234/") } }
   func releaseCardStatus() { release(.card) }
 
   func reset() {
@@ -3071,6 +3163,13 @@ private final class DetailPlaceholderURLProtocol: URLProtocol {
       return
     }
     let scenario = Self.stub.record(url)
+    if url.path.hasPrefix("/api/v1/douban/interests/1234/") {
+      respond(statusCode: 200, body: """
+        {"success":true,"data":{"start":0,"count":1,"total":1,
+         "items":[{"id":"c1","comment":"短评","rating":4.0,"vote_count":1,"author":{"name":"用户"}}]}}
+        """)
+      return
+    }
     if scenario.holdDetail && url.path == "/api/v1/media/1" { return }
     if scenario.hasRecommendation && url.path.hasPrefix("/api/v1/tmdb/recommend/1/") {
       let params = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems

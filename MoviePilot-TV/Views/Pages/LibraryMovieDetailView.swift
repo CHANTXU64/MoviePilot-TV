@@ -109,7 +109,7 @@ struct LibraryMovieDetailView: View {
     let revision = retry + (model.movie.isSeries ? model.progressRevision : 0)
     DetailPageShell(
       routeID: routeID, imageLifecycle: imageLifecycle, background: model.background(allowsRequests: allowsRequests),
-      allowsRequests: allowsRequests, isHeaderLoading: showsEpisodes && model.directory == nil && model.episodeError == nil,
+      allowsRequests: allowsRequests, isHeaderLoading: model.loadingEpisodes,
       isContentLoading: false, title: model.title,
       showsContentPage: $contentPage, focusedButton: $button, focusedAccessory: $accessory, focusedRow: $focusedRow,
       preferredButton: { showsPlayButton ? .play : .otherInfo },

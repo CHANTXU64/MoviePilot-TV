@@ -22206,6 +22206,25 @@ extension PlaybackCoordinatorTests {
     XCTAssertNil(coordinator.session)
   }
 
+  func testLibrarySeriesCanFocusCastBeforeSeasonDirectoryLoads() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let (coordinator, api, _) = mpPlayback()
+    _ = try await mpConnection(coordinator)
+    let server = try XCTUnwrap(coordinator.favoriteCatalog?.server(named: "mp"))
+    let origin = MediaLibraryServer(name: "mp", destination: server.destination)
+    let card = MediaServerPlayItem(id: "s1", title: "慢目录", type: "电视剧", server_type: .jellyfin,
+      item_id: FlexibleString("s1"), item_type: "Series")
+    let gate = DispatchSemaphore(value: 0)
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|s1"] = #"{"item_id":"s1","item_type":"Series","title":"慢目录","people":[{"name":"演员甲","type":"Actor"}]}"#
+      $0.browse["mp|seasons|s1"] = "[\(Self.mpSeason)]"
+      $0.browseGates["mp|seasons|s1"] = gate
+      $0.browse["mp|season-episodes|s1|season1"] = "[\(Self.mpEpisode)]"
+    }
+    try await checkLibraryHero(api: api, movie: .init(server: origin, itemID: "s1", card: card, library: nil),
+      gate: gate, enterCastBeforeSeasons: true)
+  }
+
   func testLibrarySeriesMovesFocusToInfoWhenNoEpisodeIsAvailable() async throws {
     enableInAppPlaybackPreferenceForTest()
     let (coordinator, api, _) = mpPlayback()
@@ -22226,7 +22245,7 @@ extension PlaybackCoordinatorTests {
 
   private func checkLibraryHero(
     api: APIService, movie: LibraryMovie, gate: DispatchSemaphore, expected: DetailHeaderButton = .play,
-    checkProgressRefresh: Bool = false, similarPath: String? = nil
+    checkProgressRefresh: Bool = false, similarPath: String? = nil, enterCastBeforeSeasons: Bool = false
   ) async throws {
     final class FocusProbe { var button: DetailHeaderButton? }
     let focus = FocusProbe()
@@ -22235,7 +22254,7 @@ extension PlaybackCoordinatorTests {
     navigation.setStackForeground(true)
     let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
     let previous = scene.windows.first(where: \.isKeyWindow)
-    let window = UIWindow(windowScene: scene)
+    let window = CardFocusWindow(windowScene: scene)
     let host = UIHostingController(rootView: NavigationStack {
       ImageNavigationDestination(entry: entry)
         .onPreferenceChange(LibraryHeroFocusKey.self) { focus.button = $0 }
@@ -22257,6 +22276,22 @@ extension PlaybackCoordinatorTests {
     let system = try XCTUnwrap(UIFocusSystem.focusSystem(for: window))
     try await waitUntil { system.focusedItem != nil && focus.button == .play && !self.mpReads.isEmpty }
     let first = try XCTUnwrap(system.focusedItem)
+    if enterCastBeforeSeasons {
+      try await waitUntil {
+        self.mpReads.contains { $0.url.lastPathComponent == "seasons" } && window.card(width: PersonCard.imageSize.width) != nil
+      }
+      XCTAssertTrue(system.focusedItem === first, "演员行出现不能自动翻页")
+      let cast = try XCTUnwrap(window.card(width: PersonCard.imageSize.width))
+      window.focus(cast)
+      try await waitUntil { system.focusedItem === cast && focus.button == nil }
+      XCTAssertFalse(mpReads.contains { $0.url.lastPathComponent == "season-episodes" })
+      gate.signal()
+      try await waitUntil { self.mpReads.contains { $0.url.lastPathComponent == "season-episodes" } }
+      try await Task.sleep(for: .milliseconds(650))
+      XCTAssertTrue(system.focusedItem === cast, "集目录返回不能抢走演员行焦点")
+      window.focus(first)
+      try await waitUntil { system.focusedItem === first && focus.button == .play }
+    }
     gate.signal()
     try await Task.sleep(for: .milliseconds(650))
     XCTAssertNotNil(system.focusedItem)

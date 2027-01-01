@@ -135,9 +135,9 @@ struct DetailPageShell<Hero: View, Rows: View>: View {
   var presentationStyle = MediaDetailPresentationStyle.standard
   /// 会话可用。普通推入的页面在这之前整页不可操作。
   let allowsRequests: Bool
-  /// 头部还是占位：第二页不开放焦点，播放结束也不写焦点。
+  /// 头部还在加载，播放结束时先不写焦点。
   let isHeaderLoading: Bool
-  /// 第二页首行还没准备好：头部可以操作，第二页不开放焦点。
+  /// 页面尚未允许操作内容。媒体库剧集目录和演员独立到达，不必等头部播放目标。
   let isContentLoading: Bool
   /// 第二页顶部居中的片名。
   let title: String
@@ -174,9 +174,12 @@ struct DetailPageShell<Hero: View, Rows: View>: View {
   @FocusState private var isContentFocused: Bool
 
   private var isHeaderFocused: Bool {
-    focusedButton.wrappedValue != nil || focusedAccessory.wrappedValue != nil
+    // 播放占位撤销时，旧焦点值可能还在。先让首屏剩余按钮接住焦点。
+    if focusedButton.wrappedValue == .play { return preferredButton() == .play }
+    return focusedButton.wrappedValue != nil || focusedAccessory.wrappedValue != nil
   }
 
+  /// 请求头部按钮获焦时绑定已有值，等首屏实际接住焦点后才开放第二页。
   /// 第一页显示、焦点又不在头部按钮上（例如停在顶部 Tab 栏）时，第二页的行要退出焦点树。
   ///
   /// 从 Tab 栏下移时，落点是按几何在正下方找最近的可聚焦项：第二页的行横贯整宽，任何 x 都有东西接；
@@ -184,7 +187,7 @@ struct DetailPageShell<Hero: View, Rows: View>: View {
   /// 再被 `isContentFocused` 当成「要翻页」把整页翻走。挡住后下移只剩头部按钮可落。
   /// 不用 `isHeroFocused` 判：它挂在不可聚焦的容器上，焦点离开后是否回落没有源码保证。
   private var locksContentPage: Bool {
-    isContentLoading || (!showsContentPage && !isHeaderFocused)
+    isContentLoading || (!showsContentPage && (!didReceiveInitialFocus || !isHeaderFocused))
   }
 
   private var pageAnimation: Animation? { reduceMotion ? nil : DetailScrollDestination.pageAnimation }
@@ -296,8 +299,8 @@ struct DetailPageShell<Hero: View, Rows: View>: View {
             firstRow: layout.firstVisibleRow, showsContentPage: showsContentPage,
             entry: rowEntry, focusedRow: focusedRow, scroll: rowScroll))
         }
-        .disabled(isHeaderLoading || locksContentPage)
-        .accessibilityHidden(isHeaderLoading || locksContentPage)
+        .disabled(locksContentPage)
+        .accessibilityHidden(locksContentPage)
         // 后到的行（豆瓣评论、演员、推荐等）插进来时让下面的行平滑让位。
         // 挂在行容器上：插入和让位在同一个子树里，也和外层 0.5s 翻页动画分层。
         .rowInsertionAnimation(RowInsertionKey(rows: Set(layout.rows)))
