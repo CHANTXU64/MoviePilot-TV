@@ -625,6 +625,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
       (.playbackPreferences, "SettingsIconPlaybackPreferences", [.playbackPreferences]),
       (.librarySettings, "SettingsIconLibrary",
         [.librarySettings, .libraryRecognition, .mediaServers, .mediaLibraries]),
+      (.liveTVSettings, "SettingsIconLiveTV", [.liveTV]),
       (.displayAndPages, "SettingsIconDisplayAndPages", [.displayAndPages, .recommendation, .exploreContent]),
       (.detailSettings, "SettingsIconDetail", [.detail]),
       (.searchSettings, "SettingsIconSearch",
@@ -637,7 +638,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
         XCTAssertEqual(artwork(page, nil, currentAccountID: current), .image(category.image))
       }
     }
-    for page: SystemSettingsPage in [.liveTV, .about, .advanced, .memoryOptimization, .changelog, .licenses, .logs] {
+    for page: SystemSettingsPage in [.about, .advanced, .memoryOptimization, .changelog, .licenses, .logs] {
       XCTAssertEqual(artwork(page, nil, currentAccountID: current), .logo)
     }
 

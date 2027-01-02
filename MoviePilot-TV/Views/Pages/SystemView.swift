@@ -3143,6 +3143,7 @@ enum SystemSettingsArtwork: Hashable {
       case .playbackSettings: return category(of: .playback)
       case .playbackPreferences: return category(of: .playbackPreferences)
       case .librarySettings: return category(of: .librarySettings)
+      case .liveTVSettings: return category(of: .liveTV)
       case .displayAndPages: return category(of: .displayAndPages)
       case .detailSettings: return category(of: .detail)
       case .searchSettings: return category(of: .search)
@@ -3168,14 +3169,15 @@ enum SystemSettingsArtwork: Hashable {
       return .image("SettingsIconPlaybackPreferences")
     case .librarySettings, .libraryRecognition, .mediaServers, .mediaLibraries:
       return .image("SettingsIconLibrary")
+    case .liveTV:
+      return .image("SettingsIconLiveTV")
     case .displayAndPages, .recommendation, .exploreContent:
       return .image("SettingsIconDisplayAndPages")
     case .detail:
       return .image("SettingsIconDetail")
     case .search, .mediaSourceSelection, .siteSelection, .subtitleSiteSelection, .hardFilter, .softFilter:
       return .image("SettingsIconSearch")
-    case .root, .connection, .accounts, .liveTV, .about, .advanced, .memoryOptimization, .changelog, .licenses,
-      .logs:
+    case .root, .connection, .accounts, .about, .advanced, .memoryOptimization, .changelog, .licenses, .logs:
       return .logo
     }
   }
