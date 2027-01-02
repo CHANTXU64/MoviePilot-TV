@@ -789,7 +789,6 @@ final class LiveTVPlaybackTests: XCTestCase {
     XCTAssertEqual(player.model.overlay, .banner)
     XCTAssertTrue(player.model.handle(.up, now: later.addingTimeInterval(1)))
     XCTAssertEqual(player.model.pendingChannel?.name, "乙")
-    XCTAssertEqual(player.model.zapDirection, 1)
   }
 
   func testTriesEveryStreamThenExplains() async throws {

@@ -75,7 +75,6 @@ final class LiveTVPlayerModel: Identifiable {
   private(set) var overlay: Overlay = .banner
   /// 还没换过去的频道：连续按上下键时先显示它的名字。
   private(set) var pendingChannel: LiveTVChannel?
-  private var lastZapStep = 0
   /// 正在换线路或重连时的说明。
   private(set) var notice: String?
   private(set) var audioTracks: [LiveTVAudioTrack] = []
@@ -126,9 +125,6 @@ final class LiveTVPlayerModel: Identifiable {
 
   /// 信息条上显示的频道。
   var displayedChannel: LiveTVChannel { pendingChannel ?? channel }
-
-  /// 换台方向，1 是往后，-1 是往前，0 不显示箭头。
-  var zapDirection: Int { pendingChannel == nil ? 0 : lastZapStep }
 
   /// 焦点在界面的按钮上，方向键归界面用。
   var isInteractive: Bool { isFailed || overlay == .controls || overlay == .channels }
@@ -452,7 +448,6 @@ final class LiveTVPlayerModel: Identifiable {
     guard lineup.count > 1, let index = lineup.firstIndex(where: { $0.id == displayedChannel.id }) else { return }
     let target = lineup[(index + step + lineup.count) % lineup.count]
     pendingChannel = target
-    lastZapStep = step
     show(.banner)
     settleTask?.cancel()
     settleTask = Task { [weak self, timing] in

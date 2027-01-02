@@ -49,10 +49,6 @@ struct LiveTVPlayerControls: View {
     let program = store.program(on: channel.id, at: position)
     let next = store.nextProgram(on: channel.id, after: position)
     return HStack(spacing: 32) {
-      if model.zapDirection != 0 {
-        Image(systemName: model.zapDirection > 0 ? AppSymbol.sortAscending : AppSymbol.sortDescending)
-          .font(.title3.weight(.bold))
-      }
       LiveTVLogo(url: channel.logo, size: CGSize(width: 176, height: 110), name: channel.name)
       VStack(alignment: .leading, spacing: 8) {
         Text(channel.name).font(.headline).lineLimit(1)
