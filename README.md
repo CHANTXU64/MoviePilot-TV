@@ -2,7 +2,7 @@
 
 <p align="center">
   <a href="https://github.com/CHANTXU64/MoviePilot-TV/releases"><img src="https://img.shields.io/badge/Release-v0.101.0-blue?style=flat-square" alt="release"></a>
-  <a href="https://github.com/jxxghp/MoviePilot"><img src="https://img.shields.io/badge/MoviePilot-v3.4.1-darkviolet?style=flat-square" alt="MoviePilot Backend Version"></a>
+  <a href="https://github.com/jxxghp/MoviePilot"><img src="https://img.shields.io/badge/MoviePilot-v3.4.2-darkviolet?style=flat-square" alt="MoviePilot Backend Version"></a>
   <img src="https://img.shields.io/badge/platform-tvOS_18%2B-lightgrey.svg" alt="Platform">
   <a href="#协议声明"><img src="https://img.shields.io/badge/license-CC0--1.0_%2B_MPL--2.0-blue.svg?style=flat-square" alt="License: CC0-1.0 + MPL-2.0"></a>
 </p>
@@ -37,7 +37,7 @@
 ## ⚠️ 兼容性与已知问题
 
 - **tvOS 版本**: 支持 **tvOS 18.4+**。本项目主要在 **tvOS 26.0+** 环境下开发，建议使用最新的 tvOS 系统获得最佳体验。
-- **MoviePilot 版本**: 最低兼容 MoviePilot **v2.15.6**，本分支已适配到 **v3.4.1**。具体版本请查阅[已验证的兼容版本](docs/backend-version-records.json)。
+- **MoviePilot 版本**: 最低兼容 MoviePilot **v2.15.6**，本分支已适配到 **v3.4.2**。具体版本请查阅[已验证的兼容版本](docs/backend-version-records.json)。
 - **MoviePilot Lite**　已适配 **v3.4.0**。按原有方式登录，设置页会显示 `Lite v3.4.0`。可使用已配置的外部媒体服务器。Lite 不提供内置本地媒体库和 AI 重新整理。
 - **首次使用引导**　首次打开（包括新安装和从旧版本升级）并登录后，会引导选择常用的媒体服务器、蓝光原盘查找入口和默认详情页。点「保存设置」后生效，也可以直接跳过，之后不再自动弹出。以后可以从「设置 → 关于 → 首次使用引导」重新打开。
 - **更新提醒**　如果当前连接的 MoviePilot 与这版 TV 已确认不兼容，且有新版 TV 可下载，App 会提醒你在原安装渠道查看更新。若新版也已确认不兼容，App 不会推荐它。点「知道了」可以继续使用。仅超出已验证范围时，可在设置页查看兼容风险。

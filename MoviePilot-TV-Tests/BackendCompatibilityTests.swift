@@ -977,6 +977,14 @@ final class BackendCompatibilityPermissionBehaviorTests: XCTestCase {
       XCTAssertTrue(loaded, "\(account.account.username) subscription surface failed to load.")
       XCTAssertFalse(subscriptions.subscriptionsLoadFailed)
 
+    case .library:
+      let home = HomeViewModel(apiService: service)
+      await home.loadData()
+      XCTAssertNil(
+        home.catalogFailureReason,
+        "\(account.account.username) library surface failed to load its media servers."
+      )
+
     case .manage:
       let reorganize = ReorganizeViewModel(fileItem: nil, apiService: service)
       await reorganize.loadConfig()
@@ -1004,6 +1012,8 @@ final class BackendCompatibilityPermissionBehaviorTests: XCTestCase {
       return [.search, .home, .system]
     case .subscribe:
       return [.home, .subscriptions, .system]
+    case .library:
+      return [.home, .system]
     case .manage:
       return [.home, .status, .system]
     }

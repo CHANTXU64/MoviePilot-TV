@@ -18,7 +18,9 @@ struct FirstUseGuideSheet: View {
     case .account: "你登录的是普通账号"
     case .servers:
       if guide.isLoadingServers { "正在获取媒体服务器" }
-      else if !guide.canChooseServers { "还不能选择媒体服务器" }
+      else if !guide.canChooseServers {
+        guide.api.playbackAvailability.isLibraryPermissionDenied ? "无法使用媒体库" : "还不能选择媒体服务器"
+      }
       else if guide.serverState.failureMessage != nil { "没能获取媒体服务器" }
       else if guide.servers.isEmpty { "还没有媒体服务器" }
       else if let only = guide.onlyEnabledServer { "已启用 \(only.displayName)" }
@@ -49,7 +51,9 @@ struct FirstUseGuideSheet: View {
       return true
     case .servers:
       guard !loading else { return false }
-      guard guide.canChooseServers else { return guide.isVersionUnread }
+      guard guide.canChooseServers else {
+        return guide.isVersionUnread && !guide.api.playbackAvailability.isLibraryPermissionDenied
+      }
       if guide.serverState.failureMessage != nil { return true }
       return !guide.servers.isEmpty && guide.onlyEnabledServer == nil
     }
@@ -292,6 +296,8 @@ struct FirstUseGuideSheet: View {
     let playback = guide.api.playbackAvailability
     if guide.isCheckingEnvironment {
       progressLine("正在确认这个账号能用哪些功能，可以先点「下一步」。")
+    } else if playback.isLibraryPermissionDenied {
+      feature(AppSymbol.account, "当前账号没有媒体库与播放权限", requirement)
     } else if !playback.isSupported {
       feature(AppSymbol.account,
         guide.isVersionUnread ? "暂时无法确认能不能播放" : "当前 MoviePilot 版本不支持普通账号播放", requirement)
@@ -343,7 +349,7 @@ struct FirstUseGuideSheet: View {
       ProgressView().frame(maxWidth: .infinity, minHeight: 340, alignment: .center)
     } else if !guide.canChooseServers {
       lead(requirement)
-      if guide.isVersionUnread { retryButton }
+      if guide.isVersionUnread && !guide.api.playbackAvailability.isLibraryPermissionDenied { retryButton }
     } else if guide.serverState.failureMessage != nil {
       lead("可以重试，也可以直接继续，原来的选择不变。")
       retryButton

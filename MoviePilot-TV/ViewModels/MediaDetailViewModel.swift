@@ -480,10 +480,17 @@ class MediaDetailViewModel: ObservableObject {
       NotificationCenter.default.publisher(for: PlaybackPreferences.inAppPlaybackDidChangeNotification).map { _ in () },
       apiService.backendVersionChanges
         .prepend(apiService.backendVersion)
-        // 同一数字版本从缓存变为已确认后，旧版关闭播放时才需要为手动标记查库。
-        .removeDuplicates { old, new in
-          old.readable == new.readable && old.confirmedSupports(ManualWatchMarks.minimumVersion)
-            == new.confirmedSupports(ManualWatchMarks.minimumVersion)
+        // 同一数字版本从缓存变为已确认后，旧版关闭播放或媒体库权限边界变化都需要重新核对入口。
+        .removeDuplicates { [weak apiService] old, new in
+          let user = apiService?.currentUser
+          let oldPolicy = AccessPolicy(user: user, version: old)
+          let newPolicy = AccessPolicy(user: user, version: new)
+          return old.readable == new.readable
+            && old.confirmedSupports(ManualWatchMarks.minimumVersion)
+              == new.confirmedSupports(ManualWatchMarks.minimumVersion)
+            && oldPolicy.canAccessLibrary == newPolicy.canAccessLibrary
+            && oldPolicy.canAccessLibraryForReading == newPolicy.canAccessLibraryForReading
+            && oldPolicy.canCheckLibraryExists == newPolicy.canCheckLibraryExists
         }
         .dropFirst()
         .map { _ in () },
@@ -650,6 +657,13 @@ class MediaDetailViewModel: ObservableObject {
   /// 可以提供时补回入口。正在进行的上一次查询被取代。
   private func inAppPlaybackAvailabilityDidChange() {
     if !apiService.playbackAvailability.canReadMediaRows { setLibraryJumpState(.hidden) }
+    if !apiService.accessPolicy.canCheckLibraryExists {
+      recordMovieLibraryItem(nil)
+      movieLibraryRefresh?.cancel()
+    }
+    if !apiService.canUseFavorites && !apiService.canUseWatchMarks {
+      libraryFavorite = .known(nil)
+    }
     if !apiService.playbackAvailability.isEnabled() {
       episodePlayback = nil
       inAppPlaybackTarget = nil
@@ -822,7 +836,7 @@ class MediaDetailViewModel: ObservableObject {
   @discardableResult
   func refreshMovieLibraryForSubscription() -> Task<Void, Never>? {
     guard !isPopped, hasAppliedFullDetail, detail.type == "电影", let identity = detail.identity,
-      apiService.accessPolicy.canSubscribe(to: "电影") else { return nil }
+      apiService.accessPolicy.canSubscribe(to: "电影"), apiService.accessPolicy.canCheckLibraryExists else { return nil }
     movieLibraryRefresh?.cancel()
     let snapshot = apiService.sessionSnapshot()
     let pending = mediaServerExistsTask
@@ -835,7 +849,8 @@ class MediaDetailViewModel: ObservableObject {
         guard self.detail.identity == identity else { return }
         let result = try await self.lookupLibraryItem(.subscription, offersPlayback: false, snapshot: snapshot)
         try self.apiService.validateSessionSnapshot(snapshot)
-        guard self.detail.identity == identity, self.apiService.accessPolicy.canSubscribe(to: "电影") else { return }
+        guard self.detail.identity == identity, self.apiService.accessPolicy.canSubscribe(to: "电影"),
+          self.apiService.accessPolicy.canCheckLibraryExists else { return }
         self.supersededMovieProgressID = self.seriesProgressLoadID
         self.recordMovieLibraryItem(result.item)
       } catch is CancellationError {
@@ -859,7 +874,9 @@ class MediaDetailViewModel: ObservableObject {
 
   /// 应用内播放关着时，能订阅的电影仍要查一次，按钮才知道写「订阅」还是「洗版」。
   private var needsMovieLibrary: Bool {
-    detail.type == "电影" && confirmedMovieCard == nil && apiService.accessPolicy.canSubscribe(to: "电影")
+    detail.type == "电影" && confirmedMovieCard == nil
+      && apiService.accessPolicy.canSubscribe(to: "电影")
+      && apiService.accessPolicy.canCheckLibraryExists
   }
 
   // MARK: - 豆瓣短评 / 影评

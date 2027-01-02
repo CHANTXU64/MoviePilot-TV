@@ -348,12 +348,29 @@ final class SessionScope {
   }
 
   /// 站点来源、协议形状和各项能力分别决定缓存范围。只清受影响的结果，保留仍可复用的读取。
-  func backendChanged(from old: BackendVersion, to new: BackendVersion, siteSourceChanged: Bool) {
-    if old.confirmed != new.confirmed { watchMarks.availabilityChanged() }
-    if old.readable != new.readable {
-      if !new.supportsReading(APIService.favoritesMinimumVersion) { favorites.removeAll() }
-      else { favorites.availabilityChanged() }
+  func backendChanged(
+    from old: BackendVersion, to new: BackendVersion, siteSourceChanged: Bool,
+    libraryReadChanged: Bool = false, libraryCheckChanged: Bool = false
+  ) {
+    if old.confirmed != new.confirmed || libraryReadChanged { watchMarks.availabilityChanged() }
+    if old.readable != new.readable || libraryReadChanged {
+      if !new.supportsReading(APIService.favoritesMinimumVersion) || libraryReadChanged {
+        favorites.removeAll()
+      }
+      favorites.availabilityChanged()
+    }
+    if old.readable != new.readable || libraryReadChanged || libraryCheckChanged {
       invalidateCardStatuses()
+    }
+    if libraryReadChanged || libraryCheckChanged {
+      reads.existence.invalidateAll()
+      reads.missing.invalidateAll()
+    }
+    if libraryReadChanged {
+      reads.filters.invalidateAll()
+      playbackServerReads.invalidateAll()
+      mediaServerLibrariesCache.invalidateAll()
+      playbackCoordinator.invalidateLibraryReads()
     }
     if siteSourceChanged { searchableSites.invalidateAll() }
     playbackCoordinator.backendChanged(from: old, to: new)

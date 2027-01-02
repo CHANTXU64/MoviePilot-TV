@@ -40,6 +40,8 @@ nonisolated enum EpisodeTrialAvailability {
       return reason
     }
     guard api.accessPolicy.canSubscribe(to: "电视剧") else { return "当前账号没有订阅权限" }
+    if api.playbackAvailability.isLibraryPermissionDenied { return "当前账号没有媒体库与播放权限" }
+    guard api.playbackAvailability.allowsLibraryAccess else { return "正在核实 MoviePilot 版本" }
     guard api.playbackAvailability.isEnabled() else { return "请先开启应用内播放" }
     return nil
   }

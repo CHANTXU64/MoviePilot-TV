@@ -672,6 +672,7 @@ final class MediaPreloadPermissionTests: XCTestCase {
 
     MediaPreloadPermissionURLProtocol.stub.reset()
     configureStandardSubscriber(service)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.1")
 
     let task = MediaPreloadTask(
       partialMedia: MediaInfo(tmdb_id: 123, title: "Subscriber Show", type: "电视剧"),
@@ -701,6 +702,7 @@ final class MediaPreloadPermissionTests: XCTestCase {
     MediaPreloadPermissionURLProtocol.stub.reset()
     MediaPreloadPermissionURLProtocol.stub.setSeasonAvailabilityStatusCode(403)
     configureStandardSubscriber(service)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v2.15.6")
 
     do {
       _ = try await service.checkSeasonsNotExists(
@@ -735,6 +737,7 @@ final class MediaPreloadPermissionTests: XCTestCase {
     MediaPreloadPermissionURLProtocol.stub.reset()
     MediaPreloadPermissionURLProtocol.stub.setSeasonAvailabilityStatusCode(403)
     configureStandardSubscriber(service)
+    service.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v2.15.6")
 
     let viewModel = SubscribeSeasonViewModel(
       mediaInfo: MediaInfo(tmdb_id: 123, title: "Subscriber Show", type: "电视剧"),

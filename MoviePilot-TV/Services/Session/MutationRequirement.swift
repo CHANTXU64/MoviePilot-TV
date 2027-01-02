@@ -115,6 +115,9 @@ nonisolated enum MutationRequirement: Sendable, Equatable {
       guard access.isAdministrator || (user != nil && access.canSubscribe(to: "电视剧")) else {
         throw APIError.requestRejected("当前账号没有订阅权限")
       }
+      guard access.canAccessLibrary else {
+        throw APIError.requestRejected("当前账号没有媒体库与播放权限")
+      }
     case .transfer(let reflink, let storage, let redo):
       if reflink && !current.confirmedSupports(ReorganizeTransferCapability.reflinkMinimumBackendVersion) {
         throw BackendChanged.server
@@ -131,10 +134,12 @@ nonisolated enum MutationRequirement: Sendable, Equatable {
         else { throw BackendChanged.server }
       }
     case .watchMark(let local):
-      guard current.confirmedSupports(local ? APIService.localMediaServerMinimumVersion : ManualWatchMarks.minimumVersion)
+      guard AccessPolicy(user: user, version: current).canAccessLibrary,
+        current.confirmedSupports(local ? APIService.localMediaServerMinimumVersion : ManualWatchMarks.minimumVersion)
       else { throw BackendChanged.server }
     case .mediaFavorite:
-      guard current.confirmedSupports(APIService.favoritesMinimumVersion) else { throw BackendChanged.server }
+      guard AccessPolicy(user: user, version: current).canAccessLibrary,
+        current.confirmedSupports(APIService.favoritesMinimumVersion) else { throw BackendChanged.server }
     case .fixed, .fork, .createSubscription: break
     }
   }
