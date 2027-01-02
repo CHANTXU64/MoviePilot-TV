@@ -611,6 +611,8 @@ final class AetherPlayer {
     fileprivate let style: SubtitleStylePreference
     fileprivate let discTitle: DiscTitle?
     fileprivate let lineArtOverride: LineArtSettings?
+
+    var audioTrackID: Int? { audio.map(Int.init) }
   }
 
   var restartSettings: RestartSettings {

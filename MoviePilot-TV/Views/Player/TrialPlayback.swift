@@ -58,6 +58,33 @@ final class TrialPlayback {
   }
 
   private enum GapAttempt { case finished, retryWithNewTicket }
+  enum GapAudioChoice: Equatable {
+    case ready(Int?)
+    case waitingForTracks
+    case unavailable
+  }
+
+  /// 决定缺口查询要带哪条音轨。重开尚未重新确认轨道时沿用上次确认的音轨，
+  /// 不把尚未发布的空轨道表误判为无音轨；首次从零开播仍交由插件核实全部音轨。
+  static func gapAudio(
+    openingAnchor: Int64?,
+    reopenAudio: Int?,
+    didConfirmInitialTracks: Bool,
+    hasAudioTracks: Bool,
+    selectedAudioTrackID: Int?
+  ) -> GapAudioChoice {
+    if let openingAnchor {
+      if didConfirmInitialTracks {
+        if let selectedAudioTrackID { return .ready(selectedAudioTrackID) }
+        return hasAudioTracks ? .unavailable : .ready(nil)
+      }
+      if let reopenAudio { return .ready(reopenAudio) }
+      return openingAnchor == 0 ? .ready(nil) : .waitingForTracks
+    }
+    if let selectedAudioTrackID { return .ready(selectedAudioTrackID) }
+    return hasAudioTracks ? .unavailable : .ready(nil)
+  }
+
   private var gapAttempts: [Int64: GapAttempt] = [:]
   private var gapRenewal: Task<Void, Never>?
   private var stopped = false
@@ -136,13 +163,21 @@ final class TrialPlayback {
           if let wait = player.trialWait, player.trialRead == nil || wait.reason == .network {
             let elapsed = wait.began.duration(to: .now)
             let openingAnchor = reopening?.anchor ?? 0
-            if !paused, relocation == nil, wait.reason == .pending, wait.offset > 0,
-              budget.remainingMS > 0, elapsed >= .seconds(1), gapAttempts[wait.offset] != .finished {
-              // 尚未出画（含暂停重开后直接撞上缺口）时，按已确认锚点核实跳过。
-              try await consider(wait, bufferedMS: openingAnchor, openingAnchor: openingAnchor)
-            } else if let reopening, elapsed >= .seconds(6) {
+            let audioChoice = Self.gapAudio(
+              openingAnchor: openingAnchor,
+              reopenAudio: reopening?.settings.audioTrackID,
+              didConfirmInitialTracks: player.didConfirmInitialTracks,
+              hasAudioTracks: !player.audioTracks.isEmpty,
+              selectedAudioTrackID: player.selectedAudioTrackID
+            )
+            if let reopening, elapsed >= .seconds(6) {
               // 重开时解封装可能需要另一片，始终回到上一次真实出画的位置。
               try await waitOutsidePlayer(at: wait.offset, anchor: reopening.anchor, settings: reopening.settings)
+            } else if !paused, relocation == nil, wait.reason == .pending, wait.offset > 0,
+              budget.remainingMS > 0, elapsed >= .seconds(1), gapAttempts[wait.offset] != .finished,
+              audioChoice != .waitingForTracks {
+              // 尚未出画（含暂停重开后直接撞上缺口）时，按已确认锚点核实跳过。
+              try await consider(wait, bufferedMS: openingAnchor, openingAnchor: openingAnchor)
             } else if !paused, reopening == nil, relocation == nil, elapsed > .seconds(12) {
               if wait.reason == .pending {
                 try await waitOutsidePlayer(at: wait.offset, anchor: 0, settings: player.restartSettings)
@@ -222,14 +257,28 @@ final class TrialPlayback {
     let beforeFirstFrame = openingAnchor != nil
     let allowsAnyAudio = openingAnchor == 0
     let generation = player.generation
-    // 首次开播选轨尚未确认时不猜音轨，插件必须验证所有音轨。
-    let audio = allowsAnyAudio && !player.didConfirmInitialTracks ? nil : player.selectedAudioTrackID
-    guard allowsAnyAudio || player.audioTracks.isEmpty || audio != nil else {
-      if !beforeFirstFrame { gapAttempts[wait.offset] = .finished }
+    let reopenAudio = beforeFirstFrame ? reopening?.settings.audioTrackID : nil
+    let audio: Int?
+    switch Self.gapAudio(
+      openingAnchor: openingAnchor,
+      reopenAudio: reopenAudio,
+      didConfirmInitialTracks: player.didConfirmInitialTracks,
+      hasAudioTracks: !player.audioTracks.isEmpty,
+      selectedAudioTrackID: player.selectedAudioTrackID
+    ) {
+    case .ready(let selected):
+      audio = selected
+    case .waitingForTracks:
+      return
+    case .unavailable:
+      gapAttempts[wait.offset] = .finished
       return
     }
+    let usedReopenAudio = beforeFirstFrame && !player.didConfirmInitialTracks && audio != nil
     func sameAudio() -> Bool {
-      (allowsAnyAudio && audio == nil) || player.selectedAudioTrackID == audio
+      if allowsAnyAudio && audio == nil { return true }
+      if usedReopenAudio && !player.didConfirmInitialTracks { return true }
+      return player.selectedAudioTrackID == audio
     }
     func stillWaiting() -> Bool {
       !stopped && !paused && player.generation == generation && player.trialWait == wait && sameAudio()
@@ -271,7 +320,8 @@ final class TrialPlayback {
     }
     gapAttempts[wait.offset] = .finished
     guard budget.allows(from: anchor, to: target) else { return }
-    let settings = player.restartSettings
+    let settings = (beforeFirstFrame && !player.didConfirmInitialTracks ? reopening?.settings : nil)
+      ?? player.restartSettings
     attempts += 1
     heldForGap = false
     state = .verifying

@@ -1042,7 +1042,26 @@ extension TrialStreamTests {
   func testPausedGapCheckIsRepeatedAfterResume() async throws {
     let (movie, data) = try sample("head.mp4")
     let fixture = TrialFixture(data, missing: movie.offset..<(movie.offset + movie.length), resumeMS: movie.resumeMS)
-    let server = try await PlaybackHTTPFixture.start(responseForRequest: fixture.respond)
+    struct RecordedGap: Sendable {
+      let until: Int64
+      let audio: Int?
+    }
+    let gapPayloads = OSAllocatedUnfairLock(initialState: [RecordedGap]())
+    let server = try await PlaybackHTTPFixture.start { request in
+      if request.hasPrefix("POST /trial/gap "), let range = request.range(of: "\r\n\r\n") {
+        let body = Data(request[range.upperBound...].utf8)
+        if let json = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] {
+          let until = (json["playable_until_ms"] as? NSNumber)?.int64Value ?? 0
+          let audio = (json["audio_stream_index"] as? NSNumber)?.intValue
+          gapPayloads.withLock { $0.append(RecordedGap(until: until, audio: audio)) }
+          // 模拟真实插件规则：非零锚点查询带音轨的视频时，缺失 audio_stream_index 必须拒绝。
+          if until > 0 && audio == nil {
+            return Data("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 19\r\nConnection: close\r\n\r\n{\"state\":\"waiting\"}".utf8)
+          }
+        }
+      }
+      return fixture.respond(request)
+    }
     defer { server.cancel() }
     let playback = TrialPlayback(stream: try source(server, size: Int64(data.count)))
     let close = try presentTrial(playback)
@@ -1054,7 +1073,14 @@ extension TrialStreamTests {
       }
       XCTAssertTrue(done(), "state=\(playback.state) attempts=\(playback.attempts)")
     }
-    try await wait(30) { playback.state == .verifying }
+    var audioBeforePause: Int?
+    try await wait(30) {
+      if playback.state == .playing, audioBeforePause == nil {
+        audioBeforePause = playback.player.selectedAudioTrackID
+      }
+      return playback.state == .verifying
+    }
+    let expectedAudio = try XCTUnwrap(audioBeforePause)
     playback.setPaused(true)
     try await wait(5) { playback.state == .waiting }
     XCTAssertEqual(playback.budget.count, 0)
@@ -1064,7 +1090,69 @@ extension TrialStreamTests {
     try await wait(30) { playback.budget.count == 1 }
     XCTAssertEqual(playback.attempts, 2)
     XCTAssertEqual(playback.state, .playing)
-    XCTAssertEqual(fixture.requests.filter { $0.hasPrefix("POST /trial/gap ") }.count, 2)
+    XCTAssertEqual(playback.player.selectedAudioTrackID, expectedAudio)
+    let payloads = gapPayloads.withLock { $0 }
+    XCTAssertEqual(payloads.count, 2)
+    for payload in payloads {
+      XCTAssertGreaterThan(payload.until, 0)
+      XCTAssertEqual(payload.audio, expectedAudio)
+    }
+  }
+
+  func testGapAudioChoicePreservesReopenTrackAndWaitsForUnconfirmedNonzeroReopen() {
+    // 首次从零开播尚未确认轨道时交给插件验证所有音轨，不猜探测默认轨。
+    XCTAssertEqual(
+      TrialPlayback.gapAudio(openingAnchor: 0, reopenAudio: nil, didConfirmInitialTracks: false,
+        hasAudioTracks: false, selectedAudioTrackID: nil),
+      .ready(nil))
+    XCTAssertEqual(
+      TrialPlayback.gapAudio(openingAnchor: 0, reopenAudio: nil, didConfirmInitialTracks: false,
+        hasAudioTracks: true, selectedAudioTrackID: 1),
+      .ready(nil))
+    // 非零锚点重开尚未重新发布/确认轨道时，沿用暂停前已确认的音轨。
+    XCTAssertEqual(
+      TrialPlayback.gapAudio(openingAnchor: 500, reopenAudio: 2, didConfirmInitialTracks: false,
+        hasAudioTracks: false, selectedAudioTrackID: nil),
+      .ready(2))
+    XCTAssertEqual(
+      TrialPlayback.gapAudio(openingAnchor: 500, reopenAudio: 2, didConfirmInitialTracks: false,
+        hasAudioTracks: true, selectedAudioTrackID: 1),
+      .ready(2))
+    // 非零锚点重开没有旧音轨且轨道尚未确认时，等待选轨而非误发 nil 音轨。
+    XCTAssertEqual(
+      TrialPlayback.gapAudio(openingAnchor: 500, reopenAudio: nil, didConfirmInitialTracks: false,
+        hasAudioTracks: false, selectedAudioTrackID: nil),
+      .waitingForTracks)
+    XCTAssertEqual(
+      TrialPlayback.gapAudio(openingAnchor: 500, reopenAudio: nil, didConfirmInitialTracks: false,
+        hasAudioTracks: true, selectedAudioTrackID: nil),
+      .waitingForTracks)
+    // 确认轨道后：真正的无音轨视频发 nil，有音轨但未选中则判不可用。
+    XCTAssertEqual(
+      TrialPlayback.gapAudio(openingAnchor: 500, reopenAudio: nil, didConfirmInitialTracks: true,
+        hasAudioTracks: false, selectedAudioTrackID: nil),
+      .ready(nil))
+    XCTAssertEqual(
+      TrialPlayback.gapAudio(openingAnchor: 500, reopenAudio: nil, didConfirmInitialTracks: true,
+        hasAudioTracks: true, selectedAudioTrackID: nil),
+      .unavailable)
+    XCTAssertEqual(
+      TrialPlayback.gapAudio(openingAnchor: 500, reopenAudio: 2, didConfirmInitialTracks: true,
+        hasAudioTracks: true, selectedAudioTrackID: 1),
+      .ready(1))
+    // 出画后正常播放。
+    XCTAssertEqual(
+      TrialPlayback.gapAudio(openingAnchor: nil, reopenAudio: nil, didConfirmInitialTracks: true,
+        hasAudioTracks: true, selectedAudioTrackID: 2),
+      .ready(2))
+    XCTAssertEqual(
+      TrialPlayback.gapAudio(openingAnchor: nil, reopenAudio: nil, didConfirmInitialTracks: true,
+        hasAudioTracks: false, selectedAudioTrackID: nil),
+      .ready(nil))
+    XCTAssertEqual(
+      TrialPlayback.gapAudio(openingAnchor: nil, reopenAudio: nil, didConfirmInitialTracks: true,
+        hasAudioTracks: true, selectedAudioTrackID: nil),
+      .unavailable)
   }
 
   func testRealPlayerSkipsMissingVideoPacketAndKeepsPlaying() async throws {
