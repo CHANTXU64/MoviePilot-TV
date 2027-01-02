@@ -423,7 +423,7 @@ struct SystemView: View {
       Button("清除", role: .destructive) { viewModel.clearPlaybackMemory(for: snapshot) }
       Button("取消", role: .cancel) {}
     } message: { _ in
-      Text("将清除当前账号在这台 Apple TV 上为各部影片记住的音轨、字幕样式、画质版本、首选片源、蓝光原盘、画面比例及片头片尾选择。观看进度和设置页里的通用偏好都会保留。")
+      Text("将清除当前账号在这台 Apple TV 上为各部影片记住的音轨、字幕、版本、文件、蓝光原盘、画面比例和片头片尾选择。播放进度和各项预设会保留。")
     }
   }
 
@@ -2568,7 +2568,7 @@ struct SystemView: View {
     guard let focusedItem else { return pageDescription(for: page) }
     switch focusedItem {
     case .accounts:
-      return "切换或添加 MoviePilot 账号。各账号的搜索记录和大多数偏好独立保存。"
+      return "每个账号有自己的搜索记录和大部分设置。"
     case .playbackSettings:
       guard viewModel.backendSupportsInAppPlayback else { return playbackVersionRequirement.detail }
       // 应用内播放关着时子页只有这个开关，没有带标题的分组，不列其他内容。
@@ -2578,41 +2578,41 @@ struct SystemView: View {
     case .memoryOptimization:
       return pageDescription(for: .memoryOptimization)
     case .autoRecognizeLibraryItems where !canConfigureMediaLibraries:
-      return "开启后，自动按片名匹配「最近添加」和「继续观看」中尚未识别的影片信息。关闭后，已有编号的影片和手动识别仍不受影响。"
+      return "按片名自动识别最近添加和继续观看里缺少影视信息的影片。"
     case .autoRecognizeLibraryItems, .libraryFolder:
-      return "按各个媒体库控制是否自动匹配 TMDB 信息与补全海报。关闭后，该库里的影片将直接打开媒体库详情，不再额外联网识别。「最近添加」和「继续观看」不受此处影响。"
+      return "关闭后，该库的影片直接打开媒体库详情，不自动识别和补图。最近添加和继续观看不受影响。"
     case .showIndependentVideos:
-      return "在 Emby 和 Jellyfin 混合媒体库中显示演唱会、花絮、个人录像等未归类为电影或剧集的视频，点击后直接打开媒体库详情。"
-    case .mediaServers, .allMediaServers, .mediaServer:
+      return "显示混合媒体库中不属于电影或剧集的视频。仅支持 Emby 和 Jellyfin。"
+    case .mediaServers, .mediaServer:
       return pageDescription(for: .mediaServers)
+    case .allMediaServers:
+      return "以后新增的服务器也会启用。"
     case .noMediaServers:
-      return "如果服务器很多、只看其中一两台，可以先点「全部关闭」再单独打开常用的，以后新增的服务器也会保持隐藏。同一 MoviePilot 下的本机账号共用。"
+      return "只用一两台时，先全部关闭，再打开常用的。以后新增的服务器默认关闭。"
     case .showContinueWatching:
-      return "在首页「媒体库」显示正在追看的影片。关闭后仍会正常记录观看进度。"
+      return "关闭后仍会记录播放进度。"
     case .showLatestMedia:
-      return "在首页「媒体库」显示最近入库的新片。关闭不影响进入各媒体库后查看最新内容。"
+      return "各媒体库自己的最新内容不受影响。"
     case .defaultLibraryDetail:
-      return "点击媒体库中的电影和剧集时，直接打开媒体库自己的介绍和分集页，不自动跳转 TMDB 详情。「继续观看」仍可直接点击续播，长按可看详情。"
+      return "从媒体库点开影片时，不跳转到 TMDB 详情页。"
     case .legacyRecognition:
-      return "开启后，自动按片名匹配「最近添加」和「继续观看」中尚未识别的影片信息。关闭后，已有编号的影片和手动识别仍不受影响。"
+      return "按片名自动识别最近添加和继续观看里缺少影视信息的影片。"
     case .focusEmphasis:
-      return "给遥控器选中的卡片加上醒目白边，方便看清当前停留的位置。"
+      return "给选中的卡片加一圈白边。"
     case .firstUseGuide:
-      return "重新配置常用的媒体服务器、蓝光原盘查找和影片详情页偏好。"
+      return "重新选择媒体服务器、蓝光原盘查找和详情页。"
     case .preloadTMDBDetails:
-      return "浏览豆瓣、Bangumi 或 AniList 详情页时，在后台提前准备对应的 TMDB 信息，切到 TMDB 详情页时更快打开。"
+      return "打开豆瓣、Bangumi 或 AniList 的详情页后，提前加载 TMDB 详情。"
     case .simplifySingleSeason:
-      return "对于只有一季的普通剧集，跳过分季选择，直接在详情页顶部订阅并向下选集。"
+      return "电视剧只有一季且没有剧集组时，在详情页顶部直接订阅，向下就能选集。"
     case .defaultOpenTMDBDetail:
-      return "点击豆瓣、Bangumi 和 AniList 影片时，自动匹配并直接打开统一的 TMDB 详情页，方便在同一页选集、播放和订阅。"
-    case .doubanCommentsInDetail:
-      return "开启后，浏览 TMDB 详情页时也会一起显示豆瓣短评和影评。"
-    case .doubanRecommendationsInDetail:
-      return "开启后，浏览 TMDB 详情页时也会一起显示豆瓣的相关影片推荐。"
+      return "豆瓣、Bangumi 和 AniList 的影片也直接打开 TMDB 详情页。"
+    case .doubanCommentsInDetail, .doubanRecommendationsInDetail:
+      return "在 TMDB 详情页也显示。"
     case .autoSearch:
-      return "在这台电视上新建订阅后，立即触发一次资源搜索并尝试下载，不影响网页端。"
+      return "只影响在 TV 端新增的订阅。"
     case .episodeTrialRule:
-      return "设置「单集试看」下载试看集时使用的搜索站点、过滤规则和下载器。"
+      return "试看一集时使用的站点、规则组和下载设置。"
     case .trialStreaming:
       return streamDetection.detail
     case .mediaSourceSelection:
@@ -2632,7 +2632,7 @@ struct SystemView: View {
     case .hardFilterRule(let ruleId), .softFilterRule(let ruleId):
       return filterRulePreviewDescription(for: ruleId)
     case .logExport where showsLogExportHint:
-      return "导出当前筛选条件下的全部运行日志（含列表未展开的记录）。日志可能包含服务器地址等信息，请仅在可信局域网内共享。"
+      return "导出当前筛选范围内的全部日志。请只在可信局域网内共享。"
     case .license(let id):
       return ThirdPartyNotices.all.first { $0.id == id }?.details.first
     case .audioLanguage where viewModel.trackSettingUnavailableHint != nil,
@@ -2647,13 +2647,13 @@ struct SystemView: View {
     case .upscaling, .upscaleMode, .preferAtmos:
       return focusedItem.upscaleDescription(unavailableHint: UpscaleAvailability.isSupported ? nil : upscaleUnavailableHint)
     case .dolbyVision:
-      return "电视支持杜比视界但不支持 HDR10+ 时，可开启格式转换。P7 FEL 曲线增强用于提升蓝光原盘杜比视界（Profile 7）的亮度表现，但打开影片和快进可能变慢。下次播放生效。"
+      return "电视支持杜比视界但不支持 HDR10+ 时，可尝试转换。P7 FEL 曲线增强能改善部分原盘的亮度，起播和跳转可能变慢。下次播放生效。"
     case .readAhead:
-      return "提前缓存后续播放内容，减少远程看片或网速波动时的卡顿（会多占流量与临时存储空间）。高码率影片受内存限制，实际缓存时长可能短于设定值；直播与部分流媒体格式不受影响。下次播放生效。"
+      return "网速不稳时减少卡顿，但会多占流量和空间。高码率影片可能达不到所选时长。下次播放生效。"
     case .nativeVideoFrameRecovery:
-      return "播放时如果进度在走但黑屏或画面卡住不动，自动在当前位置重新恢复画面（可能短暂闪一下）。下次播放生效。"
+      return "进度在走但没有画面时自动恢复，可能短暂打断播放。下次播放生效。"
     case .fastStart:
-      return "缩短开始播放和快进快退时的等待时间。如在部分服务器上反而变慢或容易卡顿，可以关闭。"
+      return "缩短起播和跳转的等待。如果反而变慢或卡顿，可以关闭。"
     #if DEBUG || TESTING
     case .nativeVideoFrameDiagnostics:
       return "下次播放时，对原生解码的 SDR 视频额外采样，记录解码帧输出停顿和恢复。此选项只记录日志，自动恢复需单独开启。"
@@ -2661,43 +2661,43 @@ struct SystemView: View {
       return "下次打开播放器时，若有蓝光扫描结果，在下方面板显示跳过的播放列表和扫描中止原因。"
     #endif
     case .losslessSurroundAudio:
-      return "为 TrueHD、DTS-HD 等高清多声道音轨保留无损环绕输出。仅建议连接功放或支持 eARC 的回音壁时开启；普通电视扬声器或老式 ARC 接口开启反而会退化为双声道。"
+      return "需要功放或支持 eARC 的回音壁。只支持 ARC 时会变成双声道。"
     case .audioLanguage, .subtitleLanguage:
-      return "新影片起播时优先匹配的语言；手动切换过的影片会记住你上次的选择。"
+      return "手动选过的影片会沿用上次的选择。"
     case .subtitleMode:
-      return "控制是否默认显示字幕。「仅强制」表示平时隐藏字幕，只在影片出现外语对白、标识牌等片段时显示翻译。"
+      return "“仅强制”只在外语对白等片段显示翻译。"
     case .defaultTextStyle:
-      return "设置外挂或内嵌文本字幕的默认外观；选「字幕自带样式」会尽量保留原有字体、排版和特效。"
+      return "“字幕自带样式”会保留字幕的字体、排版和特效。"
     case .skip(let kind):
       if let hint = viewModel.trackSettingUnavailableHint { return hint }
       return kind == .intro
-        ? "默认每季第 1 集手动、后续集自动跳过。手动模式下出现提示后，连按两下播放键即可跳过。播放时也可在「…」的「本剧片头片尾」里为单部剧单独设置。"
-        : "默认手动，进入片尾出现提示后连按两下播放键切换下一集。自动切集可能错过片尾彩蛋；关闭后播完仍可自动连播。播放时也可在「…」的「本剧片头片尾」里为单部剧单独设置。"
+        ? "默认每季首集手动，后续集自动。手动时，出现提示后连按两下播放键跳过。播放器「…」里可以为单部剧设置。"
+        : "默认手动，出现提示后连按两下播放键播放下一集。自动切集可能错过彩蛋。播放器「…」里可以为单部剧设置。"
     case .clearMemory:
       guard apiService.accountData.hasPreferenceAccount else { return "账号信息恢复后才能清除。" }
-      return "清除在这台电视上为单部影片记下的音轨、字幕、画质版本、片源、画面比例和片头片尾选择，不影响观看进度和通用偏好。播放记忆仅保存在本机，空间紧张时可能被系统自动清理。"
+      return "清除为各部影片记住的音轨、字幕和版本等选择，不影响播放进度。记忆只保存在本机，空间不足时可能被系统清理。"
     case .discSearchButton:
-      return "控制是否在影片「播放选项」中显示「查找蓝光原盘」按钮，用于手动查找硬盘上的 BDMV 文件夹。选「自动」时按媒体服务器类型自动决定；选「关」不影响媒体库已收录或已找到的原盘播放。"
+      return "在播放选项里显示“查找蓝光原盘”。选“自动”时，有媒体库经 MoviePilot 播放才显示。选“关”不影响已经找到的原盘。"
     case .discMappings:
       if viewModel.moviePilotOnly, apiService.backendVersion.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) {
-        return "已开启「只使用 MoviePilot 播放」，当前不会直连 Emby，此处映射暂不生效；关闭后会自动恢复。"
+        return "开着“只使用 MoviePilot 播放”时不生效，已有映射会保留。"
       }
-      let text = "当 Emby 与 MoviePilot 中看到的本地路径不一致，导致直连 Emby 找不到蓝光原盘或匹配错目录时，可在这里配置路径对应关系。"
-      return apiService.canRequestSuperUserEndpoints ? text : text + "需要切换到管理员账号修改，改好后所有账号都能用。"
+      let text = "仅适用于 Emby 直连。找不到原盘或对应错了才需要添加。"
+      return apiService.canRequestSuperUserEndpoints ? text : text + "请切换到管理员账号修改，改好后当前账号也能用。"
     case .moviePilotOnly:
-      return "当 Apple TV 无法直接访问 Emby 或直连播放异常时可开启，改由 MoviePilot 统一接管播放。开启后无法读取媒体库自带的预告片和花絮，更改后需重启 App 生效。"
+      return "直连 Emby 播放有问题时可以开启。开启后看不到媒体库自带的预告片和花絮。更改后请重启 App。"
     #if MPTV_YOUTUBE_IN_APP
     case .forceYouTubeApp:
       return "仅影响 YouTube 预告片。开启后直接打开 YouTube App，关闭后优先在应用内播放。本地预告片和花絮不受影响。"
     #endif
     case .memoryOptimizationMode(.automatic):
-      return "自动选择：启用应用内播放时默认关闭以保证浏览更流畅；仅浏览片单时默认开启以节省内存。"
+      return "能在应用内播放时关闭，其他情况下开启。"
     case .memoryOptimizationMode(.disabled):
-      return "保留更多已加载的海报图，往回翻页更流畅，但会占用更多内存。"
+      return "滚动更流畅，但占用更多内存。"
     case .logout where page == .accounts:
-      return "退出登录状态，下次使用需重新输入密码。"
+      return "退出后，再次使用要输入密码。"
     case .removeCurrentAccount:
-      return "从这台 Apple TV 上移除此账号及其本地缓存和记录，不会影响 MoviePilot 服务器上的账号。"
+      return "删除这个账号在这台 Apple TV 上的数据。"
     default:
       return pageDescription(for: page)
     }
@@ -2707,21 +2707,21 @@ struct SystemView: View {
   private func pageDescription(for page: SystemSettingsPage) -> String? {
     switch page {
     case .mediaSourceSelection:
-      return "设置搜片时默认使用的片源数据库；选「默认」则跟随 MoviePilot 网页端配置。仅对本机生效。"
+      return "只影响 TV 端。选“默认”时，使用 MoviePilot 的设置。"
     case .siteSelection, .subtitleSiteSelection:
-      return "设置在这台电视上搜索时默认使用的站点，不影响 MoviePilot 网页端。"
+      return "只影响 TV 端。"
     case .hardFilter:
-      return "直接隐藏不符合所选规则的搜索结果。仅对本机生效。"
+      return "隐藏不符合规则的搜索结果。（只影响 TV 端）"
     case .softFilter:
-      return "保留不符合所选规则的搜索结果，但会变灰并排到列表末尾。仅对本机生效。"
+      return "把不符合规则的搜索结果变灰，排到最后。（只影响 TV 端）"
     case .memoryOptimization:
-      return "翻页时及时释放看不见的海报图以降低内存占用，往回翻时部分图片可能会重新加载。"
+      return "减少内存占用，往回翻时图片可能要重新加载。"
     case .logs:
-      return "查看用于排查问题的运行日志，最长保留 7 天。"
+      return "最长保留 7 天。"
     case .mediaServers:
-      return "选择这台电视要显示的媒体服务器，同一 MoviePilot 下的本机账号共用。点「全部启用」后再关掉不用的，以后新增的服务器会自动显示；先点「全部关闭」再勾选常用的，以后新增的不会自动显示。"
+      return "关闭的服务器不再用于浏览和播放。同一 MoviePilot 的账号共用这份选择。"
     case .libraryRecognition:
-      return "关闭自动识别后，仍可在媒体库详情页点「TMDB」手动匹配。"
+      return "关闭后仍可在媒体库详情中手动选择 TMDB。"
     case .recommendation, .exploreContent, .mediaLibraries:
       return isOrderingContent ? "按一下拿起一行，上下滑动移动，再按一下放下。" : nil
     case .root, .accounts, .connection, .librarySettings, .displayAndPages, .detail, .search, .about,
@@ -3143,11 +3143,11 @@ enum SystemSettingsFocus: Hashable {
     let summary: String
     switch self {
     case .upscaling:
-      summary = "自动将清晰度较低的 SDR 影片放大到电视分辨率，让画面更清晰。开启后耗电会增加，部分杜比全景声影片可能受影响。下次播放生效。"
+      summary = "把清晰度较低的 SDR 影片放大到电视分辨率。会增加耗电，也可能影响全景声。下次播放生效。"
     case .upscaleMode:
-      summary = "「标准」适合日常电影剧集；「Anime4K」使用动画算法强化线条与降噪，也会作用于真人影片。模型越大画质越精细但也越耗电，设备吃力时会自动降档。"
+      summary = "日常观看选标准。Anime4K 适合动画，但也会用在真人影片上。模型越大越耗电，来不及处理会自动降档。"
     case .preferAtmos:
-      summary = "部分影片开启超分辨率后会无法同时输出杜比全景声，可在此选择优先保留画质还是全景声（按起播时的音轨判断，播放中途换轨不重新切换）。"
+      summary = "超分会让影片失去杜比全景声时，选择保留哪一个。"
     default:
       return nil
     }

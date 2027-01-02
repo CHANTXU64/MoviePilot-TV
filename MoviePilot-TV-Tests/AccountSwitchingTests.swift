@@ -280,6 +280,74 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertEqual(guide.selection, .all)
   }
 
+  func testFirstUseGuideLoadsServersWhenVersionArrivesLate() async throws {
+    preserveGuideSettings()
+    await stub.reset()
+    await stub.respond("/system/global", status: 503)
+    await stub.respond("/mediaserver/clients", json: #"[{"name":"客厅","type":"plex"},{"name":"书房","type":"plex"}]"#)
+    let manager = launch()
+    let root = ContentViewModel(manager: manager)
+    try login(manager, id: 2, backendVersion: "unknown")
+    manager.current.authRecovery.delaysForTesting = []
+    root.openGuide(automatic: true)
+    let guide = try XCTUnwrap(root.firstUseGuide)
+
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    let host = AccountPickerHost(rootView: FirstUseGuideSheet(guide: guide, root: root))
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+    try await waitFor { host.appeared && guide.isVersionUnread }
+    guide.advance()
+    XCTAssertEqual(guide.step, .servers)
+    XCTAssertFalse(guide.canChooseServers)
+    XCTAssertFalse(guide.isLoadingServers, "没读到版本时可以重试或继续，不能一直转圈")
+
+    // 后台稍后补读到版本，引导没有参与这次请求。
+    await stub.respond("/system/global", json: #"{"data":{"BACKEND_VERSION":"v3.3.5"}}"#)
+    _ = try await manager.current.fetchSettings()
+    try await waitFor { guide.serverState == .loaded }
+    XCTAssertTrue(root.firstUseGuide === guide)
+    XCTAssertFalse(guide.isVersionUnread)
+    XCTAssertEqual(guide.servers.map(\.name), ["客厅", "书房"])
+    guide.advance()
+    XCTAssertNotEqual(guide.step, .servers)
+  }
+
+  func testFirstUseGuideSkipKeepsSettingsAndStopsPrompting() async throws {
+    preserveGuideSettings()
+    await stub.reset()
+    await stub.respond("/mediaserver/clients", json: #"[{"name":"A","type":"plex"},{"name":"B","type":"plex"}]"#)
+    let manager = launch()
+    let root = ContentViewModel(manager: manager)
+    try login(manager, id: 2)
+    root.openGuide(automatic: true)
+    let guide = try XCTUnwrap(root.firstUseGuide)
+    await guide.loadServers()
+    guide.advance()
+    guide.setServer("B", enabled: false)
+    guide.skip()
+    XCTAssertTrue(root.defersHomeForFirstUseGuide, "面板关掉之前不加载首页")
+    root.firstUseGuide = nil
+    XCTAssertEqual(SystemViewModel(apiService: manager.current).mediaServerSelection, .all)
+    XCTAssertFalse(root.offersFirstUseGuide)
+    XCTAssertFalse(root.defersHomeForFirstUseGuide)
+    try login(manager, id: 3)
+    XCTAssertFalse(root.offersFirstUseGuide)
+
+    // 手动打开时只是取消，不改完成记录。
+    defaults.removeObject(forKey: FirstUseGuide.completedVersionKey)
+    root.openGuide(automatic: false)
+    try XCTUnwrap(root.firstUseGuide).skip()
+    XCTAssertFalse(FirstUseGuide.isCompleted(in: defaults))
+  }
+
   private func preserveGuideSettings() {
     let saved = [PlaybackPreferences.inAppPlaybackKey, PlaybackPreferences.moviePilotOnlyKey,
       PlaybackPreferences.discSearchModeKey, SystemViewModel.defaultOpenTMDBDetailKey,
@@ -320,7 +388,6 @@ final class AccountSwitchingTests: XCTestCase {
     guide.setServer("A", enabled: false)
     guide.advance()
     XCTAssertEqual(guide.step, .disc)
-    XCTAssertFalse(guide.discIntro.contains("Emby"))
     guide.chooseDisc(.hide)
     guide.advance()
     XCTAssertEqual(guide.detail, .original)
@@ -399,11 +466,9 @@ final class AccountSwitchingTests: XCTestCase {
     root.openGuide(automatic: false)
     let viaMP = try XCTUnwrap(root.firstUseGuide)
     await viaMP.loadServers()
-    XCTAssertTrue(viaMP.onlyEmby)
     XCTAssertFalse(viaMP.onlyDirectEmby)
     viaMP.advance()
     XCTAssertEqual(viaMP.step, .disc)
-    XCTAssertTrue(viaMP.discIntro.contains("Emby"))
   }
 
   func testFirstUseGuideRetryAndInterruptionKeepCustomSettings() async throws {

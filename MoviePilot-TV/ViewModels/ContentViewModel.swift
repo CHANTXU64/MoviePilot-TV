@@ -953,7 +953,7 @@ struct AccountPermissionWarning: Identifiable, Equatable {
 
   var guideMessage: String {
     let names = missingPermissions.map(\.displayName).joined(separator: "、")
-    return "当前账号缺少\(names)权限。如有需要，请联系 MoviePilot 管理员开通。"
+    return "当前账号缺少\(names)权限，需要时请联系 MoviePilot 管理员。"
   }
 
   static func warning(

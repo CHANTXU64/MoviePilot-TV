@@ -34,7 +34,7 @@ final class FirstUseGuide: Identifiable {
     case done = "准备就绪"
   }
   enum Detail: String {
-    case unified = "统一使用 TMDB 详情页"
+    case unified = "统一用 TMDB 详情页"
     case original = "保留各自的详情页"
   }
   typealias Server = SystemViewModel.MediaServerOption
@@ -110,6 +110,12 @@ final class FirstUseGuide: Identifiable {
     return api.playbackAvailability.canReadMediaRows
   }
 
+  /// 普通账号要先知道版本才能读服务器名单。没读到不等于版本太低，可以重试。
+  var isVersionUnread: Bool {
+    _ = environmentRevision
+    return environmentState == .ready && api.backendVersion.readable == nil
+  }
+
   var canChooseDetails: Bool {
     _ = environmentRevision
     return api.accessPolicy.canViewDetails && api.supportsTMDBRecognitionReporting && canChooseServers
@@ -117,10 +123,6 @@ final class FirstUseGuide: Identifiable {
 
   var onlyDirectEmby: Bool {
     !selected.isEmpty && selected.allSatisfy { $0.access == .embyDirect }
-  }
-
-  var onlyEmby: Bool {
-    !selected.isEmpty && selected.allSatisfy { $0.type.lowercased() == "emby" }
   }
 
   var offersDisc: Bool {
@@ -154,16 +156,6 @@ final class FirstUseGuide: Identifiable {
   var canGoBack: Bool { step != .done && steps.first != step }
   var isLast: Bool { steps.last == step }
 
-  var discIntro: String {
-    if onlyEmby {
-      return "Emby 里已收录的蓝光原盘可以直接播放。如果硬盘上还有 Emby 未收录的蓝光文件夹（BDMV），可以保留手动查找入口；平时不看原盘可以隐藏。"
-    }
-    if selected.contains(where: { $0.type.lowercased() == "emby" }) {
-      return "Emby 里已收录的蓝光原盘可以直接播放。如果其他媒体库（如 Plex）扫描不到硬盘里的蓝光文件夹（BDMV），可以保留手动查找入口；平时不看原盘可以隐藏。"
-    }
-    return "像 Plex 等部分媒体服务器无法直接扫描硬盘里的蓝光原盘（BDMV 文件夹）。如果你收藏了蓝光原盘，可以保留手动查找入口；平时只看 MKV、MP4 等普通视频，隐藏后播放菜单更简洁。"
-  }
-
   var serverSummary: String? {
     if serverState == .loaded {
       if servers.isEmpty { return "暂无可用服务器" }
@@ -190,6 +182,7 @@ final class FirstUseGuide: Identifiable {
     environmentRevision += 1
   }
 
+  /// 版本后来才读到时页面会重新调用。同一时间只有一轮在跑，留在加载中的状态属于已取消的那一轮，直接接着读。
   func loadServers(retry: Bool = false) async {
     guard isCurrent, step != .done else { return }
     if environmentState != .ready || (retry && api.backendVersion.confirmed == nil) {
@@ -210,7 +203,7 @@ final class FirstUseGuide: Identifiable {
       }
       return
     }
-    guard serverState == .idle || (retry && serverState.failureMessage != nil) else { return }
+    guard serverState != .loaded, retry || serverState.failureMessage == nil else { return }
     serverState = .loading
     await settings.loadMediaServerOptions(forceRefresh: retry || api.playbackServerConfigNeedsRetry)
     guard !Task.isCancelled, isCurrent, step != .done else { return }
@@ -321,9 +314,17 @@ final class FirstUseGuide: Identifiable {
       settings.doubanCommentsInDetail = unified
       settings.doubanRecommendationsInDetail = unified
     }
-    if let defaults = api.sessionManager?.store.defaults {
-      Self.markCompleted(in: defaults)
-    }
+    finish()
     step = .done
+  }
+
+  /// 不保存这次的选择，以后也不再自动弹出。
+  func skip() {
+    guard automatic, isCurrent, step != .done else { return }
+    finish()
+  }
+
+  private func finish() {
+    if let defaults = api.sessionManager?.store.defaults { Self.markCompleted(in: defaults) }
   }
 }
