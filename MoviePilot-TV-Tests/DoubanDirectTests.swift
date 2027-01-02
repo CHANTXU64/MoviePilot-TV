@@ -2,9 +2,13 @@ import XCTest
 
 @testable import MoviePilot_TV
 
-/// TV 端直连豆瓣的 IMDb 反查：只认「tt + 数字」，响应里的 `id` 是 URL，要取末尾数字；
-/// key 被拒（104）时换下一个，网络或服务失败抛错由调用方回落名称识别。
+/// TV 端用 IMDb 编号搜豆瓣：只认「tt + 数字」，有且只有一条影视条目才采用；
+/// 网络、服务失败或认不出的回包抛错，由调用方回落名称识别。
 final class DoubanDirectTests: XCTestCase {
+  private static let shawshank =
+    #"{"total":1,"start":0,"count":5,"items":[{"layout":"subject","target":{"id":"1292052","title":"肖申克的救赎","year":"1994"},"target_id":"1292052","target_type":"movie","type_name":"电影"}]}"#
+  private static let noItems = #"{"total":0,"start":0,"count":5,"items":[]}"#
+
   override func setUp() {
     super.setUp()
     DoubanDirectStubURLProtocol.reset()
@@ -15,108 +19,37 @@ final class DoubanDirectTests: XCTestCase {
     super.tearDown()
   }
 
-  // MARK: - 解析
+  // MARK: - 请求
 
-  func testResolvesNumericIDFromURLAndSendsAPIKey() async throws {
-    DoubanDirectStubURLProtocol.enqueue(
-      status: 200, body: #"{"id":"https://api.douban.com/movie/1292052","title":"The Shawshank Redemption"}"#)
+  /// 签名和后端 `DoubanApi.__sign` 对同一天算出的一致，且结果里的特殊字符必须转义。
+  func testSearchRequestCarriesIMDbNumberAndBackendCompatibleSignature() async throws {
+    DoubanDirectStubURLProtocol.enqueue(status: 200, body: Self.shawshank)
+    // 北京时间 2027-01-02 00:30，UTC 还是前一天。
+    let date = Date(timeIntervalSince1970: 1_798_821_000)
 
-    let doubanID = try await makeLookup().doubanID(forIMDbID: "tt0111161")
+    let doubanID = try await makeLookup(now: date).doubanID(forIMDbID: "TT0111161")
 
     XCTAssertEqual(doubanID, "1292052")
+    let call = try XCTUnwrap(DoubanDirectStubURLProtocol.calls.first)
     XCTAssertEqual(DoubanDirectStubURLProtocol.calls.count, 1)
-    XCTAssertEqual(DoubanDirectStubURLProtocol.calls.first?.apiKey, "key-one")
-    XCTAssertEqual(DoubanDirectStubURLProtocol.calls.first?.method, "POST")
+    XCTAssertEqual(call.method, "GET")
+    XCTAssertTrue(call.userAgent?.contains("com.douban.frodo") == true)
+    let components = try XCTUnwrap(URLComponents(url: call.url, resolvingAgainstBaseURL: false))
+    XCTAssertEqual(components.path, "/api/v2/search/weixin")
+    let query = Dictionary(uniqueKeysWithValues: (components.queryItems ?? []).map { ($0.name, $0.value) })
+    XCTAssertEqual(query["q"], "tt0111161")
+    XCTAssertEqual(query["_ts"], "20270102")
+    XCTAssertEqual(query["_sig"], "W0sNbi6UT8OTwJ4RkVgwjWB6utc=")
+    XCTAssertTrue(components.percentEncodedQuery?.contains("_sig=W0sNbi6UT8OTwJ4RkVgwjWB6utc%3D") == true)
   }
 
   func testDirectLookupFollowsHTTPRedirect() async throws {
     DoubanDirectStubURLProtocol.setRedirect(
-      to: URL(string: "http://api.douban.com/next")!, status: 302)
-    DoubanDirectStubURLProtocol.enqueue(status: 200, body: #"{"id":"1292052"}"#)
+      to: URL(string: "https://frodo.douban.com/next")!, status: 302)
+    DoubanDirectStubURLProtocol.enqueue(status: 200, body: Self.shawshank)
     let id = try await makeLookup(timeout: 1).doubanID(forIMDbID: "tt0111161")
     XCTAssertEqual(id, "1292052")
     XCTAssertEqual(DoubanDirectStubURLProtocol.calls.count, 2)
-  }
-
-  /// 200 但 `id` 不是可用的豆瓣编号：结构认不出，抛错而不是当成「确认没有」写负缓存。
-  func testUnreadableIDThrowsInsteadOfCachingMiss() async throws {
-    DoubanDirectStubURLProtocol.enqueue(
-      status: 200, body: #"{"id":"https://api.douban.com/movie/unknown"}"#)
-
-    do {
-      _ = try await makeLookup().doubanID(forIMDbID: "tt0111161")
-      XCTFail("认不出结构时必须抛错")
-    } catch let error as DoubanDirectError {
-      XCTAssertEqual(error, .unreadable)
-    }
-    XCTAssertEqual(DoubanDirectStubURLProtocol.calls.count, 1)
-  }
-
-  /// 末尾数字必须是一个完整路径段：`error404` 不能被当成编号 `404`，`0` 也不是合法条目。
-  /// 两者都要抛错，不能写进 7 天正缓存。
-  func testIDNeedsPathSegmentBoundaryAndPositiveValue() async throws {
-    DoubanDirectStubURLProtocol.enqueue(
-      status: 200, body: #"{"id":"https://api.douban.com/movie/error404"}"#)
-    DoubanDirectStubURLProtocol.enqueue(
-      status: 200, body: #"{"id":"https://api.douban.com/movie/0"}"#)
-    DoubanDirectStubURLProtocol.enqueue(
-      status: 200, body: #"{"id":"https://api.douban.com/movie/1292052/"}"#)
-    let lookup = makeLookup()
-
-    do {
-      _ = try await lookup.doubanID(forIMDbID: "tt0111161")
-      XCTFail("末尾数字前必须有 `/`")
-    } catch let error as DoubanDirectError {
-      XCTAssertEqual(error, .unreadable)
-    }
-    do {
-      _ = try await lookup.doubanID(forIMDbID: "tt0111162")
-      XCTFail("0 不是合法豆瓣条目")
-    } catch let error as DoubanDirectError {
-      XCTAssertEqual(error, .unreadable)
-    }
-    let doubledSlash = try await lookup.doubanID(forIMDbID: "tt0111163")
-    XCTAssertEqual(doubledSlash, "1292052")
-  }
-
-  /// 接口回包只有裸数字 ID 时也要接受。
-  func testBareNumericIDIsAccepted() async throws {
-    DoubanDirectStubURLProtocol.enqueue(status: 200, body: #"{"id":"1292052"}"#)
-
-    let doubanID = try await makeLookup().doubanID(forIMDbID: "tt0111161")
-
-    XCTAssertEqual(doubanID, "1292052")
-  }
-
-  /// 回包 URL 带查询参数时只取 path 的最后一段，不能把参数里的数字当成条目 ID。
-  func testIDIgnoresQueryString() async throws {
-    DoubanDirectStubURLProtocol.enqueue(
-      status: 200, body: #"{"id":"https://api.douban.com/movie/1292052?tag=/999/"}"#)
-
-    let doubanID = try await makeLookup().doubanID(forIMDbID: "tt0111161")
-
-    XCTAssertEqual(doubanID, "1292052")
-  }
-
-  /// `%2F` 是段内字符：先解码再切段会把 `/movie/error%2F1292052` 误认成条目 1292052。
-  func testEncodedSlashIsNotTreatedAsPathSeparator() async throws {
-    DoubanDirectStubURLProtocol.enqueue(
-      status: 200, body: #"{"id":"https://api.douban.com/movie/error%2F1292052"}"#)
-
-    do {
-      _ = try await makeLookup().doubanID(forIMDbID: "tt0111161")
-      XCTFail("段内 %2F 不能当成路径分隔符")
-    } catch let error as DoubanDirectError {
-      XCTAssertEqual(error, .unreadable)
-    }
-  }
-
-  func testNotFoundIsMiss() async throws {
-    DoubanDirectStubURLProtocol.enqueue(status: 404, body: #"{"msg":"not found"}"#)
-
-    let doubanID = try await makeLookup().doubanID(forIMDbID: "tt9999999")
-
-    XCTAssertNil(doubanID)
   }
 
   func testInvalidIMDbIDSkipsNetworkEntirely() async throws {
@@ -130,76 +63,77 @@ final class DoubanDirectTests: XCTestCase {
     XCTAssertTrue(DoubanDirectStubURLProtocol.calls.isEmpty)
   }
 
-  // MARK: - key 失效
+  // MARK: - 选条目
 
-  func testInvalidKeyFallsBackToNextKey() async throws {
+  func testEmptyResultIsMiss() async throws {
+    DoubanDirectStubURLProtocol.enqueue(status: 200, body: Self.noItems)
+
+    let doubanID = try await makeLookup().doubanID(forIMDbID: "tt9999999")
+
+    XCTAssertNil(doubanID)
+  }
+
+  /// 只看电影和电视剧：同时搜到的书、音乐等不算，也不影响唯一的影视条目。
+  func testIgnoresNonVideoItemsAndInvalidIDs() async throws {
     DoubanDirectStubURLProtocol.enqueue(
-      status: 400, body: #"{"msg":"invalid_apikey","code":104}"#)
+      status: 200,
+      body: #"{"items":[{"type_name":"图书","target":{"id":"1"}},{"type_name":"电视剧","target":{"id":"0"}},{"type_name":"电影"},{"type_name":"电视剧","target":{"id":"30210221"}}]}"#)
+
+    let doubanID = try await makeLookup().doubanID(forIMDbID: "tt9335498")
+
+    XCTAssertEqual(doubanID, "30210221")
+  }
+
+  /// 搜到多个不同条目时不猜，交给名称识别。
+  func testSeveralDifferentEntriesAreNotGuessed() async throws {
     DoubanDirectStubURLProtocol.enqueue(
-      status: 200, body: #"{"id":"https://api.douban.com/movie/1292052"}"#)
+      status: 200,
+      body: #"{"items":[{"type_name":"电影","target":{"id":"1292052"}},{"type_name":"电视剧","target":{"id":"30210221"}}]}"#)
 
     let doubanID = try await makeLookup().doubanID(forIMDbID: "tt0111161")
 
-    XCTAssertEqual(doubanID, "1292052")
-    XCTAssertEqual(DoubanDirectStubURLProtocol.calls.map(\.apiKey), ["key-one", "key-two"])
+    XCTAssertNil(doubanID)
   }
 
-  /// 豆瓣用 200 返回 invalid_apikey 时也要换下一个 key。
-  func testInvalidKeyInsideSuccessStatusFallsBackToNextKey() async throws {
-    DoubanDirectStubURLProtocol.enqueue(
-      status: 200, body: #"{"msg":"invalid_apikey","code":104}"#)
-    DoubanDirectStubURLProtocol.enqueue(
-      status: 200, body: #"{"id":"https://api.douban.com/movie/1292052"}"#)
+  // MARK: - 失败
 
-    let doubanID = try await makeLookup().doubanID(forIMDbID: "tt0111161")
+  /// 200 但没有 `items`：是错误说明，抛错而不是当成「没有条目」写负缓存。
+  func testUnreadableResponseThrowsInsteadOfCachingMiss() async throws {
+    DoubanDirectStubURLProtocol.enqueue(status: 200, body: #"{"msg":"need_login","code":103}"#)
+    DoubanDirectStubURLProtocol.enqueue(status: 200, body: Self.shawshank)
+    let lookup = makeLookup()
 
-    XCTAssertEqual(doubanID, "1292052")
-    XCTAssertEqual(DoubanDirectStubURLProtocol.calls.map(\.apiKey), ["key-one", "key-two"])
+    await assertThrows(.unreadable) { try await lookup.doubanID(forIMDbID: "tt0111161") }
+    let retried = try await lookup.doubanID(forIMDbID: "tt0111161")
+
+    XCTAssertEqual(retried, "1292052")
   }
 
-  func testAllKeysRejectedThrowsInvalidKey() async throws {
-    DoubanDirectStubURLProtocol.enqueue(
-      status: 400, body: #"{"msg":"invalid_apikey","code":104}"#)
-    DoubanDirectStubURLProtocol.enqueue(
-      status: 400, body: #"{"msg":"invalid_apikey","code":104}"#)
+  /// 搜得太密时豆瓣返回 403 要求登录；接口下线时是 404。都不能当成「没有条目」。
+  func testErrorStatusPropagatesAndIsNotCached() async throws {
+    DoubanDirectStubURLProtocol.enqueue(status: 403, body: #"{"msg":"need_login","code":103}"#)
+    DoubanDirectStubURLProtocol.enqueue(status: 404, body: "{}")
+    DoubanDirectStubURLProtocol.enqueue(status: 200, body: Self.shawshank)
+    let lookup = makeLookup()
 
-    do {
-      _ = try await makeLookup().doubanID(forIMDbID: "tt0111161")
-      XCTFail("所有 key 都被拒时必须抛错")
-    } catch let error as DoubanDirectError {
-      XCTAssertEqual(error, .invalidKey)
-    }
-  }
+    await assertThrows(.status(403)) { try await lookup.doubanID(forIMDbID: "tt0111161") }
+    await assertThrows(.status(404)) { try await lookup.doubanID(forIMDbID: "tt0111161") }
+    let retried = try await lookup.doubanID(forIMDbID: "tt0111161")
 
-  // MARK: - 其它失败
-
-  func testServerErrorPropagatesStatus() async throws {
-    DoubanDirectStubURLProtocol.enqueue(status: 500, body: #"{"msg":"boom"}"#)
-
-    do {
-      _ = try await makeLookup().doubanID(forIMDbID: "tt0111161")
-      XCTFail("非成功状态必须抛错")
-    } catch let error as DoubanDirectError {
-      XCTAssertEqual(error, .status(500))
-    }
+    XCTAssertEqual(retried, "1292052")
   }
 
   func testTransportFailureMapsToUnreachable() async throws {
     DoubanDirectStubURLProtocol.failWith(URLError(.notConnectedToInternet))
+    let lookup = makeLookup()
 
-    do {
-      _ = try await makeLookup().doubanID(forIMDbID: "tt0111161")
-      XCTFail("连不上时必须抛错")
-    } catch let error as DoubanDirectError {
-      XCTAssertEqual(error, .unreachable)
-    }
+    await assertThrows(.unreachable) { try await lookup.doubanID(forIMDbID: "tt0111161") }
   }
 
   // MARK: - 缓存
 
   func testResolvedIDIsCachedPerIMDbID() async throws {
-    DoubanDirectStubURLProtocol.enqueue(
-      status: 200, body: #"{"id":"https://api.douban.com/movie/1292052"}"#)
+    DoubanDirectStubURLProtocol.enqueue(status: 200, body: Self.shawshank)
     let lookup = makeLookup()
 
     let first = try await lookup.doubanID(forIMDbID: "tt0111161")
@@ -211,7 +145,7 @@ final class DoubanDirectTests: XCTestCase {
   }
 
   func testMissIsCachedSoRetryDoesNotHitNetwork() async throws {
-    DoubanDirectStubURLProtocol.enqueue(status: 404, body: "{}")
+    DoubanDirectStubURLProtocol.enqueue(status: 200, body: Self.noItems)
     let lookup = makeLookup()
 
     let first = try await lookup.doubanID(forIMDbID: "tt9999999")
@@ -224,15 +158,26 @@ final class DoubanDirectTests: XCTestCase {
 
   // MARK: - 辅助
 
-  private func makeLookup(timeout: TimeInterval? = nil) -> DoubanDirectLookup {
+  private func assertThrows(
+    _ expected: DoubanDirectError, file: StaticString = #filePath, line: UInt = #line,
+    _ work: () async throws -> String?
+  ) async {
+    do {
+      _ = try await work()
+      XCTFail("必须抛错", file: file, line: line)
+    } catch {
+      XCTAssertEqual(error as? DoubanDirectError, expected, file: file, line: line)
+    }
+  }
+
+  private func makeLookup(timeout: TimeInterval? = nil, now: Date = Date()) -> DoubanDirectLookup {
     let configuration = URLSessionConfiguration.ephemeral
     configuration.protocolClasses = [DoubanDirectStubURLProtocol.self]
     if let timeout {
       configuration.timeoutIntervalForRequest = timeout
       configuration.timeoutIntervalForResource = timeout
     }
-    let session = URLSession(configuration: configuration)
-    return DoubanDirectLookup(session: session, apiKeys: ["key-one", "key-two"])
+    return DoubanDirectLookup(session: URLSession(configuration: configuration), now: { now })
   }
 }
 
@@ -243,8 +188,9 @@ private final class DoubanDirectStubURLProtocol: URLProtocol {
   }
 
   struct Call: Equatable {
-    let apiKey: String?
+    let url: URL
     let method: String?
+    let userAgent: String?
   }
 
   nonisolated(unsafe) static var responses: [StubResponse] = []
@@ -300,7 +246,7 @@ private final class DoubanDirectStubURLProtocol: URLProtocol {
   }
 
   override class func canInit(with request: URLRequest) -> Bool {
-    request.url?.host == "api.douban.com"
+    request.url?.host == "frodo.douban.com"
   }
 
   override class func canonicalRequest(for request: URLRequest) -> URLRequest {
@@ -308,8 +254,6 @@ private final class DoubanDirectStubURLProtocol: URLProtocol {
   }
 
   override func startLoading() {
-    Self.record(Call(apiKey: Self.apiKey(in: request), method: request.httpMethod))
-
     if let error = Self.transportError {
       client?.urlProtocol(self, didFailWithError: error)
       return
@@ -318,6 +262,8 @@ private final class DoubanDirectStubURLProtocol: URLProtocol {
       client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
       return
     }
+    Self.record(
+      Call(url: url, method: request.httpMethod, userAgent: request.value(forHTTPHeaderField: "User-Agent")))
     if let redirect = Self.currentRedirect(), url != redirect.target {
       let http = HTTPURLResponse(
         url: url,
@@ -345,32 +291,4 @@ private final class DoubanDirectStubURLProtocol: URLProtocol {
   }
 
   override func stopLoading() {}
-
-  /// 表单体 `apikey=...`；URLProtocol 拿到的请求常常只有 body 流。
-  private static func apiKey(in request: URLRequest) -> String? {
-    guard let data = body(of: request), let text = String(data: data, encoding: .utf8) else {
-      return nil
-    }
-    for pair in text.split(separator: "&") {
-      let parts = pair.split(separator: "=", maxSplits: 1).map(String.init)
-      guard parts.count == 2, parts[0] == "apikey" else { continue }
-      return parts[1].removingPercentEncoding ?? parts[1]
-    }
-    return nil
-  }
-
-  private static func body(of request: URLRequest) -> Data? {
-    if let data = request.httpBody { return data }
-    guard let stream = request.httpBodyStream else { return nil }
-    stream.open()
-    defer { stream.close() }
-    var data = Data()
-    var buffer = [UInt8](repeating: 0, count: 1024)
-    while stream.hasBytesAvailable {
-      let read = stream.read(&buffer, maxLength: buffer.count)
-      if read <= 0 { break }
-      data.append(buffer, count: read)
-    }
-    return data
-  }
 }

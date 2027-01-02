@@ -292,7 +292,7 @@ nonisolated enum DoubanDiscussionAvailability {
   }
 
   /// 新区块入口：后端版本支持评论接口、媒体类型能解析。是否真的显示还要看能不能解析出豆瓣条目
-  /// （详情自带 → IMDb 直查 → 名称识别），解析不到就整块不显示。
+  /// （详情自带 → IMDb 编号搜索 → 名称识别），解析不到时显示说明。
   static func canLoad(mediaType: String?, backendVersion: BackendVersion) -> Bool {
     supports(backendVersion: backendVersion) && normalizedMediaType(mediaType) != nil
   }
@@ -330,7 +330,7 @@ nonisolated enum DoubanDiscussionAvailability {
     return "\(kind.title) \(count)"
   }
 
-  /// 区块可见性：两类都还没请求或都确认为空时整块隐藏；其余情况（加载中、失败可重试、有内容）展示。
+  /// 区块可见性：两类都还没请求或都确认为空时整块隐藏；其余情况（加载中、没找到条目、失败可重试、有内容）展示。
   static func isSectionVisible(
     comments: DoubanDiscussionRowState,
     reviews: DoubanDiscussionRowState
@@ -354,6 +354,8 @@ nonisolated enum DoubanDiscussionRowState: Hashable, Sendable {
   case ready
   /// 首屏成功但为空。
   case empty
+  /// 没找到对应的豆瓣条目，短评和影评都没有。重试也没用，状态卡只说明原因。
+  case unmatched
   /// 首屏失败或被中途取消，状态卡后面显示「重试」按钮。
   case failed
 }
@@ -369,7 +371,7 @@ nonisolated struct DoubanDiscussionResolution: Equatable, Sendable {
     case route
     /// 详情自带（豆瓣来源条目、插件条目或后端补充）。
     case detail
-    /// TV 端按 IMDb 编号直查豆瓣。
+    /// TV 端按 IMDb 编号搜豆瓣。
     case imdb
     /// 后端按片名（+季）识别豆瓣。
     case recognition
