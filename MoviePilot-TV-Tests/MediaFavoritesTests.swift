@@ -4262,6 +4262,13 @@ final class MediaFavoritesTests: XCTestCase {
     try await Task.sleep(for: .milliseconds(250))
     XCTAssertTrue(system.focusedItem === remove)
     XCTAssertEqual(backend.requests("/favorites/status").count, 1)
+    // 条目没了就没有版本和轨道可选，底部不留空带，正文铺到面板底边。
+    func scrollView(in view: UIView) -> UIScrollView? {
+      (view as? UIScrollView) ?? view.subviews.lazy.compactMap(scrollView).first
+    }
+    let scroll = try XCTUnwrap(scrollView(in: window))
+    XCTAssertGreaterThanOrEqual(
+      scroll.convert(scroll.bounds, to: window).maxY, window.safeAreaLayoutGuide.layoutFrame.maxY - 0.5)
   }
 
   func testMissingEpisodeCanOnlyBeRemovedFromFavoritesSheet() async throws {

@@ -718,9 +718,12 @@ struct ReorganizePreviewSheet: View {
         .foregroundStyle(.secondary)
         .monospacedDigit()
       if let message = preview.message, !message.isEmpty {
+        // 再高的话，翻回第一条时标题露不出来，见 `ReorganizePreviewTop`。每个文件的完整原因在详情里，
+        // 没有条目时没有详情可看，全部写出来。
         Text(message)
           .font(.caption)
           .foregroundStyle(.secondary)
+          .lineLimit(preview.items.isEmpty ? nil : 3)
       }
     }
     .frame(maxWidth: .infinity, alignment: .leading)
