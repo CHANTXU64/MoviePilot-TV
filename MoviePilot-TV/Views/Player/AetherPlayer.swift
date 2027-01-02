@@ -1199,7 +1199,7 @@ final class AetherPlayer {
             } else if self?.wantsPlayback == true { engine.play() } else { self?.setStatus(.paused) }
           case .url(let url, _):
             if !url.isFileURL, payload.trialLength != nil || payload.checksSTRMRedirects || self?.routeCredentials != nil
-              || !options.httpHeaders.isEmpty || !payload.otherVersionSizes.isEmpty {
+              || (!options.httpHeaders.isEmpty && !payload.isM3UReplay) || !payload.otherVersionSizes.isEmpty {
               // 切到副标题会移除正片的选轨来源，盘内重开仍须识别无后缀镜像。
               let probeDisc = payload.discTitle != nil || selection.probesDiscImage
               self?.active.videoReader = ProtectedVideoReader(
@@ -3057,7 +3057,7 @@ enum PlaybackEngineLog {
     secrets(in: payload, routeKind: routeKind, redactPath: redactPath).filter { EngineLog.registerSecret($0) }
   }
 
-  static func unregister(_ secrets: [String]) {
+  nonisolated static func unregister(_ secrets: [String]) {
     secrets.forEach { EngineLog.unregisterSecret($0) }
   }
 
@@ -3079,7 +3079,7 @@ enum PlaybackEngineLog {
     case .url(let url, _):
       let includesPath = switch routeKind {
       case .strmDirect: true
-      case .mediaServer, .moviePilotProxy: redactPath
+      case .mediaServer, .moviePilotProxy: redactPath || payload.isM3UReplay
       }
       if includesPath {
         // STRM 和临时播放清单的访问令牌可能只在路径里。引擎也会单独输出文件名。
@@ -3109,7 +3109,7 @@ enum PlaybackEngineLog {
 
   /// 流地址里不该进系统日志的值：主机名、设备标识和访问密钥。
   nonisolated static func secrets(in url: URL) -> [String] {
-    let sensitiveKeys: Set<String> = ["deviceid", "api_key", "x-emby-token", "x-mediabrowser-token", "x-plex-token", "token", "signature", "sig", "x-amz-signature", "access_token"]
+    let sensitiveKeys: Set<String> = ["deviceid", "api_key", "x-emby-token", "x-mediabrowser-token", "x-plex-token", "token", "signature", "sign", "sig", "x-amz-signature", "access_token"]
     let query = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
     let values = query.filter { sensitiveKeys.contains($0.name.lowercased()) }.compactMap(\.value)
     var seen = Set<String>()

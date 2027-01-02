@@ -26,7 +26,8 @@ nonisolated struct PlaybackPayload: Sendable, Equatable {
   }
 
   var supportsNetworkReadAhead: Bool {
-    switch origin {
+    guard !isM3UReplay else { return false }
+    return switch origin {
     case .standalone: false
     case .library(let container): !Self.isPlaylist(container: container, url: url)
     case .trial: true  // 插件提供的是支持 Range 的单个视频文件。
@@ -43,6 +44,8 @@ nonisolated struct PlaybackPayload: Sendable, Equatable {
   var checksSTRMRedirects = false
   /// 视频请求头。Emby 为空（密钥在地址 query 里）；需要同源凭据的路由在这里放认证头。
   var headers: [String: String] = [:]
+  /// M3U 回看可能是无后缀的 HLS。引擎需要原始 URL 才能解析相对分片和识别清单。
+  var isM3UReplay = false
   /// 光盘标题，nil = 主正片。
   var discTitle: DiscTitle? = nil
   /// 外挂字幕。

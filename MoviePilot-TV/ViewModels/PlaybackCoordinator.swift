@@ -982,6 +982,20 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     try await serverPool.catalog(forceRefresh: forceRefresh, waitForConnections: waitForConnections)
   }
 
+  /// 直播只能直接连 Emby：经 MoviePilot 转发的连接没有直播接口。`body` 只能是读取。
+  func withLiveTVConnection<T>(
+    named name: String, _ body: (EmbyServerConnection) async throws -> T
+  ) async throws -> T {
+    try await serverPool.withCatalog { catalog in
+      try await self.serverPool.withConnection(to: catalog.serverForDirectItem(named: name)) { connection in
+        guard let emby = connection as? EmbyServerConnection else {
+          throw LiveTVSourceError.server("当前账号不能直接连接媒体服务器“\(name)”，看不了它的直播")
+        }
+        return try await body(emby)
+      }
+    }
+  }
+
   func recognitionNamespace(for server: MediaLibraryServer) -> String? {
     serverPool.recognitionNamespace(for: server)
   }
@@ -1398,9 +1412,33 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     play(media: media, prewarmRequest: nil, requested: ContinuousClock.now, deciding: decide)
   }
 
+  /// 播录好的或回看的电视节目。文件由直播来源给出，不经过 MoviePilot 的媒体库：不受应用内播放的开关和版本限制，不查详情，
+  /// 也没有上一集、下一集。
+  func play(liveTVFile id: String, open: @escaping @MainActor () async throws -> LiveTVFile) {
+    let target = PlaybackTarget.serverItem(serverName: "", itemID: id, fileOnly: true)
+    play(
+      media: nil, prewarmRequest: nil, requested: ContinuousClock.now,
+      preparing: { [reporter] in
+        await reporter.waitForQueued(atMost: Self.pendingReportWait)
+        let read = reporter.progressRead
+        do {
+          let file = try await open()
+          // 节目单没写明是电影还是剧集的录像，在服务器里是没有分类的独立视频。
+          let plan = file.item.kind == .video
+            ? try await LibraryVideo.plan(for: file.item, on: file.connection, scope: read.scope, preferredSourceID: nil)
+            : try await PlaybackPreparation.prepare(file.item, on: file.connection, read: read)
+          return try await plan.prepareStream(using: read)
+        } catch let error as LiveTVSourceError {
+          throw PlaybackError.server(error.message)
+        }
+      }
+    ) { target }
+  }
+
   private func play(
     media: MediaInfo?, prewarmRequest: PlaybackPrewarmRequest?, requested: ContinuousClock.Instant,
     discRequest: DiscRequest? = nil, localDisc: LocalWatchPositions.Context? = nil,
+    preparing prepareFile: (@MainActor () async throws -> PreparedPlayback)? = nil,
     deciding decide: @escaping @MainActor () async throws -> PlaybackTarget?
   ) {
     // 按下播放后取消聚焦任务。已在途的加载由缓存持有，起播可以独立等待它。
@@ -1409,21 +1447,24 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     guard scope.canContinue, !isBusy else { return }
     // 新请求取代仍在查询媒体库链接、尚未呈现的旧提示。同步拒绝时留在原页面。
     dismissPlayback()
-    do {
-      try checkPlaybackAccess()
-    } catch {
-      fail(error)
-      return
+    if prepareFile == nil {
+      do {
+        try checkPlaybackAccess()
+      } catch {
+        fail(error)
+        return
+      }
     }
     presentation = Presentation()
     presentation?.log("接受播放请求")
     resolve(media: media, prewarmRequest: prewarmRequest, requested: requested, discRequest: discRequest,
-      localDisc: localDisc, deciding: decide)
+      localDisc: localDisc, preparing: prepareFile, deciding: decide)
   }
 
   private func resolve(
     media: MediaInfo?, prewarmRequest: PlaybackPrewarmRequest?, requested: ContinuousClock.Instant,
     discRequest: DiscRequest?, localDisc: LocalWatchPositions.Context?,
+    preparing prepareFile: (@MainActor () async throws -> PreparedPlayback)? = nil,
     deciding decide: @escaping @MainActor () async throws -> PlaybackTarget?
   ) {
     // 等待媒体服务器时，同账号换票仍能沿用准备结果。换账号或权限变化后作用域失效，旧结果不能接管播放器。
@@ -1449,11 +1490,16 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
       let outcome: Result<(playback: PreparedPlayback, prewarm: PlaybackPrewarmState?), Error>
       do {
         guard let self else { return }
-        outcome = .success(try await self.withPlaybackAccess {
-          let request = (pendingMark == nil ? prewarmRequest : nil)
-            ?? self.prewarm.request(for: target, requested: requested, enabled: false)
-          return try await self.prepare(target, media: media, prewarm: request, discRequest: discRequest, localDisc: localDisc)
-        })
+        if let prepareFile {
+          outcome = .success((try await self.scope.run { try await prepareFile() }, nil))
+        } else {
+          outcome = .success(try await self.withPlaybackAccess {
+            let request = (pendingMark == nil ? prewarmRequest : nil)
+              ?? self.prewarm.request(for: target, requested: requested, enabled: false)
+            return try await self.prepare(
+              target, media: media, prewarm: request, discRequest: discRequest, localDisc: localDisc)
+          })
+        }
       } catch {
         outcome = .failure(error)
       }

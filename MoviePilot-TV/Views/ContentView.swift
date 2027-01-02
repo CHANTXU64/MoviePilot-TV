@@ -318,6 +318,14 @@ struct MainContentView: View {
         }
       }
 
+      if viewModel.visibleTabs.contains(.liveTV) {
+        Tab("直播", systemImage: AppSymbol.tabLiveTV, value: ContentViewModel.Tab.liveTV) {
+          if allowsRequests {
+            LiveTVView(apiService: apiService, isSelected: selectedTab == .liveTV, store: viewModel.liveTV)
+          }
+        }
+      }
+
       if viewModel.visibleTabs.contains(.subscriptions) {
         Tab("订阅", systemImage: AppSymbol.tabSubscriptions, value: ContentViewModel.Tab.subscriptions) {
           if allowsRequests { SubscriptionsView(apiService: apiService, isSelected: selectedTab == .subscriptions) }
@@ -353,7 +361,8 @@ struct MainContentView: View {
       Tab(value: ContentViewModel.Tab.system) {
         if allowsRequests {
           SystemView(
-            isSelected: selectedTab == .system, apiService: apiService, versionChecks: viewModel.versionChecks,
+            isSelected: selectedTab == .system, apiService: apiService, liveTV: viewModel.liveTV,
+            versionChecks: viewModel.versionChecks,
             pendingPage: $viewModel.pendingSettingsPage, accountForm: $viewModel.accountForm,
             isGuidePresented: viewModel.firstUseGuide != nil,
             openGuide: { viewModel.openGuide(automatic: false) })

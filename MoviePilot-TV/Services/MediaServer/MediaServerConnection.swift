@@ -455,6 +455,7 @@ nonisolated struct MediaServerError: LocalizedError, Equatable, Sendable {
   enum Operation: Equatable, Sendable {
     case connect, listUsers, search, readItem, readEpisodes, readPlaybackInfo, report, saveProgress
     case readLibraries, refreshLibrary
+    case readLiveTV, openLiveTV, changeRecording
 
     var text: String {
       switch self {
@@ -468,6 +469,9 @@ nonisolated struct MediaServerError: LocalizedError, Equatable, Sendable {
       case .saveProgress: "保存观看进度"
       case .readLibraries: "读取媒体库"
       case .refreshLibrary: "刷新媒体库"
+      case .readLiveTV: "读取直播"
+      case .openLiveTV: "打开直播频道"
+      case .changeRecording: "修改录制"
       }
     }
   }

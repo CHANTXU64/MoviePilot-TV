@@ -400,6 +400,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     narrowed.canViewDetails = false
     narrowed.canSearchMedia = false
     XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .displayAndPages, availability: narrowed), .focusEmphasis)
+    XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .liveTV, availability: narrowed), .showsLiveTVPage)
     XCTAssertEqual(SystemSettingsNavigation.firstFocus(on: .search, availability: narrowed), .siteSelection)
     narrowed.canConfigureSearch = false
     narrowed.canConfigureCustomFilters = false
@@ -438,6 +439,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .topShelfSelection, to: .root, availability: full), .topShelfRecommendation)
     XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .playback, to: .root, availability: full), .playbackSettings)
     XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .displayAndPages, to: .root, availability: full), .displayAndPages)
+    XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .liveTV, to: .root, availability: full), .liveTVSettings)
     XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .detail, to: .root, availability: full), .detailSettings)
     XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .search, to: .root, availability: full), .searchSettings)
     XCTAssertEqual(SystemSettingsNavigation.focusAfterPop(from: .playbackPreferences, to: .root, availability: full), .playbackPreferences)
@@ -623,6 +625,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
       (.playbackPreferences, "SettingsIconPlaybackPreferences", [.playbackPreferences]),
       (.librarySettings, "SettingsIconLibrary",
         [.librarySettings, .libraryRecognition, .mediaServers, .mediaLibraries]),
+      (.liveTVSettings, "SettingsIconLiveTV", [.liveTV]),
       (.displayAndPages, "SettingsIconDisplayAndPages", [.displayAndPages, .recommendation, .exploreContent]),
       (.detailSettings, "SettingsIconDetail", [.detail]),
       (.searchSettings, "SettingsIconSearch",

@@ -36,6 +36,7 @@ struct SystemView: View {
   @ObservedObject private var apiService: APIService
   @ObservedObject private var searchHistory: SearchHistoryStore
   private var memoryOptimization: MemoryOptimizationSettings
+  private let liveTV: LiveTVStore
   @EnvironmentObject private var topShelfManager: TopShelfManager
   @State private var didLoadSystemInfo = false
   @EnvironmentObject private var notificationManager: NotificationManager
@@ -54,6 +55,7 @@ struct SystemView: View {
   @State private var clearingMemory: APIServiceSessionSnapshot?
   @State private var showsEpisodeTrialRule = false
   @State private var showsDiscMappings = false
+  @State private var showsLiveTVSource = false
   /// 等待确认的退出登录或移除账号。
   @State private var accountConfirmation: AccountConfirmation?
   /// 添加账号、重新登录表单，由根视图呈现。
@@ -77,6 +79,7 @@ struct SystemView: View {
   init(
     isSelected: Bool = true,
     apiService: APIService,
+    liveTV: LiveTVStore,
     versionChecks: AppVersionChecks? = nil,
     initialPage: SystemSettingsPage = .root,
     pendingPage: Binding<SystemSettingsPage?> = .constant(nil),
@@ -90,6 +93,7 @@ struct SystemView: View {
     _pendingPage = pendingPage
     _accountForm = accountForm
     self.apiService = apiService
+    self.liveTV = liveTV
     searchHistory = apiService.accountData.store.searchHistory
     memoryOptimization = MemoryOptimizationSettings()
     _topShelfExplore = StateObject(wrappedValue: ExploreViewModel(apiService: apiService, sourcePolicy: .topShelf))
@@ -127,6 +131,12 @@ struct SystemView: View {
 
   private var canConfigureRecommendations: Bool {
     apiService.accessPolicy.canRecommend
+  }
+
+  /// 频道进直播页时才载入，没载入时不知道有几个。
+  private var liveTVSummary: String {
+    guard liveTV.isConfigured else { return "未设置" }
+    return liveTV.channels.isEmpty ? "已设置" : "\(liveTV.channels.count) 个频道"
   }
 
   private var searchHistorySummary: String {
@@ -275,6 +285,7 @@ struct SystemView: View {
       clearingMemory = nil
       showsEpisodeTrialRule = false
       showsDiscMappings = false
+      showsLiveTVSource = false
       accountConfirmation = nil
       accountForm = nil
     }
@@ -360,6 +371,9 @@ struct SystemView: View {
     }
     .sheet(isPresented: $showsEpisodeTrialRule) {
       EpisodeTrialRuleSheet(service: apiService.sessionScope.episodeTrial, apiService: apiService)
+    }
+    .sheet(isPresented: $showsLiveTVSource) {
+      LiveTVSourceSheet(store: liveTV, apiService: apiService)
     }
     .accountConfirmationAlert($accountConfirmation, book: accountBook) { _ in
       // 移除的是其他账号时，那一行消失，焦点交给当前账号。移除当前账号后整个设置页会换掉。
@@ -504,6 +518,7 @@ struct SystemView: View {
     !topShelfPresentation.blocksInteraction && isSelected && !isGuidePresented
       && !showAppInfo && updateNotice == nil && selectedDetail == nil
       && !showLogoutConfirmation && clearingMemory == nil && !showsEpisodeTrialRule && !showsDiscMappings
+      && !showsLiveTVSource
       && accountConfirmation == nil && accountForm == nil && revokingPlaintext == nil && orderResetPage == nil
   }
 
@@ -563,6 +578,8 @@ struct SystemView: View {
                 playbackPreferencesPage
               case .librarySettings:
                 if canConfigureLibraryPage { librarySettingsPage }
+              case .liveTV:
+                liveTVPage
               case .displayAndPages:
                 displayAndPagesPage
               case .detail:
@@ -721,6 +738,13 @@ struct SystemView: View {
       }
 
       Button {
+        push(.liveTV)
+      } label: {
+        row("直播", value: viewModel.showsLiveTVPage ? liveTVSummary : "不显示", showsDisclosure: true)
+      }
+      .focused($focusedItem, equals: .liveTVSettings)
+
+      Button {
         push(.displayAndPages)
       } label: {
         row("页面与显示", showsDisclosure: true)
@@ -800,6 +824,24 @@ struct SystemView: View {
           }
           .font(.body.bold())
           .focused($focusedItem, equals: .defaultLibraryDetail)
+        }
+      }
+    }
+  }
+
+  private var liveTVPage: some View {
+    titledPage("直播") {
+      section(nil) {
+        Toggle("显示直播页", isOn: $viewModel.showsLiveTVPage)
+          .font(.body.bold())
+          .focused($focusedItem, equals: .showsLiveTVPage)
+        if viewModel.showsLiveTVPage {
+          Button {
+            showsLiveTVSource = true
+          } label: {
+            row("直播源", value: liveTVSummary, isShared: isShared(.liveTVSource))
+          }
+          .focused($focusedItem, equals: .liveTVSource)
         }
       }
     }
@@ -1282,7 +1324,7 @@ struct SystemView: View {
         staticRow("版本", viewModel.appVersion)
         staticRow("最新兼容 MoviePilot 版本", viewModel.latestCompatibleMoviePilotVersion)
         staticRow("GitHub", "CHANTXU64/MoviePilot-TV")
-        staticRow("分发协议", "CC0 1.0 Universal")
+        staticRow("分发协议", "GPL-3.0")
       }
       .padding(.horizontal, 46)
       .padding(.top, 20)
@@ -2461,7 +2503,7 @@ struct SystemView: View {
       target = topShelfExplore.settingsFields.first(where: { $0.id == id }).map {
         .topShelfExploreOption($0.kind == .multiChoice ? .null : $0.value.wrappedValue)
       } ?? .topShelfExploreSource
-    case .root, .librarySettings, .displayAndPages, .detail, .search, .about, .advanced,
+    case .root, .librarySettings, .liveTV, .displayAndPages, .detail, .search, .about, .advanced,
       .mediaSourceSelection, .siteSelection, .subtitleSiteSelection, .hardFilter, .softFilter,
       .topShelfExplore, .recommendation, .exploreContent, .libraryRecognition, .mediaServers, .mediaLibraries, .playback,
       .playbackPreferences, .logs:
@@ -2475,7 +2517,7 @@ struct SystemView: View {
     switch route.last {
     case .softFilter:
       return .softFilterNone
-    case .root, .connection, .accounts, .librarySettings, .displayAndPages, .detail, .search, .about,
+    case .root, .connection, .accounts, .librarySettings, .liveTV, .displayAndPages, .detail, .search, .about,
       .advanced, .changelog, .licenses, .logs, .mediaSourceSelection, .memoryOptimization,
       .siteSelection, .subtitleSiteSelection, .hardFilter, .playback, .playbackPreferences,
       .recommendation, .exploreContent, .libraryRecognition, .mediaServers, .mediaLibraries,
@@ -2489,7 +2531,7 @@ struct SystemView: View {
     switch route.last {
     case .softFilter:
       return .softFilterRule(ruleId)
-    case .root, .connection, .accounts, .librarySettings, .displayAndPages, .detail, .search, .about,
+    case .root, .connection, .accounts, .librarySettings, .liveTV, .displayAndPages, .detail, .search, .about,
       .advanced, .changelog, .licenses, .logs, .mediaSourceSelection, .memoryOptimization,
       .siteSelection, .subtitleSiteSelection, .hardFilter, .playback, .playbackPreferences,
       .recommendation, .exploreContent, .libraryRecognition, .mediaServers, .mediaLibraries,
@@ -2625,6 +2667,8 @@ struct SystemView: View {
       return "试看一集时使用的站点、规则组和下载设置。"
     case .trialStreaming:
       return streamDetection.detail
+    case .liveTVSettings, .liveTVSource:
+      return "填写 M3U 播放列表，或者连接 Emby、Dispatcharr，就能在「直播」页看电视频道。"
     case .mediaSourceSelection:
       return pageDescription(for: .mediaSourceSelection)
     case .siteSelection:
@@ -2737,7 +2781,7 @@ struct SystemView: View {
       return "关闭后仍可在媒体库详情中手动选择 TMDB。"
     case .recommendation, .exploreContent, .mediaLibraries:
       return isOrderingContent ? "按一下拿起一行，上下滑动移动，再按一下放下。" : nil
-    case .root, .accounts, .connection, .librarySettings, .displayAndPages, .detail, .search, .about,
+    case .root, .accounts, .connection, .librarySettings, .liveTV, .displayAndPages, .detail, .search, .about,
       .advanced, .playback, .playbackPreferences, .changelog, .licenses,
       .topShelfSelection, .topShelfRecommendations, .topShelfExplore, .topShelfExploreSources, .topShelfExploreField:
       return nil
@@ -2804,6 +2848,7 @@ enum SystemSettingsPage: Hashable {
   case connection
   case accounts
   case librarySettings
+  case liveTV
   case displayAndPages
   case detail
   case search
@@ -2889,6 +2934,8 @@ enum SystemSettingsNavigation {
       if availability.canConfigureRecommendations { return .recommendation }
       if availability.canConfigureExplore { return .exploreContent }
       return .focusEmphasis
+    case .liveTV:
+      return .showsLiveTVPage
     case .detail:
       return .defaultOpenTMDBDetail
     case .search:
@@ -2953,6 +3000,8 @@ enum SystemSettingsNavigation {
         return availability.hasPlaybackPreferences ? .playbackPreferences : .playbackSettings
       case .librarySettings, .libraryRecognition, .mediaServers, .mediaLibraries:
         return availability.canConfigureLibraryPage ? .librarySettings : firstFocus(on: .root, availability: availability)
+      case .liveTV:
+        return .liveTVSettings
       case .displayAndPages, .recommendation, .exploreContent:
         return .displayAndPages
       case .detail:
@@ -3094,6 +3143,7 @@ enum SystemSettingsArtwork: Hashable {
       case .playbackSettings: return category(of: .playback)
       case .playbackPreferences: return category(of: .playbackPreferences)
       case .librarySettings: return category(of: .librarySettings)
+      case .liveTVSettings: return category(of: .liveTV)
       case .displayAndPages: return category(of: .displayAndPages)
       case .detailSettings: return category(of: .detail)
       case .searchSettings: return category(of: .search)
@@ -3119,6 +3169,8 @@ enum SystemSettingsArtwork: Hashable {
       return .image("SettingsIconPlaybackPreferences")
     case .librarySettings, .libraryRecognition, .mediaServers, .mediaLibraries:
       return .image("SettingsIconLibrary")
+    case .liveTV:
+      return .image("SettingsIconLiveTV")
     case .displayAndPages, .recommendation, .exploreContent:
       return .image("SettingsIconDisplayAndPages")
     case .detail:
@@ -3163,7 +3215,7 @@ enum SystemSettingsFocus: Hashable {
     switch self {
     case .selectAccountAtLaunch, .preloadTMDBDetails, .memoryOptimization, .logRecording, .losslessSurroundAudio,
       .moviePilotOnly, .readAhead, .fastStart, .nativeVideoFrameRecovery, .dolbyVision, .discSearchButton, .mediaServers,
-      .defaultLibraryDetail, .showIndependentVideos, .libraryFolder:
+      .defaultLibraryDetail, .showIndependentVideos, .libraryFolder, .liveTVSource:
       return true
     #if MPTV_YOUTUBE_IN_APP
     case .forceYouTubeApp:
@@ -3203,6 +3255,7 @@ enum SystemSettingsFocus: Hashable {
   case accounts
   case firstUseGuide
   case librarySettings
+  case liveTVSettings
   case displayAndPages
   case detailSettings
   case searchSettings
@@ -3245,6 +3298,8 @@ enum SystemSettingsFocus: Hashable {
   case legacyRecognition
   case episodeTrialRule
   case trialStreaming
+  case showsLiveTVPage
+  case liveTVSource
   case playbackSettings
   case playbackPreferences
   case inAppPlayback

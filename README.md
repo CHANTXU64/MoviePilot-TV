@@ -4,7 +4,7 @@
   <a href="https://github.com/CHANTXU64/MoviePilot-TV/releases"><img src="https://img.shields.io/badge/Release-v0.102.0-blue?style=flat-square" alt="release"></a>
   <a href="https://github.com/jxxghp/MoviePilot"><img src="https://img.shields.io/badge/MoviePilot-v3.4.2-darkviolet?style=flat-square" alt="MoviePilot Backend Version"></a>
   <img src="https://img.shields.io/badge/platform-tvOS_18%2B-lightgrey.svg" alt="Platform">
-  <a href="#协议声明"><img src="https://img.shields.io/badge/license-CC0--1.0_%2B_MPL--2.0-blue.svg?style=flat-square" alt="License: CC0-1.0 + MPL-2.0"></a>
+  <a href="#协议声明"><img src="https://img.shields.io/badge/license-GPL--3.0-blue.svg?style=flat-square" alt="License: GPL-3.0"></a>
 </p>
 
 **MoviePilot-TV** 是独立开发的 [MoviePilot](https://github.com/jxxghp/MoviePilot) Apple TV 原生客户端。你可以在电视上找片、管理订阅，也可以播放 Emby 和 Plex 媒体库中的电影和剧集。
@@ -32,6 +32,7 @@
 - **找片和订阅**。在电视上浏览推荐、搜索资源、管理订阅和查看下载进度。也可以从 Apple TV 主屏推荐直接打开影片详情。
 - **整理历史**。按片名或路径搜索，再选「成功」或「失败」筛选结果。使用 MoviePilot v2.15.6 时，单独搜索「成功」或「失败」会切换到对应状态。
 - **播放媒体库**。在 App 内播放 Emby 和 Plex 媒体库中的电影和剧集，从「继续观看」接着播。
+- **看电视直播**。在「直播」页填写自己的 M3U 播放列表，或者连接 Emby、[Dispatcharr](https://github.com/Dispatcharr/Dispatcharr)，就能看节目单、收藏频道，播放时按上、下键换台，按左键打开频道列表按分类选台，也可以暂停和倒退。App 不提供直播源，用不上时可以在设置里关掉这个页面。
 - **流畅浏览**。针对页面浏览优化了响应速度与内存占用。
 
 ## ⚠️ 兼容性与已知问题
@@ -209,11 +210,13 @@ UI 预览测试请切到 `ai/ui-preview-mode` 分支，该分支不计划合并�
 
 ## 协议声明
 
-本项目原创代码基于 **[CC0 1.0 Universal](LICENSE)** 协议发布（公有领域）。可自由复制、修改、发布和商业使用。
+本项目按 **[GPL-3.0](LICENSE)** 发布，并附带应用商店例外条款。你可以自由使用、修改和分发；分发修改版时，需要同样按 GPL-3.0 公开源码。
 
-播放界面的部分代码改自 [Swiftfin](https://github.com/jellyfin/Swiftfin)，这些文件按 MPL-2.0 提供。应用还内置了播放内核 [AetherEngine](https://github.com/superuser404notfound/AetherEngine)、FFmpeg 等第三方组件，各自遵循原有许可，完整列表和许可原文见应用内「设置 → 关于 → 第三方软件许可」。
+- 电视直播的节目单、换台和录制功能改自 [Sodalite](https://github.com/superuser404notfound/Sodalite)，连接直播服务器的部分改自 [Plozz](https://github.com/brandomoore/Plozz)，都按 GPL-3.0 提供。
+- 播放界面的部分代码改自 [Swiftfin](https://github.com/jellyfin/Swiftfin)，这些文件头部标注了 MPL-2.0，仍按 MPL-2.0 提供。
+- 改用 GPL-3.0 之前发布的版本，仍按当时的 CC0 1.0 Universal 提供。
 
-两类文件在仓库里并存，仓库整体不能按其中一种协议理解：改自 Swiftfin 的文件在头部标注了 MPL-2.0，其余本项目原创代码（未标注的文件）适用根目录的 CC0 1.0 Universal。
+应用还内置了播放内核 [AetherEngine](https://github.com/superuser404notfound/AetherEngine)、FFmpeg 等第三方组件，各自遵循原有许可，完整列表和许可原文见应用内「设置 → 关于 → 第三方软件许可」。
 
 ## 鸣谢
 

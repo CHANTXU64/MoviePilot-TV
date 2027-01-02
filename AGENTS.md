@@ -14,6 +14,8 @@
 ```
 播放界面（`MoviePilot-TV/Views/Player/`）最初改自 [Swiftfin](https://github.com/jellyfin/Swiftfin)，现由本项目独立维护，不再跟进或同步 Swiftfin 上游。修改播放界面以 Apple HIG 和 tvOS 系统播放器的行为为准，不要以“还原 Swiftfin 原版”为理由撤销本项目已做的改动。改自 Swiftfin 的文件必须保留头部的 MPL-2.0 许可声明。
 
+本项目按 GPL-3.0（附应用商店例外）发布。改自 [Sodalite](https://github.com/superuser404notfound/Sodalite) 或 [Plozz](https://github.com/brandomoore/Plozz) 的文件必须保留头部的来源、版权和 GPL-3.0 声明。
+
 ## 通用执行约束
 
 1. 全程使用中文与用户沟通。

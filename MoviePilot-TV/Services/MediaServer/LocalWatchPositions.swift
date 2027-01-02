@@ -47,7 +47,6 @@ struct LocalWatchPositions {
   /// 按账号限制所有来源的未完成记录，避免失效分区留下无界书签。
   static let maximumPositions = 512
   private func save(_ library: Library, newestKey: String) -> Bool {
-    guard storage == .localWatchPositions else { return account.save(library, for: storage) }
     let count = library.values.reduce(0) { $0 + $1.count }
     var kept = library
     if count > Self.maximumPositions {
@@ -113,13 +112,11 @@ struct LocalWatchPositions {
     return account.save(library, for: storage)
   }
 
-  /// 只在来源给出完整清单时调用。缺页或查询失败不能作为删除依据。
-  func removeAll(except ids: Set<String>) {
+  /// 来源的清单可能没读全，只清理已确认删除的那一个文件。
+  func remove(_ key: String) {
     var library = saved
-    guard let positions = library[server] else { return }
-    let kept = positions.filter { ids.contains($0.key) }
-    guard kept.count < positions.count else { return }
-    library[server] = kept.isEmpty ? nil : kept
+    guard library[server]?.removeValue(forKey: key) != nil else { return }
+    if library[server]?.isEmpty == true { library[server] = nil }
     account.save(library, for: storage, policy: .maintenance)
   }
 }

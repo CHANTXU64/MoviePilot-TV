@@ -159,6 +159,7 @@ private struct DetailEntryDissolve: UIViewControllerRepresentable {
   func updateUIViewController(_ controller: Controller, context: UIViewControllerRepresentableContext<Self>) {}
 
   final class Controller: UIViewController {
+    nonisolated deinit {}
     private var hasAppeared = false
 
     override func loadView() {

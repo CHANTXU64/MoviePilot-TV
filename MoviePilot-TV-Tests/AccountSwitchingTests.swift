@@ -848,6 +848,63 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertEqual(failed.playable.first?.access, .moviePilot)
   }
 
+  func testFamilyUnboundLiveTVUsesSelectedEmbyUsersDVRPermissions() async throws {
+    let manager = launch()
+    try login(manager, id: 1)
+    try login(manager, id: 2)
+    let session = await familySession(status: "unbound")
+    let api = manager.current
+    defer { api.invalidate() }
+    api.makePlaybackCoordinatorForTesting = {
+      PlaybackCoordinator(apiService: $0, mediaServerSession: session, isEnabledInSettings: { true })
+    }
+    await stub.respond("/Users", json: #"[{"Id":"admin","Name":"Admin"}]"#)
+    await stub.respond("/Users/admin", json: #"{"Policy":{"EnableLiveTvAccess":true,"EnableLiveTvManagement":true}}"#)
+    await stub.respond("/LiveTv/Timers", json: """
+      {"Items":[{"Id":"later","Name":"待录","Status":"New","StartDate":"2099-01-01T08:00:00Z"},
+      {"Id":"now","Name":"在录","Status":"InProgress"}]}
+      """)
+    await stub.respond("/LiveTv/Recordings", json: #"{"Items":[{"Id":"file","Name":"录好的"}]}"#)
+    await stub.respond("/LiveTv/SeriesTimers", json: #"{"Items":[{"Id":"series","Name":"剧集","ChannelId":"301"}]}"#)
+    let paths = ["/LiveTv/Timers/later", "/LiveTv/Timers/now", "/LiveTv/Recordings/file", "/LiveTv/SeriesTimers/series"]
+    for path in paths { await stub.respond(path, status: 204, json: "") }
+    let provider = EmbyLiveTVProvider(access: AccountEmbyLiveTVAccess(service: api, serverName: "Living"))
+    let recorder = try XCTUnwrap(provider.recorder)
+    let items = try await recorder.recordings()
+    let rules = try await recorder.seriesRules()
+    let timer = try XCTUnwrap(items.first { $0.status == .scheduled })
+    let running = try XCTUnwrap(items.first { $0.status == .recording })
+    let file = try XCTUnwrap(items.first { $0.status == .completed })
+    XCTAssertTrue(file.canDelete)
+    try await recorder.cancel(timer)
+    try await recorder.cancel(running)
+    try await recorder.delete(file)
+    try await recorder.cancelSeries(XCTUnwrap(rules.first))
+    let deletes = await stub.calls(under: "/LiveTv").filter { $0.hasPrefix("DELETE ") }
+    XCTAssertEqual(deletes, paths.map { "DELETE /api/v1" + $0 })
+
+    await stub.respond("/LiveTv/Timers", json: #"{"Items":[]}"#)
+    await stub.respond("/LiveTv/Timers/Defaults", json: #"{"ProgramId":"p1","ChannelId":"301","Name":"新闻"}"#)
+    await stub.holdNext("/LiveTv/Timers/Defaults")
+    let program = LiveTVProgram(id: "p1", title: "新闻", subtitle: nil, overview: nil, category: nil,
+      start: Date().addingTimeInterval(60), end: Date().addingTimeInterval(3600))
+    let channel = LiveTVChannel(id: "301", name: "一台", groups: [], logo: nil, guideID: nil, guideName: nil, streams: [])
+    let booking = Task { try await recorder.record(program, on: channel) }
+    await stub.waitForRequest(path: "/api/v1/LiveTv/Timers/Defaults")
+    await stub.respond("/LiveTv/Timers", status: 204, json: "")
+    await stub.resumeHeld()
+    try await booking.value
+    let writes = await stub.calls(under: "/LiveTv").filter { $0.hasPrefix("POST ") }
+    XCTAssertEqual(writes, ["POST /api/v1/LiveTv/Timers"])
+
+    await stub.respond("/Users/admin", json: #"{"Policy":{"EnableLiveTvAccess":true,"EnableLiveTvManagement":false}}"#)
+    do { try await recorder.delete(file); XCTFail("不能沿用操作前的权限") } catch {
+      XCTAssertEqual(error as? LiveTVSourceError, .server("当前 Emby 用户没有管理录制的权限"))
+    }
+    let after = await stub.calls(under: "/LiveTv").filter { $0.hasPrefix("DELETE ") }
+    XCTAssertEqual(after, deletes)
+  }
+
   func testFamilyUnboundAccountUsesSameEmbyUserAsMoviePilot() async throws {
     let manager = launch()
     try login(manager, id: 1)
@@ -862,7 +919,10 @@ final class AccountSwitchingTests: XCTestCase {
       XCTAssertNil(pool.takeBindingWarning(for: connection))
       return (server, connection)
     }
+    let permissions = try JSONDecoder().decode(EmbyLiveTVPermissions.self, from: Data(
+      #"{"Policy":{"EnableLiveTvAccess":true,"EnableLiveTvManagement":true}}"#.utf8))
     let (sameName, personal) = try await connect()
+    XCTAssertTrue(EmbyLiveTVRecorder.canManage(try XCTUnwrap(personal as? EmbyServerConnection), permissions))
     XCTAssertEqual(personal.userID, "personal", "先用与 MP 账号同名的 Emby 用户")
     let (repeated, _) = try await connect()
     XCTAssertEqual(repeated.destination, sameName.destination, "人没变，已有卡片继续有效")
@@ -870,17 +930,20 @@ final class AccountSwitchingTests: XCTestCase {
     await stub.respond("/Users", json: #"[{"Id":"root","Name":"Root","Policy":{"IsAdministrator":true}},{"Id":"admin","Name":"Admin"}]"#)
     let (configured, shared) = try await connect()
     XCTAssertEqual(shared.userID, "admin", "没有同名用户时用服务器配置里的用户")
+    XCTAssertTrue(EmbyLiveTVRecorder.canManage(try XCTUnwrap(shared as? EmbyServerConnection), permissions))
     XCTAssertNotEqual(configured.destination, sameName.destination, "换了人，旧卡片不能沿用")
 
     await stub.respond("/Users", json: #"[{"Id":"root","Name":"Root","Policy":{"IsAdministrator":true}}]"#)
     let (_, fallback) = try await connect()
     XCTAssertEqual(fallback.userID, "root", "最后用 Emby 管理员")
+    XCTAssertTrue(EmbyLiveTVRecorder.canManage(try XCTUnwrap(fallback as? EmbyServerConnection), permissions))
 
     await stub.respond("/mediaserver/account-bindings",
       json: #"[{"server":"Living","server_type":"emby","status":"bound","remote_username":"Mom","updated_at":5}]"#)
     await stub.respond("/Users", json: #"[{"Id":"root","Name":"Root","Policy":{"IsAdministrator":true}},{"Id":"mom","Name":"Mom"}]"#)
     let (_, bound) = try await connect()
     XCTAssertEqual(bound.userID, "mom", "绑定后改用本人")
+    XCTAssertTrue(EmbyLiveTVRecorder.canManage(try XCTUnwrap(bound as? EmbyServerConnection), permissions))
   }
 
   func testBindingReminderShowsOnceAfterOrdinaryLoginOnly() async throws {

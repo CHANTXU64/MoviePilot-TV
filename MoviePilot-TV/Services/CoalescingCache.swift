@@ -32,7 +32,9 @@ final class CoalescingCache<Key: Hashable & Sendable, Value: Sendable> {
   }
 
   /// 页面交接在同步创建下一页和异步开始等结果之间，也算有人需要这次加载。
-  final class PendingInterest: Sendable {}
+  final class PendingInterest: Sendable {
+    nonisolated deinit {}
+  }
 
   private final class Flight {
     weak var pendingInterest: PendingInterest?

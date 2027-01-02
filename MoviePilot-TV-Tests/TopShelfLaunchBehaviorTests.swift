@@ -233,7 +233,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     await waitUntil { self.tabController(in: host)?.tabBar.selectedItem != nil }
     let tabs = try XCTUnwrap(tabController(in: host))
     let bar = tabs.tabBar
-    let iconTitles = ["", "媒体库", "推荐", "探索", ""]
+    let iconTitles = ["", "媒体库", "直播", "推荐", "探索", ""]
     XCTAssertEqual(bar.items?.map { $0.title ?? "" }, iconTitles)
     XCTAssertTrue(bar.selectedItem === bar.items?.last)
 
@@ -287,7 +287,7 @@ final class TopShelfLaunchBehaviorTests: XCTestCase {
     try await Task.sleep(for: .milliseconds(400))
     let tabs = try XCTUnwrap(tabController(in: host))
     let items = try XCTUnwrap(tabs.tabBar.items)
-    XCTAssertEqual(items.map { $0.title ?? "" }, ["", "媒体库", "推荐", "探索", ""])
+    XCTAssertEqual(items.map { $0.title ?? "" }, ["", "媒体库", "直播", "推荐", "探索", ""])
     XCTAssertNotNil(items.first?.image)
     XCTAssertNotNil(items.last?.image)
     XCTAssertEqual(tabs.selectedTab?.title, "探索")

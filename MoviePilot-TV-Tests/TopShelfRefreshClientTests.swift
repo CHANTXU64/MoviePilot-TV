@@ -909,7 +909,7 @@ final class TopShelfRefreshClientTests: XCTestCase {
     for page: SystemSettingsPage in [
       .root, .topShelfSelection, .topShelfRecommendations, .topShelfExplore,
       .topShelfExploreSources, .topShelfExploreField("sort"),
-      .displayAndPages, .detail, .search, .about, .advanced, .playback, .playbackPreferences,
+      .liveTV, .displayAndPages, .detail, .search, .about, .advanced, .playback, .playbackPreferences,
     ] {
       let window = UIWindow(windowScene: scene)
       let host = UIHostingController(
@@ -950,7 +950,7 @@ private struct SettingsInTabBar: View {
         Tab(title, systemImage: AppSymbol.tabHome, value: title) { Color.clear }
       }
       Tab("设置", systemImage: AppSymbol.tabSettings, value: "设置") {
-        SystemView(isSelected: false, apiService: service, initialPage: page)
+        SystemView(isSelected: false, apiService: service, liveTV: LiveTVStore(manager: service.fixtureManager), initialPage: page)
       }
     }
   }

@@ -202,11 +202,13 @@ struct PlayerGlassControl<S: InsettableShape, Label: View>: View {
     let isPressed: Bool
     /// 聚焦时放大的倍数；宽按钮放大得少一些，免得压到旁边。
     var focusedScale: CGFloat = 1.1
+    /// 由外面指定是否聚焦，见 `PlayerGlassCapsuleButtonStyle.isFocused`。
+    var focusOverride: Bool?
     @ViewBuilder
     let label: Label
 
     private var isHighlighted: Bool {
-        isEnabled && isFocused
+        isEnabled && (focusOverride ?? isFocused)
     }
 
     private var scale: CGFloat {
@@ -231,7 +233,7 @@ struct PlayerGlassControl<S: InsettableShape, Label: View>: View {
             .scaleEffect(scale)
             .shadow(color: .black.opacity(isHighlighted ? PlayerGlass.focusedShadowOpacity : 0), radius: 14, y: 8)
             .opacity(isEnabled ? 1 : PlayerGlass.disabledOpacity)
-            .animation(reduceMotion ? nil : PlayerGlass.animation, value: isFocused)
+            .animation(reduceMotion ? nil : PlayerGlass.animation, value: isHighlighted)
             .animation(reduceMotion ? nil : PlayerGlass.animation, value: isPressed)
             .animation(reduceMotion ? nil : PlayerGlass.animation, value: isSelected)
     }
@@ -242,9 +244,12 @@ struct PlayerGlassCapsuleButtonStyle: ButtonStyle {
 
     /// 一排短标签要等宽时给最小宽度，左右留白随之收窄。
     var minWidth: CGFloat?
+    /// 菜单按钮刚出现时焦点从它上面经过，系统不会再通知它失去焦点，高亮会一直留着。
+    /// 这种地方由外面按 `@FocusState` 指定；nil 用按钮自己的状态。
+    var isFocused: Bool?
 
     func makeBody(configuration: Configuration) -> some View {
-        PlayerGlassControl(shape: Capsule(), isPressed: configuration.isPressed, focusedScale: 1.06) {
+        PlayerGlassControl(shape: Capsule(), isPressed: configuration.isPressed, focusedScale: 1.06, focusOverride: isFocused) {
             configuration.label
                 .font(.body)
                 .fontWeight(.semibold)

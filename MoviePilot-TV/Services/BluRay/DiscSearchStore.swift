@@ -4,6 +4,7 @@ import Foundation
 /// 只缓存盘根线索。真正的媒体库范围、身份和盘内结构一律在点播时复核。
 @MainActor
 final class DiscSearchStore {
+  nonisolated deinit {}
   nonisolated struct Record: Sendable {
     let root: DiscPath
     let source, mediaID: String?

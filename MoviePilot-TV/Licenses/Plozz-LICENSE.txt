@@ -1,0 +1,27 @@
+Plozz License
+=============
+
+# App Store Exception
+
+Plozz — Copyright (c) 2026 Brandon Moore
+
+Plozz is licensed under the **GNU General Public License, version 3** (see
+[`LICENSE`](LICENSE)), **with the additional permission below**. This exception
+is part of Plozz's licensing terms and applies to the program as a whole.
+
+## The exception
+
+As a special exception to the terms and conditions of version 3.0 of
+the GPL, you are permitted to convey covered works through the Apple
+App Store (including the tvOS App Store, iOS App Store, and Mac App
+Store), or any similar proprietary distribution platform, provided
+that you also comply with the GPL in all other respects.
+
+If you convey a copy of this program through such a service, you may
+include DRM mechanisms, access keys, certificates, or signing
+requirements imposed by the platform. Users who receive the program
+through such a service retain all rights granted by the GPL, including
+the right to obtain the complete corresponding source code.
+
+This exception does not invalidate any other reasons why a covered
+work might be covered by the GPL.

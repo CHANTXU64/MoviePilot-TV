@@ -9,6 +9,7 @@ nonisolated enum AppSymbol {
   static let tabHome = "play.tv"
   /// 「订阅」页，也是页内分段的「订阅」。
   static let tabSubscriptions = "bookmark"
+  static let tabLiveTV = "antenna.radiowaves.left.and.right"
   static let tabRecommend = "sparkles.tv"
   static let tabExplore = "safari"
   static let tabStatus = "slider.horizontal.3"
@@ -36,7 +37,7 @@ nonisolated enum AppSymbol {
   static let details = "info.circle"
   /// 订阅：订阅后会自动下载、可以观看，用加号表示「加进来」。爱心只表示收藏。
   static let subscribe = "plus.circle"
-  /// 收藏媒体库里的影片、季和单集。
+  /// 收藏媒体库里的影片、季和单集，以及直播频道。
   static let favorite = "heart"
   static let favorited = "heart.fill"
   static let unfavorite = "heart.slash"
@@ -172,10 +173,26 @@ nonisolated enum AppSymbol {
   static let noComments = "text.bubble"
   static let noResults = "doc.text.magnifyingglass"
 
+  // MARK: 电视直播
+
+  /// 频道没有台标时的占位。
+  static let liveTV = tv
+  static let channelList = "list.bullet"
+  /// 直播页的「录像」。
+  static let recordings = "recordingtape"
+  static let replay = subscriptionHistory
+  static let record = "record.circle"
+  static let recordSeries = "record.circle.fill"
+  static let stopRecording = "stop.circle"
+  static let stopRecordingSeries = "stop.circle.fill"
+  /// 同一个频道的另一个播放地址：和切换版本同一个图标。
+  static let liveStream = switchVersion
+
   // MARK: 播放器（沿用 Swiftfin 播放界面的图标）
 
   /// 进度条时间旁的暂停标记，同 Apple TV App（圆圈里两道竖线），与「暂停」同一个图标。
   static let playbackPaused = pause
+  static let returnToLive = skipSegment
   /// 跳过片头、片尾等片段；上一集、下一集用 `previousItem` / `nextItem`。
   static let skipSegment = "forward.end.alt.fill"
   static let seriesSkip = "slider.horizontal.3"

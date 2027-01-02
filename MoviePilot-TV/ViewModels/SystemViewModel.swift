@@ -259,6 +259,11 @@ class SystemViewModel: ObservableObject {
     }
   }
 
+  var showsLiveTVPage: Bool {
+    get { apiService.accountData.bool(for: .showsLiveTVPage) }
+    set { apiService.accountData.setBool(newValue, for: .showsLiveTVPage) }
+  }
+
   var simplifySingleSeason: Bool {
     get { apiService.accountData.bool(for: .simplifySingleSeason) }
     set { apiService.accountData.setBool(newValue, for: .simplifySingleSeason) }
@@ -647,7 +652,7 @@ class SystemViewModel: ObservableObject {
     apiService.accountData.changes(for: [
       .defaultSearchSites, .defaultSubtitleSearchSites, .defaultMediaSearchSource,
       .hardFilterRuleID, .softFilterRuleID, .trackSettings, .skipIntro, .playNextAtCredits, .focusEmphasis,
-      .simplifySingleSeason, .doubanComments, .doubanRecommendations, .autoSearchNewSubscriptions, .autoRecognizeLibraryItems, .showContinueWatching, .showLatestMedia,
+      .showsLiveTVPage, .simplifySingleSeason, .doubanComments, .doubanRecommendations, .autoSearchNewSubscriptions, .autoRecognizeLibraryItems, .showContinueWatching, .showLatestMedia,
     ])
     .sink { [weak self] ids in
       guard let self else { return }
