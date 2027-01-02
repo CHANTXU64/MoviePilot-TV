@@ -23,7 +23,7 @@
 
 ## 新版本信息
 
-1. `README.md`：顶部 Release 徽章和安装示例里的 `git checkout tags/v...` 改为新版本号。
+1. `README.md` 顶部的 Release 徽章，以及 `docs/manual/install.md` 安装示例里的 `git checkout tags/v...`，改为新版本号。
 2. `Configuration/Base.xcconfig`：唯一一处 `MARKETING_VERSION` 改为不带 `v` 的版本号（发布 `v0.3.1` 写 `0.3.1`），主 App 与 Top Shelf 扩展的三种配置都继承它，不要在别处重复定义。不改 `CURRENT_PROJECT_VERSION`（用户要求递增 build number 时除外），不改 `Configuration/Tests.xcconfig` 的 `MARKETING_VERSION = 1.0`。
 3. `MoviePilot-TV/Models/AppChangelog.swift`：新条目放在 `entries` 第一项。`version` 与发布版本号一致，`releaseDate` 用发布日期，`compatibleMoviePilotVersion` 只写内置登记表的最新版本（例如 `v3.3.7`）。已确认的 `highlights`、`updates`、`fixes`、`optimizations` 不再改写。同步 `AppChangelogTests` 里的版本断言。
 4. `compatibility.json`：加一段三段 `tvVersion`（不带 `v`），数组只写本版内置登记表的最新版本，与 `compatibleMoviePilotVersion` 一致。新段不继承旧段的 `incompatibleMoviePilotFrom`。保留撤销过登记或设置过不兼容起点的旧段，原因见 `docs/backend-version-compatibility.md`「远端兼容清单」。

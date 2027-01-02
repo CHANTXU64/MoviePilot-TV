@@ -113,7 +113,7 @@ git -C "$WT" clean -fd
 
 - `MoviePilot-TV/Models/BackendCompatibility.swift`：登记表末尾加 `<tag>`。
 - `MoviePilot-TV-Tests/SystemVersionInfoTests.swift`：更新 `latestCompatibleMoviePilotVersion` 断言和边界用例。原来标 `.newerThanRegistry` 的 `<prev>` 下一个热修复，如果就是 `<tag>` 改为 `.registered`，否则改为 `.unregistered`；`<tag>` 和不带 v 的写法为 `.registered`；`<tag>` 的下一个热修复为 `.newerThanRegistry`（例如 v3.3.2 → v3.3.2-1，v3.3.1-1 → v3.3.1-2）。
-- `README.md`：MoviePilot 版本徽章。
+- `README.md`：MoviePilot 版本徽章，以及「使用要求」中的适配版本。
 - `docs/backend-version-records.json`：旧条目不动（下面 `<prev>` 前移的 `notes` 除外），末尾追加 `<tag>` 一条，字段照上一条写（格式见 `docs/backend-version-compatibility.md`「登记记录」）：`tag`、40 位 `commit`、`web`、`webCommit`（本轮核对到的 Web 目标提交）、一句话 `summary`，`review.range` 写 `<prev> → <tag>`，`review.body` 逐条写提交范围（Web 起止写完整 40 位哈希）、各审批项一句话结论和 TV 证据、功能候选、`compatibility.json` 的决定、验证边界。
   - `<prev>` 被前移时，在 `<prev>` 那一条的 `notes` 里追加：从哪个提交前移到哪个提交、多少个提交、`FRONTEND_VERSION` 是否变化，并注明前移区间里的新能力日后加版本门禁时从 `<tag>` 起算。
   - 改完用 `jq empty docs/backend-version-records.json` 确认 JSON 有效。

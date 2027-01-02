@@ -39,7 +39,7 @@
 
 ### 1. 确认当前兼容版本
 - 读取 `MoviePilot-TV/Models/BackendCompatibility.swift` 中的精确版本登记表，以最新登记节点作为 `<当前兼容版本>`；各版本的差异说明和核对记录见 `docs/backend-version-records.json`（用 `jq` 按版本查）。遵循 `docs/backend-version-compatibility.md`，只登记精确版本，不推断区间内未登记的版本兼容。
-- 读取 `README.md` 中的 MoviePilot 版本徽章和兼容性说明，确认它们与 `<当前兼容版本>` 一致；README 只用于展示，不能反向覆盖运行时基线。
+- 读取 `README.md` 中的 MoviePilot 版本徽章与「使用要求」，以及 `docs/manual/faq.md`「版本要求」，确认它们与 `<当前兼容版本>` 一致；文档只用于展示，不能反向覆盖运行时基线。
 - 检查 `SystemVersionInfoTests` 的最新版本断言和边界用例是否与 `<当前兼容版本>`、README 一致（登记表与 `docs/backend-version-records.json` 的逐项对应由该测试自动校验）。不一致时，必须先列为 **必须修**，不能继续得出“兼容版本已更新”的结论。
 - 按本次变更实际涉及的主题，读取 `.agents/engineering-invariants.md` 中对应章节；不读取已归档的全量审计计划作为默认上下文。
 - 读取 `docs/subscription-compatibility-checklist.md`，后续只要上游变更涉及订阅管理、媒体 ID、详情页 Header 订阅按钮、分季订阅、`episode_group`、`/subscribe/` 缓存或刷新语义，必须按该文档逐项复核。
@@ -189,7 +189,7 @@
 
 ## 📝 文档更新
 
-- [ ] 只要兼容目标版本变化，AI 对照官方源码确认无影响后，在 `BackendCompatibilityRegistry.current` 加入精确版本，并同步更新 `README.md` 的版本徽章和兼容说明、`docs/backend-version-records.json`（`commit` 和 `webCommit` 分别写本轮后端和 Web 的 40 位目标提交）、`SystemVersionInfoTests` 的最新版本和边界断言；不得只更新 README。若 README 单独记录配套前端版本，则使用 `<目标前端版本>`。
+- [ ] 只要兼容目标版本变化，AI 对照官方源码确认无影响后，在 `BackendCompatibilityRegistry.current` 加入精确版本，并同步更新 `README.md` 的版本徽章与「使用要求」、`docs/manual/faq.md` 的「版本要求」（如有新功能门槛或 Lite 版本变化）、`docs/backend-version-records.json`（`commit` 和 `webCommit` 分别写本轮后端和 Web 的 40 位目标提交）、`SystemVersionInfoTests` 的最新版本和边界断言；不得只更新 README。若 README 单独记录配套前端版本，则使用 `<目标前端版本>`。
 - [ ] 如果真实后端兼容测试流程、环境变量或覆盖范围发生变化，必须同步更新 `docs/backend-compatibility-tests.md`；不要把测试说明写回 `README.md`。
 - [ ] 如果订阅契约、媒体 ID、`episode_group`、Header 取消、订阅缓存或刷新时机发生变化，必须同步更新 `docs/subscription-compatibility-checklist.md`，并在报告中说明本次是否触发订阅专项风险。
 

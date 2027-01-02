@@ -126,7 +126,7 @@ MoviePilot v3.0.0 把媒体身份从单值键 `source:id`（`/media/tmdb:123` �
 1. 删除目录 `MoviePilot-TV/Services/BackendProtocol/MoviePilotV2/`（含 `UnresolvedBackendEndpoints` 和全量快照写回）。
 2. 把 `BackendEndpoints.resolve` 的函数体改成 `return V3BackendEndpoints()`，并删掉未知版本的 `UnresolvedBackendEndpoints` 分支；把 `APIService.backendEndpoints` 的初始值改成 `V3BackendEndpoints()`。
 3. 删除 `TopShelfManager` 的 `isAvailableForCurrentBackend`、`settingsProfileKey`、`currentSessionSettings`、`updateBackendAvailability(backendVersion:)` 和相关 guard（含设置回调传入新版本的那处），把 `SystemView` 恢复成 `if canConfigureRecommendations { topShelfSettings }`。
-4. 删除登记表和 `docs/backend-version-records.json` 里的 `v2.15.6`、README「MoviePilot 版本」段落的最低版本（改回 v3.0.4）、本文件「不按版本复制接口」下方的 v2 例外条款与本节的表格，`.agents/prompts/release.md` 和 `docs/subscription-compatibility-checklist.md` 里的 v2 下限，以及 `SystemVersionInfoTests`/`MoviePilotV2EndpointsTests` 里的 v2 断言。
+4. 删除登记表和 `docs/backend-version-records.json` 里的 `v2.15.6`、`README.md`「使用要求」和 `docs/manual/faq.md`「版本要求」的最低版本（改回 v3.0.4）、本文件「不按版本复制接口」下方的 v2 例外条款与本节的表格，`.agents/prompts/release.md` 和 `docs/subscription-compatibility-checklist.md` 里的 v2 下限，以及 `SystemVersionInfoTests`/`MoviePilotV2EndpointsTests` 里的 v2 断言。
 
 `APIService` 只调用协议能力位（`supportsMediaSourceCatalog`、`mediaServerExistsHitIsSuccessFlag`、`includesDetailTitleFallback`），删掉 v2 实现后自动走 v3 的默认值，不需要逐处清理。
 
@@ -134,6 +134,6 @@ MoviePilot v3.0.0 把媒体身份从单值键 `source:id`（`/media/tmdb:123` �
 
 1. 按 [上游更新分析](../.agents/prompts/frontend-update.md) 固定核对范围。从上一条记录的 `commit` 和 `webCommit` 分别查到目标后端及其配套 Web 的提交。上游移动标签时仍从登记时的提交起算。
 2. 判断差异是否影响 TV 实际用到的接口、字段和写回。没有影响，就在登记表里加上这个精确版本，并在 `docs/backend-version-records.json` 末尾加一条；有影响，先适配再登记。
-3. 同步 README 的版本说明和 `SystemVersionInfoTests` 的最新版本、边界断言。运行 `python3 scripts/test-tvos.py --only-testing MoviePilot-TV-Tests/SystemVersionInfoTests`，检查登记记录与内置登记表逐项一致、提交哈希格式正确。
+3. 同步 `README.md`「使用要求」（与版本徽章）、必要时的 `docs/manual/faq.md`「版本要求」，以及 `SystemVersionInfoTests` 的最新版本、边界断言。运行 `python3 scripts/test-tvos.py --only-testing MoviePilot-TV-Tests/SystemVersionInfoTests`，检查登记记录与内置登记表逐项一致、提交哈希格式正确。
 
 定时任务自动检测新版本并提登记 PR 的流程见 `.agents/prompts/auto-compat-pr.md`。
