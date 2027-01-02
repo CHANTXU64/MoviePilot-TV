@@ -387,9 +387,9 @@ class SystemViewModel: ObservableObject {
   }
 
   var inAppPlaybackDescription: String {
-    let description = "直接在 App 里播放媒体库的影片。"
+    let description = "直接在 App 内播放媒体库中的电影和剧集，无需跳出到第三方播放器。"
     guard apiService.backendVersion.confirmedSupports(EmbyAccountBinding.minimumVersion) else { return description }
-    return description + "想和家人分开记录观看进度，请在 MoviePilot 网页的“个人信息”里绑定媒体服务器账号。"
+    return description + "想和家人分开记录观看进度，请到 MoviePilot 网页端「个人信息 → 账号绑定」里绑定自己的媒体服务器账号。"
   }
 
   /// 「播放」设置页的行。

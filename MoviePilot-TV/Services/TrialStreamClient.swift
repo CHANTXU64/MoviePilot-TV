@@ -111,15 +111,15 @@ final class TrialStreamClient {
 
     var detail: String {
       switch self {
-      case .checking: "正在检测 MoviePilot 和「边下边播」插件。"
-      case .unknown: "暂时没检测到，请检查网络后按一下重试。"
-      case .oldServer: "需要将 MoviePilot 升级到 3.4.1 或更高版本。"
-      case .administrator: "需要使用 MoviePilot 管理员账号。"
-      case .unsupported: "请使用「边下边播」插件支持的 MoviePilot 标准版。"
-      case .install: "请在 MoviePilot 安装并启用「边下边播」插件。"
-      case .upgrade: "请将 MoviePilot 的「边下边播」插件升级到 0.1.9 或更高版本。"
-      case .configuration: "请打开 MoviePilot 的「边下边播」插件，按提示设置 qBittorrent 和目录映射。"
-      case .available: "仅限自己新发起的 qBittorrent 单集试看。预计下载跟得上时可提前播放。小段缺失会自动跳过，缺失较多时等待下载。"
+      case .checking: "正在检查 MoviePilot 和「边下边播」插件状态。"
+      case .unknown: "暂时无法确认插件状态，请检查网络后点按此项重试。"
+      case .oldServer: "需要 MoviePilot v3.4.1 或更高版本才能使用边下边播，升级后点按此项重新检测。"
+      case .administrator: "当前仅支持使用 MoviePilot 管理员账号开启边下边播。"
+      case .unsupported: "「边下边播」插件仅支持 MoviePilot 标准版。"
+      case .install: "在 MoviePilot 中安装并启用「边下边播」插件后即可使用，装好后点按此项重新检测。"
+      case .upgrade: "请将 MoviePilot 的「边下边播」插件升级到 0.1.9 或更高版本，升好后点按此项重新检测。"
+      case .configuration: "请到 MoviePilot 的「边下边播」插件页面完成 qBittorrent 与目录映射配置，配好后点按此项重新检测。"
+      case .available: "已就绪。新发起 qBittorrent 单集试看时，下载速度跟得上即可边下边看，无需等整集下完。点按此项可重新检测。"
       }
     }
   }
