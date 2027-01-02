@@ -556,7 +556,8 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
         : "正在下载\(percent)，下完还要整理和入库才能播放"
     case .downloadingResource:
       let percent = trialIndicator(trial)?.percentageText.map { "已下载 \($0)" } ?? "正在下载"
-      return "资源包\(percent)，下完还要整理和入库才能播放"
+      return trial.canStreamEarly ? "资源包\(percent)，这一集可提前播放时会显示「边下边播」"
+        : "资源包\(percent)，下完还要整理和入库才能播放"
     case .waitingForOrganization:
       return "等 MoviePilot 整理，整理完还要入库才能播放"
     case .organizing:

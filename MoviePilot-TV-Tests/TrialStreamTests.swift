@@ -138,6 +138,42 @@ final class TrialStreamTests: XCTestCase {
     XCTAssertEqual(budget.count, 3)
   }
 
+  func testSeasonPackHandoffUsesFileRelativeRangesAndClippedDigests() async throws {
+    let data = Data(0...7)
+    let hashes = [0..<2, 2..<6, 6..<8].reduce(into: Data()) {
+      $0.append(contentsOf: Insecure.SHA1.hash(data: data[$1]))
+    }
+    func reply(_ offset: Int) -> Data {
+      let file = #"{"storage":"local","name":"ep.mkv","path":"/library/ep.mkv","type":"file","size":8}"#
+      return Data(#"{"state":"ready","file":\#(file),"source_id":"s","session_id":"id","piece_size":4,"piece_offset":\#(offset),"piece_hashes":"\#(hashes.base64EncodedString())"}"#.utf8)
+    }
+    for offset in [-1, 0, 4] {
+      do {
+        _ = try await TrialFile.decode(reply(offset), source: "s", session: "id", size: 8)
+        XCTFail("拒绝越界或与校验值数量不符的偏移")
+      } catch {}
+    }
+    let decoded = try await TrialFile.decode(reply(2), source: "s", session: "id", size: 8)
+    let file = try XCTUnwrap(decoded)
+    for (offset, start) in [(0, 0), (1, 0), (2, 2), (5, 2), (6, 6), (7, 6)] {
+      let bytes = try await file.read(at: Int64(offset)) { range in
+        XCTAssertEqual(range, Int64(start)..<8)
+        return data[start..<8]
+      }
+      XCTAssertEqual(bytes, data.dropFirst(offset))
+    }
+    for changed in [0, 3, 7] {
+      do {
+        _ = try await file.read(at: 0) { _ in
+          var corrupt = data
+          corrupt[changed] ^= 1
+          return corrupt
+        }
+        XCTFail("首尾和中间片都必须校验")
+      } catch {}
+    }
+  }
+
   func testHandoffValidatesEveryPieceAndTheExactSession() async throws {
     var hashes = Data(Insecure.SHA1.hash(data: Data(0...3)))
     hashes.append(contentsOf: Insecure.SHA1.hash(data: Data(4...6)))
@@ -1812,11 +1848,13 @@ extension TrialStreamTests {
         let source_id: String
         let size_bytes: Int64
         let created_at: String
+        let pack_episode: Int?
       }
       let data = try Data(contentsOf: URL(fileURLWithPath: path))
       let sample = try JSONDecoder().decode(Sample.self, from: data)
       let target = TrialStreamClient.Target(history_id: 1, subscription_id: 9, created_at: sample.created_at,
-        media_source: "themoviedb", media_id: "123", season: 1, episode: 1, episode_group: nil, downloader: "local")
+        media_source: "themoviedb", media_id: "123", season: 1, episode: sample.pack_episode ?? 1,
+        episode_group: nil, downloader: "local", season_packs: sample.pack_episode == nil ? nil : true)
       let movie = Movie(name: "tail.mp4", offset: 2 << 20, length: 1 << 20, resumeMS: 12_000)
       try await playTransfer(movie, port: sample.port, target: target, source: sample.source_id,
         size: sample.size_bytes, fixture: nil)

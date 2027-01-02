@@ -696,6 +696,69 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }
   }
 
+  func testStartingDuringPagePollIgnoresEarlierIdleResultForTiming() async throws {
+    try await withService { _, service, _, request in
+      var samples = [EpisodeTrialTiming.Sample]()
+      service.timing.report = { samples.append($0) }
+      backend.hold("GET history/download")
+      let page = Task { await service.poll(request) }
+      defer { page.cancel() }
+      try await waitUntil { self.backend.isHolding }
+      let start = Task { await service.start(request) }
+      try await waitUntil { samples.contains { $0.step == .authorized } }
+      backend.releaseHold()
+      _ = await start.value
+      backend.finishSearch(submitted: true, seasonEpisode: "S02")
+      _ = await service.refresh(request)
+      let steps = samples.map(\.step)
+      XCTAssertFalse(steps.contains(.stopped))
+      XCTAssertTrue(steps.contains(.created))
+      XCTAssertTrue(steps.contains(.resource))
+      XCTAssertEqual(steps.prefix(4), [.start, .authorized, .libraryLookup, .historyLookup])
+      XCTAssertEqual(Set(samples.map(\.id)).count, 1)
+    }
+  }
+
+  func testSeasonPackOffersOnlyTheRequestedEpisodeWithPluginSupport() async throws {
+    let sleeper = ScriptedSleeper(polls: [.run {
+      FakeMoviePilot.shared.finishSearch(submitted: true, seasonEpisode: "S02 E01-E24")
+    }, .suspend])
+    try await withService(sleep: sleeper.sleep) { api, service, _, request in
+      api.settingsForTesting?.BACKEND_VERSION = "v3.4.1"
+      await service.detectStreaming()
+      let page = try await openPage(service, request)
+      defer { page.cancel() }
+      _ = await service.start(request)
+      try await waitUntil { service.progress[request.key]?.stage == .download }
+      guard case .downloadingResource = service.progress[request.key] else { return XCTFail("应识别为季包") }
+      XCTAssertFalse(backend.requestLog.contains("POST plugin/TrialStream/status"))
+      backend.enableSeasonPacks(true)
+      await service.detectStreaming(refreshVersion: true)
+      try await waitUntil { service.streamOffer(request.key) != nil }
+      let offer = try XCTUnwrap(service.streamOffer(request.key))
+      XCTAssertEqual(offer.target.episode, 5)
+      XCTAssertEqual(offer.target.history_id, 2)
+      XCTAssertEqual(offer.target.subscription_id, 81)
+      let snapshot = service.snapshot(key: request.key, seasonKey: request.seasonKey)
+      XCTAssertTrue(snapshot.canStreamEarly)
+      XCTAssertTrue(EpisodeEntry.inProgressMessage(snapshot).contains("边下边播"))
+      let item = EpisodeEntry(availability: .notOnServer, isCheckingAvailability: false,
+        trial: snapshot, trialBlock: nil, canCancelTrial: true)
+      XCTAssertEqual(item.primaryAction, .stream(offer.id))
+      XCTAssertEqual(item.playPauseAction, .stream(offer.id))
+      XCTAssertTrue(item.panel.buttons.contains(.stream(offer.id)))
+      XCTAssertTrue(service.beginStreaming(offer))
+      let lease = try await TrialStreamClient.open(api, offer: offer)
+      XCTAssertEqual(lease.stream.size, 9000)
+      backend.enableSeasonPacks(false)
+      await service.detectStreaming()
+      XCTAssertNil(service.streamOffer(request.key))
+      XCTAssertTrue(service.isOpening(offer))
+      service.endStreaming(offer, failed: false)
+      XCTAssertFalse(service.beginStreaming(offer))
+    }
+  }
+
   func testTimingFollowsForegroundTrialOnlyAndDoesNotCountPollsTwice() async throws {
     let library = LibraryBox()
     try await withService(availability: { _, _ in library.value }) { _, service, _, request in
@@ -2515,6 +2578,29 @@ final class EpisodeTrialServiceTests: XCTestCase {
       try await waitUntil { resumed.credentials.isEmpty }
       XCTAssertEqual(backend.mutations.last, "DELETE subscribe/81")
       XCTAssertEqual(resumed.progress[request.key], .concluded(.noEligibleResource))
+    }
+  }
+
+  func testStartJoiningInFlightSubmissionKeepsTimingThroughDownload() async throws {
+    try await withService { _, service, _, request in
+      var samples = [EpisodeTrialTiming.Sample]()
+      service.timing.report = { samples.append($0) }
+      backend.hold("GET history/download")
+      let first = Task { await service.start(request) }
+      try await waitUntil { self.backend.isHolding }
+      // 第一次已经开始查询，等第二次发起并挂起后再放行。
+      Task { @MainActor in self.backend.releaseHold() }
+      let second = await service.start(request)
+      let original = await first.value
+      XCTAssertEqual([original, second], [.searching, .searching])
+      XCTAssertEqual(backend.mutations.filter { $0 == "POST subscribe" }.count, 1)
+      backend.finishSearch(submitted: true, seasonEpisode: "S02")
+      _ = await service.refresh(request)
+      let steps = samples.map(\.step)
+      XCTAssertFalse(steps.contains(.interrupted))
+      XCTAssertTrue(steps.contains(.created))
+      XCTAssertTrue(steps.contains(.resource))
+      XCTAssertEqual(Set(samples.map(\.id)).count, 1)
     }
   }
 
@@ -4747,6 +4833,28 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }
   }
 
+  func testSingleEpisodeOpenSurvivesFailedSeasonPackCapabilityRecheck() async throws {
+    let sleeper = ScriptedSleeper(polls: [.run { FakeMoviePilot.shared.finishSearch(submitted: true) }, .suspend])
+    try await withService(sleep: sleeper.sleep) { api, service, _, request in
+      api.settingsForTesting?.BACKEND_VERSION = "v3.4.1"
+      backend.enableSeasonPacks(true)
+      await service.detectStreaming()
+      let page = try await openPage(service, request)
+      defer { page.cancel() }
+      _ = await service.start(request)
+      try await waitUntil { service.streamOffer(request.key) != nil }
+      let offer = try XCTUnwrap(service.streamOffer(request.key))
+      XCTAssertEqual(offer.target.season_packs, true)
+      XCTAssertTrue(service.beginStreaming(offer))
+      backend.rejectTrialPlugin()
+      await service.detectStreaming()
+      XCTAssertEqual(service.streamDetection, .unknown)
+      XCTAssertTrue(service.isOpening(offer))
+      service.endStreaming(offer, failed: false)
+      XCTAssertFalse(service.beginStreaming(offer))
+    }
+  }
+
   func testEarlyStreamingChecksVisibleReceiptAndOpensOnlyOnDemand() async throws {
     let sleeper = ScriptedSleeper(polls: [.run { FakeMoviePilot.shared.finishSearch(submitted: true) }, .suspend])
     try await withService(sleep: sleeper.sleep) { api, service, _, original in
@@ -5416,6 +5524,8 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   func upgradeTrialServer() { lock.withLock { globalVersion = "v3.4.1" } }
   private var trialCapabilityStatus = 200
   func setTrialCapabilityStatus(_ status: Int) { lock.withLock { trialCapabilityStatus = status } }
+  private var seasonPacks = false
+  func enableSeasonPacks(_ enabled: Bool) { lock.withLock { seasonPacks = enabled } }
   private var deniesTrialPlugin = false
   func rejectTrialPlugin() { lock.withLock { deniesTrialPlugin = true } }
   private var scheduled: [String] = []
@@ -5552,6 +5662,7 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       omitsBatchIDOnSearch = false
       requests = []
       allRequests = []
+      seasonPacks = false
       deniesTrialPlugin = false
       globalVersion = "v3.3.5"
       trialCapabilityStatus = 200
@@ -5841,9 +5952,13 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       if trialCapabilityStatus == 0 { throw URLError(.timedOut) }
       if trialCapabilityStatus != 200 { throw FakeHTTPStatus(code: trialCapabilityStatus, detail: "检测失败") }
       if deniesTrialPlugin { throw FakeHTTPStatus(code: 401, detail: "插件未授权") }
-      return ["plugin_version": "0.1.9", "protocol_version": 1, "enabled": true, "eligible": true, "downloaders": ["fixture-client"],
+      return ["plugin_version": seasonPacks ? "0.1.12" : "0.1.9", "protocol_version": 1,
+        "season_packs": seasonPacks, "enabled": true, "eligible": true, "downloaders": ["fixture-client"],
         "containers": ["mkv", "mp4"]] as [String: Any]
     case ("POST", "plugin/TrialStream/status"):
+      if seasonPacks, try body(request)["season_packs"] as? Bool != true {
+        throw FakeHTTPStatus(code: 400, detail: "客户端未声明季包支持")
+      }
       return ["state": "startable", "minimum_duration_s": 0, "retry_after_s": 2, "source_id": "fixture-src", "size_bytes": 9000] as [String: Any]
     case ("POST", "plugin/TrialStream/open"):
       let value = try body(request)

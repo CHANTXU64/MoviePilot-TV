@@ -29,6 +29,8 @@ final class TrialStreamClient {
     let episode: Int
     let episode_group: String?
     let downloader: String
+    // 仅对声明支持季包的插件发送。旧接口拒绝额外字段。
+    var season_packs: Bool? = nil
   }
 
   struct Offer: Identifiable, Equatable {
@@ -57,6 +59,7 @@ final class TrialStreamClient {
     let eligible: Bool
     let downloaders: [String]
     let containers: [String]
+    let season_packs: Bool?
   }
 
   struct Status: Decodable {
@@ -98,7 +101,7 @@ final class TrialStreamClient {
 
   enum Detection: Equatable {
     case checking, unknown, oldServer, administrator, unsupported, install, upgrade, configuration
-    case available([String])
+    case available([String], seasonPacks: Bool = false)
 
     var title: String {
       switch self {
@@ -119,7 +122,9 @@ final class TrialStreamClient {
       case .install: "请在 MoviePilot 安装并启用「边下边播」插件。"
       case .upgrade: "请将 MoviePilot 的「边下边播」插件升级到 0.1.9 或更高版本。"
       case .configuration: "请打开 MoviePilot 的「边下边播」插件，按提示设置 qBittorrent 和目录映射。"
-      case .available: "仅限自己新发起的 qBittorrent 单集试看。预计下载跟得上时可提前播放。小段缺失会自动跳过，缺失较多时等待下载。"
+      case .available(_, let packs):
+        "仅限自己新发起的 qBittorrent 单集试看。" + (packs ? "支持季包中仅选一集。" : "季包内单集需要插件 0.1.12 或更高版本。")
+          + "预计下载跟得上时可提前播放。小段缺失会自动跳过，缺失较多时等待下载。"
       }
     }
   }
@@ -160,7 +165,7 @@ final class TrialStreamClient {
     guard caps.enabled else { return .install }
     guard caps.eligible, !caps.downloaders.isEmpty,
       !Set(caps.containers).isDisjoint(with: ["mp4", "mkv"]) else { return .unknown }
-    return .available(caps.downloaders)
+    return .available(caps.downloaders, seasonPacks: caps.season_packs == true)
   }
 
   static func detect(_ api: APIService, credential: UUID) async -> Detection {

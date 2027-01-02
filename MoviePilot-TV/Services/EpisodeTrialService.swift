@@ -72,6 +72,7 @@ final class EpisodeTrialService: ObservableObject {
   private var detection: (credential: UUID, refreshVersion: Bool, task: Task<Void, Never>)?
   private var detectedCredential: UUID?
   private var detectedDownloaders: [String] = []
+  private var supportsSeasonPacks = false
   @Published private var streamCandidates: [String: TrialStreamClient.Target] = [:]
   private var episodeMinutes: [String: Int] = [:]
   // 插件超过 20 秒没有采样会重新观察。给状态请求和打开留出余量，短暂切换卡片和面板时复用入口。
@@ -483,6 +484,7 @@ final class EpisodeTrialService: ObservableObject {
     detection?.task.cancel()
     if detectedCredential != credential {
       detectedDownloaders = []
+      supportsSeasonPacks = false
       streamCandidates.removeAll()
       streamClient.reset()
     }
@@ -502,12 +504,15 @@ final class EpisodeTrialService: ObservableObject {
         return
       }
       let checked = TrialStreamClient.restriction(api) ?? result
-      let names: [String] = if case .available(let names) = checked { names } else { [] }
-      let unchanged = detectedCredential == credential && detectedDownloaders == names
+      let (names, packs): ([String], Bool) = if case .available(let names, let packs) = checked {
+        (names, packs)
+      } else { ([], false) }
+      let unchanged = detectedCredential == credential && detectedDownloaders == names && supportsSeasonPacks == packs
       streamClient.reset(keepingUnsupported: unchanged && !refreshVersion)
       if !unchanged { streamCandidates.removeAll() }
       detectedCredential = credential
       detectedDownloaders = names
+      supportsSeasonPacks = packs
       streamDetection = checked
       for key in Array(streamOffers.keys) where key != streamingKey && streamOffer(key) == nil {
         streamOffers[key] = nil
@@ -518,18 +523,21 @@ final class EpisodeTrialService: ObservableObject {
     await task.value
   }
 
-  private func streamTarget(_ key: String, opening: Bool = false) -> TrialStreamClient.Target? {
+  private func streamTarget(_ key: String, opening original: TrialStreamClient.Target? = nil) -> TrialStreamClient.Target? {
     guard let api, canMaintain, TrialStreamClient.eligible(api),
       let observation = observations[key], observation.isOwnTrial, observation.requiresAdministrator != true,
       let id = observation.subscriptionID, id > 0, let created = observation.notBefore, !created.isEmpty,
       let receipt = observation.receipt, receipt.fromSharedLookup != true,
       let history = receipt.historyID, let name = receipt.downloader, !name.isEmpty
     else { return nil }
-    if !opening {
+    if original == nil {
       guard detectedCredential == api.session.credentialID, detectedDownloaders.contains(name) else { return nil }
     }
+    // 已发出的 /open 沿用当时协商的能力，账号、回执和当前下载状态仍逐项核对。
+    let packs = original.map { $0.season_packs == true } ?? supportsSeasonPacks
     switch progress[key] {
     case .downloading, .waitingForOrganization, .organizing, .waitingForLibrary: break
+    case .downloadingResource where packs: break
     default: return nil
     }
     let target = observation.target
@@ -548,7 +556,8 @@ final class EpisodeTrialService: ObservableObject {
     }
     return .init(history_id: history, subscription_id: id, created_at: created,
       media_source: source, media_id: mediaID, season: target.season,
-      episode: target.episodeNumber, episode_group: target.episodeGroup, downloader: name)
+      episode: target.episodeNumber, episode_group: target.episodeGroup, downloader: name,
+      season_packs: packs ? true : nil)
   }
 
   func streamOffer(_ key: String) -> TrialStreamClient.Offer? {
@@ -598,7 +607,7 @@ final class EpisodeTrialService: ObservableObject {
   /// /open 返回时重新核对归属。后台重新检测不能撤销已经通过授权的这次打开。
   func isOpening(_ offer: TrialStreamClient.Offer) -> Bool {
     streamingKey == offer.key && streamOffers[offer.key]?.offer == offer
-      && api?.session.credentialID == offer.credential && streamTarget(offer.key, opening: true) == offer.target
+      && api?.session.credentialID == offer.credential && streamTarget(offer.key, opening: offer.target) == offer.target
   }
 
   func endStreaming(_ offer: TrialStreamClient.Offer, failed: Bool) {
@@ -612,10 +621,7 @@ final class EpisodeTrialService: ObservableObject {
 
   /// 用户按「试看」：先按服务器现状对账，这一集已经在路上就接着显示，都没有才新建。
   func start(_ request: EpisodeTrialRequest) async -> EpisodeTrialProgress {
-    timing.begin(request.key)
-    let result = await startAfterChecks(request)
-    timing.observe(request.key, result)
-    return result
+    await timing.measureStart(request.key) { await startAfterChecks(request) }
   }
 
   private func startAfterChecks(_ request: EpisodeTrialRequest) async -> EpisodeTrialProgress {
@@ -1107,7 +1113,8 @@ final class EpisodeTrialService: ObservableObject {
 
   private func update(_ request: EpisodeTrialRequest, kind: RunKind) async -> EpisodeTrialProgress {
     await enqueue(seasonKey: request.seasonKey, key: request.key, kind: kind) { service in
-      await service.run(request, kind: kind)
+      if kind == .start { service.timing.startWork(request.key) }
+      return await service.run(request, kind: kind)
     }
   }
 
