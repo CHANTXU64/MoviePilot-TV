@@ -1,6 +1,12 @@
 {
   "segments": [
     {
+      "tvVersion": "0.102.0",
+      "compatibleMoviePilotVersions": [
+        "v3.4.2"
+      ]
+    },
+    {
       "tvVersion": "0.101.0",
       "incompatibleMoviePilotFrom": "v3.4.2",
       "compatibleMoviePilotVersions": [
