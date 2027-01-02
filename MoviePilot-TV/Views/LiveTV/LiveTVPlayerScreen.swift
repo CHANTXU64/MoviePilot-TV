@@ -2,13 +2,13 @@ import AetherEngine
 import SwiftUI
 import UIKit
 
-/// 全屏看直播。遥控器按键在 UIKit 里接，和点播播放界面一样：SwiftUI 的 `onMoveCommand` 分不清滑动和按键，
-/// 手指在触控板上滑一下就会倒退。
+/// 全屏看直播。上下键换台只能在 UIKit 里做：遥控器滑动不产生按键，SwiftUI 的 `onMoveCommand` 却分不清滑动和按键，
+/// 手指碰一下触控板就会换台。
 struct LiveTVPlayerScreen: UIViewControllerRepresentable {
   let model: LiveTVPlayerModel
 
   func makeUIViewController(context: UIViewControllerRepresentableContext<Self>) -> LiveTVPlayerController {
-    LiveTVPlayerController(model: model)
+    LiveTVPlayerController(model: model, emphasizesFocus: context.environment.focusEmphasisEnabled)
   }
 
   func updateUIViewController(
@@ -25,8 +25,9 @@ final class LiveTVPlayerController: UIViewController, UIGestureRecognizerDelegat
   nonisolated deinit {}
 
   let model: LiveTVPlayerModel
-  private lazy var content = UIHostingController(rootView: LiveTVPlayerContent(model: model))
-  private var focusOwner: FocusOwner?
+  private let emphasizesFocus: Bool
+  private lazy var content = UIHostingController(
+    rootView: LiveTVPlayerContent(model: model, emphasizesFocus: emphasizesFocus))
 
   /// 画面上没有按钮时由它拿着焦点，按键才有地方送。
   private final class KeyCatcherView: UIView {
@@ -44,8 +45,9 @@ final class LiveTVPlayerController: UIViewController, UIGestureRecognizerDelegat
     override var canBecomeFocused: Bool { !model.isInteractive }
   }
 
-  init(model: LiveTVPlayerModel) {
+  init(model: LiveTVPlayerModel, emphasizesFocus: Bool) {
     self.model = model
+    self.emphasizesFocus = emphasizesFocus
     super.init(nibName: nil, bundle: nil)
   }
 
@@ -71,30 +73,19 @@ final class LiveTVPlayerController: UIViewController, UIGestureRecognizerDelegat
     observeFocusOwner()
   }
 
-  private struct FocusOwner: Equatable {
-    let isInteractive: Bool
-    let showsControls: Bool
-  }
-
   private func observeFocusOwner() {
-    focusOwner = withObservationTracking {
-      FocusOwner(isInteractive: model.isInteractive, showsControls: model.overlay == .controls)
+    withObservationTracking {
+      _ = model.isInteractive
     } onChange: { [weak self] in
-      Task { @MainActor in self?.focusOwnerMayChange() }
+      Task { @MainActor in
+        guard let self else { return }
+        // 先让按钮出现在画面上，焦点才有地方去。
+        self.content.view.layoutIfNeeded()
+        self.setNeedsFocusUpdate()
+        self.updateFocusIfNeeded()
+        self.observeFocusOwner()
+      }
     }
-  }
-
-  private func focusOwnerMayChange() {
-    let previous = focusOwner
-    observeFocusOwner()
-    // 控制条刚出来，或者从节目信息收起来，焦点都落在进度条上。用按钮换台时控制条一直在，焦点留在按钮上。
-    guard let previous, let focusOwner, focusOwner.isInteractive != previous.isInteractive
-      || (focusOwner.showsControls && !previous.showsControls)
-    else { return }
-    // 先让按钮出现在画面上，焦点才有地方去。
-    content.view.layoutIfNeeded()
-    setNeedsFocusUpdate()
-    updateFocusIfNeeded()
   }
 
   override var preferredFocusEnvironments: [UIFocusEnvironment] {
@@ -126,11 +117,6 @@ final class LiveTVPlayerController: UIViewController, UIGestureRecognizerDelegat
     case .playPause: .playPause
     default: nil
     }
-  }
-
-  override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-    super.touchesBegan(touches, with: event)
-    model.touch()
   }
 
   private var handledPresses: Set<UIPress> = []
@@ -165,7 +151,8 @@ final class LiveTVPlayerController: UIViewController, UIGestureRecognizerDelegat
 
 private struct LiveTVPlayerContent: View {
   let model: LiveTVPlayerModel
-  @State private var recordingToStop: LiveTVRecordingStop?
+  /// 播放界面另起了一棵界面树，设置里的「聚焦增强显示」要自己带进来。
+  let emphasizesFocus: Bool
 
   var body: some View {
     ZStack {
@@ -181,11 +168,31 @@ private struct LiveTVPlayerContent: View {
       if case .failed(let message) = model.phase, model.overlay != .channels {
         LiveTVFailureView(model: model, message: message)
       }
+      if model.overlay == .channels {
+        // 压暗左边，频道名在亮画面上也看得清。
+        LinearGradient(
+          stops: [
+            .init(color: .black.opacity(0.88), location: 0), .init(color: .black.opacity(0.72), location: 0.45),
+            .init(color: .clear, location: 0.75),
+          ], startPoint: .leading, endPoint: .trailing
+        )
+        .ignoresSafeArea()
+        .transition(.opacity)
+      }
       switch model.overlay {
       case .none:
-        EmptyView()
-      case .banner, .controls, .info:
-        LiveTVPlayerControls(model: model, onStopRecording: { recordingToStop = $0 })
+        if model.isPaused {
+          Image(systemName: AppSymbol.playbackPaused)
+            .font(.system(size: 64))
+            .playerOverlayText()
+            .padding(.horizontal, ViewLayout.horizontalSafeInset)
+            .padding(.bottom, ViewLayout.platformDefault.edgePadding)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+            .ignoresSafeArea()
+            .accessibilityLabel("已暂停")
+        }
+      case .banner, .controls:
+        LiveTVPlayerControls(model: model)
           .transition(.opacity)
       case .channels:
         LiveTVChannelPanel(model: model)
@@ -198,12 +205,12 @@ private struct LiveTVPlayerContent: View {
     }
     .animation(.easeOut(duration: 0.25), value: model.phase)
     .animation(.linear(duration: VideoPlayerDefaults.controlsFadeDuration), value: model.overlay)
-    .liveTVRecordingAlerts(model.guide.store.recordings, stopping: $recordingToStop)
     .environment(\.colorScheme, .dark)
+    .environment(\.focusEmphasisEnabled, emphasizesFocus)
   }
 }
 
-/// 播不了时的说明。
+/// 播不了时的说明。上下键仍然可以换台，所以按钮横着排。
 private struct LiveTVFailureView: View {
   let model: LiveTVPlayerModel
   let message: String
@@ -217,13 +224,11 @@ private struct LiveTVFailureView: View {
       HStack(spacing: 28) {
         Button("重试", systemImage: AppSymbol.retry) { model.retry() }
           .focused($isRetryFocused)
-        if model.canZap {
-          Button("下一个频道", systemImage: AppSymbol.nextItem) { model.zap(by: 1) }
-          Button("频道列表", systemImage: AppSymbol.channelList) { model.show(.channels) }
-        }
+        Button("频道列表", systemImage: AppSymbol.channelList) { model.show(.channels) }
       }
       .buttonStyle(.playerGlass)
       .padding(.top, 12)
+      Text("按上、下键换台").font(.caption).foregroundStyle(.secondary)
     }
     .frame(maxWidth: 1100)
     .frame(maxWidth: .infinity, maxHeight: .infinity)

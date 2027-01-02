@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 播放界面左侧的频道列表：左边分类、右边频道，和节目单页的顺序一样。
+/// 播放界面左侧的频道列表：左边分类、右边频道，顺序和选中的样子都和节目单页一样。
 struct LiveTVChannelPanel: View {
   let model: LiveTVPlayerModel
 
@@ -49,11 +49,9 @@ struct LiveTVChannelPanel: View {
         .focusSection()
     }
     .scrollIndicators(.hidden)
-    .padding(24)
+    .padding(.vertical, 24)
     .frame(width: 980)
     .frame(maxHeight: .infinity)
-    .background(.black.opacity(0.32), in: RoundedRectangle(cornerRadius: 40, style: .continuous))
-    .playerGlass(in: RoundedRectangle(cornerRadius: 40, style: .continuous))
     .onChange(of: model.guide.categories) { _, items in
       if !items.contains(category) { category = .all }
     }
@@ -124,76 +122,16 @@ private struct LiveTVPanelRowStyle: ButtonStyle {
 
     var body: some View {
       configuration.label
-        .foregroundStyle(isFocused ? AnyShapeStyle(.black) : AnyShapeStyle(.primary))
+        .foregroundStyle(.white)
         .padding(.horizontal, 20)
         .padding(.vertical, 12)
         .background(
-          .white.opacity(isFocused ? 1 : isCurrent ? 0.2 : 0),
+          .white.opacity(isFocused ? TextCardFocusAppearance.emphasizedFocusedFillOpacity : isCurrent ? 0.16 : 0),
           in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .opacity(configuration.isPressed ? 0.8 : 1)
+        .focusEmphasisRing(isFocused: isFocused, cornerRadius: 18, style: .continuous)
+        .scaleEffect(isFocused && !configuration.isPressed ? 1.02 : 1)
+        .animation(.easeOut(duration: 0.15), value: isFocused)
         .accessibilityAddTraits(isCurrent ? .isSelected : [])
-    }
-  }
-}
-
-/// 播放界面的「信息」：画面上这个节目的简介和录制。排法同点播的简介面板。
-struct LiveTVInfoPanel: View {
-  let model: LiveTVPlayerModel
-  let onStopRecording: (LiveTVRecordingStop) -> Void
-
-  var body: some View {
-    TimelineView(.everyMinute) { context in
-      let now = context.date
-      let store = model.guide.store
-      let channel = model.channel
-      let position = model.position(at: now)
-      let program = store.program(on: channel.id, at: position)
-      let next = store.nextProgram(on: channel.id, after: position)
-      let height = PlayerPanelLayout.infoPosterHeight
-      PlayerGlassPanel {
-        HStack(spacing: 40) {
-          LiveTVLogo(
-            url: channel.logo, size: CGSize(width: (height * 16 / 9).rounded(), height: height), name: channel.name,
-            inset: 52, cornerRadius: PlayerPanelLayout.contentCornerRadius)
-          VStack(alignment: .leading, spacing: 8) {
-            Text([program?.title ?? channel.name, program?.subtitle].compactMap { $0 }.joined(separator: " · "))
-              .font(.callout.weight(.semibold))
-              .lineLimit(1)
-            Text(program?.overview ?? "暂无简介")
-              .font(.body)
-              .foregroundStyle(program?.overview == nil ? .secondary : .primary)
-              .lineLimit(3)
-            DotHStack {
-              Text(channel.name)
-              if let program { Text(LiveTVTimeText.range(program, now: now)) }
-              if let category = program?.category { Text(category) }
-            }
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(.secondary)
-            if let next {
-              Text("接下来 \(LiveTVTimeText.clock(next.start)) \(next.title)")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-            }
-          }
-          .frame(maxWidth: .infinity, alignment: .leading)
-          VStack(spacing: 20) {
-            ForEach(LiveTVRecordAction.actions(for: program, on: channel, recordings: store.recordings)) { action in
-              // 等服务器答复时不停用按钮，停用会让焦点跳走。
-              Button(action.isLoading ? action.loadingTitle : action.title, systemImage: action.systemImage) {
-                if !action.isLoading { action.perform(onStop: onStopRecording) }
-              }
-            }
-          }
-          .buttonStyle(.playerGlass)
-          .fixedSize()
-          .padding(.trailing, 32)
-        }
-        .frame(height: height)
-      }
-      .padding(.horizontal, ViewLayout.horizontalSafeInset)
-      .focusSection()
     }
   }
 }

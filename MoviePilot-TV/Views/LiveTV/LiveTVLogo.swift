@@ -9,9 +9,6 @@ struct LiveTVLogo: View {
   let url: URL?
   let size: CGSize
   var name: String?
-  /// 台标离底块边缘的距离和底块的圆角；不指定时按高度算。
-  var inset: CGFloat?
-  var cornerRadius: CGFloat?
 
   /// 远端台标缺失时仍能区分频道，保留央视的台号和加号。
   nonisolated static func initials(_ name: String?) -> String? {
@@ -41,11 +38,11 @@ struct LiveTVLogo: View {
       }
       .resizable()
       .scaledToFit()
-      .padding(inset ?? size.height * 0.1)
+      .padding(size.height * 0.1)
       .frame(width: size.width, height: size.height)
       .background(
         Color(uiColor: Self.plateColor),
-        in: RoundedRectangle(cornerRadius: cornerRadius ?? size.height * 0.14, style: .continuous))
+        in: RoundedRectangle(cornerRadius: size.height * 0.14, style: .continuous))
       .accessibilityHidden(true)
   }
 }

@@ -6,7 +6,7 @@ enum LiveTVRecordingStop {
   case series(LiveTVSeriesRule)
 }
 
-/// 一个节目的录制按钮。节目单的长按菜单、节目详情和播放界面共用，叫法和图标都一样。
+/// 一个节目的录制按钮。节目单的长按菜单和节目详情共用，叫法和图标都一样。
 @MainActor
 struct LiveTVRecordAction: Identifiable {
   let title: String
