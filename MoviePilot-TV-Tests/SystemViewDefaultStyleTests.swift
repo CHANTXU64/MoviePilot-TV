@@ -11,12 +11,12 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     let recommendationPage = source[start.lowerBound..<end.lowerBound]
     XCTAssertFalse(recommendationPage.contains("topShelfManager"))
     XCTAssertFalse(recommendationPage.contains("Picker("))
-    XCTAssertTrue(source.contains("section(\"主屏显示内容\")"))
+    XCTAssertTrue(source.contains("section(\"Apple TV 主屏与搜索页推荐\")"))
     let rootStart = try XCTUnwrap(source.range(of: "private var rootPage:"))
     let rootEnd = try XCTUnwrap(source.range(of: "private var displayAndPagesPage:"))
     let rootPage = source[rootStart.lowerBound..<rootEnd.lowerBound]
     XCTAssertTrue(rootPage.contains("if canConfigureTopShelf"))
-    XCTAssertTrue(rootPage.contains("\"Apple TV 主屏\""))
+    XCTAssertTrue(rootPage.contains("\"Apple TV 主屏与搜索页推荐\""))
     XCTAssertTrue(rootPage.contains("push(.topShelfSelection)"))
   }
 
@@ -611,10 +611,33 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertNotNil(UIImage(named: "SettingsLogoGlass"))
     XCTAssertEqual(SystemSettingsArtwork.logo, .image("SettingsLogoGlass"))
 
-    // 设置首页：只有账号那一行换成头像。
+    // 设置首页：账号显示头像；停在哪一行，就和进去以后的子页同一张图。
     XCTAssertEqual(artwork(.root, .accounts, currentAccountID: current), .account(current))
-    XCTAssertEqual(artwork(.root, .playbackSettings, currentAccountID: current), .logo)
     XCTAssertEqual(artwork(.root, nil, currentAccountID: current), .logo)
+    XCTAssertEqual(artwork(.root, .about, currentAccountID: current), .logo)
+    let categories: [(row: SystemSettingsFocus, image: String, pages: [SystemSettingsPage])] = [
+      (.topShelfRecommendation, "SettingsIconTopShelf",
+        [.topShelfSelection, .topShelfRecommendations, .topShelfExplore, .topShelfExploreSources,
+          .topShelfExploreField("sort")]),
+      (.playbackSettings, "SettingsIconPlayback", [.playback]),
+      (.playbackPreferences, "SettingsIconPlaybackPreferences", [.playbackPreferences]),
+      (.librarySettings, "SettingsIconLibrary",
+        [.librarySettings, .libraryRecognition, .mediaServers, .mediaLibraries]),
+      (.displayAndPages, "SettingsIconDisplayAndPages", [.displayAndPages, .recommendation, .exploreContent]),
+      (.detailSettings, "SettingsIconDetail", [.detail]),
+      (.searchSettings, "SettingsIconSearch",
+        [.search, .mediaSourceSelection, .siteSelection, .subtitleSiteSelection, .hardFilter, .softFilter]),
+    ]
+    for category in categories {
+      XCTAssertNotNil(UIImage(named: category.image), category.image)
+      XCTAssertEqual(artwork(.root, category.row, currentAccountID: current), .image(category.image))
+      for page in category.pages {
+        XCTAssertEqual(artwork(page, nil, currentAccountID: current), .image(category.image))
+      }
+    }
+    for page: SystemSettingsPage in [.about, .advanced, .memoryOptimization, .changelog, .licenses, .logs] {
+      XCTAssertEqual(artwork(page, nil, currentAccountID: current), .logo)
+    }
 
     // 账号页：跟着停留的账号；停在其他按钮上，或那个账号已被移除，显示当前账号。
     XCTAssertEqual(artwork(.accounts, .account(other), currentAccountID: current), .account(other))
@@ -624,13 +647,6 @@ final class SystemViewDefaultStyleTests: XCTestCase {
       XCTAssertEqual(artwork(.accounts, item, currentAccountID: current), .account(current))
     }
     XCTAssertEqual(artwork(.accounts, .addAccount, currentAccountID: nil), .logo)
-
-    XCTAssertEqual(artwork(.playbackPreferences, .audioLanguage, currentAccountID: current), .logo)
-    XCTAssertEqual(artwork(.displayAndPages, .focusEmphasis, currentAccountID: current), .logo)
-    XCTAssertEqual(artwork(.detail, .preloadTMDBDetails, currentAccountID: current), .logo)
-    XCTAssertEqual(artwork(.search, .siteSelection, currentAccountID: current), .logo)
-    XCTAssertEqual(artwork(.search, .autoSearch, currentAccountID: current), .logo)
-    XCTAssertEqual(artwork(.about, .appInfo, currentAccountID: current), .logo)
   }
 
   func testPreviewKeepsSettingsListAtOriginalLeadingPosition() throws {

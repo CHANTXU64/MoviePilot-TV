@@ -476,7 +476,7 @@ struct SystemView: View {
       Group {
         switch artwork {
         case .image(let name):
-          Image(name)
+          Image(decorative: name)
             .resizable()
             .scaledToFit()
             .frame(width: 660, height: 440)
@@ -686,7 +686,9 @@ struct SystemView: View {
         Button {
           push(.topShelfSelection)
         } label: {
-          row("Apple TV 主屏", value: visibleTopShelfSelection?.title ?? "不显示", showsDisclosure: true)
+          row(
+            "Apple TV 主屏与搜索页推荐", value: visibleTopShelfSelection?.title ?? "主屏不显示",
+            showsDisclosure: true)
         }
         .focused($focusedItem, equals: .topShelfRecommendation)
       }
@@ -1363,9 +1365,9 @@ struct SystemView: View {
   }
 
   private var topShelfSelectionPage: some View {
-    section("主屏显示内容") {
+    section("Apple TV 主屏与搜索页推荐") {
       Button { topShelfManager.select(nil, from: apiService) } label: {
-        row("不显示", value: visibleTopShelfSelection == nil ? "已选择" : nil)
+        row("主屏不显示", value: visibleTopShelfSelection == nil ? "已选择" : nil)
       }
       .focused($focusedItem, equals: .topShelfDisabled)
       if canConfigureRecommendations {
@@ -3069,8 +3071,7 @@ enum SystemSettingsNavigation {
   }
 }
 
-/// 设置页左侧的图标：按页面决定，和账号有关的位置换成账号头像。
-/// 给某个二级页换图标：把图片放进 `Assets.xcassets`，再在 `resolve` 里给这个页面加一个分支。
+/// 设置页左侧的图标：每个大类一张，子页沿用所属大类的图；和账号有关的位置换成账号头像。
 enum SystemSettingsArtwork: Hashable {
   case image(String)
   case account(AccountSummary.ID)
@@ -3086,12 +3087,45 @@ enum SystemSettingsArtwork: Hashable {
     let currentAccount = currentAccountID.map(Self.account) ?? .logo
     switch page {
     case .root:
-      return item == .accounts ? currentAccount : .logo
+      // 首页停在哪一行，就显示进去以后的图，进出子页时图标不变。
+      switch item {
+      case .accounts: return currentAccount
+      case .topShelfRecommendation: return category(of: .topShelfSelection)
+      case .playbackSettings: return category(of: .playback)
+      case .playbackPreferences: return category(of: .playbackPreferences)
+      case .librarySettings: return category(of: .librarySettings)
+      case .displayAndPages: return category(of: .displayAndPages)
+      case .detailSettings: return category(of: .detail)
+      case .searchSettings: return category(of: .search)
+      default: return .logo
+      }
     case .accounts:
       // 停在某个账号上时显示它；停在其他按钮上，或那个账号刚被移除时，显示当前账号。
       if case .account(let id)? = item, accountIDs.contains(id) { return .account(id) }
       return currentAccount
     default:
+      return category(of: page)
+    }
+  }
+
+  private static func category(of page: SystemSettingsPage) -> Self {
+    switch page {
+    case .topShelfSelection, .topShelfRecommendations, .topShelfExplore, .topShelfExploreSources,
+      .topShelfExploreField:
+      return .image("SettingsIconTopShelf")
+    case .playback:
+      return .image("SettingsIconPlayback")
+    case .playbackPreferences:
+      return .image("SettingsIconPlaybackPreferences")
+    case .librarySettings, .libraryRecognition, .mediaServers, .mediaLibraries:
+      return .image("SettingsIconLibrary")
+    case .displayAndPages, .recommendation, .exploreContent:
+      return .image("SettingsIconDisplayAndPages")
+    case .detail:
+      return .image("SettingsIconDetail")
+    case .search, .mediaSourceSelection, .siteSelection, .subtitleSiteSelection, .hardFilter, .softFilter:
+      return .image("SettingsIconSearch")
+    case .root, .connection, .accounts, .about, .advanced, .memoryOptimization, .changelog, .licenses, .logs:
       return .logo
     }
   }
