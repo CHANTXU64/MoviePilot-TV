@@ -823,7 +823,7 @@ final class EpisodeFileSelectionTests: XCTestCase {
   func testTallFileControlsScrollWithoutCrowdingOutEpisodeText() async throws {
     let viewport = try await fileControlScrollHeight(contentHeight: 680)
     XCTAssertGreaterThan(viewport, 0, "文件控件应切换到独立的滚动区域")
-    XCTAssertLessThanOrEqual(viewport, ReadingSheetSize.standard.height - 2 * ReadingSheetLayout.verticalPadding - 160)
+    XCTAssertLessThanOrEqual(viewport, ReadingSheetSize.standard.height - ReadingSheetLayout.verticalPadding - 160)
   }
 
   private func fileControlScrollHeight(contentHeight: CGFloat) async throws -> CGFloat {
@@ -842,7 +842,7 @@ final class EpisodeFileSelectionTests: XCTestCase {
         } action: { measurement.viewport = $0 }
     }
     let window = UIWindow(frame: UIScreen.main.bounds)
-    window.rootViewController = UIHostingController(rootView: sheet)
+    window.rootViewController = UIHostingController(rootView: sheet.frame(height: ReadingSheetSize.standard.height))
     window.makeKeyAndVisible()
     defer { window.isHidden = true }
     for _ in 0..<50 where measurement.viewport == nil {

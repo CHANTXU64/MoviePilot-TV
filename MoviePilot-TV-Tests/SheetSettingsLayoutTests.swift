@@ -11,6 +11,54 @@ final class SheetSettingsLayoutTests: XCTestCase {
       .sizeThatFits(in: CGSize(width: 1000, height: 1000))
   }
 
+  /// 滚动区要铺满整个面板，往下翻时内容在面板边缘才被截断，不在中间留空带。
+  func testScrollingSheetsReachPanelEdges() async throws {
+    let blocks = (1...30).map { ReadingBlock("第 \($0) 段。" + String(repeating: "很长的正文。", count: 20)) }
+    let items = (1...12).map {
+      ManualTransferPreviewItem(
+        source: "/downloads/\($0).mkv", target: "/media/\($0).mkv", target_dir: nil, success: true, message: nil,
+        type: nil, title: nil, season: nil, episode: nil, episode_end: nil, part: nil, org_string: nil,
+        apply_words: nil, resource_team: nil, customization: nil)
+    }
+    let sheets: [(String, AnyView)] = [
+      ("阅读面板", AnyView(ReadingSheet(title: "标题", blocks: blocks))),
+      ("整理预览", AnyView(ReorganizePreviewSheet(preview: ManualTransferPreviewData(
+        summary: .init(total: 12, success: 12, failed: 0), items: items, message: nil)))),
+      ("高度跟着内容走", AnyView(
+        ScrollView { Color.clear.frame(height: 2000) }.frame(width: 800).sheetPanelHugsHeight())),
+    ]
+    for (name, sheet) in sheets {
+      let (panel, scroll) = try await presentedFrames(sheet)
+      XCTAssertEqual(scroll.minY, panel.minY, accuracy: 0.5, name)
+      XCTAssertEqual(scroll.maxY, panel.maxY, accuracy: 0.5, name)
+      XCTAssertEqual(panel.height, 920, accuracy: 0.5, "\(name)：面板大小不变")
+    }
+  }
+
+  private func presentedFrames(_ sheet: AnyView) async throws -> (panel: CGRect, scroll: CGRect) {
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    let root = UIHostingController(rootView: Color.black.sheet(isPresented: .constant(true)) { sheet })
+    window.rootViewController = root
+    window.makeKeyAndVisible()
+    defer {
+      root.dismiss(animated: false)
+      window.isHidden = true
+      previous?.makeKey()
+    }
+    func scrollView(in view: UIView) -> UIScrollView? {
+      (view as? UIScrollView) ?? view.subviews.lazy.compactMap(scrollView).first
+    }
+    for _ in 0..<100 {
+      try await Task.sleep(for: .milliseconds(50))
+      guard let presented = root.presentedViewController, !presented.isBeingPresented,
+        let scroll = scrollView(in: presented.view) else { continue }
+      return (presented.view.convert(presented.view.bounds, to: nil), scroll.convert(scroll.bounds, to: nil))
+    }
+    return try XCTUnwrap(nil, "面板没有打开")
+  }
+
   /// 加载中插入的转圈图标不能把按钮撑高：有图标、没图标的按钮，加载前后高度都一样。
   func testActionButtonKeepsHeightWhileLoading() {
     for systemImage in [nil, AppSymbol.reorganize] {

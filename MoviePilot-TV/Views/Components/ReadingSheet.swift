@@ -294,11 +294,14 @@ nonisolated struct ReadingSheetSize: Equatable, Sendable {
 /// 统一的阅读型 Sheet：默认 1500×900（其他尺寸见 `ReadingSheetSize`），内边距 72/64，
 /// 标题 `.title3` 不限行数，正文 `.body` 默认行距。
 ///
+/// 上下内边距放在滚动内容里，滚动区本身顶到面板上下边：往下翻时文字在面板边缘被截断，
+/// 不会在面板中间留一条空带。
+///
 /// 单栏是「标题 + 正文」；传入左栏时变成两栏，标题与正文在右栏。正文按
 /// `ReadingSheetLayout.chunks` 分成焦点停靠块（关闭焦点高亮），默认焦点在第一块；左栏有主操作按钮时
 /// 传 `focusesBodyByDefault: false`，由左栏自己指定默认焦点，正文放得下时不接焦点。遥控器返回键关闭。
 ///
-/// `footer` 固定在右栏底部，不跟正文滚动：正文很短或很长时都看得到。
+/// `footer` 固定在右栏底部，不跟正文滚动：正文很短或很长时都看得到。这时正文在 `footer` 上方截断。
 struct ReadingSheet<Sidebar: View, Footer: View>: View {
   let title: String?
   var titleColor: Color = .primary
@@ -345,37 +348,44 @@ struct ReadingSheet<Sidebar: View, Footer: View>: View {
         sidebar
           .frame(width: ReadingSheetLayout.sidebarWidth, alignment: .topLeading)
           .frame(maxHeight: .infinity, alignment: .topLeading)
+          .padding(.vertical, ReadingSheetLayout.verticalPadding)
           .focusSection()
       }
 
-      VStack(alignment: .leading, spacing: 0) {
-        // 底栏优先取内容所需的高度，避免两块可滚动区域平分空间。正文至少保留指定的阅读高度。
-        reading.frame(minHeight: minimumReadingHeight)
-        if minimumReadingHeight != nil {
-          ViewThatFits(in: .vertical) {
-            footer.fixedSize(horizontal: false, vertical: true)
-            ScrollView(.vertical) { footer }
+      // 底栏可能暂时没有内容，这时正文一直铺到面板底边。`rows` 只用来判断有没有内容：
+      // 它放进下面两种候选布局会被当成同一份，尺寸重复上报，所以显示仍用 `footer`。
+      Group(subviews: footer) { rows in
+        VStack(alignment: .leading, spacing: 0) {
+          // 底栏优先取内容所需的高度，避免两块可滚动区域平分空间。正文至少保留指定的阅读高度。
+          reading(aboveFooter: !rows.isEmpty)
+            .frame(minHeight: minimumReadingHeight.map { $0 + ReadingSheetLayout.verticalPadding })
+          if !rows.isEmpty {
+            let footer = VStack(alignment: .leading, spacing: 0) { self.footer }
+              .padding(.bottom, ReadingSheetLayout.verticalPadding)
+            if minimumReadingHeight != nil {
+              ViewThatFits(in: .vertical) {
+                footer.fixedSize(horizontal: false, vertical: true)
+                // 左右多留一点，聚焦放大的行不会被滚动区裁掉。
+                ScrollView(.vertical) { footer.padding(.horizontal, 20) }
+                  .padding(.horizontal, -20)
+              }
+              .layoutPriority(1)
+            } else {
+              footer
+            }
           }
-          .layoutPriority(1)
-        } else {
-          footer
         }
       }
       .focusSection()
     }
     .padding(.horizontal, ReadingSheetLayout.horizontalPadding)
-    .padding(.vertical, ReadingSheetLayout.verticalPadding)
-    .frame(
-      width: size.width,
-      height: size.height,
-      alignment: .topLeading
-    )
+    .sheetPanelFrame(width: size.width, height: size.height)
     // 修饰符一直挂着、只换默认值：左栏按钮在面板开着时出现或消失，内容不重建，正在读的滚动位置和焦点不丢。
     // 不由正文接默认焦点时给 nil（不偏向任何一块），交给左栏自己指定。
     .defaultFocus($focusedChunkIndex, focusesBodyByDefault ? 0 : nil)
   }
 
-  private var reading: some View {
+  private func reading(aboveFooter: Bool) -> some View {
     ScrollView(.vertical, showsIndicators: false) {
       VStack(alignment: .leading, spacing: 0) {
         if let title = title?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
@@ -405,7 +415,8 @@ struct ReadingSheet<Sidebar: View, Footer: View>: View {
           .accessibilityElement(children: .combine)
         }
       }
-      .padding(.vertical, 8)
+      .padding(.top, ReadingSheetLayout.verticalPadding)
+      .padding(.bottom, aboveFooter ? 8 : ReadingSheetLayout.verticalPadding)
       .padding(.trailing, ReadingSheetLayout.scrollTrailingPadding)
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)

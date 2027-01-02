@@ -7,7 +7,7 @@ import SwiftUI
 /// `emphasizesFocus` 给一排、一列外观相近的卡片（资源、字幕结果、短评等）用：
 /// 「聚焦增强显示」生效时，聚焦底板再提亮到 30% 白并描一圈白边。单独一块的卡片（简介、占位）不传。
 ///
-/// 整行宽的卡片（下载、整理记录）按 1.06 倍会伸出屏幕边距一大截，用 `focusedScale`、`pressedScale` 传小一点的倍数。
+/// 整行宽的卡片（下载、整理记录、整理预览）按 1.06 倍会伸出边距一大截，改用 `rowFocusedScale`、`rowPressedScale`。
 struct TextCardFocusAppearance: ViewModifier {
   let isFocused: Bool
   var isPressed = false
@@ -20,6 +20,9 @@ struct TextCardFocusAppearance: ViewModifier {
   static let cornerRadius: CGFloat = 24
   static let defaultFocusedScale: CGFloat = 1.06
   static let defaultPressedScale: CGFloat = 1.03
+  /// 一行几乎占满宽度，放大一点点就有十来点。
+  static let rowFocusedScale: CGFloat = 1.01
+  static let rowPressedScale: CGFloat = 1.004
   static let fillOpacity = 0.08
   static let focusedFillOpacity = 0.2
   static let emphasizedFocusedFillOpacity = 0.3
@@ -55,21 +58,27 @@ struct TextCardFocusAppearance: ViewModifier {
 struct TextCardButtonStyle: ButtonStyle {
   /// 见 `TextCardFocusAppearance.emphasizesFocus`。
   var emphasizesFocus = false
+  /// 占满整行宽的卡片传 true，聚焦时只放大一点点。
+  var isFullWidthRow = false
 
   func makeBody(configuration: Configuration) -> some View {
-    CardBody(configuration: configuration, emphasizesFocus: emphasizesFocus)
+    CardBody(configuration: configuration, emphasizesFocus: emphasizesFocus, isFullWidthRow: isFullWidthRow)
   }
 
   private struct CardBody: View {
     let configuration: Configuration
     let emphasizesFocus: Bool
+    let isFullWidthRow: Bool
     @Environment(\.isFocused) private var isFocused
 
     var body: some View {
-      configuration.label
+      typealias Appearance = TextCardFocusAppearance
+      return configuration.label
         .modifier(
-          TextCardFocusAppearance(
-            isFocused: isFocused, isPressed: configuration.isPressed, emphasizesFocus: emphasizesFocus))
+          Appearance(
+            isFocused: isFocused, isPressed: configuration.isPressed, emphasizesFocus: emphasizesFocus,
+            focusedScale: isFullWidthRow ? Appearance.rowFocusedScale : Appearance.defaultFocusedScale,
+            pressedScale: isFullWidthRow ? Appearance.rowPressedScale : Appearance.defaultPressedScale))
     }
   }
 }

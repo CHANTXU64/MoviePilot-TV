@@ -961,27 +961,17 @@ final class SystemViewDefaultStyleTests: XCTestCase {
         ["viewModel.mutationRetryMessage = nil", "dismiss()"]
       )
     )
-    XCTAssertTrue(source.contains("private struct ReorganizePreviewSheet: View"))
     XCTAssertFalse(source.contains("@FocusState private var focusedPreviewIndex: Int?"))
     XCTAssertFalse(source.contains(".focusable()"))
     XCTAssertFalse(source.contains(".focused($focusedPreviewIndex, equals: index)"))
-    XCTAssertTrue(source.contains(".buttonStyle(TextCardButtonStyle())"))
+    XCTAssertTrue(source.contains(".buttonStyle(TextCardButtonStyle(emphasizesFocus: true, isFullWidthRow: true))"))
     XCTAssertFalse(source.contains(".scaleEffect(isFocused"))
-    XCTAssertTrue(
-      source.contains(".contentMargins(.horizontal, Self.horizontalPadding, for: .scrollContent)"))
     XCTAssertFalse(source.contains(".scrollClipDisabled()"))
-    XCTAssertFalse(source.contains(".padding(20)"))
     XCTAssertTrue(source.contains("Text(\"整理预览\")"))
     XCTAssertFalse(source.contains("Label(\"整理预览\""))
     XCTAssertFalse(source.contains("Button(\"关闭\")"))
     XCTAssertFalse(source.contains("确认整理前后的文件路径"))
-    XCTAssertFalse(
-      containsTrimmedLineSequence(source, ["Text(value.formatted())", ".font("])
-    )
     XCTAssertFalse(containsTrimmedLineSequence(source, ["Text(name)", ".font("]))
-    XCTAssertFalse(
-      containsTrimmedLineSequence(source, ["Image(systemName: icon)", ".font("])
-    )
     XCTAssertFalse(
       containsTrimmedLineSequence(
         source,
@@ -989,12 +979,6 @@ final class SystemViewDefaultStyleTests: XCTestCase {
       )
     )
     XCTAssertTrue(containsTrimmedLineSequence(source, ["Text(\"整理预览\")", ".font(.title3.bold())"]))
-    XCTAssertTrue(source.contains("HStack(spacing: 16)"))
-    XCTAssertTrue(
-      containsTrimmedLineSequence(source, [".padding(14)", ".padding(.leading, 10)"])
-    )
-    XCTAssertTrue(source.contains(".padding(.top, ReadingSheetLayout.verticalPadding)"))
-    XCTAssertTrue(source.contains("width: ReadingSheetLayout.sheetWidth"))
     XCTAssertTrue(source.contains("manualTransferPreviewFileName(from: item.source)"))
     XCTAssertTrue(source.contains("title: \"开始整理\""))
     XCTAssertTrue(source.contains("loadingTitle: viewModel.isLoading ? \"加载中\" : \"整理中\""))
@@ -1055,19 +1039,13 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertTrue(source.contains("source: viewModel.source"))
     XCTAssertTrue(source.contains("GridItem(.fixed(500), spacing: 36)"))
     XCTAssertFalse(source.contains(".padding(36)"))
-    XCTAssertTrue(source.contains(".contentMargins(.vertical, 28, for: .scrollContent)"))
     XCTAssertFalse(source.contains(".scrollClipDisabled()"))
     XCTAssertEqual(
       source.components(separatedBy: ".padding(.horizontal, 56)").count - 1,
       2
     )
     XCTAssertFalse(source.contains(".padding(.horizontal, 40)"))
-    XCTAssertTrue(
-      containsTrimmedLineSequence(
-        source,
-        [".padding(.top, 52)", "}", ".frame(width: 1148, height: 820)"]
-      )
-    )
+    XCTAssertTrue(source.contains(".sheetPanelFrame(width: 1148, height: 820)"))
     XCTAssertFalse(source.contains(".frame(width: 1120, height: 780)"))
     XCTAssertFalse(source.contains(".frame(width: 1140, height: 820)"))
     XCTAssertFalse(source.contains(".frame(width: 1200, height: 820)"))

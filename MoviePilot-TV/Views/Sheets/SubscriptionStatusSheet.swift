@@ -94,14 +94,13 @@ struct SubscriptionStatusSheet: View {
       sidebar
         .frame(width: Self.sidebarWidth, alignment: .topLeading)
         .frame(maxHeight: .infinity, alignment: .topLeading)
+        .padding(.vertical, ReadingSheetLayout.verticalPadding)
         .focusSection()
       evidence
         .focusSection()
     }
     .padding(.horizontal, ReadingSheetLayout.horizontalPadding)
-    .padding(.vertical, ReadingSheetLayout.verticalPadding)
-    .frame(
-      width: ReadingSheetLayout.sheetWidth, height: ReadingSheetLayout.sheetHeight, alignment: .topLeading)
+    .sheetPanelFrame(width: ReadingSheetLayout.sheetWidth, height: ReadingSheetLayout.sheetHeight)
     .defaultFocus($focusedAction, actions.first)
     .onChange(of: card.history != nil && current == nil, initial: true) { _, gone in
       if gone { dismiss() }
@@ -273,6 +272,8 @@ struct SubscriptionStatusSheet: View {
         episodes
         activity
       }
+      // 上下内边距在滚动内容里，滚动区顶到面板上下边，和阅读型 Sheet 一样。
+      .padding(.vertical, ReadingSheetLayout.verticalPadding)
       .padding(.trailing, ReadingSheetLayout.scrollTrailingPadding)
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
