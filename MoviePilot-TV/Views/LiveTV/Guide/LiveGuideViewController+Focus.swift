@@ -191,7 +191,8 @@ extension LiveGuideViewController {
   /// 焦点所在的一行刷新后，系统按格子序号还原焦点，而同一个序号已经是另一个节目。重新瞄准选中的时间。
   func refocusAfterReload(of sections: IndexSet) {
     guard let focused = focusedIndexPath(in: gridView), sections.contains(focused.section) else {
-      if let row = anchorRow, sections.contains(row), focusedIndexPath(in: channelView) != nil {
+      // 焦点不在节目上时，信息条跟着换成新读到的节目；正等焦点落回来的，落下时再换。
+      if let row = anchorRow, sections.contains(row), awaitedReloadLanding == nil {
         showHero(row: row, item: nil)
       }
       return

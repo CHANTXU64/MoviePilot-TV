@@ -108,10 +108,12 @@ private struct LiveTVGuidePage: View {
       store.recordings?.changeError = nil
     }
     .task(id: isShowing) {
+      var isEntering = true
       while isShowing, !Task.isCancelled {
-        await store.refreshIfNeeded()
+        await store.refreshIfNeeded(isEntering: isEntering)
+        isEntering = false
         // 节目单页常常一直开着，隔一会儿看看要不要更新。
-        try? await Task.sleep(for: .seconds(600))
+        try? await Task.sleep(for: .seconds(60))
       }
     }
     .liveTVRecordingAlerts(store.recordings, stopping: $recordingToStop, showsFailure: false)

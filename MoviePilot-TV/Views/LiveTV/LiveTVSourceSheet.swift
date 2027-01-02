@@ -139,7 +139,14 @@ struct LiveTVSourceSheet: View {
 
   private var status: String? {
     guard !isChanged, !store.channels.isEmpty else { return nil }
-    let counts = "\(store.channels.count) 个频道，\(store.programs.count) 个有节目单"
+    let now = Date()
+    let withPrograms = store.channels.count { store.programs[$0.id]?.last.map { $0.end > now } == true }
+    let coverage = switch withPrograms {
+    case 0: "暂无节目信息"
+    case store.channels.count: "都有节目信息"
+    default: "其中 \(withPrograms) 个频道有节目信息"
+    }
+    let counts = "\(store.channels.count) 个频道，\(coverage)"
     return store.updatedAt.map { "\(counts) · \(LiveTVTimeText.dayAndClock($0)) 更新" } ?? counts
   }
 

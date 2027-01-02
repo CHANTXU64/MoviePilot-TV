@@ -400,22 +400,31 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
     let isNewCategory = shownCategory != model.category
     shownCategory = model.category
     let previous = rows
-    let axisChanged = model.refreshAxis()
+    // 焦点在节目单里时，时间轴的开头先不动，等焦点动了再补，和每分钟的刷新一样。
+    let leading = model.axis.date(atX: gridView.contentOffset.x)
+    let axisChanged = model.refreshAxis(now: holdsFocus ? model.axis.start : Date())
     if axisChanged { applyAxis() }
     rebuildRows()
     reconfigureVisibleCells(in: categoryView)
     showAnchorChannelIfNeeded()
 
     let isSameLineup = !isNewCategory && previous.map(\.channel.id) == rows.map(\.channel.id)
+    if isSameLineup {
+      // 还是这些频道时不重建频道列，焦点停在频道上也不会丢。
+      let renamed = rows.indices.filter { previous[$0].channel != rows[$0].channel }
+      channelView.reconfigureItems(at: renamed.map { IndexPath(item: $0, section: 0) })
+    }
     guard isSameLineup, !axisChanged else {
       let restoreGrid = gridView.visibleCells.contains(where: \.isFocused)
       UIView.performWithoutAnimation {
         gridView.reloadData()
-        channelView.reloadData()
+        if !isSameLineup { channelView.reloadData() }
         rulerView.reloadData()
         gridView.layoutIfNeeded()
         if isNewCategory { gridView.setContentOffset(CGPoint(x: gridView.contentOffset.x, y: 0), animated: false) }
       }
+      // 左边缘仍是原来的时间，画面不会横着跳。
+      if axisChanged { setGridOffset(x: min(max(0, model.axis.x(for: leading)), maxOffsetX), animated: false) }
       if restoreGrid {
         restoreGridFocus()
       } else if restoreDeadline != nil {
@@ -425,14 +434,13 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
       }
       return
     }
-    let changed = IndexSet(rows.indices.filter { previous[$0] != rows[$0] })
+    let changed = IndexSet(rows.indices.filter { previous[$0].cells != rows[$0].cells })
     guard !changed.isEmpty else { return }
     noteFocusedRowReloading(changed)
     UIView.performWithoutAnimation {
       gridView.performBatchUpdates { gridView.reloadSections(changed) } completion: { [weak self] _ in
         self?.refocusAfterReload(of: changed)
       }
-      channelView.reconfigureItems(at: changed.map { IndexPath(item: $0, section: 0) })
     }
   }
 

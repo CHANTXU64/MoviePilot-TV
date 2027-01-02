@@ -171,6 +171,109 @@ final class LiveTVPlaybackTests: XCTestCase {
     XCTAssertNil(reopened.guideError)
   }
 
+  func testMissingGuideIsRetriedUntilItArrivesThenLeftAlone() async throws {
+    let start = Date().addingTimeInterval(-60)
+    let program = LiveTVProgram(
+      title: "新闻", subtitle: nil, overview: nil, category: nil, start: start, end: start.addingTimeInterval(6 * 3600))
+    let state = OSAllocatedUnfairLock(initialState: (downloads: 0, covered: 1))
+    let store = store(guide: { _, channels, _ in
+      let covered = state.withLock { $0.downloads += 1; return $0.covered }
+      return Dictionary(uniqueKeysWithValues: channels.prefix(covered).map { ($0.id, [program]) })
+    })
+    func downloads() -> Int { state.withLock { $0.downloads } }
+    func later(_ minutes: Double) -> Date { Date().addingTimeInterval(minutes * 60) }
+    _ = try await store.connect(source)
+    await store.refresh()
+    let first = downloads()
+
+    await store.refreshIfNeeded(isEntering: false, now: later(2))
+    XCTAssertEqual(downloads(), first, "停在页面上时不用每分钟都下载")
+    await store.refreshIfNeeded(now: later(2))
+    XCTAssertEqual(downloads(), first + 1, "大多数频道没有节目，再进来就重新取")
+    state.withLock { $0.covered = 4 }
+    await store.refreshIfNeeded(isEntering: false, now: later(6))
+    XCTAssertEqual(store.programs.count, 4, "停在页面上也会自己补上")
+
+    let filled = downloads()
+    await store.refreshIfNeeded(now: later(10))
+    XCTAssertEqual(downloads(), filled, "节目单齐了就不用总是下载")
+    nonisolated(unsafe) var redraws = 0
+    withObservationTracking { _ = store.programs } onChange: { redraws += 1 }
+    await store.refreshIfNeeded(now: later(31))
+    XCTAssertEqual(downloads(), filled + 1)
+    XCTAssertEqual(redraws, 0, "取回来的没有变化，页面不重画")
+    await store.refreshIfNeeded(now: later(7 * 60))
+    XCTAssertEqual(downloads(), filled + 2, "手上的节目都播完了")
+  }
+
+  func testSourceWithoutGuideIsNotRetried() async throws {
+    let downloads = OSAllocatedUnfairLock(initialState: 0)
+    let store = store(playlist: { _ in
+      downloads.withLock { $0 += 1 }
+      return LiveTVPlaylist(channels: Self.lineup, guideURLs: [])
+    })
+    _ = try await store.connect(source)
+    await store.refresh()
+    let first = downloads.withLock { $0 }
+    await store.refreshIfNeeded(now: Date().addingTimeInterval(10 * 60))
+    XCTAssertEqual(downloads.withLock { $0 }, first)
+  }
+
+  func testGuideArrivingKeepsFocusedChannelInPlace() async throws {
+    let channels = (1...40).map { Self.channel("频道\($0)") }
+    let hasGuide = OSAllocatedUnfairLock(initialState: false)
+    let start = Date().addingTimeInterval(-60)
+    let store = store(
+      playlist: { _ in LiveTVPlaylist(channels: channels, guideURLs: [URL(string: "http://epg.test/own.xml")!]) },
+      guide: { _, channels, _ in
+        guard hasGuide.withLock({ $0 }) else { return [:] }
+        return Dictionary(uniqueKeysWithValues: channels.map { channel in
+          (channel.id, (0..<40).map { index in
+            LiveTVProgram(
+              title: "\(channel.name)-\(index)", subtitle: nil, overview: nil, category: nil,
+              start: start.addingTimeInterval(Double(index) * 3600), end: start.addingTimeInterval(Double(index + 1) * 3600))
+          })
+        })
+      })
+    _ = try await store.connect(source)
+    await store.refresh()
+
+    let model = LiveGuideModel(store: store, favorites: LiveTVFavorites(apiService: manager.current))
+    let controller = LiveGuideViewController(
+      model: model, actions: .init(play: { _ in }, showDetails: { _, _ in }, showReplay: { _ in }, confirmStop: { _ in }))
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    window.rootViewController = controller
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      previous?.makeKeyAndVisible()
+    }
+    controller.runsClock = true
+    await wait("节目单拿到焦点") { controller.holdsFocus }
+    func focusedRow() -> Int? {
+      (UIFocusSystem.focusSystem(for: window)?.focusedItem as? UICollectionViewCell)
+        .flatMap { controller.gridView.indexPath(for: $0)?.section }
+    }
+    model.anchorChannelID = channels[20].id
+    controller.gridView.scrollToItem(at: IndexPath(item: 0, section: 20), at: .centeredVertically, animated: false)
+    controller.gridView.layoutIfNeeded()
+    controller.redirectFocus(to: IndexPath(item: try XCTUnwrap(controller.anchoredItem(in: 20)), section: 20))
+    await wait("焦点停在第 21 个频道") { focusedRow() == 20 }
+    try await Task.sleep(for: .milliseconds(500))
+    let offset = controller.gridView.contentOffset
+
+    hasGuide.withLock { $0 = true }
+    await store.refresh()
+    await wait("节目自己出现") { controller.gridView.numberOfItems(inSection: 20) > 30 }
+    await wait("焦点还在原来的频道") { focusedRow() == 20 }
+    await wait("信息条换成正在播的节目") { model.heroProgram?.title == "频道21-0" }
+    try await Task.sleep(for: .milliseconds(300))
+    XCTAssertEqual(controller.gridView.contentOffset, offset, "画面没有跳")
+    XCTAssertEqual(focusedRow(), 20)
+  }
+
   func testUnusableAddressIsNotSaved() async {
     let store = store(playlist: { _ in throw LiveTVSourceError.notPlaylist })
     for (source, expected) in [

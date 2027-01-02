@@ -23,10 +23,6 @@ final class LiveTVStore {
 
   var isConfigured: Bool { source != nil }
 
-  /// 播放列表里的地址常带会过期的令牌，节目单也只有几天，进直播页时超过这个时间就重新下载。
-  private static let refreshInterval: TimeInterval = 4 * 3600
-  /// 频道能看、只是节目单没载入时，隔这么久再试。节目单可能有几十 MB，不能每次进来都下载。
-  private static let retryInterval: TimeInterval = 30 * 60
   private static let sourceKey = "liveTV.source"
   private static let apiKeyAccount = "dispatcharrAPIKey"
 
@@ -36,7 +32,10 @@ final class LiveTVStore {
   @ObservationIgnored private let makeProvider: @MainActor (LiveTVSource) -> any LiveTVProvider
   @ObservationIgnored private var provider: (any LiveTVProvider)?
   @ObservationIgnored private var refreshTask: Task<Void, Never>?
-  @ObservationIgnored private var retryAt: Date?
+  /// 上次下载结束的时间和花的时间，成功失败都算。
+  @ObservationIgnored private var lastRefresh: (end: Date, duration: TimeInterval)?
+  /// 来源本来就没有节目单时，不用一直去找。
+  @ObservationIgnored private var providesGuide = true
   @ObservationIgnored private var restoreTask: Task<Void, Never>?
 
   init(
@@ -128,7 +127,8 @@ final class LiveTVStore {
     groups = []
     programs = [:]
     updatedAt = nil
-    retryAt = nil
+    lastRefresh = nil
+    providesGuide = true
     playlistError = nil
     guideError = nil
     if let cacheURL { try? FileManager.default.removeItem(at: cacheURL) }
@@ -159,15 +159,29 @@ final class LiveTVStore {
 
   // MARK: 更新
 
-  /// 进直播页时调用：先显示上次保存的，过期了再下载。
-  func refreshIfNeeded(now: Date = Date()) async {
+  /// 进直播页时调用，停在页面上时每分钟也看一次：先显示上次保存的，隔得够久了再下载。
+  func refreshIfNeeded(isEntering: Bool = true, now: Date = Date()) async {
     guard source != nil else { return }
     await restoreCache()
-    if playlistError == nil, !channels.isEmpty {
-      if let retryAt, now < retryAt { return }
-      if let updatedAt, now.timeIntervalSince(updatedAt) < Self.refreshInterval { return }
+    let canWait = !channels.isEmpty && playlistError == nil || !isEntering
+    if canWait, let last = lastRefresh?.end ?? updatedAt,
+      now.timeIntervalSince(last) < refreshInterval(isEntering: isEntering, now: now) {
+      return
     }
     await refresh()
+  }
+
+  private func refreshInterval(isEntering: Bool, now: Date) -> TimeInterval {
+    guard updatedAt == nil || playlistError != nil || isGuideMissing(at: now) else {
+      return isEntering ? 30 * 60 : 4 * 3600
+    }
+    // 服务器常常过一阵才有新一天的节目，要多试几次。节目单可能有几十 MB，下载得越久隔得越久。
+    return min(max(isEntering ? 60 : 300, (lastRefresh?.duration ?? 0) * 30), 30 * 60)
+  }
+
+  /// 一半以上的频道现在没有节目。有的频道本来就没有节目单，不能要求每个都有。
+  private func isGuideMissing(at now: Date) -> Bool {
+    providesGuide && channels.count { program(on: $0.id, at: now) != nil } * 2 < channels.count
   }
 
   func refresh() async {
@@ -181,8 +195,10 @@ final class LiveTVStore {
     guard let source, let provider else { return }
     isRefreshing = true
     refreshTask = Task {
+      let start = Date()
       await performRefresh(source, from: provider, playlist: playlist)
       if !Task.isCancelled {
+        lastRefresh = (Date(), Date().timeIntervalSince(start))
         isRefreshing = false
         refreshTask = nil
       }
@@ -212,7 +228,9 @@ final class LiveTVStore {
     do {
       let loaded = try await provider.guide(for: current, now: now)
       guard !Task.isCancelled else { return }
-      programs = loaded ?? [:]
+      providesGuide = loaded != nil
+      // 没变化时不写，节目单页就不用重画。
+      if programs != loaded ?? [:] { programs = loaded ?? [:] }
       guideError = loaded?.isEmpty == true ? "节目单里没有这些频道" : nil
     } catch {
       guard !Task.isCancelled else { return }
@@ -220,9 +238,8 @@ final class LiveTVStore {
       guideError = LiveTVSourceError.message(for: error)
     }
     Logger.info("[直播] 已更新：\(channels.count) 个频道，\(programs.count) 个有节目单")
-    // 即使首轮节目单暂时不可用，也保留频道供下次进入。过期时间会触发补读。
+    // 没读全时不算更新过，过一会儿再补读。
     updatedAt = guideError == nil && !current.isIncomplete ? now : nil
-    retryAt = updatedAt == nil ? now.addingTimeInterval(Self.retryInterval) : nil
     if let cacheURL, !provider.isAccountBound {
       await Self.write(
         Snapshot(source: source, channels: channels, programs: programs, updatedAt: updatedAt ?? .distantPast), to: cacheURL)

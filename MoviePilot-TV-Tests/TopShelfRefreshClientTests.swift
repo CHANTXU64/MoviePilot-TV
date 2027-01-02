@@ -909,7 +909,7 @@ final class TopShelfRefreshClientTests: XCTestCase {
     for page: SystemSettingsPage in [
       .root, .topShelfSelection, .topShelfRecommendations, .topShelfExplore,
       .topShelfExploreSources, .topShelfExploreField("sort"),
-      .displayAndPages, .detail, .search, .about, .advanced, .playback, .playbackPreferences,
+      .liveTV, .displayAndPages, .detail, .search, .about, .advanced, .playback, .playbackPreferences,
     ] {
       let window = UIWindow(windowScene: scene)
       let host = UIHostingController(
