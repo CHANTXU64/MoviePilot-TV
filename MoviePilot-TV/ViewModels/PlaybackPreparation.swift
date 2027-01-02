@@ -668,12 +668,38 @@ enum PlaybackSwitch {
   ) async throws -> PreparedPlayback {
     let original = origin.playback
     let connection = original.connection
-    if connection.delegatedAuthorization != nil, !continues(original) {
-      return try await resolver.serverPool.withEpisodeConnection(from: connection, policy: .preparation) { _, current in
-        try await prepare(from: origin, read: read, resolver: resolver, connection: current)
+    do {
+      if connection.delegatedAuthorization != nil, !continues(original) {
+        return try await resolver.serverPool.withEpisodeConnection(from: connection, policy: .preparation) { _, current in
+          try await prepare(from: origin, read: read, resolver: resolver, connection: current)
+        }
+      }
+      return try await prepare(from: origin, read: read, resolver: resolver, connection: connection)
+    } catch {
+      guard case .item(_, nil, _, let episode?, let skipping, nil) = self,
+        let fallback = episode.gapFallback, let context = original.episode?.context else { throw error }
+      try PlaybackServerPool.rethrowIfInterrupted(error)
+      try read.scope.check()
+      let direction: EpisodeNavigator.Direction
+      switch fallback {
+      case .autoplay: direction = .next
+      case .adjacent(let requested, _):
+        // 遥控器手动切集时，连接失败和不支持的文件留在当前集，允许重试。
+        guard error is EpisodeResolver.StaleQueueItem else { throw error }
+        direction = requested
+      }
+      switch try await resolver.adjacentEpisode(
+        direction, from: original, refresh: fallback == .autoplay, includeAbsolute: false) {
+      case .play(let entry, _):
+        return try await PlaybackSwitch.item(
+          entry.item.id, sourceID: nil, position: 0, episode: entry.queued(in: context), skippingCredits: skipping
+        ).prepare(from: origin, read: read, resolver: resolver)
+      case .stop(let reason):
+        throw PlaybackError.episodeUnavailable(reason)
+      case .missing, .end:
+        throw error
       }
     }
-    return try await prepare(from: origin, read: read, resolver: resolver, connection: connection)
   }
 
   private func continues(_ original: PreparedPlayback) -> Bool {
@@ -786,7 +812,7 @@ enum PlaybackSwitch {
           if let program = queued.discProgram {
             guard program == original.episode?.discProgram, program.itemID == id else { throw DiscError.changed }
           }
-          plan = try await resolver.prepareSwitchedEpisode(id, queued, on: connection)
+          plan = try await resolver.prepareSwitchedEpisode(id, queued, on: connection, gap: episode?.gapFallback)
           plan.fromDiscQueue = true
         }
       } else {

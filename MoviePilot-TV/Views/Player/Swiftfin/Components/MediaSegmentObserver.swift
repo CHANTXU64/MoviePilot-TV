@@ -65,15 +65,16 @@ final class MediaSegmentObserver {
   private(set) var segments: [MediaSegment] = []
 
   func prepare(_ screen: MediaSession) {
+    guard let session = screen.librarySession else { return }
     self.screen = screen
     controls?.containerView?.cancelPlayPause()
-    let playback = screen.session.playback
+    let playback = session.playback
     switch playback.transition.operation {
     case .item:
       suppressed.removeAll()
-      fromZero = screen.session.startSeconds == 0 && !playback.isAdditionalPart
+      fromZero = session.startSeconds == 0 && !playback.isAdditionalPart
     case .retry:
-      fromZero = fromZero && screen.session.startSeconds == 0 && !playback.isAdditionalPart
+      fromZero = fromZero && session.startSeconds == 0 && !playback.isAdditionalPart
     case .version, .part, .restore, .restart:
       fromZero = false
     }
@@ -85,7 +86,7 @@ final class MediaSegmentObserver {
     segments = []
     seriesSelection = .deferred
     refreshModes()
-    if preferences == nil, let account = screen.session.scope.apiService?.accountData {
+    if preferences == nil, let account = session.scope.apiService?.accountData {
       preferences = account.changes(for: [.skipIntro, .playNextAtCredits, .seriesSkipMemory])
         .sink { [weak self] _ in self?.refreshModes() }
     }
@@ -102,14 +103,14 @@ final class MediaSegmentObserver {
   var hasMenuItems: Bool { seriesMenuTarget != nil || introMenuAction != nil }
 
   var seriesMenuTarget: TrackMemoryStore.Key? {
-    guard let screen, screen.state == .playback, !screen.isPlayerCovered,
-      screen.session.scope.isActive, !screen.session.isPlayingExtra else { return nil }
+    guard let screen, let session = screen.librarySession, screen.state == .playback, !screen.isPlayerCovered,
+      session.scope.isActive, !session.isPlayingExtra else { return nil }
     return seriesKey
   }
 
   func setSeriesMode(_ mode: PlaybackSkipMode?, for target: TrackMemoryStore.Key) {
-    guard let screen, let account = screen.session.scope.apiService?.accountData,
-      target == seriesMenuTarget, let series = screen.session.skipSeries, series.key == target else { return }
+    guard let session = screen?.librarySession, let account = session.scope.apiService?.accountData,
+      target == seriesMenuTarget, let series = session.skipSeries, series.key == target else { return }
     if !SeriesSkipStore(accountData: account).setMode(mode, for: series) {
       controls?.notices.present("未能保存本剧片头片尾设置", type: .error)
     } else if seriesMode != mode {
@@ -119,8 +120,7 @@ final class MediaSegmentObserver {
   }
 
   func refreshModes() {
-    guard let screen, let account = screen.session.scope.apiService?.accountData else { return }
-    let session = screen.session
+    guard let session = screen?.librarySession, let account = session.scope.apiService?.accountData else { return }
     guard !session.isPlayingExtra else {
       seriesKey = nil
       seriesSelection = .deferred
@@ -150,10 +150,10 @@ final class MediaSegmentObserver {
   }
 
   func updateDuration(_ seconds: Double?) {
-    guard let screen else { return }
+    guard let session = screen?.librarySession else { return }
     // 光盘切回正片只重载引擎，不会重新 prepare 播放条目。
-    if case .deferred = seriesSelection, !screen.session.isPlayingExtra { refreshModes() }
-    let fileDuration = screen.session.item.kind == .episode && !screen.session.isPlayingExtra ? seconds : nil
+    if case .deferred = seriesSelection, !session.isPlayingExtra { refreshModes() }
+    let fileDuration = session.item.kind == .episode && !session.isPlayingExtra ? seconds : nil
     guard duration != fileDuration else { return }
     duration = fileDuration
     guard let seconds = fileDuration else {
@@ -161,7 +161,7 @@ final class MediaSegmentObserver {
       current = nil
       return
     }
-    segments = screen.session.playback.segments(for: seconds)
+    segments = session.playback.segments(for: seconds)
     if let current, !segments.contains(current) { self.current = nil }
   }
 
@@ -172,7 +172,7 @@ final class MediaSegmentObserver {
 
   /// 非首段的 OP 和非末段的 ED 既不能执行，也不能占用本集其他分段的自动机会。
   private func belongsToCurrentFile(_ segment: MediaSegment, on screen: MediaSession) -> Bool {
-    let session = screen.session
+    guard let session = screen.librarySession else { return false }
     guard !session.isPlayingExtra else { return false }
     switch segment {
     case .intro: return !session.playback.isAdditionalPart
@@ -193,8 +193,8 @@ final class MediaSegmentObserver {
   var introMenuAction: Action? { availableAction(fromMenu: true) }
 
   private func availableAction(fromMenu: Bool) -> Action? {
-    guard bufferedAction == nil, let current, let screen, let generation, screen.enginePlayer.generation == generation,
-      screen.session.scope.isActive, screen.state == .playback, !screen.isPlayerCovered,
+    guard bufferedAction == nil, let current, let screen, let session = screen.librarySession, let generation, screen.enginePlayer.generation == generation,
+      session.scope.isActive, screen.state == .playback, !screen.isPlayerCovered,
       screen.activity == nil, !screen.enginePlayer.isSeeking, !screen.enginePlayer.isBuffering,
       applies(current, to: screen) else { return nil }
     if fromMenu && current.kind != .intro { return nil }
@@ -208,7 +208,7 @@ final class MediaSegmentObserver {
       return Action(generation: generation, segment: current)
     case .credits:
       guard let next = screen.queue?.confirmedNextItem,
-        let id = next.item.id, id != screen.session.item.id else { return nil }
+        let id = next.item.id, id != session.item.id else { return nil }
       return Action(generation: generation, segment: current, next: next)
     }
   }
@@ -230,7 +230,7 @@ final class MediaSegmentObserver {
 
   /// 自动次数属于一集。载入和跳转只改变时间轴，不能让用户已经退回去看的片头再次自动跳走。
   func confirm(_ position: Double, playing: Bool, generation: UInt64) {
-    guard !segments.isEmpty, let screen, let duration, position.isFinite, !screen.isSeeking else { return }
+    guard !segments.isEmpty, let screen, let session = screen.librarySession, let duration, position.isFinite, !screen.isSeeking else { return }
     if self.generation != generation {
       if self.generation != nil {
         fromZero = false
@@ -266,10 +266,10 @@ final class MediaSegmentObserver {
     }
     let initial = fromZero && segment.kind == .intro && position < 2
     let waiting = segment.kind == .intro && (modes[.intro] == .afterFirst || (initial && selection.mayResolveAutomaticIntro))
-      && screen.session.episode == nil && screen.session.episodeContextLoad != nil
+      && session.episode == nil && session.episodeContextLoad != nil
     if position < segment.start {
       // 片头预告只开放手动操作。自动模式在真正跨过起点时才进入片段。
-      let manual = suppressed.contains(segment.kind) || (!waiting && !shouldAutoSkip(segment.kind, session: screen.session))
+      let manual = suppressed.contains(segment.kind) || (!waiting && !shouldAutoSkip(segment.kind, session: session))
       let upcoming = manual ? segment : nil
       if current != upcoming { current = upcoming }
       return
@@ -286,7 +286,7 @@ final class MediaSegmentObserver {
     // 文件入口可能还在补剧集组和季集号。只给零点开场很短的判断窗口，不阻塞画面。
     let entered = last.map { $0 < segment.start } ?? false
     let automatic = playing && screen.playbackRequestStatus == .playing && (entered || initial)
-      && !suppressed.contains(segment.kind) && shouldAutoSkip(segment.kind, session: screen.session)
+      && !suppressed.contains(segment.kind) && shouldAutoSkip(segment.kind, session: session)
     if initial && screen.playbackRequestStatus == .playing {
       if screen.isPlayerCovered || screen.state != .playback || waiting { return }
       if automatic && (!screen.canSeek || controls?.allowsAutomaticSkip != true) { return }
@@ -294,7 +294,7 @@ final class MediaSegmentObserver {
     current = segment
     guard automatic, !waiting, let request = action else { return }
     // 预览期间跨入片尾只提供手动切集，保护期结束后也不在片尾中途突然切走。
-    if segment.kind == .credits, !screen.session.canAdoptPlayingPosition(position) { return }
+    if segment.kind == .credits, !session.canAdoptPlayingPosition(position) { return }
     scheduleAutomaticSkip(request, atOpening: initial)
   }
 
@@ -302,9 +302,9 @@ final class MediaSegmentObserver {
     guard controls?.allowsAutomaticSkip == true else { return }
     // 时钟同步发布时，播放会话还可能因续播越界或光盘标题校正而重载引擎。
     Task { @MainActor [weak self] in
-      guard let self, let screen, screen.enginePlayer.generation == request.generation,
+      guard let self, let screen, let session = screen.librarySession, screen.enginePlayer.generation == request.generation,
         current == request.segment, !suppressed.contains(request.segment.kind),
-        screen.playbackRequestStatus == .playing, shouldAutoSkip(request.segment.kind, session: screen.session)
+        screen.playbackRequestStatus == .playing, shouldAutoSkip(request.segment.kind, session: session)
       else { return }
       guard controls?.allowsAutomaticSkip == true else {
         if atOpening { current = nil }
@@ -315,7 +315,7 @@ final class MediaSegmentObserver {
         bufferedAction = request
         return
       }
-      perform(request)
+      perform(request, automatic: true)
     }
   }
 
@@ -329,14 +329,14 @@ final class MediaSegmentObserver {
     return (item.seasonNumber ?? 0) > 0 && (item.episodeNumber ?? 0) > 1
   }
 
-  func perform(_ request: Action, fromMenu: Bool = false) {
+  func perform(_ request: Action, fromMenu: Bool = false, automatic: Bool = false) {
     guard let screen, availableAction(fromMenu: fromMenu) == request else { return }
     suppressed.insert(request.segment.kind)
     if let target = request.segment.introSkipTarget {
       screen.seek(to: .seconds(target), skippingIntro: true)
     } else if let next = screen.queue?.confirmedNextItem {
-      let skippingCredits = previous.map { screen.session.canAdoptPlayingPosition($0) } ?? false
-      screen.playNewItem(intent: next, skippingCredits: skippingCredits)
+      let skippingCredits = previous.flatMap { screen.librarySession?.canAdoptPlayingPosition($0) } ?? false
+      screen.playNewItem(intent: next, skippingCredits: skippingCredits, automatic: automatic)
     }
   }
 }

@@ -1,6 +1,6 @@
 import Foundation
 
-/// 按这台 Apple TV 的显示与音响环境保存，所有账号共用。
+/// 按这台 Apple TV 的播放环境保存，所有账号共用。
 nonisolated struct PlaybackTuning: Equatable, Sendable {
   enum Animation: String, CaseIterable {
     case off, restore, soft, denoise, upscaleOnly
@@ -28,6 +28,31 @@ nonisolated struct PlaybackTuning: Equatable, Sendable {
     }
   }
 
+  enum ReadAhead: String, CaseIterable {
+    case automatic, oneMinute, fiveMinutes, tenMinutes, maximum
+
+    var title: String {
+      switch self {
+      case .automatic: "自动"
+      case .oneMinute: "约 1 分钟"
+      case .fiveMinutes: "约 5 分钟"
+      case .tenMinutes: "约 10 分钟"
+      case .maximum: "尽可能多"
+      }
+    }
+
+    /// 引擎按每段约 4 秒计算预读窗口，并按可用空间限制实际缓存量。
+    var forwardBufferSegments: Int? {
+      switch self {
+      case .automatic: nil
+      case .oneMinute: 15
+      case .fiveMinutes: 75
+      case .tenMinutes: 150
+      case .maximum: .max
+      }
+    }
+  }
+
   var upscaling = false
   var animeMode: Animation = .off
   var modelSize: ModelSize = .small
@@ -36,6 +61,7 @@ nonisolated struct PlaybackTuning: Equatable, Sendable {
   var foldsDolbyVisionFEL = false
   var nativeVideoFrameRecovery = false
   var fastStart = true
+  var readAhead: ReadAhead = .automatic
 
   var dolbyVisionSummary: String {
     switch (convertsHDR10PlusToDolbyVision, foldsDolbyVisionFEL) {
@@ -61,13 +87,14 @@ nonisolated struct PlaybackTuning: Equatable, Sendable {
     tuning.foldsDolbyVisionFEL = values["foldsDolbyVisionFEL"] as? Bool ?? false
     tuning.nativeVideoFrameRecovery = values["nativeVideoFrameRecovery"] as? Bool ?? false
     tuning.fastStart = values["fastStart"] as? Bool ?? tuning.fastStart
+    tuning.readAhead = ReadAhead(rawValue: values["readAhead"] as? String ?? "") ?? .automatic
     return tuning
   }
 
   func save(to defaults: UserDefaults = .standard) {
     defaults.set([
       "upscaling": upscaling, "animation": animeMode.rawValue, "size": modelSize.rawValue,
-      "preferAtmos": preferAtmos, "fastStart": fastStart,
+      "preferAtmos": preferAtmos, "fastStart": fastStart, "readAhead": readAhead.rawValue,
       "convertsHDR10PlusToDolbyVision": convertsHDR10PlusToDolbyVision,
       "foldsDolbyVisionFEL": foldsDolbyVisionFEL,
       "nativeVideoFrameRecovery": nativeVideoFrameRecovery,

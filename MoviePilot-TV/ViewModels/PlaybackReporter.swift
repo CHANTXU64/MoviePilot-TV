@@ -52,6 +52,8 @@ final class PlaybackReporter {
     let sequence: Int
     let kind: Kind
     let item: Item
+    /// 手动标记使用目录目标。直连进度仍按地址和用户共享，不改变合并队列的键。
+    let destination: PlaybackServer.Destination?
     let update: Update?
     let canSend: @MainActor () -> Bool
     let work: @MainActor () async -> Void
@@ -88,13 +90,17 @@ final class PlaybackReporter {
     running?.kind == .finish || pending.contains { $0.kind == .finish }
   }
 
+  func canRetryFinish(for item: Item) -> Bool {
+    scope.canContinue && !pending.contains { $0.item == item && $0.kind != .localPosition }
+  }
+
   var hasPendingProgress: Bool {
     running?.hasPendingProgress == true || pending.contains { $0.hasPendingProgress }
   }
 
   /// 播放器关闭后，停止上报仍可能在排队或等服务器确认。
   func hasReports(for destination: PlaybackServer.Destination) -> Bool {
-    running?.item.identity.destination == destination || pending.contains { $0.item.identity.destination == destination }
+    running?.destination == destination || pending.contains { $0.destination == destination }
   }
 
   var progressRead: PlaybackProgressRead {
@@ -117,7 +123,8 @@ final class PlaybackReporter {
   }
 
   func enqueue(
-    _ kind: Kind, for item: Item, update: Update? = nil, reports: PlaybackReporting? = nil,
+    _ kind: Kind, for item: Item, destination: PlaybackServer.Destination? = nil,
+    update: Update? = nil, reports: PlaybackReporting? = nil,
     _ work: @escaping @MainActor () async -> Void
   ) {
     let canSend = reports?.sendCheck() ?? { @MainActor @Sendable in true }
@@ -131,7 +138,8 @@ final class PlaybackReporter {
     if !superseded.isEmpty {
       pending.removeAll { $0.item == item && superseded.contains($0.kind) }
     }
-    pending.append(Job(sequence: nextSequence, kind: kind, item: item, update: update, canSend: canSend, work: work))
+    pending.append(Job(sequence: nextSequence, kind: kind, item: item, destination: destination ?? item.identity.destination,
+      update: update, canSend: canSend, work: work))
     nextSequence += 1
     resumeFinishedWaiters()
     if drainTask == nil {

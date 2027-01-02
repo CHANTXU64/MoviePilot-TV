@@ -565,6 +565,9 @@ nonisolated final class MoviePilotDiscDirectoryReader: DiscDirectoryReader, @unc
   let failure = DiscReadFailure()
   private let lock = NSLock()
   private let opened = NSHashTable<MPStorageRangeReader>.weakObjects()
+  // 同一播放列表跨片段累计，独立预览指针和已在内存里的导航文件不计入。
+  private var received: Int64 = 0
+  var sourceBytesFetched: Int64 { lock.withLock { received } }
   private var closed = false
   let preferredPlaylist: String? = nil
   let discFiles: [(path: String, size: Int64)]
@@ -584,7 +587,10 @@ nonisolated final class MoviePilotDiscDirectoryReader: DiscDirectoryReader, @unc
       if let bytes = entry.bytes { return DiscMetadataReader(bytes) }
       guard path.lowercased().hasPrefix("bdmv/stream/") else { return nil }
       let reader = MPStorageRangeReader(size: size, revision: entry.revision, lifetime: snapshot.lifetime,
-        failure: failure) { [snapshot] video in try await snapshot.open(entry.file, video) }
+        failure: failure, onReceive: { [weak self] count in
+          guard let self else { return }
+          self.lock.withLock { self.received += Int64(count) }
+        }) { [snapshot] video in try await snapshot.open(entry.file, video) }
       opened.add(reader)
       return reader
     }

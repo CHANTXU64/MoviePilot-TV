@@ -68,8 +68,9 @@ final class TrialSubscribeReminder {
 
   /// 换集时重新判断；同一集换版本、切段或重试时沿用已有结论。
   func prepare(_ screen: MediaSession) {
+    guard let session = screen.librarySession else { return }
     self.screen = screen
-    if let episodeKey, episodeKey == Self.keys(of: screen.session)?.episode { return }
+    if let episodeKey, episodeKey == Self.keys(of: session)?.episode { return }
     reset()
   }
 
@@ -97,14 +98,14 @@ final class TrialSubscribeReminder {
 
   /// 每次确认播放位置时调用。已有查询结果时只等合适的显示时机。
   func confirm(_ position: Double, playing: Bool) {
-    guard playing, let screen else { return }
+    guard playing, let screen, let session = screen.librarySession else { return }
     if case .ready = phase { return updateDisplay(at: position) }
     guard case .waiting = phase, isPlaybackReady,
       // 从首页直接播的条目，是哪一集可能晚一点才查到。
-      let queued = screen.session.episode, canStartCountdown(on: screen, at: position),
-      let api = screen.session.scope.apiService
+      let queued = session.episode, canStartCountdown(on: screen, at: position),
+      let api = session.scope.apiService
     else { return }
-    guard let keys = Self.keys(of: screen.session), api.accessPolicy.canSubscribe(to: "电视剧"),
+    guard let keys = Self.keys(of: session), api.accessPolicy.canSubscribe(to: "电视剧"),
       api.sessionScope.episodeTrial.remindsSubscription(episodeKey: keys.episode, seasonKey: keys.season)
     else {
       phase = .finished
@@ -156,7 +157,7 @@ final class TrialSubscribeReminder {
   private func canStartCountdown(on screen: MediaSession, at position: Double) -> Bool {
     guard let total = screen.timelineRuntime, total > .zero,
       (screen.timeline?.elapsed(.seconds(position)) ?? .seconds(position)) * 2 >= total,
-      screen.session.canAdoptPlayingPosition(position), let duration = screen.runtime?.seconds
+      screen.librarySession?.canAdoptPlayingPosition(position) == true, let duration = screen.runtime?.seconds
     else { return false }
     let rate = screen.effectiveRate
     let through = position + Double(Self.countdownSeconds + Self.gapSeconds) * rate
@@ -170,7 +171,7 @@ final class TrialSubscribeReminder {
     switch phase {
     case .ready(let offer) where canDisplay:
       guard let screen, isPlaybackReady, canStartCountdown(on: screen, at: position ?? screen.seconds.seconds),
-        let api = screen.session.scope.apiService,
+        let api = screen.librarySession?.scope.apiService,
         api.sessionScope.episodeTrial.remindsSubscription(episodeKey: offer.episodeKey, seasonKey: offer.seasonKey)
       else { return }
       phase = .showing(offer)
@@ -208,7 +209,7 @@ final class TrialSubscribeReminder {
   /// 单按仍要能暂停，所以只在正在播放、没有跳转时接管播放键。
   var isPlaybackReady: Bool {
     guard let screen else { return false }
-    return screen.session.scope.isActive && !screen.session.isPlayingExtra && screen.state == .playback
+    return screen.librarySession?.scope.isActive == true && screen.librarySession?.isPlayingExtra == false && screen.state == .playback
       && !screen.isPlayerCovered && screen.activity == nil && screen.playbackRequestStatus == .playing
       && screen.enginePlayer.isPlaying
   }
@@ -250,7 +251,7 @@ final class TrialSubscribeReminder {
   }
 
   private func markReminded(_ offer: Offer) {
-    screen?.session.scope.apiService?.sessionScope.episodeTrial.finishSubscribeReminder(seasonKey: offer.seasonKey)
+    screen?.librarySession?.scope.apiService?.sessionScope.episodeTrial.finishSubscribeReminder(seasonKey: offer.seasonKey)
   }
 }
 

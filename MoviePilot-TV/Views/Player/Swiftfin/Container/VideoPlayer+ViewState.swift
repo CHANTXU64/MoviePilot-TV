@@ -220,6 +220,9 @@ extension VideoPlayer {
             }
 
             guard let mediaSession, let item = mediaSession.playbackItem else { return [] }
+            if mediaSession.trial != nil {
+                return [MediaDetailsSupplement(itemID: item.baseItem.id)]
+            }
 
             let chapters = mediaSession.chapters
             let selected = VideoPlayerDefaults.supplements.compactMap {

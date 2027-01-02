@@ -554,7 +554,7 @@ final class UserSession {
   /// 播放界面持有会话，这里不延长它的生命周期。
   @ObservationIgnored private weak var session: PlaybackSession?
 
-  init(session: PlaybackSession) {
+  init(session: PlaybackSession?) {
     self.session = session
   }
 

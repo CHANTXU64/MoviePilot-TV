@@ -42,8 +42,11 @@ struct VideoPlayer: View {
         ) { videoLayout in
             AetherVideoPlayerView(
                 player: mediaSession.enginePlayer,
-                layout: videoLayout
+                layout: videoLayout,
+                trailerCaptions: mediaSession.overlayCaptions
             )
+            // 自动跨缺口时，验证落点之前不能闪现候选帧。
+            .opacity(mediaSession.trial?.state == .verifying ? 0 : 1)
         } playbackControls: {
             PlaybackControls()
         }

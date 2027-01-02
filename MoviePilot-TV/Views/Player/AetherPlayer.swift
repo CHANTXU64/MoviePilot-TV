@@ -485,7 +485,7 @@ final class AetherPlayer {
       ? [] : preferences.subtitleLanguages
     // 样式随时可切换。原始事件只影响 ASS/SSA，字体默认等首帧后缓冲充足再读。
     options.preserveASSMarkup = true
-    options.skipsContainerAttachments = canSkipSubtitleFonts(source, payload: payload)
+    options.skipsContainerAttachments = payload.trialLength != nil || canSkipSubtitleFonts(source, payload: payload)
     options.readsContainerAttachmentsAtFirstFrame = usesEmbeddedSubtitleStyle && !options.skipsContainerAttachments
     #if DEBUG || TESTING
       options.nativeVideoFrameDiagnostics = UserDefaults.standard.bool(forKey: PlaybackPreferences.nativeVideoFrameDiagnosticsKey)
@@ -510,7 +510,7 @@ final class AetherPlayer {
       options.ewaLanczos = EWALanczosSettings()
     }
     options.upscaleYieldsToAtmos = upscaling && tuning.preferAtmos
-    if let url = payload.url, let scheme = url.scheme?.lowercased(), ["http", "https"].contains(scheme) {
+    if payload.url != nil, payload.isNetworkSource {
       if payload.firstByteTimeout != nil || payload.sizeProbeTimeout != nil {
         let defaults = options.sourceOpenPolicy
         options.sourceOpenPolicy = .init(
@@ -519,11 +519,17 @@ final class AetherPlayer {
       }
       options.boundsResumedHeadFetch = tuning.fastStart
       options.vodStartsPromptly = tuning.fastStart
+      if payload.supportsNetworkReadAhead {
+        options.forwardBufferSegments = tuning.readAhead.forwardBufferSegments
+      }
       options.sharesSourceBytes = true
       options.sourceByteStoreMemoryBytes = 32 << 20
     }
     // 目录输入不走引擎 HTTP 取头，转为本地 VOD 后仍可采用快速起播策略。
-    if payload.disc != nil { options.vodStartsPromptly = tuning.fastStart }
+    if payload.disc != nil {
+      options.vodStartsPromptly = tuning.fastStart
+      options.forwardBufferSegments = tuning.readAhead.forwardBufferSegments
+    }
     options.audioBridgeMode = losslessAudioPreference ? .lossless : .surroundCompat
     return options
   }
@@ -635,6 +641,8 @@ final class AetherPlayer {
     var videoReader: ProtectedVideoReader?
     var readerReconnecting = false
     var discReader: MoviePilotDiscDirectoryReader?
+    var transfer = PlaybackMediaInfo.Transfer()
+    var readerBytes: Int64? { videoReader?.sourceBytesFetched ?? discReader?.sourceBytesFetched }
     var validatingDisc = false
     var startTime: Double?
     var preferences: LoadPreferences?
@@ -802,6 +810,7 @@ final class AetherPlayer {
   /// 初始选轨已结束，包括指定轨道不可用、已回退的情况。
   var didConfirmInitialTracks: Bool { active.didConfirmInitialTracks }
   @ObservationIgnored private let engine = AetherEngine()
+  @ObservationIgnored private weak var trailerCaptions: TrailerCaptions?
   private let upscaleSupported: Bool
   @ObservationIgnored weak var routeCredentials: (any PlaybackRouteCredentials)?
   @ObservationIgnored var subtitleFiles: PlaybackSubtitleFiles?
@@ -976,6 +985,41 @@ final class AetherPlayer {
   private var hasSettledReadings: Bool { active.isReturned || isPlaybackReady }
   /// 播放位置（秒），与进度条同一轴。
   var position: Double { engine.clock.currentTime }
+
+  var trialWait: ProtectedVideoReader.TrialWait? { active.videoReader?.trialWait }
+  var nextTrialOffset: Int64? { active.videoReader?.nextTrialOffset }
+  @ObservationIgnored var trialTransferExpiry: Date? {
+    didSet {
+      if let trialTransferExpiry { active.videoReader?.deferTrialReaderForTransfer(expires: trialTransferExpiry) }
+    }
+  }
+  @ObservationIgnored var trialRead: ProtectedVideoReader.TrialRead? {
+    didSet {
+      if let trialRead { active.videoReader?.useTrialFile(trialRead) }
+    }
+  }
+  var trialVideoRoute: VideoRoute { active.videoRoute }
+  func setTrialMuted(_ muted: Bool) { engine.volume = muted ? 0 : 1 }
+  // 缓冲、进度和重开使用从片头开始的显示时间。只有可确认的同轴画面允许自动跳过。
+  var trialProgressClock: (picture: Double, buffered: Double)? {
+    guard active.hasFirstFrame, !active.isSeeking else { return nil }
+    return trialClock ?? Self.trialDisplayClock(position: position, buffered: engine.clock.bufferedPosition)
+  }
+
+  static func trialDisplayClock(position: Double, buffered: Double) -> (picture: Double, buffered: Double)? {
+    guard position.isFinite, position >= 0, position < Double(Int64.max / 1000) else { return nil }
+    return (position, buffered.isFinite ? max(position, buffered) : position)
+  }
+
+  var trialClock: (picture: Double, buffered: Double)? {
+    guard active.hasFirstFrame, !active.isSeeking, engine.sourceTimeFollowsPicture else { return nil }
+    let picture = engine.clock.sourceTime
+    let buffered = engine.clock.bufferedPosition
+    // 只接受片头归零、画面与起播位置同轴的样本。
+    guard picture.isFinite, picture >= 0, buffered.isFinite, abs(picture - position) < 0.3 else { return nil }
+    return (picture, max(picture, buffered))
+  }
+
   /// 首帧已经可以显示（每次载入重新计）。
   var hasFirstFrame: Bool { active.hasFirstFrame }
   /// 起播正等电视切换显示模式（「匹配内容」或 SDR/HDR 切换）。
@@ -996,6 +1040,13 @@ final class AetherPlayer {
   /// 收播放位置（约每秒 10 次）。
   func observePosition(_ handler: @escaping @MainActor (Double) -> Void) -> AnyCancellable {
     positions.sink { handler($0) }
+  }
+
+  func bindTrailerCaptions(_ captions: TrailerCaptions) -> AnyCancellable {
+    trailerCaptions = captions
+    return engine.$currentAVPlayerItem.sink { [weak captions] item in
+      captions?.attach(to: item)
+    }
   }
 
   private func emit(_ event: Event) {
@@ -1145,7 +1196,7 @@ final class AetherPlayer {
               self?.engineStateWillChange(to: .ended)
             } else if self?.wantsPlayback == true { engine.play() } else { self?.setStatus(.paused) }
           case .url(let url, _):
-            if !url.isFileURL, payload.checksSTRMRedirects || self?.routeCredentials != nil
+            if !url.isFileURL, payload.trialLength != nil || payload.checksSTRMRedirects || self?.routeCredentials != nil
               || !options.httpHeaders.isEmpty || !payload.otherVersionSizes.isEmpty {
               // 切到副标题会移除正片的选轨来源，盘内重开仍须识别无后缀镜像。
               let probeDisc = payload.discTitle != nil || selection.probesDiscImage
@@ -1156,7 +1207,13 @@ final class AetherPlayer {
                 boundsInitialFetch: options.boundsResumedHeadFetch && (startTime ?? 0) > 0
                   && !options.isLive && !options.heldSourceConnection,
                 strmPolicy: payload.checksSTRMRedirects ? options.sourceOpenPolicy : nil,
-                diagnostics: self?.active.diagnostics, refused: self?.videoRenewal(for: loadGeneration))
+                trialLength: payload.trialLength, resumingTrial: payload.trialLength != nil && startTime != nil,
+                diagnostics: self?.active.diagnostics,
+                refused: self?.videoRenewal(for: loadGeneration))
+              if let read = self?.trialRead { self?.active.videoReader?.useTrialFile(read) }
+              else if let expiry = self?.trialTransferExpiry {
+                self?.active.videoReader?.deferTrialReaderForTransfer(expires: expiry)
+              }
               self?.active.videoReader?.observeReconnections { [weak self] reconnecting in
                 guard let self, self.generation == loadGeneration, self.active.videoReader != nil else { return }
                 self.active.readerReconnecting = reconnecting
@@ -1237,7 +1294,16 @@ final class AetherPlayer {
       autoplay: wantsPlayback, restarting: restartSettings)
   }
 
+  @ObservationIgnored var trialRenewal: ProtectedVideoReader.Renewal?
+
   private func videoRenewal(for loadGeneration: UInt64) -> ProtectedVideoReader.Renewal? {
+    if active.payload?.trialLength != nil, let trialRenewal {
+      return { [weak self] sent in
+        guard let self, generation == loadGeneration, active.videoReader != nil,
+          active.payload?.headers == sent else { return }
+        await trialRenewal(sent)
+      }
+    }
     guard routeCredentials != nil else { return nil }
     return { [weak self] sent in
       guard let self, generation == loadGeneration, active.videoReader != nil,
@@ -1474,6 +1540,10 @@ final class AetherPlayer {
   /// 「每次跳转落点补读 15 秒」的角色，也不是零成本。刚拖到负值的头几句仍可能要等读器追上。
   func setSubtitleDelay(_ seconds: Double) {
     let clamped = min(max(seconds, -Self.subtitleOffsetLimit), Self.subtitleOffsetLimit)
+    if let trailerCaptions, !trailerCaptions.usesNative {
+      trailerCaptions.setDelay(clamped)
+      return
+    }
     subtitles.delay = clamped
 
     let advance = clamped < 0 ? Self.subtitleOffsetLimit : 0
@@ -2103,6 +2173,12 @@ final class AetherPlayer {
     refreshASSSubtitleRendering()
   }
 
+  /// 预告片的 HLS 轨道可能晚于载入完成。沿用正片的语言、强制轨和默认轨规则。
+  func selectNativeTrailerSubtitle() {
+    guard trailerCaptions?.usesNative == true, active.isReturned else { return }
+    applySubtitle(.automatic(excluding: []), on: engine)
+  }
+
   /// 跳到 `seconds`，等跳转落定（或被拒、卡住、被取代）后返回是否成功。一次只等一个跳转。
   func seek(to seconds: Double, discChapterID: Int? = nil) async -> Bool {
     #if TESTING
@@ -2162,6 +2238,16 @@ final class AetherPlayer {
     }
     // `@Published` 在赋值前发出新值：这里只用传进来的值，或合并到下一轮主线程再读引擎。
     receive(signals.state) { $0.engineStateWillChange(to: $1) }
+    receive(engine.diagnostics.$liveTelemetry) { player, telemetry in
+      guard let telemetry else {
+        player.active.transfer = .init()
+        return
+      }
+      let bytes = player.active.payload?.isNetworkSource == true
+        ? player.active.readerBytes ?? telemetry.demuxerBytesFetched : nil
+      player.active.transfer.record(
+        route: player.active.videoRoute, sourceBytes: bytes, playerBytes: telemetry.networkTransferredBytes)
+    }
     receive(signals.maxSupportedRate) { player, limit in
       let minimum = Self.defaultRates.lowerBound
       player.supportedRates = limit.isFinite ? minimum...max(minimum, Double(limit)) : Self.defaultRates
@@ -2251,10 +2337,7 @@ final class AetherPlayer {
         time, status: player.status, hasFirstFrame: player.active.hasFirstFrame,
         isSeeking: player.active.isSeeking, isBuffering: engine.isBuffering)
     }
-    receive(engine.clock.$sourceTime) { player, time in
-      player.latestSourceTime = time
-      player.subtitles.update(time: time)
-    }
+    receive(engine.clock.$sourceTime) { $0.sourceTimeDidChange($1) }
     receive(signals.subtitleCues) { player, cues in
       player.latestSubtitleCues = cues
       if !cues.isEmpty { player.hasOverlaySubtitleDelivery = true }
@@ -2299,6 +2382,7 @@ final class AetherPlayer {
     }
     receive(signals.activeSubtitleTrackIndex ?? engine.$activeSubtitleTrackIndex.eraseToAnyPublisher()) { [weak engine] player, id in
       guard let engine else { return }
+      if player.trailerCaptions != nil { player.scheduleUpdate() }
       if let id, !player.active.deferredSubtitles.isEmpty {
         if let menu = player.active.registrations.first(where: { $0.value.engineID == id })?.key {
           player.subtitleTrackDidChange(menu, on: engine)
@@ -2363,6 +2447,13 @@ final class AetherPlayer {
   func audioDeliveryDidChange(_ delivery: AudioDelivery) {
     let dropped = delivery == .droppedNoPipeline
     if presentation.hasDroppedAudio != dropped { presentation.hasDroppedAudio = dropped }
+  }
+
+  /// 跳转时画面可能仍停在上一帧，字幕跟随引擎的片源时钟。
+  func sourceTimeDidChange(_ time: Double) {
+    latestSourceTime = time
+    subtitles.update(time: time)
+    trailerCaptions?.update(time: time)
   }
 
   /// 跳转目标照常给进度条。引擎可能先发布 deferred 目标再发「开始」，观看记录从请求发出时就开始等。
@@ -2480,6 +2571,8 @@ final class AetherPlayer {
       active.reloadState = nil
       setSubtitleDelay(reload.subtitleDelay)
       applySubtitle(reload.subtitle, on: engine)
+    } else if trailerCaptions?.usesNative == false {
+      closeSubtitles(on: engine)
     } else if case .automatic = active.subtitleIntent {
       applySubtitle(active.subtitleIntent, on: engine)
     }
@@ -2645,7 +2738,7 @@ final class AetherPlayer {
 
   /// 片源参数和播放状况，界面显示时每秒读一次。没就绪时为 nil：引擎还停在上一条目或正在重建，读数不属于当前画面。
   func readMediaInfo() -> PlaybackMediaInfo? {
-    guard isPlaybackReady else { return nil }
+    guard isPlaybackReady, active.hasVideoRoute, let payload = active.payload else { return nil }
     typealias Info = PlaybackMediaInfo
     var info = Info()
 
@@ -2662,7 +2755,8 @@ final class AetherPlayer {
     info.video.frameRate = Info.frameRate(engine.sourceVideoFrameRate)
     info.video.bitrate = Info.bitrate(Double(engine.sourceVideoBitrate))
     info.video.decoding = Info.decoding(engine.activeVideoDecoder)
-    if case .confirmed(let range) = engine.dynamicRangeState { info.video.output = Info.rangeName(range) }
+    info.video.setDynamicRange(
+      engine.dynamicRangeState, conversion: engine.dolbyVisionConversion, fold: engine.dolbyVisionFoldState)
     info.video.upscale = Info.upscale(
       to: active.isUpscaleDisabled ? nil : engine.activeUpscale?.targetSize, wasDisabled: active.isUpscaleDisabled)
 
@@ -2689,22 +2783,23 @@ final class AetherPlayer {
     info.subtitleTrackCount = subtitleTracks.count
 
     let telemetry = engine.liveTelemetry
-    info.bitrate = Info.bitrate(telemetry?.instantBitrateMbps.map { $0 * 1_000_000 })
+    if active.videoRoute != .audio {
+      info.bitrate = Info.bitrate(telemetry?.instantBitrateMbps.map { $0 * 1_000_000 }) ?? "—"
+      info.droppedFrames = telemetry?.droppedFrameCount.map { "\($0)" } ?? "—"
+    }
     info.buffered = Info.buffered(until: engine.clock.bufferedPosition, from: engine.clock.currentTime)
-    // 自定义读取器的源端字节不进入引擎统计，原生回环仍单独显示 AVPlayer 的本机传输速率。
-    let sample = active.videoReader?.transferSample()
-    let throughput = engine.videoRoute == .software && sample != nil ? sample?.mbps : telemetry?.networkThroughputMbps
     info.setTransfer(
-      route: engine.videoRoute, throughputMbps: throughput,
-      bytesFetched: sample?.bytes ?? telemetry?.demuxerBytesFetched ?? 0, cachedBytes: telemetry?.cachedBytes,
-      hits: telemetry?.softwareCacheSeekHits, misses: telemetry?.softwareCacheSeekMisses)
-    info.droppedFrames = telemetry?.droppedFrameCount.map { "\($0)" }
+      route: active.videoRoute, isNetworkSource: payload.isNetworkSource, transfer: active.transfer,
+      readerBytes: active.readerBytes, cachedBytes: telemetry?.cachedBytes, hits: telemetry?.softwareCacheSeekHits,
+      misses: telemetry?.softwareCacheSeekMisses)
     info.memory = Info.memory(Info.memoryFootprint())
     return info
   }
 
   #if TESTING
     var engineAudioDelayForTesting: Double { engine.audioDelaySeconds }
+    var hasTelemetryForTesting: Bool { engine.liveTelemetry != nil }
+    var sampledSourceBytesForTesting: Int64? { active.transfer.bytesFetched(for: active.videoRoute) }
 
     /// 模拟引擎重建管线时清空激活字幕轨，保留用户的字幕选择。
     func clearEngineSubtitleForTesting() { engine.clearSubtitle() }
@@ -3022,7 +3117,7 @@ enum PlaybackEngineLog {
 
   /// 请求头里带凭据的头（大小写不敏感）。
   nonisolated private static let sensitiveHeaderNames: Set<String> = [
-    "cookie", "authorization", "x-emby-token", "x-mediabrowser-token", "token", "x-api-key", "x-emby-authorization", "x-plex-token",
+    "x-trial-ticket", "cookie", "authorization", "x-emby-token", "x-mediabrowser-token", "token", "x-api-key", "x-emby-authorization", "x-plex-token",
   ]
 
   nonisolated private static func sensitiveHeaderValues(_ headers: [String: String]) -> [String] {

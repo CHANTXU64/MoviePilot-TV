@@ -2,6 +2,16 @@ import Kingfisher
 import SwiftUI
 import UIKit
 
+enum CardImageRetention: String {
+  case transient
+  case episodeShelf
+  case shared
+}
+
+extension EnvironmentValues {
+  @Entry var cardImageRetention: CardImageRetention = .transient
+}
+
 /// 卡片共用的可释放图片 surface。
 ///
 /// `PageImageLifecycle` 会直接调用底层 UIImageView 清图，因此被 NavigationStack 隐藏的页面
@@ -9,6 +19,7 @@ import UIKit
 struct PageManagedImage: View {
   @Environment(\.pageImageLifecycle) private var pageImageLifecycle
   @Environment(\.gridImageDemandContext) private var gridImageDemandContext
+  @Environment(\.cardImageRetention) private var cardImageRetention
   @State private var demandLease = PageImageDemandLease()
 
   let url: URL?
@@ -16,7 +27,11 @@ struct PageManagedImage: View {
   let isEnabled: Bool
   var role: PageImageRole = .content
   let participatesInPageLifecycle: Bool
-  let skipsMemoryCache: Bool
+  /// 主图还没到时，只用当前卡片指定、已在内存里的备用图垫底。
+  var cachedFallbackURL: URL? = nil
+  var cachedFallbackProcessor: (any ImageProcessor)? = nil
+  /// 普通卡片按所在横排的策略复用。大图和播放器显式指定各自的缓存策略。
+  var skipsMemoryCache: Bool? = nil
   var scaleFactor: CGFloat? = nil
   var loadsDiskFileSynchronously = false
   var fadeDuration: TimeInterval = 0.25
@@ -34,7 +49,12 @@ struct PageManagedImage: View {
       isEnabled: isEnabled,
       role: role,
       participatesInPageLifecycle: participatesInPageLifecycle,
-      skipsMemoryCache: skipsMemoryCache,
+      fallback: role == .content ? cachedFallbackURL.flatMap {
+        let fallbackProcessor = cachedFallbackProcessor ?? processor
+        guard $0 != url || fallbackProcessor.identifier != processor.identifier else { return nil }
+        return CardImageFallback(url: $0, processor: fallbackProcessor)
+      } : nil,
+      retention: skipsMemoryCache.map { $0 ? .transient : .shared } ?? cardImageRetention,
       scaleFactor: scaleFactor,
       loadsDiskFileSynchronously: loadsDiskFileSynchronously,
       fadeDuration: fadeDuration,
@@ -49,6 +69,15 @@ struct PageManagedImage: View {
   }
 }
 
+struct CardImageFallback: Equatable {
+  let url: URL
+  let processor: any ImageProcessor
+
+  static func == (lhs: Self, rhs: Self) -> Bool {
+    lhs.url == rhs.url && lhs.processor.identifier == rhs.processor.identifier
+  }
+}
+
 private struct PageManagedImageSurface: UIViewRepresentable {
   typealias UIViewType = UIView
   @EnvironmentObject private var apiService: APIService
@@ -58,7 +87,8 @@ private struct PageManagedImageSurface: UIViewRepresentable {
   let isEnabled: Bool
   let role: PageImageRole
   let participatesInPageLifecycle: Bool
-  let skipsMemoryCache: Bool
+  let fallback: CardImageFallback?
+  let retention: CardImageRetention
   let scaleFactor: CGFloat?
   let loadsDiskFileSynchronously: Bool
   let fadeDuration: TimeInterval
@@ -90,7 +120,8 @@ private struct PageManagedImageSurface: UIViewRepresentable {
       isEnabled: isEnabled,
       role: role,
       participatesInPageLifecycle: participatesInPageLifecycle,
-      skipsMemoryCache: skipsMemoryCache,
+      fallback: fallback,
+      retention: retention,
       loadsDiskFileSynchronously: loadsDiskFileSynchronously,
       fadeDuration: fadeDuration,
       scaleFactor: scaleFactor,
@@ -172,7 +203,7 @@ final class PageImageSlot: PageImageResource, GridImageDemandResource {
   private let url: URL
   private let processor: any ImageProcessor
   let role: PageImageRole
-  private let skipsMemoryCache: Bool
+  private let retention: CardImageRetention
   private let loadsDiskFileSynchronously: Bool
   private let fadeDuration: TimeInterval
   private let scaleFactor: CGFloat?
@@ -198,7 +229,7 @@ final class PageImageSlot: PageImageResource, GridImageDemandResource {
     url: URL,
     processor: any ImageProcessor,
     role: PageImageRole,
-    skipsMemoryCache: Bool,
+    retention: CardImageRetention,
     loadsDiskFileSynchronously: Bool,
     fadeDuration: TimeInterval,
     scaleFactor: CGFloat? = nil,
@@ -212,7 +243,7 @@ final class PageImageSlot: PageImageResource, GridImageDemandResource {
     self.url = url
     self.processor = processor
     self.role = role
-    self.skipsMemoryCache = skipsMemoryCache
+    self.retention = retention
     self.loadsDiskFileSynchronously = loadsDiskFileSynchronously
     self.fadeDuration = fadeDuration
     self.scaleFactor = scaleFactor
@@ -325,6 +356,12 @@ final class PageImageSlot: PageImageResource, GridImageDemandResource {
     gridImageController?.usesFocusWindow == false
   }
 
+  private var episodeShelfPage: PageImageLifecycle? {
+    guard retention == .episodeShelf, role == .content, let service, service.isValid,
+      !service.isLocalMediaArtwork(url) else { return nil }
+    return lifecycle
+  }
+
   private var shouldLoadImage: Bool {
     guard isRequested, pageAllowsImage else { return false }
     // 海报墙的视图回收后，解码图由有容量限制的缓存持有。
@@ -352,8 +389,18 @@ final class PageImageSlot: PageImageResource, GridImageDemandResource {
     if role.isDetailBackdrop, decodedImage == nil {
       renderBackdropPreview()
     }
+    // 先给主图同步命中的机会。共享同一主图的卡片可能有不同的备用图。
+    defer {
+      if shouldLoad, role == .content, decodedImage == nil {
+        for surface in liveDemandingSurfaces { surface.showCachedFallback() }
+      }
+    }
     guard shouldLoad, decodedImage == nil, !isRetrieving, !didFail else { return }
 
+    if let image = episodeShelfPage?.episodeShelfImage(for: key) {
+      acceptRetrievedImage(image, cached: true)
+      return
+    }
     generation &+= 1
     let requestGeneration = generation
     isRetrieving = true
@@ -370,22 +417,25 @@ final class PageImageSlot: PageImageResource, GridImageDemandResource {
     if let scaleFactor {
       options.append(.scaleFactor(scaleFactor))
     }
-    if skipsMemoryCache && !cachesGridImageInMemory {
-      options.append(TransientDecodedImage.skipMemoryCache)
+    if retention != .shared && !cachesGridImageInMemory {
+      options += [TransientDecodedImage.skipMemoryCache, .memoryCacheAccessExtendingExpiration(.none)]
     }
     if loadsDiskFileSynchronously {
       options.append(.loadDiskFileSynchronously)
     }
 
+    // 卡片命中内存时在本次 UIView 更新中装图。读盘和下载仍由 Kingfisher 在后台完成。
+    options.append(.callbackQueue(role == .content ? .mainCurrentOrAsync : .mainAsync))
     downloadTask = KingfisherManager.shared.retrieveImage(
       with: service.imageSource(for: url),
       options: options
     ) { [weak self] result in
-      Task { @MainActor [weak self] in
+      MainActor.assumeIsolated {
         guard let self, requestGeneration == self.generation else { return }
         switch result {
         case .success(let value):
-          self.acceptRetrievedImage(value.image, fromMemoryCache: value.cacheType == .memory)
+          self.episodeShelfPage?.rememberEpisodeShelfImage(value.image, for: self.key)
+          self.acceptRetrievedImage(value.image, cached: value.cacheType.cached)
         case .failure:
           self.acceptRetrievalFailure()
         }
@@ -394,7 +444,7 @@ final class PageImageSlot: PageImageResource, GridImageDemandResource {
   }
 
   /// 接收一次有效解码结果。下载回调与状态机测试共用同一生产转换入口。
-  func acceptRetrievedImage(_ image: UIImage, fromMemoryCache: Bool = false) {
+  func acceptRetrievedImage(_ image: UIImage, cached: Bool = false) {
     downloadTask = nil
     isRetrieving = false
     didFail = false
@@ -404,15 +454,15 @@ final class PageImageSlot: PageImageResource, GridImageDemandResource {
     let preview = role.isDetailBackdrop ? lifecycle?.backdropPreview(for: key) : nil
     // 每次解码都按这张图重做缩略图；上面已经拿到正在显示的旧缩略图，下面仍从它淡入新原图。
     prepareBackdropPreviewIfNeeded(from: image, refreshesSameKey: true)
-    let defaultFadeDuration = cachesGridImageInMemory && fromMemoryCache ? 0 : fadeDuration
+    let cachedCard = role == .content && cached
     let imageFadeDuration: TimeInterval
     if role.isDetailBackdrop, let lifecycle {
       imageFadeDuration = MediaDetailBackgroundPresentation.backdropInstallFadeDuration(
-        defaultFadeDuration: defaultFadeDuration,
+        defaultFadeDuration: fadeDuration,
         presentation: lifecycle.detailBackdropPresentation
       )
     } else {
-      imageFadeDuration = defaultFadeDuration
+      imageFadeDuration = cachedCard ? 0 : fadeDuration
     }
     for surface in liveDemandingSurfaces {
       if let preview, surface.image === preview {
@@ -420,7 +470,11 @@ final class PageImageSlot: PageImageResource, GridImageDemandResource {
       } else {
         surface.install(image, fadeDuration: imageFadeDuration)
       }
-      surface.notifySuccess(for: key)
+      if cachedCard {
+        scheduleNotifySuccess(on: surface, generation: generation)
+      } else {
+        surface.notifySuccess(for: key)
+      }
     }
   }
 
@@ -436,7 +490,9 @@ final class PageImageSlot: PageImageResource, GridImageDemandResource {
     isRetrieving = false
     guard shouldLoadImage else { return }
     didFail = true
-    notifyFailureOnSurfaces()
+    for surface in liveDemandingSurfaces {
+      scheduleNotifyFailure(on: surface, generation: generation)
+    }
   }
 
   /// 详情背景的缩略图：长边 320 像素并模糊过，放大到全屏也只是柔和的模糊背景，不会像马赛克。
@@ -459,12 +515,6 @@ final class PageImageSlot: PageImageResource, GridImageDemandResource {
       } else {
         surface.clearRenderedImage()
       }
-    }
-  }
-
-  private func notifyFailureOnSurfaces() {
-    for surface in liveDemandingSurfaces {
-      surface.notifyFailure(for: key)
     }
   }
 
@@ -582,6 +632,7 @@ final class PageManagedImageView: UIImageView {
   private weak var lifecycle: PageImageLifecycle?
   private var slot: PageImageSlot?
   private weak var demandLease: PageImageDemandLease?
+  private var fallback: CardImageFallback?
   private var successHandler: (() -> Void)?
   private var failureHandler: (() -> Void)?
   private(set) var lastInstallFadeDuration: TimeInterval?
@@ -601,7 +652,8 @@ final class PageManagedImageView: UIImageView {
     isEnabled: Bool,
     role: PageImageRole,
     participatesInPageLifecycle: Bool,
-    skipsMemoryCache: Bool,
+    fallback: CardImageFallback? = nil,
+    retention: CardImageRetention,
     loadsDiskFileSynchronously: Bool,
     fadeDuration: TimeInterval,
     scaleFactor: CGFloat? = nil,
@@ -613,6 +665,11 @@ final class PageManagedImageView: UIImageView {
   ) {
     successHandler = onSuccess
     failureHandler = onFailure
+    let fallback = role == .content ? fallback : nil
+    if self.fallback != fallback {
+      if self.fallback != nil, slot?.decodedImage == nil { clearRenderedImage() }
+      self.fallback = fallback
+    }
     let managedLifecycle = participatesInPageLifecycle ? lifecycle : nil
     let managedGridContext = participatesInPageLifecycle ? gridImageDemandContext : nil
     guard let url else {
@@ -627,7 +684,7 @@ final class PageManagedImageView: UIImageView {
 
     let key = Self.slotKey(
       url: url, processor: processor, role: role, gridImageDemandContext: managedGridContext,
-      loadsDiskFileSynchronously: loadsDiskFileSynchronously, skipsMemoryCache: skipsMemoryCache,
+      loadsDiskFileSynchronously: loadsDiskFileSynchronously, retention: retention,
       fadeDuration: fadeDuration, scaleFactor: scaleFactor, apiService: apiService
     )
 
@@ -645,7 +702,7 @@ final class PageManagedImageView: UIImageView {
           url: url,
           processor: processor,
           role: role,
-          skipsMemoryCache: skipsMemoryCache,
+          retention: retention,
           loadsDiskFileSynchronously: loadsDiskFileSynchronously,
           fadeDuration: fadeDuration,
           scaleFactor: scaleFactor,
@@ -658,7 +715,7 @@ final class PageManagedImageView: UIImageView {
         url: url,
         processor: processor,
         role: role,
-        skipsMemoryCache: skipsMemoryCache,
+        retention: retention,
         loadsDiskFileSynchronously: loadsDiskFileSynchronously,
         fadeDuration: fadeDuration,
         scaleFactor: scaleFactor, apiService: apiService
@@ -681,7 +738,7 @@ final class PageManagedImageView: UIImageView {
     role: PageImageRole,
     gridImageDemandContext: GridImageDemandContext? = nil,
     loadsDiskFileSynchronously: Bool = false,
-    skipsMemoryCache: Bool,
+    retention: CardImageRetention,
     fadeDuration: TimeInterval,
     scaleFactor: CGFloat?, apiService: APIService
   ) -> String {
@@ -690,7 +747,7 @@ final class PageManagedImageView: UIImageView {
       "grid:\($0.listIdentity.id.uuidString):\($0.listIdentity.generation):\($0.itemID):\($0.itemIndex)"
     } ?? "grid:none"
     let scaleKey = scaleFactor.map { "\($0)" } ?? "default"
-    return "\(source.configuration)|\(source.cacheKey)|\(processor.identifier)|\(role.rawValue)|\(gridKey)|disk:\(loadsDiskFileSynchronously)|skip:\(skipsMemoryCache)|fade:\(fadeDuration)|scale:\(scaleKey)"
+    return "\(source.configuration)|\(source.cacheKey)|\(processor.identifier)|\(role.rawValue)|\(gridKey)|disk:\(loadsDiskFileSynchronously)|retention:\(retention.rawValue)|fade:\(fadeDuration)|scale:\(scaleKey)"
   }
 
   func detach() {
@@ -698,6 +755,7 @@ final class PageManagedImageView: UIImageView {
     slot = nil
     lifecycle = nil
     demandLease = nil
+    fallback = nil
     successHandler = nil
     failureHandler = nil
     clearRenderedImage()
@@ -728,6 +786,17 @@ final class PageManagedImageView: UIImageView {
         self.updatePlayback()
       }
     )
+  }
+
+  /// 备用图不完成主图请求，不触发成功回调，也不启动主图的动图播放。
+  fileprivate func showCachedFallback() {
+    guard image == nil, let fallback, apiService.isValid, !apiService.isLocalMediaArtwork(fallback.url),
+      let cached = KingfisherManager.shared.cache.retrieveImageInMemoryCache(
+        forKey: apiService.imageSource(for: fallback.url).cacheKey,
+        options: [.processor(fallback.processor), .memoryCacheAccessExtendingExpiration(.none)])
+    else { return }
+    lastInstallFadeDuration = 0
+    image = cached
   }
 
   fileprivate func clearRenderedImage() {

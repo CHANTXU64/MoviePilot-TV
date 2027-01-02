@@ -4,6 +4,8 @@ enum ImageLoadWindow {
   enum HorizontalCardKind {
     case media
     case person
+    /// 搜索最佳结果每列有一到两张卡，一屏能看到四列。
+    case bestResultColumn
     /// 单集剧照卡较宽，一屏只放 4 张。
     case episode
   }
@@ -30,6 +32,8 @@ enum ImageLoadWindow {
       radius = mediaHorizontalRadius
     case .person:
       radius = personHorizontalRadius
+    case .bestResultColumn:
+      radius = 3
     case .episode:
       radius = episodeHorizontalRadius
     }

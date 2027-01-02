@@ -1738,7 +1738,7 @@ final class HomeContinueWatchingRowTests: XCTestCase {
   /// 刷新信号的接线（源码守卫，不代表真机验收）：数据刷新等进度写回完成，焦点恢复仍用播放器刚关那个信号。
   func testContinueWatchingRefreshWaitsForProgressWriteBackInSource() throws {
     let source = try Self.homeViewSource()
-    let rowStart = try XCTUnwrap(source.range(of: "private struct MediaSectionView"))
+    let rowStart = try XCTUnwrap(source.range(of: "struct MediaSectionView:"))
     let page = String(source[..<rowStart.lowerBound])
     let row = String(source[rowStart.lowerBound...])
 

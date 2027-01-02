@@ -55,7 +55,7 @@ final class GridImageLifecycleControllerTests: XCTestCase {
     controller.setUsesFocusWindow(false)
     let slot = PageImageSlot(
       key: cacheKey, url: url, processor: processor, role: .content,
-      skipsMemoryCache: true, loadsDiskFileSynchronously: false, fadeDuration: 0,
+      retention: .transient, loadsDiskFileSynchronously: false, fadeDuration: 0,
       apiService: fixtureClient
     )
     slot.setGridImageDemandContext(
@@ -558,7 +558,7 @@ final class GridImageLifecycleControllerTests: XCTestCase {
       url: URL(string: "https://example.invalid/\(key).jpg")!,
       processor: DownsamplingImageProcessor(size: CGSize(width: 100, height: 150)),
       role: .content,
-      skipsMemoryCache: true,
+      retention: .transient,
       loadsDiskFileSynchronously: false,
       fadeDuration: 0,
       performsImageRetrieval: false,

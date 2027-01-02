@@ -414,7 +414,7 @@ private struct EpisodeBrowser: View {
   /// 本行要停的那一集（提示指向的、在当前显示的季里的那一集）。
   private var hintedEpisode: MoviePilotEpisode? {
     guard groupID == nil, let hint = appliedHint, hint.season == seasonNumber,
-      case .loaded(let episodes) = group.episodeStates[hint.season]
+      case .loaded(let episodes) = displayState(for: hint.season)
     else { return nil }
     return hint.episode(in: episodes)
   }
@@ -434,6 +434,20 @@ private struct EpisodeBrowser: View {
     case status(ShelfStatusCard.Status, retry: (() -> Void)?)
   }
 
+  /// 切组的第一帧早于加载任务。仅用同组、同季的有效缓存布置卡片和续播锚点。
+  private func displayState(for season: Int) -> EpisodeLoadState<[MoviePilotEpisode]>? {
+    let state = group.episodeStates[season]
+    switch state {
+    case .loaded, .failed: return state
+    case .loading, nil:
+      guard allowsRequests, apiService.isSessionUnchanged(from: catalog.owner),
+        group.episodeRetries[season, default: 0] == 0,
+        let cached = apiService.cachedTmdbEpisodes(tmdbID: tmdbID, season: season, episodeGroup: groupID)
+      else { return state }
+      return .loaded(MoviePilotEpisode.list(cached, season: season))
+    }
+  }
+
   private var rowContent: RowContent {
     guard let seasonNumber else {
       switch group.seasonLoad {
@@ -446,7 +460,7 @@ private struct EpisodeBrowser: View {
       }
     }
     let retry = { group.episodeRetries[seasonNumber, default: 0] += 1 }
-    switch group.episodeStates[seasonNumber] {
+    switch displayState(for: seasonNumber) {
     case .loaded(let episodes) where !episodes.isEmpty:
       return .episodes(episodes)
     case .loaded:
@@ -978,6 +992,8 @@ private struct EpisodeBrowser: View {
     let entry = entry(for: episode)
     if let disc = gapDisc(episode, entry: entry) {
       play(episode, accepting: .confirmedOnly, disc: disc)
+    } else if case .stream(let id) = entry?.primaryAction {
+      presentStream(episode, id: id)
     } else if entry?.primaryAction == .play {
       play(episode, accepting: .confirmedOnly)
     } else {
@@ -993,6 +1009,7 @@ private struct EpisodeBrowser: View {
       return
     }
     switch entry?.playPauseAction {
+    case .stream(let id): presentStream(episode, id: id)
     case .play: play(episode, accepting: .confirmedOnly)
     case .openPanel: presentEpisode(episode)
     case .explain(let message): notificationManager.show(message: message, type: .info)
@@ -1013,6 +1030,9 @@ private struct EpisodeBrowser: View {
         play(episode, accepting: acceptance, choice: choice)
       }
       panelEpisode = nil
+    case .stream(let id):
+      afterPanelDismiss = { presentStream(episode, id: id) }
+      panelEpisode = nil
     case .startTrial:
       // 进度显示在卡片正中，不用开着面板等：关掉面板，焦点回到这张卡。
       panelEpisode = nil
@@ -1024,6 +1044,16 @@ private struct EpisodeBrowser: View {
       retryAvailability(season: episode.seasonNumber)
     case .trialUnavailable: break
     }
+  }
+
+  private func presentStream(_ episode: MoviePilotEpisode, id: UUID) {
+    guard allowsRequests, entry(for: episode)?.primaryAction == .stream(id),
+      let key = trialKey(for: episode), let offer = trial.streamOffer(key), offer.id == id,
+      apiService.isSessionUnchanged(from: offer.snapshot) else { return }
+    let coordinator = apiService.sessionScope.playbackCoordinator
+    playbackFocusHandoff.play(
+      returningTo: .episode(ownerID: focusOwnerID, seriesID: tmdbID, id: episode.id), on: coordinator
+    ) { coordinator.playTrial(offer) }
   }
 
   private func runAfterPanelDismiss() {

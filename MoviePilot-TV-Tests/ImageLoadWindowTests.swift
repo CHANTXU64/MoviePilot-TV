@@ -195,7 +195,7 @@ final class ImageLoadWindowTests: XCTestCase {
       url: URL(string: "https://example.com/poster.jpg")!,
       processor: DownsamplingImageProcessor(size: CGSize(width: 100, height: 150)),
       role: .content,
-      skipsMemoryCache: true,
+      retention: .transient,
       loadsDiskFileSynchronously: false,
       fadeDuration: 0,
       performsImageRetrieval: false,
@@ -225,7 +225,7 @@ final class ImageLoadWindowTests: XCTestCase {
         url: URL(string: "https://example.invalid/lease.jpg")!,
         processor: DownsamplingImageProcessor(size: CGSize(width: 100, height: 150)),
         role: .content,
-        skipsMemoryCache: true,
+        retention: .transient,
         loadsDiskFileSynchronously: false,
         fadeDuration: 0,
         performsImageRetrieval: false,
@@ -283,7 +283,7 @@ final class ImageLoadWindowTests: XCTestCase {
       url: URL(string: "https://example.invalid/shared.jpg")!,
       processor: DownsamplingImageProcessor(size: CGSize(width: 100, height: 150)),
       role: .content,
-      skipsMemoryCache: true,
+      retention: .transient,
       loadsDiskFileSynchronously: false,
       fadeDuration: 0,
       performsImageRetrieval: false,
@@ -313,13 +313,75 @@ final class ImageLoadWindowTests: XCTestCase {
     secondLease.cancel()
   }
 
+  func testCardInstallsMemoryHitBeforeConfigureReturnsAndDefersCallbacks() async throws {
+    let url = try XCTUnwrap(URL(string: "https://example.invalid/\(UUID()).jpg"))
+    let processor = MediaCard.posterProcessor(for: MediaCard.defaultPosterSize)
+    let key = fixtureClient.imageSource(for: url).cacheKey
+    let cache = KingfisherManager.shared.cache
+    let image = try XCTUnwrap(UIImage(systemName: "film"))
+    try await cache.store(image, forKey: key, processorIdentifier: processor.identifier, toDisk: false)
+    defer { cache.removeImage(forKey: key, processorIdentifier: processor.identifier, fromDisk: false) }
+    let surface = PageManagedImageView(apiService: fixtureClient)
+    let demand = PageImageDemandLease()
+    var successes = 0
+    func configure(_ enabled: Bool) {
+      surface.configure(
+        url: url, processor: processor, isEnabled: enabled, role: .content,
+        participatesInPageLifecycle: true, retention: .transient, loadsDiskFileSynchronously: false,
+        fadeDuration: 0.25, onSuccess: { successes += 1 }, onFailure: { XCTFail("缓存读取失败") },
+        lifecycle: nil, gridImageDemandContext: nil, demandLease: demand)
+    }
+    configure(true)
+    XCTAssertTrue(surface.image === image)
+    XCTAssertEqual(surface.lastInstallFadeDuration, 0)
+    configure(false)
+    XCTAssertNil(surface.image)
+    configure(true)
+    XCTAssertTrue(surface.image === image)
+    XCTAssertEqual(surface.lastInstallFadeDuration, 0)
+    XCTAssertEqual(successes, 0)
+    for _ in 0..<50 where successes == 0 { try await Task.sleep(for: .milliseconds(5)) }
+    XCTAssertEqual(successes, 1, "只通知仍在显示的那次请求")
+    surface.detach()
+    demand.cancel()
+  }
+
+  func testCardInstallsDiskHitWithoutFadeAndDoesNotRetainTransientImage() async throws {
+    let url = try XCTUnwrap(URL(string: "https://example.invalid/\(UUID()).jpg"))
+    let processor = DownsamplingImageProcessor(size: EpisodeCardLayout.stillSize)
+    let key = fixtureClient.imageSource(for: url).cacheKey
+    let cache = KingfisherManager.shared.cache
+    let image = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 36)).image { context in
+      UIColor.blue.setFill()
+      context.fill(CGRect(x: 0, y: 0, width: 64, height: 36))
+    }
+    try await cache.store(image, forKey: key, processorIdentifier: processor.identifier)
+    defer { cache.removeImage(forKey: key, processorIdentifier: processor.identifier) }
+    try await cache.removeImage(forKey: key, processorIdentifier: processor.identifier, fromDisk: false)
+    let surface = PageManagedImageView(apiService: fixtureClient)
+    let demand = PageImageDemandLease()
+    let installed = expectation(description: "从磁盘恢复剧照")
+    surface.configure(
+      url: url, processor: processor, isEnabled: true, role: .content,
+      participatesInPageLifecycle: true, retention: .transient, loadsDiskFileSynchronously: false,
+      fadeDuration: 0.25, onSuccess: { installed.fulfill() }, onFailure: { XCTFail("缓存读取失败") },
+      lifecycle: nil, gridImageDemandContext: nil, demandLease: demand)
+    XCTAssertNil(surface.image, "不能在主线程同步读盘")
+    await fulfillment(of: [installed], timeout: 3)
+    XCTAssertNotNil(surface.image)
+    XCTAssertEqual(surface.lastInstallFadeDuration, 0)
+    XCTAssertEqual(cache.imageCachedType(forKey: key, processorIdentifier: processor.identifier), .disk)
+    surface.detach()
+    demand.cancel()
+  }
+
   func testSharedSlotRestoresDecodedImageWhenDisabledDemandIsReenabled() throws {
     let slot = PageImageSlot(
       key: "shared-restore",
       url: URL(string: "https://example.invalid/shared-restore.jpg")!,
       processor: DownsamplingImageProcessor(size: CGSize(width: 100, height: 150)),
       role: .content,
-      skipsMemoryCache: true,
+      retention: .transient,
       loadsDiskFileSynchronously: false,
       fadeDuration: 0.25,
       performsImageRetrieval: false,
@@ -362,7 +424,7 @@ final class ImageLoadWindowTests: XCTestCase {
       url: URL(string: "https://example.invalid/\(UUID().uuidString).jpg")!,
       processor: DownsamplingImageProcessor(size: CGSize(width: 100, height: 150)),
       role: .content,
-      skipsMemoryCache: true,
+      retention: .transient,
       loadsDiskFileSynchronously: false,
       fadeDuration: 0,
       performsImageRetrieval: false,
@@ -917,6 +979,47 @@ final class ImageLoadWindowTests: XCTestCase {
     XCTAssertEqual(surface.lastInstallFadeDuration, 0, "从第二页恢复时直接铺满大图，由外层整体淡入，不透出底层占位")
   }
 
+  func testChangingCardFallbackDoesNotClearOrReinstallBackdropPreview() throws {
+    let coordinator = ImageNavigationCoordinator(apiService: .detailTestingInstance())
+    coordinator.setStackForeground(true)
+    defer { coordinator.retire() }
+    let lifecycle = coordinator.lifecycle(for: coordinator.push(resourceRequest("detail")))
+    lifecycle.setDetailBackdropVisible(true)
+    let url = try XCTUnwrap(URL(string: "https://example.invalid/background"))
+    let processor = DownsamplingImageProcessor(size: CGSize(width: 1280, height: 720))
+    let key = PageManagedImageView.slotKey(
+      url: url, processor: processor, role: .detailBackdrop, retention: .transient,
+      fadeDuration: 0, scaleFactor: nil, apiService: fixtureClient)
+    let slot = lifecycle.retainedImageResource(for: key) {
+      PageImageSlot(
+        key: key, url: url, processor: processor, role: .detailBackdrop, retention: .transient,
+        loadsDiskFileSynchronously: false, fadeDuration: 0, performsImageRetrieval: false,
+        lifecycle: lifecycle, apiService: fixtureClient)
+    }
+    let preview = try XCTUnwrap(UIImage(systemName: "film"))
+    lifecycle.prepareBackdropPreview(for: key, role: .detailBackdrop) { preview }
+    let surface = PageManagedImageView(apiService: fixtureClient)
+    let demand = PageImageDemandLease()
+    defer { surface.detach(); demand.cancel() }
+    func configure(_ path: String) {
+      surface.configure(
+        url: url, processor: processor, isEnabled: true, role: .detailBackdrop, participatesInPageLifecycle: true,
+        fallback: CardImageFallback(url: url.appendingPathComponent(path), processor: processor),
+        retention: .transient, loadsDiskFileSynchronously: false, fadeDuration: 0, onSuccess: nil, onFailure: nil,
+        lifecycle: lifecycle, gridImageDemandContext: nil, demandLease: demand)
+    }
+    configure("a")
+    XCTAssertTrue(surface.image === preview)
+    // 清图再装回同一张图也会打断原有的图层动画。
+    let animation = CABasicAnimation(keyPath: "opacity")
+    animation.duration = 2
+    surface.layer.add(animation, forKey: "preview")
+    configure("b")
+    XCTAssertTrue(surface.image === preview)
+    XCTAssertNotNil(surface.layer.animation(forKey: "preview"))
+    XCTAssertEqual(slot.retrievalStartCount, 1)
+  }
+
   func testReattachingSurfaceToLoadedOrFailedBackdropSlotDeliversCallbacks() async throws {
     let coordinator = ImageNavigationCoordinator(apiService: .detailTestingInstance())
     coordinator.setStackForeground(true)
@@ -931,12 +1034,12 @@ final class ImageLoadWindowTests: XCTestCase {
 
     let slotKey = PageManagedImageView.slotKey(
       url: url, processor: processor, role: .detailBackdrop,
-      skipsMemoryCache: true, fadeDuration: DetailPageBackground.heroBackdropFadeDuration, scaleFactor: nil,
+      retention: .transient, fadeDuration: DetailPageBackground.heroBackdropFadeDuration, scaleFactor: nil,
       apiService: fixtureClient)
     let slot = lifecycle.retainedImageResource(for: slotKey) {
       PageImageSlot(
         key: slotKey, url: url, processor: processor, role: .detailBackdrop,
-        skipsMemoryCache: true, loadsDiskFileSynchronously: false,
+        retention: .transient, loadsDiskFileSynchronously: false,
         fadeDuration: DetailPageBackground.heroBackdropFadeDuration,
         performsImageRetrieval: false, lifecycle: lifecycle,
         apiService: fixtureClient)
@@ -946,7 +1049,7 @@ final class ImageLoadWindowTests: XCTestCase {
     let initialSurface = PageManagedImageView(apiService: fixtureClient)
     initialSurface.configure(
       url: url, processor: processor, isEnabled: true, role: .detailBackdrop,
-      participatesInPageLifecycle: true, skipsMemoryCache: true, loadsDiskFileSynchronously: false,
+      participatesInPageLifecycle: true, retention: .transient, loadsDiskFileSynchronously: false,
       fadeDuration: DetailPageBackground.heroBackdropFadeDuration,
       onSuccess: { lifecycle.detailBackdropDidDisplay(for: request.backdrop) },
       onFailure: { lifecycle.detailBackdropDidFail(for: request.backdrop) },
@@ -969,7 +1072,7 @@ final class ImageLoadWindowTests: XCTestCase {
     let reattachedSurface = PageManagedImageView(apiService: fixtureClient)
     reattachedSurface.configure(
       url: url, processor: processor, isEnabled: true, role: .detailBackdrop,
-      participatesInPageLifecycle: true, skipsMemoryCache: true, loadsDiskFileSynchronously: false,
+      participatesInPageLifecycle: true, retention: .transient, loadsDiskFileSynchronously: false,
       fadeDuration: DetailPageBackground.heroBackdropFadeDuration,
       onSuccess: {
         lifecycle.detailBackdropDidDisplay(for: request.backdrop)
@@ -993,7 +1096,7 @@ final class ImageLoadWindowTests: XCTestCase {
     let fallbackSurface = PageManagedImageView(apiService: fixtureClient)
     fallbackSurface.configure(
       url: url, processor: processor, isEnabled: true, role: .detailBackdrop,
-      participatesInPageLifecycle: true, skipsMemoryCache: true, loadsDiskFileSynchronously: false,
+      participatesInPageLifecycle: true, retention: .transient, loadsDiskFileSynchronously: false,
       fadeDuration: DetailPageBackground.heroBackdropFadeDuration,
       onSuccess: { XCTFail("失败复装不应触发成功回调") },
       onFailure: {
@@ -1013,7 +1116,7 @@ final class ImageLoadWindowTests: XCTestCase {
     let canceledSurface = PageManagedImageView(apiService: fixtureClient)
     canceledSurface.configure(
       url: url, processor: processor, isEnabled: true, role: .detailBackdrop,
-      participatesInPageLifecycle: true, skipsMemoryCache: true, loadsDiskFileSynchronously: false,
+      participatesInPageLifecycle: true, retention: .transient, loadsDiskFileSynchronously: false,
       fadeDuration: DetailPageBackground.heroBackdropFadeDuration,
       onSuccess: { staleNotified = true },
       onFailure: nil,
@@ -1134,7 +1237,7 @@ final class ImageLoadWindowTests: XCTestCase {
         url: URL(string: "https://example.invalid/\(key).jpg")!,
         processor: DownsamplingImageProcessor(size: CGSize(width: 100, height: 150)),
         role: role,
-        skipsMemoryCache: true,
+        retention: .transient,
         loadsDiskFileSynchronously: false,
         fadeDuration: fadeDuration,
         performsImageRetrieval: false,

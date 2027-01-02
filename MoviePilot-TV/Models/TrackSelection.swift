@@ -295,7 +295,7 @@ nonisolated struct TrackSelectionPolicy: Sendable {
     languageMatchRank(language, for: preferred) != nil
   }
 
-  private static func languageMatchRank(
+  static func languageMatchRank(
     _ tag: String?, for preferred: String, includesCantoneseInChinese: Bool = false
   ) -> Int? {
     guard let tag else { return nil }

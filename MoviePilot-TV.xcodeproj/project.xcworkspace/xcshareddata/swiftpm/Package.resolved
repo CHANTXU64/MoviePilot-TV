@@ -6,8 +6,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/superuser404notfound/AetherEngine",
       "state" : {
-        "revision" : "ce54e63fe1f8ac9b57044c18e47682ed03d74140",
-        "version" : "8.0.0"
+        "revision" : "ddfce11ee70606580a7e2987689367cb7fe36218",
+        "version" : "8.1.0"
       }
     },
     {

@@ -1,3 +1,4 @@
+import struct AetherEngine.LoadOptions
 import Combine
 import Observation
 import SwiftUI
@@ -3616,6 +3617,23 @@ extension AccountSwitchingTests {
     XCTAssertEqual(result, sample.subdata(in: offset..<(offset + 188)), "\(String(describing: directory.failure.error))")
   }
 
+  func testNetworkReadAheadForMoviePilotDiscDirectory() async throws {
+    let manager = launch()
+    defer { manager.current.invalidate() }
+    let disc = try await playableMemberDisc(manager)
+    defer { disc.revoke() }
+    let payload = PlaybackPayload(media: .discDirectory(disc), origin: .library(container: "bluray"))
+    XCTAssertNil(payload.url)
+    XCTAssertTrue(payload.isNetworkSource)
+    for (setting, expected): (PlaybackTuning.ReadAhead, Int?) in [(.automatic, nil), (.tenMinutes, 150)] {
+      let options = AetherPlayer.makeLoadOptions(payload: payload, preferences: .init(), matchContentEnabled: false,
+        tuning: .init(readAhead: setting))
+      XCTAssertEqual(options.forwardBufferSegments, expected)
+      XCTAssertTrue(options.vodStartsPromptly)
+      XCTAssertNil(options.sessionCacheByteBudget)
+    }
+  }
+
   func testMemberDiscFullWindowContinuesWithOneValidationAndSeekChecksAgain() async throws {
     let manager = launch()
     defer { manager.current.invalidate() }
@@ -4392,6 +4410,64 @@ extension AccountSwitchingTests {
     await save.value
     let calls = await stub.calls(under: path)
     XCTAssertEqual(calls, ["GET /api/v1" + path])
+  }
+
+  func testDelegatedEpisodeSwitchAfterKeyRotationKeepsManualMarkWaitingForRetry() async throws {
+    let manager = launch()
+    try login(manager, id: 1)
+    try login(manager, id: 2, name: "viewer")
+    let transport = await familySession()
+    let api = manager.current
+    let coordinator = PlaybackCoordinator(apiService: api, mediaServerSession: transport, isEnabledInSettings: { true })
+    defer { coordinator.tearDown(); api.invalidate() }
+    let catalog = try await coordinator.playbackServerCatalog()
+    let target = try XCTUnwrap(catalog.playableServer(named: "Living"))
+    XCTAssertEqual(target.access, .embyDirect)
+    for number in 1...2 {
+      await stub.respond("/Users/personal/Items/e\(number)", json:
+        #"{"Id":"e\#(number)","Type":"Episode","ParentIndexNumber":1,"IndexNumber":\#(number),"UserData":{"Played":false}}"#)
+      await stub.respond("/Items/e\(number)/PlaybackInfo", json:
+        #"{"PlaySessionId":"ps\#(number)","MediaSources":[{"Id":"v\#(number)","Container":"mkv","Protocol":"File","RunTimeTicks":36000000000}]}"#)
+    }
+    await stub.respond("/Sessions/Playing")
+    await stub.respond("/Sessions/Playing/Stopped")
+    coordinator.play(.serverItem(serverName: target.name, itemID: "e1", destination: target.destination))
+    await coordinator.resolvingTask?.value
+    let session = try XCTUnwrap(coordinator.session, coordinator.failure?.message ?? "未能起播")
+    let original = session.connection
+    XCTAssertEqual(original.delegatedAuthorization?.destination, target.destination)
+    let config = #"{"host":"\#(server)/api/v1","apikey":"rotated","username":"Admin"}"#
+    await stub.respond("/system/setting/MediaServers",
+      json: #"{"data":{"value":[{"name":"Living","type":"emby","enabled":true,"config":\#(config)}]}}"#)
+    let refreshed = try await coordinator.playbackServerCatalog(forceRefresh: true)
+    XCTAssertEqual(refreshed.playableServer(named: target.name)?.destination, target.destination)
+    coordinator.switchItem(.item("e2", sourceID: nil, position: 0, episode: nil), in: session) { _ in }
+    await coordinator.switchTaskForTesting?.value
+    XCTAssertEqual(session.item.id, "e2")
+    XCTAssertNotEqual(session.connection.cacheIdentity, original.cacheIdentity)
+    XCTAssertEqual(session.connection.delegatedAuthorization?.destination, target.destination)
+    XCTAssertEqual(session.connection.reportingIdentity, original.reportingIdentity)
+    session.itemDidLoadForTesting()
+    session.handle(.positionConfirmed(60, isPlaying: true), generation: session.makePlayer().generation)
+    let reporter = coordinator.reporterForTesting
+    await reporter.waitForQueued()
+    let path = "/Users/personal/Items/e2/UserData"
+    await stub.respond(path, status: URLError.Code.cannotConnectToHost.rawValue)
+    await stub.holdNext(path)
+    coordinator.endSession(session)
+    await stub.waitForRequest(path: "/api/v1" + path)
+    await stub.respond(path)
+    await stub.resumeHeld(holdingNext: path)
+    await stub.waitForRequest(path: "/api/v1" + path, count: 2)
+    XCTAssertTrue(reporter.hasReports(for: target.destination))
+    XCTAssertThrowsError(try coordinator.beginWatchMark(.unknown, on: target.destination))
+    await stub.resumeHeld()
+    await coordinator.waitForReports(beforeMarking: target.destination)
+    XCTAssertFalse(reporter.hasReports(for: target.destination))
+    let mark = try coordinator.beginWatchMark(.unknown, on: target.destination)
+    coordinator.finishWatchMark(mark)
+    let writes = await stub.calls(under: path)
+    XCTAssertEqual(writes.count, 2)
   }
 
   func testDirectProgressSurvivesAdminRenewalButStopsOnDemotion() async throws {

@@ -481,36 +481,68 @@ struct EmbyServerConnection: MediaServerConnection, MediaLibraryManaging {
       }
     }
     if let progress = ending.progress {
-      await saveProgress(ending.stream, progress: progress)
+      await save(ending.stream, progress: progress, ending: ending)
     }
   }
 
   func saveProgress(_ stream: PreparedStream, progress: WatchProgress, tracks: PlaybackTrackIndices = .init()) async {
-    guard usesUserData, stream.capabilities.contains(.writesProgress) else { return }
-    do {
-      try await writeProgress(progress)
-    } catch {
-      Logger.warning("[Playback] 保存观看进度：\(error.localizedDescription)")
-    }
+    await save(stream, progress: progress, ending: nil)
   }
 
-  /// 写回前重新读取单条条目的用户数据，只改续播位置、已看完和最后播放时间：开播时的条目可能来自剧集列表，
-  /// Emby 列表里的 `PlayCount` 恒为 0（最后播放时间也要点名才给），整份写回会把真实播放次数改成 0。
-  /// 读不到用户数据就不写，不用残缺对象覆盖收藏等字段。
-  private func writeProgress(_ progress: WatchProgress) async throws {
-    try await perform(.saveProgress) {
-      guard let item = try await client.item(id: progress.itemID, userID: userID),
-        var userData = item.userData
-      else {
-        Logger.warning("[Playback] 读不到条目的用户数据，未保存观看进度")
-        return
+  /// 列表中的 PlayCount 可能恒为 0，写回时从单条详情保留真实播放次数和收藏等字段。
+  private func save(_ stream: PreparedStream, progress: WatchProgress, ending: PlaybackEnd?) async {
+    guard usesUserData, stream.capabilities.contains(.writesProgress) else { return }
+    do {
+      try await perform(.saveProgress) {
+        // 首次读取失败时没有可比较的基准。只有写请求未建连，才重读并核对观看状态。
+        func snapshot() async throws -> (EmbyItem, [String: JSONValue])? {
+          guard let item = try await client.checkedItem(id: progress.itemID, userID: userID) else {
+            Logger.warning("[Playback] Emby 返回的条目编号不符，未保存观看进度")
+            return nil
+          }
+          guard let data = item.userData else {
+            Logger.warning("[Playback] Emby 条目缺少用户数据，未保存观看进度")
+            return nil
+          }
+          return (item, data)
+        }
+        guard let (_, original) = try await snapshot() else { return }
+        try await PlaybackEnd.write(ending: ending) { retry in
+          var data = original
+          if retry {
+            try validateForReading()
+            guard let (item, latest) = try await snapshot() else { return }
+            try ending?.checkRetry()
+            guard item.lastPlayedAt.map({ $0 <= progress.playedAt }) ?? true,
+              ["PlaybackPositionTicks", "Played", "LastPlayedDate", "PlayCount"].allSatisfy({ original[$0] == latest[$0] })
+            else {
+              Logger.info("[Playback] Emby 观看状态已更新，跳过进度补发")
+              return
+            }
+            data = latest
+          }
+          try Task.checkCancellation()
+          data["PlaybackPositionTicks"] = .int(progress.completed ? 0 : EmbyTicks.from(seconds: progress.positionSeconds))
+          if progress.completed { data["Played"] = .bool(true) }
+          data["LastPlayedDate"] = .string(ISO8601DateFormatter().string(from: progress.playedAt))
+          try validateForReading()
+          try await client.updateUserData(userID: userID, itemID: progress.itemID, userData: data)
+        }
       }
-      userData["PlaybackPositionTicks"] = .int(
-        progress.completed ? 0 : EmbyTicks.from(seconds: progress.positionSeconds))
-      if progress.completed { userData["Played"] = .bool(true) }
-      userData["LastPlayedDate"] = .string(ISO8601DateFormatter().string(from: progress.playedAt))
-      try validateForReading()
-      try await client.updateUserData(userID: userID, itemID: progress.itemID, userData: userData)
+    } catch is CancellationError {
+      return
+    } catch {
+      let reason: String
+      if let failure = error as? MediaServerError {
+        switch failure.reason {
+        case .unauthorized: reason = "认证失败（HTTP 401）"
+        case .untrustedRedirect: reason = "重定向已拒绝"
+        default: reason = failure.reason.text
+        }
+      } else {
+        reason = APIError.diagnosticCategory(error)
+      }
+      Logger.warning("[Playback] Emby 观看进度保存未确认（\(reason)）")
     }
   }
 

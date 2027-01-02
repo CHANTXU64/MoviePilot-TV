@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import UIKit
 
@@ -2003,9 +2004,23 @@ struct SystemView: View {
     .focused($focusedItem, equals: .dolbyVision)
   }
 
+  @State private var streamDetection = TrialStreamClient.Detection.unknown
+
   private var playbackPage: some View {
     VStack(spacing: 38) {
       playbackSections(viewModel.playbackSettingSections)
+      section("试看") {
+        Button {
+          Task {
+            await apiService.sessionScope.episodeTrial.detectStreaming(refreshVersion: true)
+          }
+        } label: {
+          row("边下边播", value: streamDetection.title, isShared: isShared(.trialStreaming))
+        }
+        .accessibilityHint("重新检测边下边播")
+        .focused($focusedItem, equals: .trialStreaming)
+        .onReceive(apiService.sessionScope.episodeTrial.$streamDetection.removeDuplicates()) { streamDetection = $0 }
+      }
     }
   }
 
@@ -2089,6 +2104,19 @@ struct SystemView: View {
       .focused($focusedItem, equals: .preferAtmos)
     case .dolbyVision:
       dolbyVisionMenu
+    case .readAhead:
+      Menu {
+        Picker("网络预读", selection: $viewModel.playbackTuning.readAhead) {
+          ForEach(PlaybackTuning.ReadAhead.allCases, id: \.self) { option in
+            Text(option.title).tag(option)
+          }
+        }
+        .pickerStyle(.inline)
+      } label: {
+        row("网络预读", value: viewModel.playbackTuning.readAhead.title, isShared: isShared(.readAhead))
+      }
+      .menuOrder(.fixed)
+      .focused($focusedItem, equals: .readAhead)
     case .nativeVideoFrameRecovery:
       playbackToggle("画面冻结时自动恢复", isOn: $viewModel.playbackTuning.nativeVideoFrameRecovery,
         focus: .nativeVideoFrameRecovery)
@@ -2567,6 +2595,8 @@ struct SystemView: View {
       return "只影响在 TV 端新增的订阅。"
     case .episodeTrialRule:
       return "试看一集时使用的站点、规则组和下载设置。"
+    case .trialStreaming:
+      return streamDetection.detail
     case .mediaSourceSelection:
       return pageDescription(for: .mediaSourceSelection)
     case .siteSelection:
@@ -2600,6 +2630,8 @@ struct SystemView: View {
       return focusedItem.upscaleDescription(unavailableHint: UpscaleAvailability.isSupported ? nil : upscaleUnavailableHint)
     case .dolbyVision:
       return "电视支持杜比视界但不支持 HDR10+ 时，可尝试转换。P7 FEL 曲线增强可利用部分增强层亮度信息，起播和跳转可能变慢。下次播放生效。"
+    case .readAhead:
+      return "预读可缓解网速波动，但会多耗流量和临时空间。所选时长是目标，软件播放受内存限制，高码率影片可能只预读几秒。HLS 点播和直播不受影响。下次播放生效。"
     case .nativeVideoFrameRecovery:
       return "原生播放时，若进度在走但画面无法显示，播放器会尝试在当前位置恢复。仅 SDR 视频会额外检测解码帧停顿。恢复可能短暂打断播放。下次播放生效。"
     case .fastStart:
@@ -3066,8 +3098,8 @@ enum SystemSettingsFocus: Hashable {
   ) -> Bool {
     guard accountCount > 1 else { return false }
     switch self {
-    case .selectAccountAtLaunch, .preloadTMDBDetails, .memoryOptimization, .logRecording, .losslessSurroundAudio,
-      .moviePilotOnly, .fastStart, .nativeVideoFrameRecovery, .dolbyVision, .discSearchButton, .mediaServers,
+    case .trialStreaming, .selectAccountAtLaunch, .preloadTMDBDetails, .memoryOptimization, .logRecording, .losslessSurroundAudio,
+      .moviePilotOnly, .readAhead, .fastStart, .nativeVideoFrameRecovery, .dolbyVision, .discSearchButton, .mediaServers,
       .defaultLibraryDetail, .showIndependentVideos, .libraryFolder:
       return true
     #if MPTV_YOUTUBE_IN_APP
@@ -3148,11 +3180,12 @@ enum SystemSettingsFocus: Hashable {
   case libraryFolder(String)
   case legacyRecognition
   case episodeTrialRule
+  case trialStreaming
   case playbackSettings
   case playbackPreferences
   case inAppPlayback
   case upscaling
-  case upscaleMode, preferAtmos, dolbyVision, fastStart, nativeVideoFrameRecovery
+  case upscaleMode, preferAtmos, dolbyVision, readAhead, fastStart, nativeVideoFrameRecovery
   #if DEBUG || TESTING
   case discScanDiagnostics, nativeVideoFrameDiagnostics
   #endif

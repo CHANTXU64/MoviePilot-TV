@@ -46,17 +46,17 @@ extension VideoPlayer.PlaybackControls.Toolbar {
             if !mediaSession.playbackState.showsAudioButton {
                 filteredButtons.removeAll(equalTo: .audio)
             }
-            if !mediaSession.playbackState.showsSubtitleButton {
+            if !mediaSession.showsSubtitleButton {
                 filteredButtons.removeAll(equalTo: .subtitles)
             }
             if mediaSession.enginePlayer.audioTracks.isEmpty {
                 filteredButtons.removeAll(equalTo: .audioOffset)
             }
-            if mediaSession.enginePlayer.subtitleTracks.isEmpty {
+            if mediaSession.subtitleAdjustment == nil {
                 filteredButtons.removeAll(equalTo: .subtitleOffset)
             }
 
-            if mediaSession.playbackItem == nil || !(mediaSession.player is MediaPlayerOffsetProviding) {
+            if mediaSession.trial != nil || mediaSession.playbackItem == nil || !(mediaSession.player is MediaPlayerOffsetProviding) {
                 filteredButtons.removeAll { $0 == .audioOffset || $0 == .subtitleOffset }
             }
 
@@ -84,7 +84,7 @@ extension VideoPlayer.PlaybackControls.Toolbar {
                 filteredButtons.removeAll { $0 == .previousChapter }
             }
 
-            if mediaSession.item.isLiveStream {
+            if mediaSession.trial != nil || mediaSession.item.isLiveStream {
                 filteredButtons.removeAll { $0 == .playbackSpeed }
                 filteredButtons.removeAll { $0 == .parts }
             }

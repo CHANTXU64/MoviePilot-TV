@@ -291,7 +291,7 @@ struct MediaDetailView: View {
   }
 
   private var isSeasonLoading: Bool {
-    preloadTask.seasonViewModel?.isLoading == true
+    preloadTask.seasonViewModel?.isAwaitingSeasonData == true
   }
 
   private var shouldShowSeasonSubscriptionSection: Bool {

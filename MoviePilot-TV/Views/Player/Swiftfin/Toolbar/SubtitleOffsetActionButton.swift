@@ -27,7 +27,9 @@ extension VideoPlayer.PlaybackControls.Toolbar.ActionButtons {
 
         private var primaryOffsetButton: some View {
             Button {
-                viewState.presentGuestSupplement(PlaybackAdjustmentSupplement.subtitleOffset)
+                if let adjustment = mediaSession.subtitleAdjustment {
+                    viewState.presentGuestSupplement(adjustment)
+                }
             } label: {
                 if isInMenu {
                     Label(

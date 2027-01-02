@@ -360,6 +360,7 @@ final class EpisodePlaybackModelTests: XCTestCase {
       .init(title: nil, rows: [.inAppPlayback, .discSearchButton]),
       .init(title: "画面", rows: [.upscaling, .dolbyVision]),
       .init(title: "声音", rows: [.losslessSurroundAudio]),
+      .init(title: "网络", rows: [.readAhead]),
       .init(title: "播放记忆", rows: [.clearMemory]),
       .init(title: nil, rows: [.discMappings]),
     ]
@@ -412,7 +413,7 @@ final class EpisodePlaybackModelTests: XCTestCase {
     XCTAssertEqual(
       SystemViewModel.playbackSettingRows(
         availability: playback(BackendVersion("v3.2.6")), inAppPlaybackEnabled: true, offersDiscSearch: false),
-      [.inAppPlayback, .upscaling, .dolbyVision, .losslessSurroundAudio, .clearMemory],
+      [.inAppPlayback, .upscaling, .dolbyVision, .losslessSurroundAudio, .readAhead, .clearMemory],
       "用不了蓝光查找时，查找按钮和目录映射都不列出")
     XCTAssertEqual(
       SystemViewModel.playbackSettingRows(availability: playback(BackendVersion("v3.2.6")), inAppPlaybackEnabled: false, offersDiscSearch: true),

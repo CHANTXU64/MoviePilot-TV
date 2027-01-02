@@ -20,8 +20,29 @@ struct AetherVideoPlayerView: View {
     @Environment(\.scenePhase)
     private var scenePhase
 
+    @Environment(VideoPlayer.ViewState.self)
+    private var controls: VideoPlayer.ViewState?
+
     let player: AetherPlayer
     let layout: VideoPlayer.VideoLayout
+    var trailerCaptions: TrailerCaptions? = nil
+
+    private var captionSnapshot: SubtitleSnapshot? {
+        if let trailerCaptions { return trailerCaptions.snapshot }
+        return player.subtitles.snapshot
+    }
+
+    /// YouTube 字幕没有片源定位，控制条展开时给底部的时间、标题和按钮留出位置。
+    private var captionInset: CGFloat {
+        guard trailerCaptions != nil, let controls else { return 0 }
+        let sizing = ViewLayout.platformDefault
+        if controls.isPresentingSupplement {
+            return PlayerPanelLayout.expandedHeight(bottomInset: sizing.edgePadding)
+        }
+        guard controls.isPresentingProgress else { return 0 }
+        let progress = PlayerPanelLayout.collapsedHeight(bottomInset: sizing.edgePadding) + sizing.controlMinimumSize
+        return controls.visibleElements.contains(.toolbar) ? progress + sizing.toolbarButtonSize + 30 : progress
+    }
 
     var body: some View {
         player.surface
@@ -29,11 +50,11 @@ struct AetherVideoPlayerView: View {
             .scaleEffect(layout.renderScale)
             .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
             .overlay {
-                if let renderer = player.assRenderer, player.isRenderingASSSubtitle {
+                if trailerCaptions == nil, let renderer = player.assRenderer, player.isRenderingASSSubtitle {
                     GeometryReader { geometry in
                         let bounds = CGRect(origin: .zero, size: geometry.size)
                         let frame = layout.visibleFrame(in: bounds)
-                        let caption = player.subtitles.snapshot?.text ?? ""
+                        let caption = captionSnapshot?.text ?? ""
                         ASSSubtitleLayer(
                             renderer: renderer,
                             storageSize: player.videoStorageSize,
@@ -51,15 +72,16 @@ struct AetherVideoPlayerView: View {
                         .accessibilityLabel(caption)
                         .accessibilityHidden(caption.isEmpty)
                     }
-                } else if let snapshot = player.subtitles.snapshot {
+                } else if let snapshot = captionSnapshot {
                     TextSubtitleOverlay(
                         snapshot: snapshot, videoLayout: layout, profileID: player.subtitleStyle.profileID, reportCaptions: nil
                     )
+                    .padding(.bottom, captionInset)
                 }
             }
             .modifier(
                 TextSubtitleReporting(
-                    snapshot: player.subtitles.snapshot,
+                    snapshot: captionSnapshot,
                     isVisible: scenePhase == .active
                 )
             )

@@ -232,6 +232,7 @@ enum PlaybackError: LocalizedError, Equatable {
 /// 解析完成、可以交给播放器的结果。
 struct PreparedPlayback {
   private(set) var connection: any MediaServerConnection
+  var isTrailer: Bool { connection is TrailerConnection }
 
   /// 仅交给播放器的这一份保留当前条目的读取和写回能力。目录、预热和待确认的条目仍须使用有效连接。
   func forPlayback() -> Self {
@@ -533,6 +534,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// 一次被接受的播放请求只呈现一次。解析、确认绑定、自动换版和最终报错共享这个身份。
   struct Presentation: Identifiable {
     let id = UUID()
+    var trial: TrialStreamClient.Offer? = nil
 
     func log(_ event: String) {
       Logger.info("[Playback] 起播界面 \(id.uuidString.prefix(8)) \(event)")
@@ -694,8 +696,22 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     return session
   }
 
+  // 试看复用同一个全屏呈现和焦点交接，不创建媒体库会话。
+  func playTrial(_ offer: TrialStreamClient.Offer) {
+    guard !isBusy, scope.canContinue, let apiService,
+      apiService.isSessionUnchanged(from: offer.snapshot),
+      apiService.sessionScope.episodeTrial.streamOffer(offer.key) == offer else { return }
+    cardFocus.cancel()
+    dismissPlayback()
+    objectWillChange.send()
+    presentation = Presentation(trial: offer)
+  }
+
+  var trialAPI: APIService? { scope.apiService }
+
   var isBusy: Bool {
-    switch phase {
+    if presentation?.trial != nil { return true }
+    return switch phase {
     case .idle, .resolvingFailureLink: false
     case .failed: presentation != nil
     case .resolving, .playing: true
@@ -1566,6 +1582,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   private func dismissPlayback() {
     pendingLibraryURL = nil
+    if presentation?.trial != nil { phase = .idle; return }
     switch phase {
     case .idle: break
     case .resolving: cancelResolving()
@@ -2930,6 +2947,16 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   // MARK: - 播放
 
+  private var accountTrackStore: TrackMemoryStore {
+    apiService.map { TrackMemoryStore(accountData: $0.accountData) } ?? .disabled
+  }
+
+  /// 复用播放作用域与播放器界面，生命周期和备用线路由预告片页面管理。
+  func trailerSession(for plan: TrailerPlan, route: PlaybackRoute, origin: TrailerPlan.Origin) -> PlaybackSession {
+    PlaybackSession(prepared: plan.prepare(route, origin: origin), startPosition: 0, reporter: reporter,
+      trackStore: accountTrackStore, startup: PlaybackStartup(requested: .now))
+  }
+
   private func start(
     _ prepared: PreparedPlayback, target: PlaybackTarget, requested: ContinuousClock.Instant,
     prewarm: PlaybackPrewarmState?
@@ -2941,7 +2968,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
     }
     let session = PlaybackSession(
       prepared: prepared, startPosition: prepared.resumePosition ?? 0, reporter: reporter,
-      trackStore: apiService.map { TrackMemoryStore(accountData: $0.accountData) } ?? .disabled,
+      trackStore: accountTrackStore,
       versionStore: scope.versionStore,
       startup: PlaybackStartup(requested: requested, prewarm: prewarm))
     session.bindingNotice = { [weak self] connection in

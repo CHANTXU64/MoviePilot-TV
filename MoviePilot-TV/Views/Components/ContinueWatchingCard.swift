@@ -91,7 +91,7 @@ struct ContinueWatchingCard: View {
         processor: DownsamplingImageProcessor(size: Self.stillSize),
         isEnabled: loadsImage,
         participatesInPageLifecycle: true,
-        skipsMemoryCache: true,
+        cachedFallbackURL: fallbackURL,
         onFailure: {
           // 剧照加载失败时改用替代图；已经在用替代图时不再重复回调。
           guard !imageLoadFailed, stillURL != nil else { return }

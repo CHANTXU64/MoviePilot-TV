@@ -681,9 +681,51 @@ final class ProtectedVideoReaderTests: XCTestCase {
     for _ in 0..<500 where !player.isPlaybackReady { try await Task.sleep(for: .milliseconds(20)) }
     XCTAssertTrue(player.isPlaybackReady)
     XCTAssertEqual(player.audioTracks.count, 2)
-    XCTAssertNotNil(player.readMediaInfo()?.sourceBytes, "自定义读取器的源端字节数应传给媒体信息面板")
+    XCTAssertNotEqual(try XCTUnwrap(player.readMediaInfo()?.sourceBytes), "—", "自定义读取器的源端字节数应传给媒体信息面板")
+    XCTAssertNotNil(player.readMediaInfo()?.downloadSpeed)
     let sought = await player.seek(to: 2)
     XCTAssertTrue(sought)
+  }
+
+  func testDownloadSpeedShowsReceivedBytesThenGoesIdle() async throws {
+    let fixture = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "track-selection", withExtension: "mkv"))
+    // 片尾加 1 MiB 的 EBML Void，让真实读取器能在解封装就绪之后继续接收同一响应。
+    let video = try Data(contentsOf: fixture) + Data([0xEC, 0x10, 0x10, 0x00, 0x00]) + Data(count: 1 << 20)
+    let tailSize = 512 * 1024
+    let (gate, release) = AsyncStream<Void>.makeStream()
+    let server = try await PlaybackHTTPFixture.start(
+      responseForRequest: { Self.range($0, data: video) },
+      heldTail: (tailSize, { for await _ in gate {} }))
+    defer { release.finish(); server.cancel() }
+    let player = AetherPlayer()
+    defer { player.stop() }
+    player.load(.init(media: .url(try url(server)), headers: ["Cookie": "fixture"]),
+      startTime: nil, selection: .init(), autoplay: false)
+    let prefix = Int64(video.count - tailSize)
+    let total = Int64(video.count).formattedBytes()
+    func waitForInfo(line: UInt = #line, matching matches: (PlaybackMediaInfo) -> Bool) async throws -> PlaybackMediaInfo {
+      for _ in 0..<250 {
+        if let info = player.readMediaInfo(), matches(info) { return info }
+        try await Task.sleep(for: .milliseconds(20))
+      }
+      let info = player.readMediaInfo()
+      let message = "等待下载读数超时，已读取 \(info?.sourceBytes ?? "—")，速度 \(info?.downloadSpeed ?? "—")"
+      return try XCTUnwrap(info.flatMap { matches($0) ? $0 : nil }, message, line: line)
+    }
+    // 读取器的累计量会先于引擎采样更新。等首段已计入速率基线后再放行尾包。
+    let baseline = try await waitForInfo { player.sampledSourceBytesForTesting == prefix && $0.downloadSpeed == "—" }
+    XCTAssertEqual(baseline.sourceBytes, prefix.formattedBytes())
+    release.finish()
+    let active = try await waitForInfo { $0.sourceBytes == total && $0.downloadSpeed?.hasSuffix(" Mbps") == true }
+    XCTAssertEqual(active.sourceBytes, total)
+    let speed = try XCTUnwrap(active.downloadSpeed)
+    XCTAssertTrue(speed.hasSuffix(" Mbps"), speed)
+    let mbps = try Double(String(speed.dropLast(" Mbps".count)), format: .number)
+    XCTAssertGreaterThan(mbps, 0)
+    XCTAssertLessThanOrEqual(mbps, 4.3, "每秒采样，最后 512 KiB 不应混入首包或本机传输量")
+    let idle = try await waitForInfo { $0.downloadSpeed == "—" }
+    XCTAssertEqual(idle.downloadSpeed, "—")
+    XCTAssertEqual(idle.sourceBytes, total)
   }
 
   private nonisolated static func wholeFile(_ data: Data) -> Data {
@@ -1137,6 +1179,12 @@ extension ProtectedVideoReaderTests {
     XCTAssertNil(failure)
     XCTAssertTrue(player.isPlaybackReady)
     XCTAssertGreaterThanOrEqual(calls.all.count, 2)
+    for _ in 0..<100 where (player.readMediaInfo()?.sourceBytes ?? "—") == "—" {
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    let info = try XCTUnwrap(player.readMediaInfo())
+    XCTAssertNotEqual(try XCTUnwrap(info.sourceBytes), "—", "断线恢复后仍能读到主片源累计字节")
+    XCTAssertNotNil(info.downloadSpeed)
     if protected {
       XCTAssertEqual(lines.filter { $0.contains("片源中断，正在重连") }.count, 1)
       XCTAssertEqual(lines.filter { $0.contains("退出片源中断状态，持续") }.count, 1)
@@ -1552,18 +1600,14 @@ extension ProtectedVideoReaderTests {
         defer { reader.retire() }
         var reconnects: [Bool] = []
         reader.observeReconnections { reconnects.append($0) }
-        let time = ContinuousClock.now
-        XCTAssertNil(reader.transferSample(at: time).mbps)
+        XCTAssertEqual(reader.sourceBytesFetched, 0)
         let allBytes = await Task.detached {
           var byte: UInt8 = 0
           var bytes = [UInt8]()
           while reader.read(&byte, size: 1) == 1 { bytes.append(byte) }
           return bytes
         }.value
-        let sample = reader.transferSample(at: time.advanced(by: .seconds(1)))
-        XCTAssertEqual(sample.bytes, midstream ? 12 : 0)
-        XCTAssertEqual(sample.mbps, midstream ? 0.000096 : nil)
-        XCTAssertNil(reader.transferSample(at: time.advanced(by: .seconds(2))).mbps)
+        XCTAssertEqual(reader.sourceBytesFetched, midstream ? 12 : 0)
         if midstream {
           XCTAssertEqual(reconnects, [true, false])
           XCTAssertEqual(allBytes, Array(0..<12), "应从 \(code) 恢复")
@@ -1612,8 +1656,8 @@ extension ProtectedVideoReaderTests {
       diagnostics.finishLoad("中止")
       XCTAssertTrue(lines.contains { $0.contains("ProtectedSideRead") && $0.contains("HTTP \(code)") })
       XCTAssertFalse(lines.contains { $0.contains("片源中断") })
-      XCTAssertEqual(reader.transferSample().bytes, 4)
-      XCTAssertEqual(side.transferSample().bytes, 4, "命中共享字节的部分不再计入网络读取")
+      XCTAssertEqual(reader.sourceBytesFetched, 4)
+      XCTAssertEqual(side.sourceBytesFetched, 4, "命中共享字节的部分不再计入网络读取")
       XCTAssertEqual(log.ranges, ["range: bytes=0-", "range: bytes=4-", "range: bytes=4-"])
     }
   }

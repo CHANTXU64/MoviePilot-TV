@@ -39,12 +39,10 @@ struct MediaLibraryCard: View {
     library.info.image == unavailableCover ? nil : library.info.image
   }
 
-  private var hasCover: Bool { coverImage != nil }
-
-  private var imageURL: URL? {
+  private var posterURL: URL? {
     apiService.getMediaServerPosterImageURL(
-      image: coverImage ?? library.info.posters.first, useCookies: library.info.useCookies,
-      cardPosterPixelWidth: hasCover ? Int(Self.size.width) : MediaCard.posterThumbnailMaxWidth(for: Self.blurredSize))
+      image: library.info.posters.first, useCookies: library.info.useCookies,
+      cardPosterPixelWidth: MediaCard.posterThumbnailMaxWidth(for: Self.blurredSize))
   }
 
   var body: some View {
@@ -86,18 +84,21 @@ struct MediaLibraryCard: View {
   }
 
   private var artwork: some View {
-    PageManagedImage(
-      url: imageURL,
-      processor: hasCover
-        ? AnimatedImageProcessor(size: Self.size)
-        : DownsamplingImageProcessor(size: Self.blurredSize) |> BlurImageProcessor(blurRadius: 5),
+    let poster = posterURL
+    let blur = DownsamplingImageProcessor(size: Self.blurredSize) |> BlurImageProcessor(blurRadius: 5)
+    let cover = apiService.getMediaServerPosterImageURL(
+      image: coverImage, useCookies: library.info.useCookies, cardPosterPixelWidth: Int(Self.size.width))
+    return PageManagedImage(
+      url: cover ?? poster,
+      processor: cover != nil ? AnimatedImageProcessor(size: Self.size) : blur,
       isEnabled: loadsImage || isFocused,
       participatesInPageLifecycle: true,
-      skipsMemoryCache: true,
+      cachedFallbackURL: poster,
+      cachedFallbackProcessor: blur,
       // 一屏有好几张卡，只播选中的那张。
-      playsAnimation: isFocused && isPageActive && !reduceMotion && playsAnimatedImages,
+      playsAnimation: cover != nil && isFocused && isPageActive && !reduceMotion && playsAnimatedImages,
       onFailure: {
-        if let coverImage { unavailableCover = coverImage }
+        if cover != nil, let coverImage { unavailableCover = coverImage }
       }
     )
     .frame(width: Self.size.width, height: Self.size.height)
