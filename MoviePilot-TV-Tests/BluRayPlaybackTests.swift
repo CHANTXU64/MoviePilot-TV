@@ -840,28 +840,63 @@ extension BluRayPlaybackTests {
       ]))
     }
     let valid = try response(206, "bytes 4-9/10")
+    let revision = DiscRevision()
+    try revision.accept(valid)
+    XCTAssertEqual(revision.strongETag, "\"a\"")
     let rejected = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
       headerFields: ["Content-Type": "application/json; charset=utf-8"]))
-    XCTAssertThrowsError(try MPStorageTransfer.length(of: rejected, start: 4, size: 10, ifRange: true)) {
+    XCTAssertThrowsError(try MPStorageTransfer.length(of: rejected, start: 4, size: 10, revision: revision)) {
       XCTAssertEqual($0 as? DiscError, .downloadRejected)
-    }
-    XCTAssertThrowsError(try MPStorageTransfer.length(of: response(200, ""), start: 4, size: 10, ifRange: true)) {
-      XCTAssertEqual($0 as? DiscError, .changed)
     }
     XCTAssertEqual(try MPStorageTransfer.length(of: valid, start: 4, size: 10), 6)
     for status in [200, 401, 403, 416, 429, 500] {
       XCTAssertThrowsError(try MPStorageTransfer.length(of: response(status, "bytes 4-9/10"), start: 4, size: 10))
     }
-    for range in ["bytes 0-5/10", "bytes 4-9/11", "bytes 4-11/10", "bytes 4-7/10", "bytes */10"] {
+    for range in ["bytes 0-5/10", "bytes 4-11/10", "bytes 4-7/10", "bytes */10"] {
       XCTAssertThrowsError(try MPStorageTransfer.length(of: response(206, range), start: 4, size: 10))
     }
-    XCTAssertThrowsError(try MPStorageTransfer.length(of: response(416, "bytes */10"), start: 4, size: 10)) {
+    XCTAssertThrowsError(try MPStorageTransfer.length(of: response(206, "bytes 4-9/11"), start: 4, size: 10)) {
+      XCTAssertEqual($0 as? DiscError, .range, "试看片段独立校验，沿用范围错误")
+    }
+    XCTAssertThrowsError(try MPStorageTransfer.length(of: response(416, "bytes */10"), start: 4, size: 10, revision: revision)) {
       XCTAssertEqual($0 as? DiscError, .http(416))
     }
-    let revision = DiscRevision()
-    try revision.accept(valid)
-    XCTAssertEqual(revision.ifRange, "\"a\"")
     XCTAssertThrowsError(try revision.accept(response(206, "bytes 4-9/10", "\"b\"")))
+  }
+
+  func testDiscWholeResponseDistinguishesIgnoredRangeFromReplacement() throws {
+    let url = try XCTUnwrap(URL(string: "https://mp.invalid/api/v1/storage/download"))
+    let original = ["ETag": "\"a\"", "Last-Modified": "Sun, 06 Nov 1994 08:49:37 GMT", "Content-Length": "10"]
+    func response(_ fields: [String: String], status: Int = 200) throws -> HTTPURLResponse {
+      try XCTUnwrap(HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: fields))
+    }
+    let revision = DiscRevision()
+    let whole = try response(original)
+    XCTAssertThrowsError(try MPStorageTransfer.length(of: whole, start: 0, size: 10, revision: revision)) {
+      XCTAssertEqual($0 as? DiscError, .range)
+    }
+    XCTAssertNil(revision.strongETag)
+    var first = original
+    first["Content-Range"] = "bytes 0-3/10"
+    first["Content-Length"] = "4"
+    try revision.accept(response(first, status: 206))
+    XCTAssertEqual(try MPStorageTransfer.length(of: whole, start: nil, size: 10, revision: revision), 10)
+    for ignored in [whole, try response([:])] {
+      XCTAssertThrowsError(try MPStorageTransfer.length(of: ignored, start: 4, size: 10, revision: revision)) {
+        XCTAssertEqual($0 as? DiscError, .range)
+        XCTAssertTrue(DiscError.allowsServerFallback($0))
+      }
+    }
+    for (key, value) in [("ETag", "\"b\""), ("Last-Modified", "Sun, 06 Nov 1994 08:50:00 GMT"), ("Content-Length", "12")] {
+      var changed = original
+      changed[key] = value
+      XCTAssertThrowsError(try MPStorageTransfer.length(of: response(changed), start: 4, size: 10, revision: revision)) {
+        XCTAssertEqual($0 as? DiscError, .changed, key)
+        XCTAssertFalse(DiscError.allowsServerFallback($0))
+      }
+    }
+    XCTAssertEqual(revision.strongETag, "\"a\"")
+    try revision.accept(response(first, status: 206))
   }
 
   func testAsyncFailureStopsJoinedSegmentsBeforeNextSeekButNotPreview() async throws {
@@ -874,9 +909,7 @@ extension BluRayPlaybackTests {
     let (release, gate) = AsyncStream<Void>.makeStream()
     defer { gate.finish() }
     let reader = MPStorageRangeReader(size: 32, revision: DiscRevision(), lifetime: lifetime, failure: failure) { video in
-      let task = URLSession.shared.dataTask(with: URL(string: "https://mp.invalid")!)
-      defer { task.cancel() }
-      XCTAssertTrue(video.receive(Data([1, 2]), task))
+      XCTAssertTrue(video.receive(Data([1, 2])))
       for await _ in release { break }
       throw DiscError.http(403)
     }
@@ -901,9 +934,7 @@ extension BluRayPlaybackTests {
     let snapshot = DiscSnapshot(files: [path: DiscEntry(file: file)], lifetime: DiscLifetime()) { _, video in
       reads += 1
       if reads == 1 { throw DiscError.http(403) }
-      let task = URLSession.shared.dataTask(with: URL(string: "https://mp.invalid")!)
-      defer { task.cancel() }
-      XCTAssertTrue(video.receive(Data([7]), task))
+      XCTAssertTrue(video.receive(Data([7])))
     }
     let main = MoviePilotDiscDirectoryReader(snapshot)
     let preview = try XCTUnwrap(main.makeIndependentReader() as? MoviePilotDiscDirectoryReader)
@@ -930,9 +961,7 @@ extension BluRayPlaybackTests {
         name: (path as NSString).lastPathComponent, size: 2)))
     })
     let snapshot = DiscSnapshot(files: files, lifetime: DiscLifetime()) { _, video in
-      let task = URLSession.shared.dataTask(with: URL(string: "https://mp.invalid")!)
-      defer { task.cancel() }
-      XCTAssertTrue(video.receive(Data([7, 8]), task))
+      XCTAssertTrue(video.receive(Data([7, 8])))
     }
     let main = MoviePilotDiscDirectoryReader(snapshot)
     let preview = try XCTUnwrap(main.makeIndependentReader() as? MoviePilotDiscDirectoryReader)
@@ -965,15 +994,13 @@ extension BluRayPlaybackTests {
     let reader = MPStorageRangeReader(size: 4, revision: DiscRevision(), lifetime: DiscLifetime(), failure: failure) { video in
       starts.append(video.start)
       XCTAssertFalse(video.continuesWindow)
-      let task = URLSession.shared.dataTask(with: URL(string: "https://mp.invalid")!)
-      defer { task.cancel() }
       switch starts.count {
       case 1:
-        XCTAssertTrue(video.receive(Data([1, 2]), task))
+        XCTAssertTrue(video.receive(Data([1, 2])))
         throw URLError(.networkConnectionLost)
       case 2: throw APIError.networkError(URLError(.notConnectedToInternet))
       case 3: throw APIError.networkError(URLError(.cannotFindHost))
-      default: XCTAssertTrue(video.receive(Data([3, 4]), task))
+      default: XCTAssertTrue(video.receive(Data([3, 4])))
       }
     }
     defer { reader.close() }
@@ -1036,7 +1063,7 @@ extension BluRayPlaybackTests {
       request.httpMethod = "POST"
       let redirect = RequestRedirectDelegate(template: request, semantics: .queryPost,
         boundary: .moviePilot(baseURL: "https://mp.invalid"), credentials: { _ in [:] })
-      let video = MPStorageTransfer.Video(start: 0, revision: DiscRevision()) { bytes, _ in
+      let video = MPStorageTransfer.Video(range: 0..<3, revision: DiscRevision()) { bytes in
         XCTAssertEqual(bytes.count, count)
         return true
       }
@@ -1052,6 +1079,63 @@ extension BluRayPlaybackTests {
       XCTAssertNotNil(transfer.completionError(URLError(.cancelled)))
       if count == 4 { XCTAssertEqual(result as? DiscError, .range) }
     }
+  }
+
+  func testDiscTransferRejectsDifferentRangeBeforeDeliveringBytes() throws {
+    let url = try XCTUnwrap(URL(string: "https://mp.invalid/storage/download"))
+    let request = URLRequest(url: url)
+    let redirect = RequestRedirectDelegate(template: request, semantics: .queryPost,
+      boundary: .moviePilot(baseURL: "https://mp.invalid"), credentials: { _ in [:] })
+    let video = MPStorageTransfer.Video(range: 2..<5, revision: DiscRevision()) { _ in
+      XCTFail("区间不符时不能向播放器交付数据")
+      return false
+    }
+    for last in [3, 5, 9] {
+      let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 206, httpVersion: nil,
+        headerFields: ["Content-Range": "bytes 2-\(last)/10", "Content-Length": String(last - 1), "ETag": "\"invalid\""]))
+      let transfer = MPStorageTransfer(size: 10, video: video, redirect: redirect)
+      let task = URLSession.shared.dataTask(with: request)
+      defer { task.cancel() }
+      transfer.urlSession(.shared, dataTask: task, didReceive: response) { XCTAssertEqual($0, .cancel) }
+      XCTAssertEqual(transfer.completionError(URLError(.cancelled)) as? DiscError, .range)
+      XCTAssertNil(video.revision.strongETag, "不合规的响应不能建立文件版本")
+    }
+  }
+
+  func testDiscSeekDropsInFlightBytesAndBoundsRangeAtLargeFileTail() async throws {
+    let (hold, gate) = AsyncStream<Void>.makeStream()
+    defer { gate.finish() }
+    let failure = DiscReadFailure()
+    var first: MPStorageTransfer.Video?
+    let reader = MPStorageRangeReader(size: .max, revision: DiscRevision(), lifetime: DiscLifetime(), failure: failure) { video in
+      XCTAssertFalse(video.continuesWindow)
+      if video.start == 0 {
+        first = video
+        XCTAssertTrue(video.receive(Data([1])))
+        for await _ in hold { break }
+      } else {
+        XCTAssertEqual(video.range, (Int64.max - 2)..<Int64.max)
+        XCTAssertTrue(video.receive(Data([2, 3])))
+      }
+    }
+    defer { reader.close() }
+    let initial = await Task.detached {
+      var byte: UInt8 = 0
+      return reader.read(&byte, size: 1)
+    }.value
+    XCTAssertEqual(initial, 1)
+    let old = try XCTUnwrap(first)
+    XCTAssertEqual(reader.seek(offset: -2, whence: SEEK_END), Int64.max - 2)
+    XCTAssertFalse(old.receive(Data([99])))
+    await Task.detached {
+      var byte: UInt8 = 0
+      for expected: UInt8 in [2, 3] {
+        XCTAssertEqual(reader.read(&byte, size: 1), 1)
+        XCTAssertEqual(byte, expected)
+      }
+      XCTAssertEqual(reader.read(&byte, size: 1), 0)
+    }.value
+    XCTAssertNil(failure.error)
   }
 
   func testDiscTransferCompletesPreCancelledRequestWithoutSending() async throws {
@@ -1080,7 +1164,7 @@ extension BluRayPlaybackTests {
       headers["ETag"] = tag
       try revision.accept(XCTUnwrap(HTTPURLResponse(url: url, statusCode: 206, httpVersion: nil, headerFields: headers)))
       let check = DiscAccess.VideoCheck(file: file, revision: revision, owner: owner, reader: reader, time: start)
-      let video = MPStorageTransfer.Video(start: 8, revision: revision, continuesWindow: true) { _, _ in true }
+      let video = MPStorageTransfer.Video(range: 8..<16, revision: revision, continuesWindow: true) { _ in true }
       XCTAssertEqual(check.permits(file, video: video, owner: owner, reader: reader, now: start + .seconds(9)), tag == "\"strong\"")
       XCTAssertFalse(check.permits(file, video: video, owner: owner, reader: reader, now: start + .seconds(10)))
       XCTAssertFalse(check.permits(file, video: video, owner: UUID(), reader: reader))
@@ -1088,58 +1172,44 @@ extension BluRayPlaybackTests {
       var changed = file
       changed.fileid = "replacement"
       XCTAssertFalse(check.permits(changed, video: video, owner: owner, reader: reader))
-      let retry = MPStorageTransfer.Video(start: 8, revision: revision) { _, _ in true }
+      let retry = MPStorageTransfer.Video(range: 8..<16, revision: revision) { _ in true }
       XCTAssertFalse(check.permits(file, video: retry, owner: owner, reader: reader))
     }
   }
 
-  func testRangeRetainsInFlightPrefixAndRecoversAfterRepeatedProgress() async throws {
+  func testDiscRetriesResumeFromReceivedPrefixAndRecoverAfterRepeatedProgress() async throws {
     let unit = 1024 * 1024
     let failure = DiscReadFailure()
-    let size = 15 * unit
+    let size = 11 * unit
     var starts = [Int64]()
     let received = OSAllocatedUnfairLock(initialState: 0)
     let reader = MPStorageRangeReader(size: Int64(size), revision: DiscRevision(), lifetime: DiscLifetime(),
       failure: failure, onReceive: { count in received.withLock { $0 += count } }) { video in
       starts.append(video.start)
-      let task = URLSession.shared.dataTask(with: URL(string: "https://mp.invalid")!)
-      defer { task.cancel() }
-      XCTAssertEqual(video.continuesWindow, video.start == Int64(8 * unit))
+      XCTAssertEqual(video.continuesWindow, video.start == Int64(4 * unit))
       if video.start == 0 {
-        XCTAssertFalse(video.receive(Data(repeating: 0, count: 9 * unit), task))
-        XCTAssertEqual(received.withLock { $0 }, 9 * unit, "首包已收到 9 MiB，窗口只保留 8 MiB")
-        throw URLError(.cancelled)
+        XCTAssertTrue(video.receive(Data(repeating: 0, count: 4 * unit)))
+        return
       }
-      XCTAssertTrue(video.receive(Data(repeating: UInt8(video.start / Int64(unit)), count: unit), task))
+      XCTAssertTrue(video.receive(Data(repeating: UInt8(video.start / Int64(unit)), count: unit)))
       if video.start < Int64(size - unit) { throw URLError(.timedOut) }
     }
     defer { reader.close() }
     try await Task.detached {
       var bytes = [UInt8](repeating: 0, count: unit)
-      for i in 0..<15 {
+      for i in 0..<11 {
         let count = bytes.withUnsafeMutableBufferPointer { reader.read($0.baseAddress, size: Int32(unit)) }
         XCTAssertEqual(count, Int32(unit))
         guard count > 0 else { throw DiscError.interrupted }
-        XCTAssertEqual(bytes.first, i < 8 ? 0 : UInt8(i))
+        XCTAssertEqual(bytes.first, i < 4 ? 0 : UInt8(i))
       }
     }.value
-    XCTAssertEqual(starts, [0, 8, 9, 10, 11, 12, 13, 14].map { Int64($0 * unit) })
-    XCTAssertEqual(received.withLock { $0 }, 16 * unit, "15 MiB 文件另有 1 MiB 实际重复下载")
+    XCTAssertEqual(starts, [0, 4, 5, 6, 7, 8, 9, 10].map { Int64($0 * unit) })
+    XCTAssertEqual(received.withLock { $0 }, size, "只从已收到的字节之后恢复")
     XCTAssertNil(failure.error)
   }
 
-  func testRealPOSTRangeConsecutiveClipSeeksDoNotRestartOrLeakCookies() async throws {
-    let server = try await PlaybackHTTPFixture.start { request in
-      let lower = request.lowercased()
-      guard lower.hasPrefix("post /prefix/api/v1/storage/download "),
-        lower.contains("authorization: bearer disc-test"), lower.contains("range: bytes=0-"),
-        lower.contains("accept-encoding: identity"), !lower.contains("cookie:") else {
-        return Data("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".utf8)
-      }
-      return Data("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-63/64\r\nContent-Length: 64\r\nConnection: close\r\n\r\n".utf8)
-        + Data(0..<64)
-    }
-    defer { server.cancel() }
+  private func discAPI(_ server: PlaybackHTTPFixture) throws -> APIService {
     let port = try XCTUnwrap(server.port)
     let api = APIService.isolatedTestingInstance()
     api.baseURLForTesting = "http://127.0.0.1:\(port.rawValue)/prefix"
@@ -1147,6 +1217,164 @@ extension BluRayPlaybackTests {
     api.currentUserForTesting = Token(access_token: "disc-test", token_type: "bearer", super_user: FlexibleBool(true),
       permissions: nil, user_id: 1, user_name: "fixture", avatar: nil)
     api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.9")
+    return api
+  }
+
+  func testInvalidDiscRangesStopBeforeAuthorizationOrDownload() async throws {
+    let server = try await PlaybackHTTPFixture.start { _ in
+      XCTFail("无效区间不应发出请求")
+      return Data("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+    }
+    defer { server.cancel() }
+    let api = try discAPI(server)
+    defer { api.invalidate() }
+    let size: Int64 = 8 << 20
+    let file = DiscFileItem(storage: "local", path: "/film/00001.m2ts", type: "file", name: "00001.m2ts", size: size)
+    let ranges: [Range<Int64>] = [-1..<1, 0..<0, size..<size, (size - 1)..<(size + 1), 0..<((4 << 20) + 1)]
+    for range in ranges {
+      let video = MPStorageTransfer.Video(range: range, revision: DiscRevision()) { _ in false }
+      do {
+        _ = try await api.readDiscFile(file, video: video) { _ in XCTFail("校验区间应先于目录复核") }
+        XCTFail("不应接受 \(range)")
+      } catch {
+        XCTAssertEqual(error as? DiscError, .range, "\(range)")
+      }
+    }
+  }
+
+  func testDiscPrefetchWaitsForConsumptionAndStopsWhilePaused() async throws {
+    let unit = 1 << 20
+    let next = expectation(description: "剩余恰好 1 MiB 时预取第二段")
+    let extra = expectation(description: "停止消费后不继续预取第三段")
+    extra.isInverted = true
+    var starts = [Int64]()
+    let reader = MPStorageRangeReader(size: Int64(12 * unit), revision: DiscRevision(),
+      lifetime: DiscLifetime(), failure: DiscReadFailure()) { video in
+        starts.append(video.start)
+        if starts.count == 2 { next.fulfill() }
+        if starts.count > 2 { extra.fulfill() }
+        XCTAssertTrue(video.receive(Data(repeating: UInt8(starts.count), count: video.range.count)))
+      }
+    defer { reader.close() }
+    func read(_ count: Int) async {
+      let actual = await Task.detached {
+        var bytes = [UInt8](repeating: 0, count: count)
+        return bytes.withUnsafeMutableBufferPointer { reader.read($0.baseAddress, size: Int32(count)) }
+      }.value
+      XCTAssertEqual(actual, Int32(count))
+    }
+    await read(1)
+    await read(3 * unit - 2)
+    try await Task.sleep(for: .milliseconds(100))
+    XCTAssertEqual(starts, [0], "剩余 1 MiB 加 1 字节时不能预取第二段")
+    await read(1)
+    await fulfillment(of: [next], timeout: 2)
+    await fulfillment(of: [extra], timeout: 0.1)
+    XCTAssertEqual(starts, [0, Int64(4 * unit)])
+  }
+
+  func testDiscPOSTBoundsEachRangeAndContinuesThroughTailAndSeek() async throws {
+    let chunk = 4 * 1024 * 1024
+    let bytes = Data(repeating: 11, count: chunk) + Data(repeating: 57, count: chunk) + Data([23, 45, 67])
+    let ranges = [0..<chunk, chunk..<(chunk * 2), (chunk * 2)..<bytes.count, 17..<(17 + chunk)]
+    let requests = OSAllocatedUnfairLock(initialState: [String]())
+    let server = try await PlaybackHTTPFixture.start { request in
+      let lines = request.lowercased().components(separatedBy: "\r\n")
+      let header = lines.first { $0.hasPrefix("range:") } ?? ""
+      let index = requests.withLock { values in values.append(header); return values.count - 1 }
+      guard ranges.indices.contains(index), header == "range: bytes=\(ranges[index].lowerBound)-\(ranges[index].upperBound - 1)",
+        !lines.contains(where: { $0.hasPrefix("if-range:") }) else {
+        return Data("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\n\r\n".utf8)
+      }
+      let range = ranges[index]
+      let contentRange = "bytes \(range.lowerBound)-\(range.upperBound - 1)/\(bytes.count)"
+      return Data("HTTP/1.1 206 Partial Content\r\nContent-Range: \(contentRange)\r\nContent-Length: \(range.count)\r\nETag: \"disc\"\r\nConnection: close\r\n\r\n".utf8)
+        + bytes[range]
+    }
+    defer { server.cancel() }
+    let api = try discAPI(server)
+    defer { api.invalidate() }
+    let file = DiscFileItem(storage: "local", path: "/film/00001.m2ts", type: "file", name: "00001.m2ts", size: Int64(bytes.count))
+    var continuations = [Bool]()
+    let failure = DiscReadFailure()
+    let reader = MPStorageRangeReader(size: Int64(bytes.count), revision: DiscRevision(), lifetime: DiscLifetime(), failure: failure) { video in
+      continuations.append(video.continuesWindow)
+      _ = try await api.readDiscFile(file, video: video)
+    }
+    defer { reader.close() }
+    let result = await Task.detached {
+      var buffer = [UInt8](repeating: 0, count: 131_071)
+      var data = Data()
+      while true {
+        let count = buffer.withUnsafeMutableBufferPointer { reader.read($0.baseAddress, size: Int32($0.count)) }
+        if count <= 0 { XCTAssertEqual(count, 0); break }
+        data.append(contentsOf: buffer.prefix(Int(count)))
+      }
+      XCTAssertEqual(reader.seek(offset: 17, whence: SEEK_SET), 17)
+      var byte: UInt8 = 0
+      XCTAssertEqual(reader.read(&byte, size: 1), 1)
+      XCTAssertEqual(byte, 11)
+      return data
+    }.value
+    XCTAssertEqual(result, bytes)
+    XCTAssertEqual(requests.withLock { $0 }, ranges.map { "range: bytes=\($0.lowerBound)-\($0.upperBound - 1)" })
+    XCTAssertEqual(continuations, [false, true, true, false])
+    XCTAssertNil(failure.error)
+  }
+
+  func testDiscPOSTStopsBeforeDeliveringReplacedOrResizedFile() async throws {
+    let file = DiscFileItem(storage: "local", path: "/film/00001.m2ts", type: "file", name: "00001.m2ts", size: 8)
+    let cases = [
+      ("206 Partial Content", "bytes 4-7/8", "new", 4),
+      ("206 Partial Content", "bytes 4-7/12", "old", 4),
+      ("206 Partial Content", "bytes 4-5/6", "new", 2),
+      ("416 Range Not Satisfiable", "bytes */3", "new", 0)
+    ]
+    for (status, range, tag, count) in cases {
+      let server = try await PlaybackHTTPFixture.start { request in
+        let lines = request.lowercased().components(separatedBy: "\r\n")
+        if lines.contains("range: bytes=0-3") {
+          return Data("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/8\r\nContent-Length: 4\r\nETag: \"old\"\r\nConnection: close\r\n\r\nabcd".utf8)
+        }
+        XCTAssertTrue(lines.contains("range: bytes=4-7"))
+        XCTAssertFalse(lines.contains { $0.hasPrefix("if-range:") })
+        return Data("HTTP/1.1 \(status)\r\nContent-Range: \(range)\r\nContent-Length: \(count)\r\nETag: \"\(tag)\"\r\nConnection: close\r\n\r\n".utf8)
+          + Data(repeating: 99, count: count)
+      }
+      defer { server.cancel() }
+      let api = try discAPI(server)
+      defer { api.invalidate() }
+      let revision = DiscRevision()
+      let first = MPStorageTransfer.Video(range: 0..<4, revision: revision) { _ in true }
+      _ = try await api.readDiscFile(file, video: first)
+      let next = MPStorageTransfer.Video(range: 4..<8, revision: revision, continuesWindow: true) { _ in
+        XCTFail("不能交付新版本的字节")
+        return false
+      }
+      do {
+        _ = try await api.readDiscFile(file, video: next)
+        XCTFail("原盘已经变化，必须停止读取")
+      } catch {
+        XCTAssertEqual(error as? DiscError, .changed, range)
+        XCTAssertFalse(DiscError.allowsServerFallback(error), range)
+        XCTAssertEqual(revision.strongETag, "\"old\"")
+      }
+    }
+  }
+
+  func testRealPOSTRangeConsecutiveClipSeeksDoNotRestartOrLeakCookies() async throws {
+    let server = try await PlaybackHTTPFixture.start { request in
+      let lower = request.lowercased()
+      guard lower.hasPrefix("post /prefix/api/v1/storage/download "),
+        lower.contains("authorization: bearer disc-test"), lower.contains("range: bytes=0-63\r\n"),
+        lower.contains("accept-encoding: identity"), !lower.contains("cookie:") else {
+        return Data("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".utf8)
+      }
+      return Data("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-63/64\r\nContent-Length: 64\r\nConnection: close\r\n\r\n".utf8)
+        + Data(0..<64)
+    }
+    defer { server.cancel() }
+    let api = try discAPI(server)
     defer { api.invalidate() }
     let file = DiscFileItem(storage: "local", path: "/library/BDMV/STREAM/00001.m2ts", type: "file", name: "00001.m2ts", size: 64)
     let lifetime = DiscLifetime()
