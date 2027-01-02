@@ -17,6 +17,24 @@ nonisolated enum AppChangelog {
 
   static let entries: [AppChangelogEntry] = [
     AppChangelogEntry(
+      version: "v1.0.0",
+      releaseDate: "2027-01-01",
+      compatibleMoviePilotVersion: "v3.4.2",
+      highlights: [
+        "新增「直播」页，可以看电视频道，支持录制和回看。",
+        "分发协议改为 GPL-3.0。",
+      ],
+      updates: [
+        "新增「直播」页，支持 M3U、Emby 和 Dispatcharr，需要自行添加直播源。",
+        "Emby 和 Dispatcharr 可以录制；M3U 和 Dispatcharr 可以回看，需要直播源支持。",
+        "不需要时可以在设置 > 直播关闭「显示直播页」。",
+      ],
+      fixes: [
+        "修复 tvOS 26.2 及更早版本上，切换账号或退出登录时可能闪退的问题。",
+      ],
+      optimizations: []
+    ),
+    AppChangelogEntry(
       version: "v0.102.0",
       releaseDate: "2027-01-01",
       compatibleMoviePilotVersion: "v3.4.2",
