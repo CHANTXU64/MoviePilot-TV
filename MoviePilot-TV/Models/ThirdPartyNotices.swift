@@ -1,3 +1,4 @@
+import class AetherEngine.AetherEngine
 import Foundation
 
 /// 应用里带着的一个第三方组件和它的许可，系统页「第三方软件许可」逐个列出。
@@ -25,7 +26,7 @@ nonisolated struct ThirdPartyNotice: Identifiable, Hashable, Sendable {
 /// AetherEngine 包里的 SMBClient 只在链接 `AetherEngineSMB` 时才编入，本应用不链接，不列出。
 nonisolated enum ThirdPartyNotices {
   /// 和 Package.resolved 里锁定的版本一致（有测试核对）：LGPL 要求指向构建时用的那一版源码。
-  static let aetherEngineVersion = "8.0.0"
+  static let aetherEngineVersion = AetherEngine.version
   static let ffmpegBuildVersion = "4.5.0"
   /// 字幕自带样式用的预编译包和它带进来的库；源码链接必须指向构建时用的那一版。
   static let swiftLibassVersion = "1.5.4"
