@@ -291,9 +291,9 @@ final class TrialStreamClient {
     let data: Data
     if let previous {
       data = try await TrialStream.retry(for: min(TrialStream.renewalLead, previous.expires.timeIntervalSinceNow)) { timeout in
-        guard api.isSessionUnchanged(from: offer.snapshot) else { throw CancellationError() }
-        // 同账号自动续期后改用新凭据。插件按 MoviePilot 用户核对这次播放的归属。
-        return try await api.trialPluginRequest(.open, body: body, credential: api.session.credentialID, timeout: timeout)
+        try await withPlaybackCredential(api, offer) { credential in
+          try await api.trialPluginRequest(.open, body: body, credential: credential, timeout: timeout)
+        }
       }
     } else {
       // 只有明确标记为预测暂未通过且尚未签票的 409 才重试。失效的片源和其他拒绝立即退出。
@@ -336,6 +336,28 @@ final class TrialStreamClient {
     }
   }
 
+  /// 续票和整理后的文件读取都可能跨过同账号自动续期。旧请求回来的时候，
+  /// 新凭据可能已经核实完成。仅重试旧凭据的取消或认证失败，不掩盖校验错误。
+  private static func withPlaybackCredential<T>(_ api: APIService, _ offer: Offer,
+    request: (UUID) async throws -> T) async throws -> T {
+    try Task.checkCancellation()
+    try checkPlaying(api, offer)
+    let credential = api.session.credentialID
+    do {
+      let result = try await request(credential)
+      try Task.checkCancellation()
+      try checkPlaying(api, offer)
+      return result
+    } catch {
+      try Task.checkCancellation()
+      guard error is CancellationError || (error as? URLError)?.code == .cancelled
+        || (error as? DiscError) == .http(401) else { throw error }
+      try checkPlaying(api, offer)
+      guard api.session.credentialID != credential else { throw error }
+      throw DiscError.interrupted
+    }
+  }
+
   static func handoff(_ api: APIService, offer: Offer, lease: Lease,
     at offset: Int64) async throws -> ProtectedVideoReader.TrialRead? {
     struct Query: Encodable {
@@ -344,10 +366,10 @@ final class TrialStreamClient {
       let session_id: String
     }
     guard lease.supportsHandoff else { throw CancellationError() }
-    try checkPlaying(api, offer)
     let query = Query(target: offer.target, source_id: offer.source, session_id: lease.sessionID)
-    let data = try await api.trialPluginRequest(.handoff, body: JSONEncoder().encode(query),
-      credential: api.session.credentialID)
+    let data = try await withPlaybackCredential(api, offer) { credential in
+      try await api.trialPluginRequest(.handoff, body: JSONEncoder().encode(query), credential: credential)
+    }
     guard let file = try await TrialFile.decode(data, source: offer.source, session: lease.sessionID, size: offer.size)
     else { return nil }
     try Task.checkCancellation()
@@ -355,18 +377,10 @@ final class TrialStreamClient {
     let read: ProtectedVideoReader.TrialRead = { [weak api] offset in
       guard let api else { throw CancellationError() }
       return try await DiscError.readingDisc(window: .seconds(10)) {
-        try checkPlaying(api, offer)
-        do {
-          let data = try await file.read(at: offset) { range in
-            try await api.readTrialRange(file, range: range, credential: api.session.credentialID)
+        try await withPlaybackCredential(api, offer) { credential in
+          try await file.read(at: offset) { range in
+            try await api.readTrialRange(file, range: range, credential: credential)
           }
-          try checkPlaying(api, offer)
-          return data
-        } catch {
-          // 旧凭据失效时在途读取会一起失败。正在自动续期就从原位置重试。
-          try Task.checkCancellation()
-          try checkPlaying(api, offer)
-          throw error
         }
       }
     }
@@ -489,7 +503,6 @@ final class TrialTicketSession {
     if !isVerifyingAccount { try TrialStreamClient.checkPlaying(api, offer) }
     guard playback.player.trialRead == nil else { return }
     let start = ContinuousClock.now
-    let credential = api.session.credentialID
     let renew = lease.expires.timeIntervalSinceNow < TrialStream.renewalLead
       && (playback.renewalRetry.map({ $0 <= now }) ?? true)
     try checkTransfer(playback, at: now)
@@ -505,9 +518,6 @@ final class TrialTicketSession {
       } catch {
         // 读取器和提前续期共用的请求不属于任务组。交接超时时也要唤醒等待者。
         request?.cancel()
-        // 账号自动续期会放弃旧凭据的在途请求，不代表插件拒绝。下一次检查改用新凭据。
-        if !Task.isCancelled, api.isSessionUnchanged(from: offer.snapshot),
-          isVerifyingAccount || api.session.credentialID != credential { return }
         throw error
       }
     }

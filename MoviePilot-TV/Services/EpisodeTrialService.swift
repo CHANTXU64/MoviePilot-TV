@@ -612,6 +612,20 @@ final class EpisodeTrialService: ObservableObject {
     return current.offer
   }
 
+  /// 面板收起后只响应原账号刚才选中的入口。已能正式播放时留在卡片上，
+  /// 不把旧按键改成正式播放，也不再提示等待入库。
+  func confirmStreamOffer(_ id: UUID, key: String?, from snapshot: APIServiceSessionSnapshot,
+    entry: EpisodeEntry?, unavailable: () -> Void) -> TrialStreamClient.Offer? {
+    guard let api, api.isSessionUnchanged(from: snapshot), let entry,
+      !entry.offersPlayback, entry.trial.isInProgress else { return nil }
+    guard entry.primaryAction == .stream(id), let key, let offer = streamOffer(key),
+      offer.id == id, offer.snapshot == snapshot else {
+      unavailable()
+      return nil
+    }
+    return offer
+  }
+
   private func updateStreamOffer(_ key: String) {
     guard streamingKey != key, visiblePages[key]?.isEmpty == false else { return }
     guard let api, let target = streamTarget(key) else {
