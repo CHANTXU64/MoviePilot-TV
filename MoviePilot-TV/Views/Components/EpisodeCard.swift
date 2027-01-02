@@ -89,7 +89,7 @@ struct EpisodeCard: View {
   }
 }
 
-/// 卡片内容：剧照在上（能播放时角上是播放图标和时长），「第几集 · 日期」、标题、两行简介在下。
+/// 卡片内容：剧照在上（能播放时角上是播放图标和时长），「第几集 · 日期」、标题、三行简介在下。
 /// 聚焦时剧照放大、投影并淡入高光，文字下面出现一块与放大后剧照同宽的底板。
 /// 聚焦与按下外观与其他图片卡片共用 `PosterCardFocus`。
 struct EpisodeCardContent: View {
@@ -150,7 +150,7 @@ struct EpisodeCardContent: View {
   }
 }
 
-/// 卡片的文字部分。三行都预留行高，所有卡片、状态行一样高。
+/// 卡片的文字部分。每一行都预留行高，所有卡片、状态行一样高。
 struct EpisodeCardText: View, Animatable {
   let episode: MoviePilotEpisode?
   nonisolated var focusProgress: CGFloat = 0
@@ -177,10 +177,10 @@ struct EpisodeCardText: View, Animatable {
         .font(.caption.bold())
         .foregroundStyle(Color.secondary.mix(with: .primary, by: clampedProgress))
         .lineLimit(1, reservesSpace: true)
-      Text(episode.map { $0.displayOverview ?? "暂无简介" } ?? "单集简介\n单集简介")
+      Text(episode.map { $0.displayOverview ?? "暂无简介" } ?? "单集简介\n单集简介\n单集简介")
         .font(.caption)
         .foregroundStyle(.secondary)
-        .lineLimit(2, reservesSpace: true)
+        .lineLimit(3, reservesSpace: true)
         .padding(.top, 2)
     }
     .multilineTextAlignment(.leading)
