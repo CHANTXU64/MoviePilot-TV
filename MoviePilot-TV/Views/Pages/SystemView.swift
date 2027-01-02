@@ -2029,7 +2029,7 @@ struct SystemView: View {
             await apiService.sessionScope.episodeTrial.detectStreaming(refreshVersion: true)
           }
         } label: {
-          row("边下边播", value: streamDetection.title, isShared: isShared(.trialStreaming))
+          row("边下边播", value: streamDetection.title)
         }
         .accessibilityHint("重新检测边下边播")
         .focused($focusedItem, equals: .trialStreaming)
@@ -3116,7 +3116,7 @@ enum SystemSettingsFocus: Hashable {
   ) -> Bool {
     guard accountCount > 1 else { return false }
     switch self {
-    case .trialStreaming, .selectAccountAtLaunch, .preloadTMDBDetails, .memoryOptimization, .logRecording, .losslessSurroundAudio,
+    case .selectAccountAtLaunch, .preloadTMDBDetails, .memoryOptimization, .logRecording, .losslessSurroundAudio,
       .moviePilotOnly, .readAhead, .fastStart, .nativeVideoFrameRecovery, .dolbyVision, .discSearchButton, .mediaServers,
       .defaultLibraryDetail, .showIndependentVideos, .libraryFolder:
       return true

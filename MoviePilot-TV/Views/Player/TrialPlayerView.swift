@@ -45,11 +45,17 @@ struct TrialPlayerView: View {
   }
 
   private func start() async {
-    guard !exited, service.beginStreaming(offer) else { end(); return }
+    guard !exited else { return }
+    guard service.beginStreaming(offer) else { end(failed: true); return }
     do {
       let first = try await TrialStreamClient.open(api, offer: offer)
       try Task.checkCancellation()
-      guard !exited, service.isOpening(offer), active else { end(); return }
+      // 控制中心或系统弹窗盖住时先等它关闭。票据快到期还没回来就放弃。
+      while !active, !exited, first.expires.timeIntervalSinceNow > TrialStream.renewalLead {
+        try await Task.sleep(for: .milliseconds(200))
+      }
+      guard !exited else { return }
+      guard active, service.isOpening(offer) else { end(failed: true); return }
       let current = TrialPlayback(stream: first.stream, trackStore: TrackMemoryStore(accountData: api.accountData))
       playback = current
       controls = MediaSession(trial: current, title: "第 \(offer.target.episode) 集 · 边下边播") { _ in end() }
@@ -60,8 +66,6 @@ struct TrialPlayerView: View {
         do {
           while !Task.isCancelled, !exited {
             try await Task.sleep(for: .seconds(1))
-            guard TrialStreamClient.eligible(api),
-              api.session.credentialID == offer.credential else { end(); return }
             try await session.maintain(current)
           }
         } catch {

@@ -56,7 +56,7 @@ struct PlaybackPresentationModifier: ViewModifier {
               guard coordinator.presentation?.id == request.id else { return }
               coordinator.dismissPresentation(request)
               if failed, api.isSessionUnchanged(from: offer.snapshot) {
-                notificationManager.show(message: "暂时无法边下边播，仍会继续跟踪入库", type: .info)
+                notificationManager.show(message: TrialStreamClient.unavailableMessage, type: .info)
               }
             }
           }

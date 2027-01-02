@@ -71,6 +71,8 @@ final class EpisodeTrialService: ObservableObject {
   @Published private(set) var streamDetection: TrialStreamClient.Detection = .unknown
   private var detection: (credential: UUID, refreshVersion: Bool, task: Task<Void, Never>)?
   private var detectedCredential: UUID?
+  /// 检测暂时失败后，到这个时间再由页面轮询重试。
+  private var detectionRetry: Date?
   private var detectedDownloaders: [String] = []
   private var supportsSeasonPacks = false
   @Published private var streamCandidates: [String: TrialStreamClient.Target] = [:]
@@ -482,6 +484,7 @@ final class EpisodeTrialService: ObservableObject {
       return
     }
     detection?.task.cancel()
+    detectionRetry = nil
     if detectedCredential != credential {
       detectedDownloaders = []
       supportsSeasonPacks = false
@@ -503,17 +506,23 @@ final class EpisodeTrialService: ObservableObject {
         streamDetection = .unknown
         return
       }
-      let checked = TrialStreamClient.restriction(api) ?? result
-      let (names, packs): ([String], Bool) = if case .available(let names, let packs) = checked {
-        (names, packs)
-      } else { ([], false) }
-      let unchanged = detectedCredential == credential && detectedDownloaders == names && supportsSeasonPacks == packs
-      streamClient.reset(keepingUnsupported: unchanged && !refreshVersion)
-      if !unchanged { streamCandidates.removeAll() }
-      detectedCredential = credential
-      detectedDownloaders = names
-      supportsSeasonPacks = packs
-      streamDetection = checked
+      let restriction = TrialStreamClient.restriction(api)
+      if let checked = restriction == .unknown ? nil : restriction ?? result {
+        let (names, packs): ([String], Bool) = if case .available(let names, let packs) = checked {
+          (names, packs)
+        } else { ([], false) }
+        let unchanged = detectedCredential == credential && detectedDownloaders == names && supportsSeasonPacks == packs
+        streamClient.reset(keepingUnsupported: unchanged && !refreshVersion)
+        if !unchanged { streamCandidates.removeAll() }
+        detectedCredential = credential
+        detectedDownloaders = names
+        supportsSeasonPacks = packs
+        streamDetection = checked
+      } else {
+        // 暂时没有结论不代表插件停用，保留这份凭据上次确认的下载器和季包支持。
+        detectionRetry = now().addingTimeInterval(15)
+        streamDetection = .unknown
+      }
       for key in Array(streamOffers.keys) where key != streamingKey && streamOffer(key) == nil {
         streamOffers[key] = nil
       }
@@ -521,6 +530,12 @@ final class EpisodeTrialService: ObservableObject {
     }
     detection = (credential, refreshVersion, task)
     await task.value
+  }
+
+  /// 页面还在跟踪试看时自动再查一次，不用等用户回到前台或打开设置。
+  private func retryDetectionIfNeeded() {
+    guard detection == nil, let detectionRetry, detectionRetry <= now() else { return }
+    Task { await detectStreaming() }
   }
 
   private func streamTarget(_ key: String, opening original: TrialStreamClient.Target? = nil) -> TrialStreamClient.Target? {
@@ -664,7 +679,10 @@ final class EpisodeTrialService: ObservableObject {
       let before = progress[key]
       let wasTracked = isTracked(key)
       let current = await update(request, kind: .poll)
-      if !Task.isCancelled { updateStreamOffer(key) }
+      if !Task.isCancelled {
+        retryDetectionIfNeeded()
+        updateStreamOffer(key)
+      }
       // 刷新途中页面离开了，这次变成可以播放已经没人看到，照样通知。从没试看过、本来就在库里的不算。
       if Task.isCancelled, wasTracked, visiblePages[key]?.count == 1 {
         announceIfReady(request.target, from: before, to: current)

@@ -1047,9 +1047,14 @@ private struct EpisodeBrowser: View {
   }
 
   private func presentStream(_ episode: MoviePilotEpisode, id: UUID) {
-    guard allowsRequests, entry(for: episode)?.primaryAction == .stream(id),
+    guard allowsRequests else { return }
+    guard entry(for: episode)?.primaryAction == .stream(id),
       let key = trialKey(for: episode), let offer = trial.streamOffer(key), offer.id == id,
-      apiService.isSessionUnchanged(from: offer.snapshot) else { return }
+      apiService.isSessionUnchanged(from: offer.snapshot) else {
+      // 面板开着或收起时，入口可能已经过期或被撤下。
+      notificationManager.show(message: TrialStreamClient.unavailableMessage, type: .info)
+      return
+    }
     let coordinator = apiService.sessionScope.playbackCoordinator
     playbackFocusHandoff.play(
       returningTo: .episode(ownerID: focusOwnerID, seriesID: tmdbID, id: episode.id), on: coordinator

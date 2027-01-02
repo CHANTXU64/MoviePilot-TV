@@ -946,6 +946,34 @@ extension TrialStreamTests {
     XCTAssertEqual(playback.state, .playing)
   }
 
+  func testPausedGapCheckIsRepeatedAfterResume() async throws {
+    let (movie, data) = try XCTUnwrap(samples().first { $0.0.name == "head.mp4" })
+    let fixture = TrialFixture(data, missing: movie.offset..<(movie.offset + movie.length), resumeMS: movie.resumeMS)
+    let server = try await PlaybackHTTPFixture.start(responseForRequest: fixture.respond)
+    defer { server.cancel() }
+    let playback = TrialPlayback(stream: try source(server, size: Int64(data.count)))
+    let close = try presentTrial(playback)
+    defer { close() }
+    func wait(_ seconds: Int, _ done: () -> Bool) async throws {
+      let deadline = ContinuousClock.now.advanced(by: .seconds(seconds))
+      while !done(), playback.state != .failed, ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(10))
+      }
+      XCTAssertTrue(done(), "state=\(playback.state) attempts=\(playback.attempts)")
+    }
+    try await wait(30) { playback.state == .verifying }
+    playback.setPaused(true)
+    try await wait(5) { playback.state == .waiting }
+    XCTAssertEqual(playback.budget.count, 0)
+    try await Task.sleep(for: .seconds(1))
+    XCTAssertTrue(playback.paused)
+    playback.setPaused(false)
+    try await wait(30) { playback.budget.count == 1 }
+    XCTAssertEqual(playback.attempts, 2)
+    XCTAssertEqual(playback.state, .playing)
+    XCTAssertEqual(fixture.requests.filter { $0.hasPrefix("POST /trial/gap ") }.count, 2)
+  }
+
   func testRealPlayerSkipsMissingVideoPacketAndKeepsPlaying() async throws {
     for (movie, data) in try samples() {
       try await exercise(movie, data: data, hold: nil)

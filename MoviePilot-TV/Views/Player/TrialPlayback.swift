@@ -260,7 +260,13 @@ final class TrialPlayback {
     while started.duration(to: .now) < .seconds(8) {
       try await Task.sleep(for: .milliseconds(50))
       guard !stopped else { return }
-      if paused || player.status == .failed || player.status == .ended || player.trialWait?.offset == wait.offset { break }
+      if paused {
+        // 暂停打断的验证没有结论。恢复后先从原位置重开，停到缺口时再验证一次。
+        gapAttempts[wait.offset] = nil
+        try await waitOutsidePlayer(at: wait.offset, anchor: anchor, settings: settings, reopensFirst: true)
+        return
+      }
+      if player.status == .failed || player.status == .ended || player.trialWait?.offset == wait.offset { break }
       guard player.isPlaybackReady, !player.isSeeking, player.didConfirmInitialTracks,
         player.selectedAudioTrackID == audio, let clock = player.trialClock else { continue }
       let landed = Int64((clock.picture * 1000).rounded(.up))
@@ -337,13 +343,14 @@ final class TrialPlayback {
   }
 
   private func waitOutsidePlayer(at offset: Int64, anchor: Int64, settings: AetherPlayer.RestartSettings,
-    pausedBuffer: Double = 0) async throws {
+    pausedBuffer: Double = 0, reopensFirst: Bool = false) async throws {
     heldForGap = false
     probeWait = player.trialWait
     // 长暂停释放回环载入时，预读缺口可能远在播放点之后。已有足够连续画面就先从暂停点重开，
     // 仍由读取器逐块校验。重开时真正缺数据才探测实际缺口。
-    let distantGap = probeWait?.reason == .pending && pausedBuffer >= Double(Self.maximumPrebufferSeconds)
-    let minimum = distantGap ? 1 : prebuffer(at: offset, anchor: anchor)
+    let skipsProbe = reopensFirst
+      || (probeWait?.reason == .pending && pausedBuffer >= Double(Self.maximumPrebufferSeconds))
+    let minimum = skipsProbe ? 1 : prebuffer(at: offset, anchor: anchor)
     player.stop(keepsDisplayMode: true)
     state = .waiting
     onPresentationChange?()
@@ -363,7 +370,7 @@ final class TrialPlayback {
           try await Task.sleep(for: .seconds(1))
           continue
         }
-      } else if !distantGap || relocation != nil,
+      } else if !skipsProbe || relocation != nil,
         let delay = try await probeDelay(at: offset, minimum: minimum), player.trialRead == nil {
         try await Task.sleep(for: .seconds(delay))
         continue

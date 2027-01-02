@@ -4796,6 +4796,147 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }
   }
 
+  func testTemporaryDetectionFailureKeepsSeasonPackOfferAndRetriesWhilePageIsOpen() async throws {
+    let clock = ClockBox()
+    let (resume, resumePoll) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
+    let sleeper = ScriptedSleeper(polls: [.run {
+      FakeMoviePilot.shared.finishSearch(submitted: true, seasonEpisode: "S02 E01-E24")
+    }, .run {
+      var iterator = resume.makeAsyncIterator()
+      _ = await iterator.next()
+    }, .suspend])
+    try await withService(sleep: sleeper.sleep, now: { clock.now }) { api, service, _, request in
+      api.settingsForTesting?.BACKEND_VERSION = "v3.4.1"
+      backend.enableSeasonPacks(true)
+      await service.detectStreaming()
+      let page = try await openPage(service, request)
+      defer { page.cancel() }
+      _ = await service.start(request)
+      try await waitUntil { service.streamOffer(request.key) != nil }
+      let offer = try XCTUnwrap(service.streamOffer(request.key))
+
+      for status in [503, 0] {
+        backend.setTrialCapabilityStatus(status)
+        await service.detectStreaming()
+        XCTAssertEqual(service.streamDetection, .unknown)
+        XCTAssertEqual(service.streamOffer(request.key), offer, "检测暂时失败不能撤下还有效的入口")
+        XCTAssertTrue(service.snapshot(key: request.key, seasonKey: request.seasonKey).canStreamEarly)
+      }
+      backend.setTrialCapabilityStatus(200)
+      clock.advance(by: 16)
+      XCTAssertNil(service.streamOffer(request.key), "没有新的状态时入口仍会过期")
+      resumePoll.yield()
+      try await waitUntil { service.streamDetection == .available(["fixture-client"], seasonPacks: true) }
+      try await waitUntil { service.streamOffer(request.key) != nil }
+    }
+  }
+
+  func testStatusHiccupKeepsOfferButDenialWithdrawsIt() async throws {
+    let clock = ClockBox()
+    let sleeper = ScriptedSleeper(polls: [.run { FakeMoviePilot.shared.finishSearch(submitted: true) }, .suspend])
+    try await withService(sleep: sleeper.sleep, now: { clock.now }) { api, service, _, request in
+      api.settingsForTesting?.BACKEND_VERSION = "v3.4.1"
+      await service.detectStreaming()
+      let page = try await openPage(service, request)
+      defer { page.cancel() }
+      _ = await service.start(request)
+      try await waitUntil { service.streamOffer(request.key) != nil }
+      let offer = try XCTUnwrap(service.streamOffer(request.key))
+
+      backend.failTrialStatus([503, 0])
+      clock.advance(by: 10)
+      await service.detectStreaming()
+      try await waitUntil { service.streamOfferCheckedAtForTesting(request.key) == clock.now }
+      XCTAssertEqual(service.streamOffer(request.key), offer)
+      XCTAssertEqual(backend.requestLog.filter { $0 == "POST plugin/TrialStream/status" }.count, 4)
+
+      backend.failTrialStatus([403])
+      await service.detectStreaming()
+      try await waitUntil { service.streamOffer(request.key) == nil }
+      XCTAssertFalse(service.snapshot(key: request.key, seasonKey: request.seasonKey).canStreamEarly)
+    }
+  }
+
+  func testTrialRenewsTicketWithNewCredentialAfterSameAccountRenewal() async throws {
+    try await withService { api, _, _, _ in
+      api.settingsForTesting?.BACKEND_VERSION = "v3.4.1"
+      let target = TrialStreamClient.Target(history_id: 2, subscription_id: 81, created_at: FakeMoviePilot.subscribedAt,
+        media_source: "themoviedb", media_id: "91", season: 2, episode: 5, episode_group: nil, downloader: "fixture-client")
+      let offer = TrialStreamClient.Offer(key: "episode", target: target, source: "fixture-src", size: 9000,
+        credential: api.session.credentialID, snapshot: api.sessionSnapshot())
+      let lease = try await TrialStreamClient.open(api, offer: offer)
+      let session = TrialTicketSession(api: api, offer: offer, lease: lease)
+      let player = TrialPlayback(stream: lease.stream)
+      defer { player.stop(); session.cancel() }
+
+      let user = try XCTUnwrap(api.currentUser?.withoutPersistedAccessToken().withRestoredAccessToken("renewed"))
+      api.authenticationRetryDelaysForTesting = []
+      api.fixtureManager.replaceSession(
+        baseURL: api.baseURL, token: user.access_token, currentUser: user, username: "fixture", password: nil,
+        persist: false, source: .renewal, check: AccountCheck(owner: .unavailable, settings: api.settings))
+      XCTAssertNotEqual(api.session.credentialID, offer.credential)
+      XCTAssertTrue(api.session.ownership.pending)
+      try await session.maintain(player)
+      XCTAssertThrowsError(try TrialStreamClient.checkPlaying(api, offer)) {
+        XCTAssertTrue(DiscError.canRetryRead($0), "核实期间按断线等待，不当作失去权限")
+      }
+
+      try api.fixtureManager.acceptProbe(
+        from: api, credential: api.session.credentialID, user: api.currentUser,
+        check: AccountCheck(owner: .denied(403), settings: api.settings))
+      try await session.maintain(player)
+      try await session.refresh(player)
+      XCTAssertEqual(session.lease.stream.ticket, "rotated")
+      XCTAssertEqual(session.lease.sessionID, lease.sessionID)
+
+      api.settingsForTesting?.BACKEND_VERSION = "v3.3.5"
+      do {
+        try await session.maintain(player)
+        XCTFail("明确不再支持时要结束播放")
+      } catch {}
+    }
+  }
+
+  func testTrialPlayerReportsExpiredEntryAndWaitsWhileInactive() async throws {
+    let sleeper = ScriptedSleeper(polls: [.run { FakeMoviePilot.shared.finishSearch(submitted: true) }, .suspend])
+    try await withService(sleep: sleeper.sleep) { api, service, _, request in
+      api.settingsForTesting?.BACKEND_VERSION = "v3.4.1"
+      await service.detectStreaming()
+      let page = try await openPage(service, request)
+      defer { page.cancel() }
+      _ = await service.start(request)
+      try await waitUntil { service.streamOffer(request.key) != nil }
+      let offer = try XCTUnwrap(service.streamOffer(request.key))
+      let expired = TrialStreamClient.Offer(key: offer.key, target: offer.target, source: offer.source,
+        size: offer.size, credential: offer.credential, snapshot: offer.snapshot)
+
+      let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+      let window = UIWindow(windowScene: scene)
+      defer { window.isHidden = true; window.rootViewController = nil }
+      var results = [Bool]()
+      @MainActor func show(_ offer: TrialStreamClient.Offer, _ phase: ScenePhase) -> some View {
+        TrialPlayerView(api: api, service: service, offer: offer) { results.append($0) }
+          .environment(\.scenePhase, phase).environmentObject(api)
+      }
+      window.rootViewController = UIHostingController(rootView: show(expired, .active))
+      window.isHidden = false
+      try await waitUntil { !results.isEmpty }
+      XCTAssertEqual(results, [true], "入口过期要说明，不能悄悄关掉")
+
+      results = []
+      let host = UIHostingController(rootView: show(offer, .inactive))
+      window.rootViewController = host
+      try await waitUntil { backend.requestLog.contains("POST plugin/TrialStream/open") }
+      try await Task.sleep(for: .milliseconds(600))
+      XCTAssertEqual(results, [], "短暂不活跃时先等待")
+      XCTAssertTrue(service.isOpening(offer))
+      host.rootView = show(offer, .background)
+      try await waitUntil { !results.isEmpty }
+      XCTAssertEqual(results, [false], "用户离开 App 时不提示")
+      XCTAssertFalse(service.isOpening(offer))
+    }
+  }
+
   func testStreamOfferExpiresAcrossPlaybackAndPageAbsenceButNotDuringOpen() async throws {
     let clock = ClockBox()
     let sleeper = ScriptedSleeper(polls: [.run { FakeMoviePilot.shared.finishSearch(submitted: true) }, .suspend])
@@ -5524,6 +5665,8 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   func upgradeTrialServer() { lock.withLock { globalVersion = "v3.4.1" } }
   private var trialCapabilityStatus = 200
   func setTrialCapabilityStatus(_ status: Int) { lock.withLock { trialCapabilityStatus = status } }
+  private var statusFailures: [Int] = []
+  func failTrialStatus(_ errors: [Int]) { lock.withLock { statusFailures = errors } }
   private var seasonPacks = false
   func enableSeasonPacks(_ enabled: Bool) { lock.withLock { seasonPacks = enabled } }
   private var deniesTrialPlugin = false
@@ -5955,6 +6098,10 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       return ["plugin_version": seasonPacks ? "0.1.12" : "0.1.9", "protocol_version": 1,
         "season_packs": seasonPacks, "enabled": true, "eligible": true, "downloaders": ["fixture-client"],
         "containers": ["mkv", "mp4"]] as [String: Any]
+    case ("POST", "plugin/TrialStream/status") where !statusFailures.isEmpty:
+      let code = statusFailures.removeFirst()
+      if code == 0 { throw URLError(.timedOut) }
+      throw FakeHTTPStatus(code: code, detail: "状态查询失败")
     case ("POST", "plugin/TrialStream/status"):
       if seasonPacks, try body(request)["season_packs"] as? Bool != true {
         throw FakeHTTPStatus(code: 400, detail: "客户端未声明季包支持")
