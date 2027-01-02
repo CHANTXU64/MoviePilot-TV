@@ -30,14 +30,24 @@ final class TopShelfImageRequestTests: XCTestCase {
     let processor = MediaCard.posterProcessor(for: MediaCard.defaultPosterSize)
     let key = service.imageSource(for: url).cacheKey
     let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-    for _ in 0..<2 {
+    let navigation = ImageNavigationCoordinator(apiService: service)
+    navigation.setStackForeground(true)
+    defer { navigation.retire() }
+    for retention in [CardImageRetention.shared, .shared, .episodeShelf, .episodeShelf] {
+      for _ in 0..<100 where navigation.rootLifecycle.retainedImageResourceCount > 0 {
+        try await Task.sleep(for: .milliseconds(10))
+      }
+      XCTAssertEqual(navigation.rootLifecycle.retainedImageResourceCount, 0)
       TopShelfImageURLProtocol.reset()
       let loaded = expectation(description: "成员封面已显示")
       let card = PageManagedImage(
         url: url, processor: processor, isEnabled: true, participatesInPageLifecycle: true,
         onSuccess: { loaded.fulfill() }, onFailure: { XCTFail("成员封面加载失败") })
       let window = UIWindow(windowScene: scene)
-      window.rootViewController = UIHostingController(rootView: card.environmentObject(service))
+      window.rootViewController = UIHostingController(rootView: card
+        .environment(\.cardImageRetention, retention)
+        .environment(\.pageImageLifecycle, navigation.rootLifecycle)
+        .environmentObject(service))
       window.isHidden = false
       defer {
         window.isHidden = true
@@ -47,6 +57,9 @@ final class TopShelfImageRequestTests: XCTestCase {
       let request = try XCTUnwrap(TopShelfImageURLProtocol.receivedRequest(named: "chapter"))
       XCTAssertEqual(request.value(forHTTPHeaderField: "Cookie"), "resource_cookie=session-a")
       XCTAssertFalse(ImageCache.default.isCached(forKey: key, processorIdentifier: processor.identifier))
+      let slotKey = PageManagedImageView.slotKey(url: url, processor: processor, role: .content,
+        retention: retention, fadeDuration: 0.25, scaleFactor: nil, apiService: service)
+      XCTAssertNil(navigation.rootLifecycle.episodeShelfImage(for: slotKey))
     }
   }
 

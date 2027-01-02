@@ -226,6 +226,7 @@ struct SubscribeSeasonContentView: View {
             status
           } else {
             shelf
+              .environment(\.cardImageRetention, .episodeShelf)
           }
         }
         .focusLiftRow(cardImageSize: MediaCard.defaultPosterSize)

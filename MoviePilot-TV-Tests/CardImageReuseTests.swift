@@ -5,6 +5,17 @@ import XCTest
 @testable import MoviePilot_TV
 
 @MainActor
+extension XCTestCase {
+  func cardImagePreferences(_ mode: MemoryOptimizationMode) throws -> UserDefaults {
+    let suite = "CardImages.\(UUID())"
+    let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+    addTeardownBlock { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+    defaults.set(mode.rawValue, forKey: MemoryOptimizationSettings.modeKey)
+    return defaults
+  }
+}
+
+@MainActor
 final class CardImageReuseTests: XCTestCase {
   private lazy var api = APIService.isolatedTestingInstance()
   private let cache = KingfisherManager.shared.cache
@@ -17,7 +28,88 @@ final class CardImageReuseTests: XCTestCase {
     return nil
   }
 
+  func testSwitchableHomeRowsFollowMemorySettingAndAutomaticPlaybackChanges() async throws {
+    for continuing in [false, true] {
+      try await checkHomeRowCache(continuing: continuing)
+    }
+  }
+
+  private func checkHomeRowCache(continuing: Bool) async throws {
+    let preferences = try cardImagePreferences(.enabled)
+    api.baseURLForTesting = "https://home-images.invalid"
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.3.2")
+    let home = HomeViewModel(apiService: api)
+    let item = MediaServerPlayItem(id: "1", title: "影片", type: "电影", image: "https://image.invalid/\(UUID()).jpg")
+    let processor: any ImageProcessor = continuing
+      ? DownsamplingImageProcessor(size: ContinueWatchingCard.stillSize)
+      : MediaCard.posterProcessor(for: MediaCard.defaultPosterSize)
+    let url = try XCTUnwrap(api.getMediaServerPosterImageURL(
+      image: item.image, useCookies: nil, cardPosterPixelWidth: continuing ? nil : MediaServerPosterCard.posterPixelWidth))
+    let key = api.imageSource(for: url).cacheKey
+    defer { cache.removeImage(forKey: key, processorIdentifier: processor.identifier) }
+    let image = UIGraphicsImageRenderer(size: CGSize(width: 64, height: 96)).image { context in
+      UIColor.blue.setFill()
+      context.fill(CGRect(x: 0, y: 0, width: 64, height: 96))
+    }
+    try await cache.store(image, forKey: key, processorIdentifier: processor.identifier)
+    let navigation = ImageNavigationCoordinator(apiService: api)
+    navigation.setStackForeground(true)
+    func card(_ visible: Bool, servers: [String] = ["A", "B"]) -> some View {
+      MediaSectionView(
+        content: continuing ? .continueWatching : .latest, title: continuing ? "继续观看" : "最近添加",
+        items: [item], servers: servers, selectedServer: .constant("A"), failure: nil, onRetry: {},
+        isPageActive: false, loadsPageImages: visible, viewModel: home)
+        .environment(\.pageImageLifecycle, navigation.rootLifecycle)
+        .environmentObject(MediaActionHandler(apiService: api))
+        .environmentObject(NotificationManager(manager: api.fixtureManager))
+        .environmentObject(navigation)
+        .environmentObject(api)
+        .defaultAppStorage(preferences)
+    }
+    let host = UIHostingController(rootView: card(true))
+    let window = try show(host)
+    defer { window.isHidden = true; window.rootViewController = nil; navigation.retire() }
+    func showCard(_ visible: Bool, servers: [String] = ["A", "B"]) {
+      host.rootView = card(visible, servers: servers)
+      host.view.setNeedsLayout()
+      host.view.layoutIfNeeded()
+    }
+    XCTAssertTrue(surface(in: window)?.image === image, "优化模式下已有的内存图也要在首帧显示")
+    XCTAssertEqual(surface(in: window)?.lastInstallFadeDuration, 0)
+    showCard(false)
+    XCTAssertNil(surface(in: window))
+
+    func check(_ mode: MemoryOptimizationMode, playback: Bool, servers: [String] = ["A", "B"],
+      expected: CacheType) async throws {
+      try await cache.removeImage(forKey: key, processorIdentifier: processor.identifier, fromDisk: false)
+      preferences.set(mode.rawValue, forKey: MemoryOptimizationSettings.modeKey)
+      preferences.set(playback, forKey: PlaybackPreferences.inAppPlaybackKey)
+      showCard(true, servers: servers)
+      for _ in 0..<300 where surface(in: window) == nil { try await Task.sleep(for: .milliseconds(10)) }
+      let loaded = try XCTUnwrap(surface(in: window))
+      XCTAssertEqual(loaded.lastInstallFadeDuration, 0)
+      let displayed = try XCTUnwrap(loaded.image)
+      showCard(false, servers: servers)
+      XCTAssertNil(loaded.image)
+      XCTAssertNil(surface(in: window))
+      XCTAssertEqual(cache.imageCachedType(forKey: key, processorIdentifier: processor.identifier), expected,
+        "\(mode)，内置播放 \(playback)")
+      if expected == .memory {
+        showCard(true, servers: servers)
+        XCTAssertTrue(surface(in: window)?.image === displayed)
+        showCard(false, servers: servers)
+      }
+    }
+    try await check(.enabled, playback: true, expected: .disk)
+    try await check(.disabled, playback: false, expected: .memory)
+    try await check(.automatic, playback: false, expected: .disk)
+    try await check(.automatic, playback: true, expected: .memory)
+    try await check(.enabled, playback: true, expected: .disk)
+    try await check(.disabled, playback: true, servers: ["A"], expected: .disk)
+  }
+
   func testFailedPosterRemountShowsFallbackBeforeRetryAndUpgradesToRecoveredPrimary() async throws {
+    let preferences = try cardImagePreferences(.disabled)
     let primary = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).jpg")
     let fallback = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).jpg")
     let processor = MediaCard.posterProcessor(for: MediaCard.defaultPosterSize)
@@ -30,7 +122,7 @@ final class CardImageReuseTests: XCTestCase {
     var failures = 0
     func page(_ id: Int) -> some View {
       MediaCard(title: "搜索结果", posterUrl: primary, posterFallbackUrl: fallback,
-        onPosterUnavailable: { failures += 1 }).id(id).environmentObject(api)
+        onPosterUnavailable: { failures += 1 }).id(id).environmentObject(api).defaultAppStorage(preferences)
     }
     let host = UIHostingController(rootView: page(0))
     let window = try show(host)
@@ -60,6 +152,8 @@ final class CardImageReuseTests: XCTestCase {
     for _ in 0..<300 where surface(in: window)?.image === backup { try await Task.sleep(for: .milliseconds(10)) }
     let original = try XCTUnwrap(surface(in: window)?.image)
     XCTAssertFalse(original === backup)
+    XCTAssertEqual(cache.imageCachedType(forKey: keys[0], processorIdentifier: processor.identifier), .disk)
+    try await cache.store(original, forKey: keys[0], processorIdentifier: processor.identifier, toDisk: false)
     remount(3)
     XCTAssertTrue(surface(in: window)?.image === original)
     XCTAssertEqual(failures, 2)
@@ -124,7 +218,7 @@ final class CardImageReuseTests: XCTestCase {
       views[i].configure(
         url: missing, processor: processor, isEnabled: enabled, role: .content, participatesInPageLifecycle: true,
         fallback: fallback.map { CardImageFallback(url: urls[$0], processor: processor) },
-        skipsMemoryCache: false, loadsDiskFileSynchronously: false, fadeDuration: 0.25,
+        retention: .transient, loadsDiskFileSynchronously: false, fadeDuration: 0.25,
         onSuccess: { XCTFail("备用图不能算主图成功") }, onFailure: nil,
         lifecycle: navigation.rootLifecycle, gridImageDemandContext: nil, demandLease: leases[i])
     }
@@ -195,7 +289,8 @@ final class CardImageReuseTests: XCTestCase {
   func testLibraryEpisodeRowsReuseStillsAcrossSeasonsAndPages() async throws {
     let series = LibrarySeries(server: .init(name: "库", destination: .init()), id: "show")
     for otherSeason in [1, 2] {
-      try await checkReturn(processor: DownsamplingImageProcessor(size: EpisodeCardLayout.stillSize)) { index, urls in
+      try await checkReturn(processor: DownsamplingImageProcessor(size: EpisodeCardLayout.stillSize),
+        reusesWithinPage: true) { index, urls in
         let file = ServerMediaItem(
           id: "file-\(index)", kind: .episode, seasonNumber: index == 0 ? 1 : otherSeason,
           episodeNumber: index == 0 || otherSeason == 2 ? 1 : 21, seriesID: series.id, thumbnailURL: urls[index])
@@ -223,7 +318,7 @@ final class CardImageReuseTests: XCTestCase {
     }
   }
 
-  func testContinueWatchingAndLatestRestoreCardsWhenSwitchingServers() async throws {
+  func testHomeCardsOutsideSwitchableRowsOnlyReuseExistingMemoryHits() async throws {
     try await checkReturn(processor: DownsamplingImageProcessor(size: ContinueWatchingCard.stillSize)) { index, urls in
       HomeCardImageWindow(nearby: true, retain: false, server: "server-\(index)") { active in
         ContinueWatchingCard(title: "继续观看", stillURL: urls[index], loadsImage: active, action: {})
@@ -253,6 +348,7 @@ final class CardImageReuseTests: XCTestCase {
   }
 
   func testBestResultRecoversWhenOnlyFailedFallbackURLChanges() async throws {
+    let preferences = try cardImagePreferences(.disabled)
     let processor = ResizingImageProcessor(referenceSize: CGSize(width: 100, height: 150), mode: .aspectFill)
     let recovered = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).jpg")
     let key = api.imageSource(for: recovered).cacheKey
@@ -266,11 +362,11 @@ final class CardImageReuseTests: XCTestCase {
       let primary = hasPrimary ? recovered.appendingPathExtension("primary") : nil
       let missing = recovered.appendingPathExtension("missing")
       let slotKey = PageManagedImageView.slotKey(
-        url: missing, processor: processor, role: .content, skipsMemoryCache: false,
+        url: missing, processor: processor, role: .content, retention: .transient,
         fadeDuration: 0.25, scaleFactor: nil, apiService: api)
       let failed = lifecycle.retainedImageResource(for: slotKey) {
         PageImageSlot(
-          key: slotKey, url: missing, processor: processor, role: .content, skipsMemoryCache: false,
+          key: slotKey, url: missing, processor: processor, role: .content, retention: .transient,
           loadsDiskFileSynchronously: false, fadeDuration: 0.25, performsImageRetrieval: false,
           lifecycle: lifecycle, apiService: api)
       }
@@ -278,6 +374,7 @@ final class CardImageReuseTests: XCTestCase {
         BestResultCard(title: "最佳结果", posterUrl: primary, posterFallbackUrl: url, action: {})
           .environment(\.pageImageLifecycle, lifecycle)
           .environmentObject(api)
+          .defaultAppStorage(preferences)
       }
       let host = FocusScrollHost(rootView: card(missing))
       let window = try show(host)
@@ -348,9 +445,11 @@ final class CardImageReuseTests: XCTestCase {
   private func checkReturn<Content: View>(
     processor: any ImageProcessor,
     urls: [URL] = (0..<2).map { _ in FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).png") },
+    reusesWithinPage: Bool = false,
     file: StaticString = #filePath, line: UInt = #line,
     @ViewBuilder content: (Int, [URL]) -> Content
   ) async throws {
+    let preferences = try cardImagePreferences(.disabled)
     let keys = urls.map { api.imageSource(for: $0).cacheKey }
     defer {
       for key in keys { cache.removeImage(forKey: key, processorIdentifier: processor.identifier) }
@@ -371,6 +470,7 @@ final class CardImageReuseTests: XCTestCase {
         .environment(\.pageImageLifecycle, coordinator.rootLifecycle)
         .environmentObject(coordinator)
         .environmentObject(api)
+        .defaultAppStorage(preferences)
     }
     let host = UIHostingController(rootView: page(0))
     let window = try self.show(host)
@@ -393,12 +493,20 @@ final class CardImageReuseTests: XCTestCase {
       }
       let image = try XCTUnwrap(surface(in: window)?.image, file: file, line: line)
       XCTAssertFalse(image === images.last, file: file, line: line)
-      XCTAssertEqual(cache.imageCachedType(forKey: keys[index], processorIdentifier: processor.identifier), .memory,
+      XCTAssertEqual(cache.imageCachedType(forKey: keys[index], processorIdentifier: processor.identifier), .disk,
         file: file, line: line)
       images.append(image)
     }
+    if reusesWithinPage {
+      show(0)
+      XCTAssertTrue(surface(in: window)?.image === images[0], file: file, line: line)
+    }
     coordinator.setStackForeground(false)
     XCTAssertNil(surface(in: window), file: file, line: line)
+    // 即使当前入口不写共享缓存，也要在首帧显示其他入口已经缓存的同尺寸图片。
+    for (key, image) in zip(keys, images) {
+      try await cache.store(image, forKey: key, processorIdentifier: processor.identifier, toDisk: false)
+    }
     show(0)
     XCTAssertNil(surface(in: window), file: file, line: line)
     coordinator.setStackForeground(true)

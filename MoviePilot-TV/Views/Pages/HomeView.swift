@@ -841,11 +841,11 @@ struct MediaSectionView: View {
           .frame(maxWidth: .infinity, minHeight: 120)
           .padding(.top, 25)
       } else {
+        let retain = !memoryOptimization.isEnabled(using: apiService)
         HomeServerShelf(focusedID: focusedItemId) { anchor in
           // 这几行只展示一批卡片。连续按左右时，下一张即使还在屏幕外也要能接住焦点。
           HStack(spacing: 40) {
             let index = items.firstIndex { $0.id == anchor }
-            let retain = !memoryOptimization.isEnabled(using: apiService)
             ForEach(Array(items.enumerated()), id: \.element.id) { entry in
               let item = entry.element
               let nearby = ImageLoadWindow.containsHorizontalItem(
@@ -876,6 +876,7 @@ struct MediaSectionView: View {
             if isFirstRow, newId != nil { hasRedirectedFocus = true }
           }
         }
+        .environment(\.cardImageRetention, servers.count > 1 && retain ? .shared : .transient)
         .id(selectedServer)
         .scrollClipDisabled()
         .focusSection()

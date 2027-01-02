@@ -1,4 +1,5 @@
 import Combine
+import Kingfisher
 import SwiftUI
 
 extension APIService {
@@ -90,6 +91,24 @@ final class PageImageLifecycle: ObservableObject {
   private(set) var isStackInteractive = false
   /// 页面强持有图片 slot 的请求描述；UIView 可以销毁，slot 仍能在 adjacent 时预热。
   private var imageResources: [String: any PageImageResource] = [:]
+  /// 切换编排时复用最近的季海报和剧照。只属于当前详情页，不跨页面保留。
+  private var episodeShelfImages: NSCache<NSString, UIImage>?
+
+  func episodeShelfImage(for key: String) -> UIImage? {
+    episodeShelfImages?.object(forKey: key as NSString)
+  }
+
+  func rememberEpisodeShelfImage(_ image: UIImage, for key: String) {
+    guard keepsActivePageImages, !isRemoved else { return }
+    if episodeShelfImages == nil {
+      let cache = NSCache<NSString, UIImage>()
+      // 两组各约 11 张季卡和 9 张剧照，每张解码后约 0.38 MiB。
+      cache.totalCostLimit = 16 * 1024 * 1024
+      episodeShelfImages = cache
+    }
+    episodeShelfImages?.setObject(image, forKey: key as NSString, cost: image.cacheCost)
+  }
+
   private var detailBackdropPreview: (key: String, role: PageImageRole, image: UIImage)? {
     didSet {
       if currentBackdropPreview?.key != detailBackdropPreview?.key
@@ -442,6 +461,7 @@ final class PageImageLifecycle: ObservableObject {
     if previouslyKeptStackImages, !keepsStackImages {
       stackReleaseEpoch &+= 1
     }
+    if !keepsActivePageImages { episodeShelfImages = nil }
     let newStackState = stackState
     if previousStackState != newStackState {
       notifyStackObservers(newStackState)
@@ -460,6 +480,7 @@ final class PageImageLifecycle: ObservableObject {
   fileprivate func markRemoved() {
     guard !isRemoved else { return }
     isRemoved = true
+    episodeShelfImages = nil
     detailPosterTask?.cancel()
     detailPosterTask = nil
     preparedEntryPoster = nil

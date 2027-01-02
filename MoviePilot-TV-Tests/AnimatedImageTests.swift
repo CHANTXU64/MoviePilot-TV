@@ -152,7 +152,7 @@ final class AnimatedImageTests: XCTestCase {
     func configure(isEnabled: Bool) {
       view.configure(
         url: url, processor: processor, isEnabled: isEnabled, role: .content, participatesInPageLifecycle: false,
-        skipsMemoryCache: true, loadsDiskFileSynchronously: false, fadeDuration: fadeDuration,
+        retention: .transient, loadsDiskFileSynchronously: false, fadeDuration: fadeDuration,
         onSuccess: nil, onFailure: nil, lifecycle: nil, gridImageDemandContext: nil, demandLease: lease)
     }
 

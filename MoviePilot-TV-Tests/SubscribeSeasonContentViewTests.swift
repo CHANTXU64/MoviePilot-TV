@@ -1849,6 +1849,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
   }
 
   func testGroupSwitchUsesSelectedEpisodeStillOnFirstLayout() async throws {
+    let preferences = try cardImagePreferences(.disabled)
     XCTAssertTrue(APIService.installURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self) }
     let service = APIService.isolatedTestingInstance()
@@ -1861,6 +1862,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     let processor = DownsamplingImageProcessor(size: EpisodeCardLayout.stillSize)
     let cache = KingfisherManager.shared.cache
     var keys: [String: String] = [:]
+    var pageKeys: [String: String] = [:]
     defer {
       for key in keys.values { cache.removeImage(forKey: key, processorIdentifier: processor.identifier) }
     }
@@ -1878,14 +1880,24 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
         context.fill(CGRect(x: 0, y: 0, width: 64, height: 36))
       }
       keys[group] = key
+      pageKeys[group] = PageManagedImageView.slotKey(
+        url: url, processor: processor, role: .content, retention: .episodeShelf,
+        fadeDuration: 0.25, scaleFactor: nil, apiService: service)
       try await cache.store(image, forKey: key, processorIdentifier: processor.identifier)
       try await cache.removeImage(forKey: key, processorIdentifier: processor.identifier, fromDisk: false)
       XCTAssertEqual(cache.imageCachedType(forKey: key, processorIdentifier: processor.identifier), .disk)
     }
     XCTAssertNil(service.cachedTmdbEpisodes(tmdbID: 987_667, season: 1))
+    let navigation = ImageNavigationCoordinator(apiService: service, removedLifecycleRetention: .milliseconds(1))
+    navigation.setStackForeground(true)
+    let entry = navigation.push(SubscribeSeasonRequest(mediaInfo: media, initialSeason: 1, initialEpisodeGroup: "a"))
+    let page = navigation.lifecycle(for: entry)
+    defer { navigation.retire() }
     let host = CardHost(rootView: MediaDetailEpisodesView(
       media: media, tmdbID: 987_667, subscriptionSeasons: model, playback: nil,
       allowsRequests: true, isContentVisible: true, showsHeader: true, onExpand: { _ in })
+      .defaultAppStorage(preferences)
+      .environment(\.pageImageLifecycle, page)
       .environmentObject(service)
       .environmentObject(NotificationManager(manager: service.fixtureManager)))
     let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
@@ -1905,7 +1917,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     }
     let stills = ["a": first, "b": try XCTUnwrap(cardImage(in: window)?.image)]
     for key in keys.values {
-      XCTAssertEqual(cache.imageCachedType(forKey: key, processorIdentifier: processor.identifier), .memory)
+      XCTAssertEqual(cache.imageCachedType(forKey: key, processorIdentifier: processor.identifier), .disk)
     }
     for group in ["a", "b", "a"] {
       model.selectedGroupId = group
@@ -1914,6 +1926,17 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
       let surface = try XCTUnwrap(cardImage(in: window))
       XCTAssertTrue(surface.image === stills[group], "首帧不能是灰底或上一组的剧照")
       XCTAssertEqual(surface.lastInstallFadeDuration, 0)
+    }
+    for (group, key) in pageKeys {
+      XCTAssertTrue(page.episodeShelfImage(for: key) === stills[group])
+    }
+    navigation.path.removeLast()
+    for key in pageKeys.values { XCTAssertNil(page.episodeShelfImage(for: key)) }
+    try await waitUntil { page.phase == .released }
+    XCTAssertNil(cardImage(in: window)?.image)
+    for key in pageKeys.values { XCTAssertNil(page.episodeShelfImage(for: key)) }
+    for key in keys.values {
+      XCTAssertEqual(cache.imageCachedType(forKey: key, processorIdentifier: processor.identifier), .disk)
     }
   }
 
@@ -2023,6 +2046,15 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
   }
 
   func testGroupSwitchDisplaysSharedPosterWhileAvailabilityIsPending() async throws {
+    try await checkGroupSwitchWithSharedPoster(mode: .disabled)
+  }
+
+  func testOptimizedGroupSwitchKeepsActiveSharedPosterWithoutCachingIt() async throws {
+    try await checkGroupSwitchWithSharedPoster(mode: .enabled)
+  }
+
+  private func checkGroupSwitchWithSharedPoster(mode: MemoryOptimizationMode) async throws {
+    let preferences = try cardImagePreferences(mode)
     XCTAssertTrue(APIService.installURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self))
     defer { APIService.removeURLProtocolForTesting(SubscriptionSnapshotURLProtocol.self) }
     let service = APIService.isolatedTestingInstance()
@@ -2060,6 +2092,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     coordinator.setStackForeground(true)
     let host = CardHost(rootView:
       SubscribeSeasonContentView(viewModel: model, title: "分季订阅", hostsSubscriptionActions: false)
+        .defaultAppStorage(preferences)
         .environment(\.pageImageLifecycle, coordinator.rootLifecycle)
         .environmentObject(coordinator)
         .environmentObject(service))
@@ -2073,7 +2106,7 @@ final class SubscribeSeasonContentViewTests: XCTestCase {
     }
     try await waitUntil(timeout: 15) { host.appeared && self.cardImage(in: window)?.image != nil }
     let first = try XCTUnwrap(cardImage(in: window)?.image)
-    XCTAssertEqual(cache.imageCachedType(forKey: key, processorIdentifier: processor.identifier), .memory)
+    XCTAssertEqual(cache.imageCachedType(forKey: key, processorIdentifier: processor.identifier), .disk)
     func assertPosterOnNextLayout() throws {
       host.view.setNeedsLayout()
       host.view.layoutIfNeeded()
