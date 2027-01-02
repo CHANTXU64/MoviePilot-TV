@@ -2023,7 +2023,7 @@ struct MediaDetailView: View {
     switch state {
     case .failed: return .failed(kind.failureText)
     case .empty: return .empty(kind.emptyText)
-    case .unmatched: return .empty("没找到对应的豆瓣条目，暂时看不到短评和影评")
+    case .unmatched: return .empty(kind.unmatchedText)
     case .idle, .loading, .ready: return .loading("正在加载\(kind.title)…")
     }
   }

@@ -145,6 +145,8 @@ nonisolated struct DoubanDiscussionEntry: Identifiable, Hashable, Sendable {
     }
 
     var emptyText: String { "暂无\(title)" }
+    /// 跟着分类变：切换短评和影评时文字要有变化，否则像按了没反应。
+    var unmatchedText: String { "没找到对应的豆瓣条目，暂时看不到\(title)" }
     var failureText: String { "\(title)加载失败" }
   }
 
