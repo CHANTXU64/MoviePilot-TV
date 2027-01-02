@@ -489,7 +489,7 @@ final class AccountDataStoreTests: XCTestCase {
     try FileManager.default.removeItem(at: files.directory)
     settings.reloadPlaybackSettings()
     XCTAssertEqual(Set(account.playbackMemoryLossDates().keys), Set(kinds))
-    XCTAssertTrue(try XCTUnwrap(settings.playbackMemoryStatusLine).hasSuffix("发现首选文件记忆丢失"))
+    XCTAssertTrue(try XCTUnwrap(settings.playbackMemoryStatusLine).hasSuffix("部分影片的文件选择已丢失，需要重新选"))
   }
 
   func testLostPreferredFilesAreReportedButCancellingTheLastOneIsNot() async throws {
@@ -520,7 +520,7 @@ final class AccountDataStoreTests: XCTestCase {
     XCTAssertTrue(movies.setPreferred(movieFile, for: movie))
     try FileManager.default.removeItem(at: directory)
     settings.reloadPlaybackSettings()
-    XCTAssertTrue(try XCTUnwrap(settings.playbackMemoryStatusLine).hasSuffix("发现首选文件记忆丢失"))
+    XCTAssertTrue(try XCTUnwrap(settings.playbackMemoryStatusLine).hasSuffix("部分影片的文件选择已丢失，需要重新选"))
     XCTAssertTrue(episodes.records(for: 100).isEmpty)
     XCTAssertNil(movies.preferredFile(for: movie))
 

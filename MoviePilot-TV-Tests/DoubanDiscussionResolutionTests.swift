@@ -3,7 +3,7 @@ import XCTest
 @testable import MoviePilot_TV
 
 /// 详情页解析豆瓣条目的顺序与分季规则：
-/// 详情自带 → IMDb 直查 → 后端名称识别；解析不到就整块不显示，也不发评论请求。
+/// 详情自带 → IMDb 编号搜索 → 后端名称识别；解析不到就说明原因，不发评论请求。
 @MainActor
 final class DoubanDiscussionResolutionTests: XCTestCase {
   private var service: APIService!
@@ -245,8 +245,8 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     XCTAssertEqual(DoubanResolutionStubURLProtocol.interestCalls.map(\.doubanID), ["26359270"])
   }
 
-  /// 三个来源都没有结果：整块不显示，也不发评论请求。
-  func testNoResolutionHidesSectionAndRequestsNothing() async throws {
+  /// 三个来源都没有结果：留着这一栏说明没找到，不发评论请求。
+  func testNoResolutionExplainsAndRequestsNothing() async throws {
     let lookups = FakeDoubanLookups()
     let detail = MediaInfo(
       tmdb_id: 278,
@@ -263,8 +263,8 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     try await Task.sleep(for: .milliseconds(100))
 
     XCTAssertFalse(viewModel.hasDoubanDiscussionSource)
-    XCTAssertFalse(viewModel.isDoubanDiscussionSectionVisible)
-    XCTAssertEqual(viewModel.doubanRowState(for: .comment), .idle)
+    XCTAssertTrue(viewModel.isDoubanDiscussionSectionVisible)
+    XCTAssertEqual(viewModel.doubanRowState(for: .comment), .unmatched)
     XCTAssertTrue(DoubanResolutionStubURLProtocol.interestCalls.isEmpty)
     XCTAssertTrue(DoubanResolutionStubURLProtocol.reviewCalls.isEmpty)
   }
@@ -288,7 +288,7 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     }
     let imdbCalls = lookups.imdbCalls.count
     let recognitionCalls = lookups.recognitionCalls.count
-    XCTAssertEqual(viewModel.doubanRowState(for: .comment), .idle)
+    XCTAssertEqual(viewModel.doubanRowState(for: .comment), .unmatched)
 
     viewModel.loadDoubanDiscussionIfNeeded()
     viewModel.loadDoubanDiscussionIfNeeded()
@@ -297,6 +297,60 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     XCTAssertEqual(lookups.imdbCalls.count, imdbCalls, "确认没有条目后不能每次进页面都重新识别")
     XCTAssertEqual(lookups.recognitionCalls.count, recognitionCalls)
     XCTAssertFalse(viewModel.isResolvingDoubanSource)
+  }
+
+  /// 豆瓣搜索出错、后端按片名也没找到：结论是没找到，不能提示加载失败让用户反复重试。
+  func testSearchFailureWithoutNameMatchExplainsInsteadOfOfferingRetry() async throws {
+    let lookups = FakeDoubanLookups()
+    lookups.imdbResult = .failure(DoubanDirectError.status(400))
+    lookups.recognitionResult = .success(nil)
+    let movie = MediaInfo(
+      tmdb_id: 278,
+      imdb_id: "tt0111161",
+      source: "themoviedb",
+      title: "肖申克的救赎",
+      type: "电影",
+      year: "1994"
+    )
+    let viewModel = makeViewModel(detail: movie, lookups: lookups)
+
+    viewModel.applyFullDetail(movie)
+    try await waitUntil("得出没找到的结论") { viewModel.doubanRowState(for: .comment) == .unmatched }
+
+    XCTAssertEqual(lookups.recognitionCalls.count, 1)
+    XCTAssertEqual(viewModel.doubanRowState(for: .review), .unmatched)
+    XCTAssertTrue(viewModel.hasDoubanComments, "要留着这一栏说明原因")
+    XCTAssertTrue(viewModel.isDoubanDiscussionSectionVisible)
+    XCTAssertTrue(DoubanResolutionStubURLProtocol.interestCalls.isEmpty)
+
+    setDoubanFeatureToggles(comments: false, recommendations: true)
+    XCTAssertFalse(viewModel.hasDoubanComments, "关掉短评开关后不显示说明")
+  }
+
+  /// 第 1 季没找到，切到第 2 季：解析期间这一栏留在原位显示加载中，不会消失再出现。
+  func testSeasonChangeAfterNotFoundKeepsSectionLoading() async throws {
+    let lookups = FakeDoubanLookups()
+    let detail = MediaInfo(
+      tmdb_id: 66732,
+      imdb_id: "tt4574334",
+      source: "themoviedb",
+      title: "怪奇物语",
+      type: "电视剧",
+      year: "2016",
+      season: 1
+    )
+    let viewModel = makeViewModel(detail: detail, lookups: lookups)
+
+    viewModel.applyFullDetail(detail)
+    try await waitUntil("第 1 季没找到") { viewModel.doubanRowState(for: .comment) == .unmatched }
+
+    lookups.recognitionResult = .success("26853828")
+    lookups.delay = .milliseconds(200)
+    viewModel.doubanSeasonDidChange(2)
+    XCTAssertTrue(viewModel.hasDoubanComments)
+    XCTAssertEqual(viewModel.doubanRowState(for: .comment), .loading)
+
+    try await waitUntil("第 2 季短评") { viewModel.doubanRowState(for: .comment) == .ready }
   }
 
   /// 空结论只沿用识别负缓存的有效期：1 小时内重入不重查，超过后允许重查。
@@ -677,8 +731,8 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
 
     viewModel.doubanSeasonDidChange(1)
     XCTAssertEqual(
-      viewModel.doubanRowState(for: .comment), .idle,
-      "切回查空的季要回到隐藏态，不能留着上一季的失败卡")
+      viewModel.doubanRowState(for: .comment), .unmatched,
+      "切回查空的季只说明没找到，不能留着上一季的失败卡")
   }
 
   /// 第 1 季失败后切到第 2 季，第 2 季没回来就切回第 1 季：要重新解析第 1 季，评论区不能静默消失。
@@ -2236,7 +2290,7 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
     XCTAssertNil(doubanID)
   }
 
-  /// 特别篇（第 0 季）没有可靠的豆瓣对应关系：不解析、不显示，而不是拿第一季凑数。
+  /// 特别篇（第 0 季）没有可靠的豆瓣对应关系：不查询，直接说明没找到，而不是拿第一季凑数。
   func testSpecialsSeasonSkipsResolution() async throws {
     let lookups = FakeDoubanLookups()
     lookups.imdbResult = .success("26359270")
@@ -2256,7 +2310,8 @@ final class DoubanDiscussionResolutionTests: XCTestCase {
 
     XCTAssertTrue(lookups.imdbCalls.isEmpty)
     XCTAssertTrue(lookups.recognitionCalls.isEmpty)
-    XCTAssertFalse(viewModel.hasDoubanComments)
+    XCTAssertTrue(viewModel.hasDoubanComments)
+    XCTAssertEqual(viewModel.doubanRowState(for: .comment), .unmatched)
     XCTAssertTrue(DoubanResolutionStubURLProtocol.interestCalls.isEmpty)
   }
 

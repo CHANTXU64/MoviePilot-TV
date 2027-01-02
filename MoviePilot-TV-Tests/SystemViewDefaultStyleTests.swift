@@ -534,7 +534,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
       "默认来源、搜索站点、过滤规则、新增订阅后立即搜索、试看订阅规则和搜索记录。")
     XCTAssertEqual(
       SystemSettingsNavigation.rootCategorySummary(for: .about, availability: full),
-      "APP 信息、版本更新历史、第三方软件许可、日志和高级选项。")
+      "APP 信息、首次使用引导、版本更新历史、第三方软件许可、日志和高级选项。")
 
     var minimal = SystemSettingsAvailability(
       hasCurrentAccount: true,
@@ -559,7 +559,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
       "聚焦增强显示。")
     XCTAssertEqual(
       SystemSettingsNavigation.rootCategorySummary(for: .about, availability: minimal),
-      "APP 信息、版本更新历史、第三方软件许可、日志和高级选项。")
+      "APP 信息、首次使用引导、版本更新历史、第三方软件许可、日志和高级选项。")
     XCTAssertEqual(
       SystemSettingsNavigation.rootCategorySummary(for: .searchSettings, availability: minimal),
       "新增订阅后立即搜索。")

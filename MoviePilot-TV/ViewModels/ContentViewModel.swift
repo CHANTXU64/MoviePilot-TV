@@ -48,6 +48,7 @@ class ContentViewModel: ObservableObject {
   @Published var accountPermissionWarning: AccountPermissionWarning?
   @Published var trialTrackingStopped = false
   @Published var remindsServerBinding = false
+  @Published var firstUseGuide: FirstUseGuide?
   @Published private(set) var currentUser: Token?
   @Published private(set) var sessionInstanceID: UUID
   /// 根视图就要换成另一个画面。必须在重绘之前同步发出，`ScreenHold` 才截得到旧画面。
@@ -160,6 +161,9 @@ class ContentViewModel: ObservableObject {
           && (self.currentUser?.user_id ?? 0) <= 0 && session.profileKey != nil
           && !self.sessionManager.manualSwitch
         let credentialChanged = self.observedCredential != session.credentialID
+        if let guide = self.firstUseGuide, sessionChanged || credentialChanged || !guide.isCurrent {
+          self.firstUseGuide = nil
+        }
         self.observedCredential = session.credentialID
         self.isLoggedIn = session.token != nil
         self.currentUser = session.currentUser
@@ -268,6 +272,34 @@ class ContentViewModel: ObservableObject {
 
   func logout() {
     sessionManager.logout()
+  }
+
+  var canOpenGuide: Bool {
+    !isPreparingStartupSession && !isOpeningTopShelf && !sessionManager.awaitsLaunchSelection
+      && !sessionManager.manualSwitch && accountForm == nil && FirstUseGuide.available(apiService)
+  }
+
+  var offersFirstUseGuide: Bool {
+    sessionManager.retainsAccounts
+      && !FirstUseGuide.isCompleted(in: sessionManager.store.defaults)
+      && canOpenGuide && topShelfRoute == nil
+  }
+
+  /// 首次自动引导待弹出或正在进行时，暂缓挂载底层各 Tab，避免选好常用服务器前首页先拉一轮全部服务器。
+  /// 手动从设置重开引导时不卸载底层设置页。
+  var defersHomeForFirstUseGuide: Bool {
+    offersFirstUseGuide || firstUseGuide?.automatic == true
+  }
+
+  func openGuide(automatic: Bool) {
+    guard firstUseGuide == nil, canOpenGuide, !automatic || offersFirstUseGuide else { return }
+    firstUseGuide = FirstUseGuide(api: apiService, automatic: automatic, versionChecks: versionChecks)
+  }
+
+  func acknowledgeGuideNotices(_ guide: FirstUseGuide) {
+    guard guide === firstUseGuide, guide.isCurrent, guide.step == .account || guide.step == .done else { return }
+    if let warning = accountPermissionWarning { acknowledgeAccountPermissionWarning(warning) }
+    remindsServerBinding = false
   }
 
   /// 没绑定也能播放和保存进度，只是 MP 会把进度记到同名用户、配置里的用户或管理员名下。
@@ -918,6 +950,11 @@ struct AccountPermissionWarning: Identifiable, Equatable {
   let title: String
   let message: String
   let missingPermissions: [UserPermissionKey]
+
+  var guideMessage: String {
+    let names = missingPermissions.map(\.displayName).joined(separator: "、")
+    return "当前账号缺少\(names)权限，需要时请联系 MoviePilot 管理员。"
+  }
 
   static func warning(
     for token: Token,

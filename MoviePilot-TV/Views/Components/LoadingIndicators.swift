@@ -149,6 +149,8 @@ struct ShelfStatusCard: View {
       Text(status.text)
         .font(isFailed && failedEmphasis ? .caption.bold() : .caption)
         .foregroundStyle(isFailed && failedEmphasis ? .primary : .secondary)
+        .multilineTextAlignment(.center)
+        .padding(.horizontal, 40)
     }
     .frame(width: size.width, height: size.height)
 

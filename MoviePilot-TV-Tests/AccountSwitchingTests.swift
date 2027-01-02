@@ -79,6 +79,451 @@ final class AccountSwitchingTests: XCTestCase {
     return try XCTUnwrap(manager.store.index.account(manager.recordID))
   }
 
+  func testFirstUseGuideAppearsInRootQueueAndYieldsFocusOnDismissal() async throws {
+    preserveGuideSettings()
+    await stub.reset()
+    await stub.respond("/mediaserver/clients", json: #"[{"name":"客厅","type":"emby"},{"name":"书房","type":"plex"}]"#)
+    let manager = launch()
+    let root = ContentViewModel(manager: manager,
+      compatibilityRegistry: BackendCompatibilityTestFixtures.registry(extraVersions: ["v3.3.5"]))
+    let content = Button("首页") {}.modifier(SessionAlerts(viewModel: root)).environment(\.scenePhase, .active)
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    let host = AccountPickerHost(rootView: content)
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+    let focus = try XCTUnwrap(UIFocusSystem.focusSystem(for: window))
+    try await waitFor { host.appeared && focus.focusedItem != nil }
+    XCTAssertNil(root.firstUseGuide)
+    try login(manager, id: 2, permissions: ["discovery": true, "subscribe": true, "manage": true])
+    try await waitFor {
+      guard let item = focus.focusedItem, let sheet = host.presentedViewController else { return false }
+      return root.firstUseGuide?.serverState == .loaded && sheet.transitionCoordinator == nil && sheet.contains(item)
+    }
+    let guide = try XCTUnwrap(root.firstUseGuide)
+    XCTAssertTrue(CostlyModalPresentation.isPresenting)
+    XCTAssertEqual(guide.step, .account)
+    XCTAssertEqual(guide.servers.count, 2)
+    root.acknowledgeGuideNotices(guide)
+    guide.advance()
+    XCTAssertEqual(guide.step, .servers)
+    guide.advance()
+    XCTAssertEqual(guide.step, .disc)
+    guide.advance()
+    XCTAssertEqual(guide.step, .detail)
+    guide.advance()
+    XCTAssertEqual(guide.step, .done)
+    root.firstUseGuide = nil
+    try await waitFor {
+      guard let item = focus.focusedItem else { return false }
+      return host.presentedViewController == nil && host.contains(item) && !CostlyModalPresentation.isPresenting
+    }
+    XCTAssertFalse(root.offersFirstUseGuide)
+  }
+
+  func testFirstUseGuideScrollsToLastServerAndBack() async throws {
+    preserveGuideSettings()
+    await stub.reset()
+    let entries = (1...18).map { #"{"name":"媒体库\#($0)","type":"plex"}"# }
+    await stub.respond("/mediaserver/clients", json: "[\(entries.joined(separator: ","))]")
+    let manager = launch()
+    let root = ContentViewModel(manager: manager)
+    try login(manager, id: 2)
+    root.openGuide(automatic: true)
+    let guide = try XCTUnwrap(root.firstUseGuide)
+    guide.advance()
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = CardFocusWindow(windowScene: scene)
+    let host = AccountPickerHost(rootView: FirstUseGuideSheet(guide: guide, root: root))
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+    let focus = try XCTUnwrap(UIFocusSystem.focusSystem(for: window))
+    try await waitFor { host.appeared && window.detailScroll != nil && focus.focusedItem != nil }
+    let scroll = try XCTUnwrap(window.detailScroll)
+    let action = try XCTUnwrap(focus.focusedItem)
+    XCTAssertFalse(scroll.contains(action))
+    let controls = CardFocusWindow.cards(in: scroll).filter {
+      $0.canBecomeFocused && $0.frame.width > scroll.bounds.width * 0.8 && $0.frame.height > 50
+    }.sorted { $0.frame.midY < $1.frame.midY }
+    XCTAssertEqual(controls.count, entries.count, "\(CardFocusWindow.cards(in: scroll).map(\.frame))")
+    let last = try XCTUnwrap(controls.last)
+    let first = try XCTUnwrap(controls.first)
+    let start = scroll.contentOffset.y
+    window.focus(last)
+    try await waitFor { focus.focusedItem === last && window.detailFocusIsVisible }
+    XCTAssertGreaterThan(scroll.contentOffset.y, start + scroll.bounds.height)
+    window.focus(first)
+    try await waitFor { focus.focusedItem === first && window.detailFocusIsVisible }
+    window.focus(action)
+    try await waitFor { focus.focusedItem === action }
+  }
+
+  func testFirstUseGuideOnlyAfterLoginAndOnceAcrossServers() async throws {
+    preserveGuideSettings()
+    await stub.reset()
+    await stub.respond("/system/global", json: #"{"data":{"BACKEND_VERSION":"unknown"}}"#)
+    await stub.respond("/mediaserver/clients", status: 503)
+    let manager = launch()
+    let root = ContentViewModel(manager: manager)
+    root.openGuide(automatic: true)
+    XCTAssertNil(root.firstUseGuide)
+    // 后端版本尚未确认时也可以提前弹出第一页；后续按实际确认结果收紧能力。
+    try login(manager, id: 2, backendVersion: "unknown")
+    XCTAssertTrue(root.offersFirstUseGuide)
+    XCTAssertTrue(root.defersHomeForFirstUseGuide)
+    root.openGuide(automatic: true)
+    let early = try XCTUnwrap(root.firstUseGuide)
+    XCTAssertEqual(early.step, .account)
+    XCTAssertFalse(early.hasStableStepCount)
+    XCTAssertTrue(early.isCheckingEnvironment)
+    await early.loadServers()
+    XCTAssertFalse(early.isCheckingEnvironment)
+    XCTAssertTrue(early.hasStableStepCount)
+    XCTAssertFalse(early.canChooseServers)
+    root.firstUseGuide = nil
+
+    try login(manager, id: 2)
+    XCTAssertTrue(root.offersFirstUseGuide)
+    root.openGuide(automatic: true)
+    let guide = try XCTUnwrap(root.firstUseGuide)
+    XCTAssertEqual(guide.step, .account)
+    root.remindsServerBinding = true
+    XCTAssertNotNil(root.accountPermissionWarning)
+    root.acknowledgeGuideNotices(guide)
+    XCTAssertNil(root.accountPermissionWarning)
+    XCTAssertFalse(root.remindsServerBinding)
+    guide.advance()
+    await guide.loadServers()
+    XCTAssertNotNil(guide.serverState.failureMessage)
+    guide.advance()
+    XCTAssertEqual(guide.step, .detail)
+    guide.advance()
+    XCTAssertEqual(guide.step, .done)
+    root.remindsServerBinding = true
+    root.acknowledgeGuideNotices(guide)
+    XCTAssertFalse(root.remindsServerBinding)
+    root.firstUseGuide = nil
+    XCTAssertFalse(root.defersHomeForFirstUseGuide)
+    try login(manager, id: 1, base: server + "/other")
+    XCTAssertFalse(root.offersFirstUseGuide)
+    root.openGuide(automatic: false)
+    XCTAssertEqual(root.firstUseGuide?.step, .servers)
+    XCTAssertFalse(root.defersHomeForFirstUseGuide, "手动从设置重开引导不能卸载底层页面")
+    let relaunch = launch()
+    let restored = ContentViewModel(manager: relaunch)
+    restored.isPreparingStartupSession = false
+    try login(relaunch, id: 3)
+    XCTAssertTrue(restored.canOpenGuide)
+    XCTAssertFalse(restored.offersFirstUseGuide)
+  }
+
+  func testFirstUseGuideShowsForUpgradedUsersAndKeepsFocusWhileLoading() async throws {
+    preserveGuideSettings()
+    await stub.reset()
+    // 模拟老版本升级：已有历史账号，且持久化完成标记为 nil。
+    let prior = launch()
+    try login(prior, id: 1)
+    defaults.removeObject(forKey: FirstUseGuide.completedVersionKey)
+    let upgraded = launch()
+    let root = ContentViewModel(manager: upgraded)
+    root.isPreparingStartupSession = false
+    XCTAssertTrue(root.offersFirstUseGuide)
+    XCTAssertTrue(root.defersHomeForFirstUseGuide)
+
+    await stub.respond("/system/setting/MediaServers", json: """
+      {"value":[{"name":"客厅","type":"emby","enabled":true},{"name":"书房","type":"plex","enabled":true}]}
+      """)
+    await stub.holdNext("/system/setting/MediaServers")
+    root.openGuide(automatic: true)
+    let guide = try XCTUnwrap(root.firstUseGuide)
+    XCTAssertEqual(guide.step, .servers)
+    XCTAssertFalse(guide.hasStableStepCount)
+
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = CardFocusWindow(windowScene: scene)
+    let host = AccountPickerHost(rootView: FirstUseGuideSheet(guide: guide, root: root))
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+    let focus = try XCTUnwrap(UIFocusSystem.focusSystem(for: window))
+    await stub.waitForRequest(path: "/api/v1/system/setting/MediaServers")
+    try await waitFor { host.appeared && guide.isLoadingServers && focus.focusedItem != nil }
+    let loadingAction = try XCTUnwrap(focus.focusedItem)
+    guide.advance()
+    XCTAssertEqual(guide.step, .servers, "加载中不能提前跳到下一步")
+
+    await stub.resumeHeld()
+    try await waitFor { guide.serverState == .loaded && guide.hasStableStepCount }
+    XCTAssertTrue(focus.focusedItem === loadingAction, "加载完成后焦点仍停留在下一步按钮上")
+    guide.clearAllServers()
+    XCTAssertTrue(guide.selected.isEmpty)
+    guide.setServer("书房", enabled: true)
+    XCTAssertEqual(guide.selection, .only(["书房"]))
+    guide.selectAllServers()
+    XCTAssertEqual(guide.selection, .all)
+  }
+
+  func testFirstUseGuideLoadsServersWhenVersionArrivesLate() async throws {
+    preserveGuideSettings()
+    await stub.reset()
+    await stub.respond("/system/global", status: 503)
+    await stub.respond("/mediaserver/clients", json: #"[{"name":"客厅","type":"plex"},{"name":"书房","type":"plex"}]"#)
+    let manager = launch()
+    let root = ContentViewModel(manager: manager)
+    try login(manager, id: 2, backendVersion: "unknown")
+    manager.current.authRecovery.delaysForTesting = []
+    root.openGuide(automatic: true)
+    let guide = try XCTUnwrap(root.firstUseGuide)
+
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = UIWindow(windowScene: scene)
+    let host = AccountPickerHost(rootView: FirstUseGuideSheet(guide: guide, root: root))
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+    try await waitFor { host.appeared && guide.isVersionUnread }
+    guide.advance()
+    XCTAssertEqual(guide.step, .servers)
+    XCTAssertFalse(guide.canChooseServers)
+    XCTAssertFalse(guide.isLoadingServers, "没读到版本时可以重试或继续，不能一直转圈")
+
+    // 后台稍后补读到版本，引导没有参与这次请求。
+    await stub.respond("/system/global", json: #"{"data":{"BACKEND_VERSION":"v3.3.5"}}"#)
+    _ = try await manager.current.fetchSettings()
+    try await waitFor { guide.serverState == .loaded }
+    XCTAssertTrue(root.firstUseGuide === guide)
+    XCTAssertFalse(guide.isVersionUnread)
+    XCTAssertEqual(guide.servers.map(\.name), ["客厅", "书房"])
+    guide.advance()
+    XCTAssertNotEqual(guide.step, .servers)
+  }
+
+  func testFirstUseGuideSkipKeepsSettingsAndStopsPrompting() async throws {
+    preserveGuideSettings()
+    await stub.reset()
+    await stub.respond("/mediaserver/clients", json: #"[{"name":"A","type":"plex"},{"name":"B","type":"plex"}]"#)
+    let manager = launch()
+    let root = ContentViewModel(manager: manager)
+    try login(manager, id: 2)
+    root.openGuide(automatic: true)
+    let guide = try XCTUnwrap(root.firstUseGuide)
+    await guide.loadServers()
+    guide.advance()
+    guide.setServer("B", enabled: false)
+    guide.skip()
+    XCTAssertTrue(root.defersHomeForFirstUseGuide, "面板关掉之前不加载首页")
+    root.firstUseGuide = nil
+    XCTAssertEqual(SystemViewModel(apiService: manager.current).mediaServerSelection, .all)
+    XCTAssertFalse(root.offersFirstUseGuide)
+    XCTAssertFalse(root.defersHomeForFirstUseGuide)
+    try login(manager, id: 3)
+    XCTAssertFalse(root.offersFirstUseGuide)
+
+    // 手动打开时只是取消，不改完成记录。
+    defaults.removeObject(forKey: FirstUseGuide.completedVersionKey)
+    root.openGuide(automatic: false)
+    try XCTUnwrap(root.firstUseGuide).skip()
+    XCTAssertFalse(FirstUseGuide.isCompleted(in: defaults))
+  }
+
+  private func preserveGuideSettings() {
+    let saved = [PlaybackPreferences.inAppPlaybackKey, PlaybackPreferences.moviePilotOnlyKey,
+      PlaybackPreferences.discSearchModeKey, SystemViewModel.defaultOpenTMDBDetailKey,
+      "preloadTMDBDetails", "defaultOpenLibraryDetail"].map { ($0, UserDefaults.standard.object(forKey: $0)) }
+    addTeardownBlock {
+      for (key, value) in saved { UserDefaults.standard.set(value, forKey: key) }
+    }
+    for (key, _) in saved { UserDefaults.standard.removeObject(forKey: key) }
+  }
+
+  func testFirstUseGuideDraftDirectEmbyAndDetailPresets() async throws {
+    preserveGuideSettings()
+    await stub.reset()
+    let manager = launch()
+    let root = ContentViewModel(manager: manager)
+    try login(manager, id: 1)
+    let current = SystemViewModel(apiService: manager.current)
+    XCTAssertTrue(current.selectMediaServers(.excluding(["其他账号的库"])))
+    await stub.respond("/system/setting/MediaServers", json: """
+      {"value":[{"name":"A","type":"emby","enabled":true,"config":{"host":"https://example.invalid","apikey":"fixture"}},
+        {"name":"B","type":"plex","enabled":true},{"name":"C","type":"emby","enabled":false}]}
+      """)
+    root.openGuide(automatic: true)
+    let guide = try XCTUnwrap(root.firstUseGuide)
+    await guide.loadServers()
+    XCTAssertEqual(guide.servers.map(\.name), ["A", "B"])
+    XCTAssertEqual(guide.steps, [.servers, .disc, .detail])
+    guide.setServer("B", enabled: false)
+    XCTAssertTrue(guide.onlyDirectEmby)
+    guide.advance()
+    XCTAssertEqual(guide.step, .detail)
+    XCTAssertFalse(guide.explainsLibraryDiscSearch)
+    guide.chooseDetail(.original)
+    XCTAssertTrue(current.defaultOpenTMDBDetail)
+    XCTAssertEqual(current.mediaServerSelection, .excluding(["其他账号的库"]))
+    guide.back()
+    guide.setServer("B", enabled: true)
+    guide.setServer("A", enabled: false)
+    guide.advance()
+    XCTAssertEqual(guide.step, .disc)
+    guide.chooseDisc(.hide)
+    guide.advance()
+    XCTAssertEqual(guide.detail, .original)
+    XCTAssertFalse(guide.explainsLibraryDiscSearch)
+    XCTAssertEqual(PlaybackPreferences.discSearchMode, .automatic)
+    guide.advance()
+    XCTAssertEqual(guide.step, .done)
+    XCTAssertEqual(current.mediaServerSelection, .excluding(["其他账号的库", "A"]))
+    XCTAssertEqual(PlaybackPreferences.discSearchMode, .hide)
+    XCTAssertTrue(LibraryMoviePreferences.shared.opensLibraryDetail)
+    XCTAssertFalse(current.defaultOpenTMDBDetail)
+    XCTAssertFalse(current.preloadTMDBDetails)
+    XCTAssertFalse(current.doubanCommentsInDetail)
+    XCTAssertFalse(current.doubanRecommendationsInDetail)
+    root.firstUseGuide = nil
+    root.openGuide(automatic: false)
+    let reopened = try XCTUnwrap(root.firstUseGuide)
+    XCTAssertEqual(reopened.detail, .original)
+    await reopened.loadServers()
+    reopened.advance()
+    reopened.chooseDisc(.automatic)
+    reopened.advance()
+    XCTAssertTrue(reopened.explainsLibraryDiscSearch)
+    XCTAssertEqual(PlaybackPreferences.discSearchMode, .hide)
+    reopened.chooseDetail(.unified)
+    reopened.advance()
+    XCTAssertEqual(reopened.step, .done)
+    XCTAssertEqual(PlaybackPreferences.discSearchMode, .automatic)
+    XCTAssertFalse(LibraryMoviePreferences.shared.opensLibraryDetail)
+    XCTAssertTrue(current.defaultOpenTMDBDetail)
+    XCTAssertTrue(current.preloadTMDBDetails)
+    XCTAssertTrue(current.doubanCommentsInDetail)
+    XCTAssertTrue(current.doubanRecommendationsInDetail)
+  }
+
+  func testFirstUseGuideEmbyRoutesAndHiddenDiscChoice() async throws {
+    preserveGuideSettings()
+    await stub.reset()
+    await stub.respond("/system/setting/MediaServers", json: """
+      {"value":[{"name":"A","type":"emby","enabled":true,"config":{"host":"https://example.invalid","apikey":"fixture"}},
+        {"name":"B","type":"plex","enabled":true}]}
+      """)
+    let manager = launch()
+    let root = ContentViewModel(manager: manager)
+    try login(manager, id: 1)
+    root.openGuide(automatic: true)
+    let guide = try XCTUnwrap(root.firstUseGuide)
+    await guide.loadServers()
+    guide.advance()
+    guide.chooseDisc(.hide)
+    guide.back()
+    guide.setServer("A", enabled: false)
+    guide.setServer("B", enabled: false)
+    XCTAssertTrue(guide.selected.isEmpty)
+    XCTAssertFalse(guide.onlyDirectEmby)
+    XCTAssertFalse(guide.offersDisc)
+    guide.setServer("A", enabled: true)
+    XCTAssertTrue(guide.onlyDirectEmby)
+    guide.advance()
+    XCTAssertEqual(guide.step, .detail)
+    guide.advance()
+    XCTAssertEqual(guide.step, .done)
+    XCTAssertEqual(PlaybackPreferences.discSearchMode, .automatic, "返回后不再显示的选择不能写入")
+
+    root.firstUseGuide = nil
+    UserDefaults.standard.set("show", forKey: PlaybackPreferences.discSearchModeKey)
+    root.openGuide(automatic: false)
+    let direct = try XCTUnwrap(root.firstUseGuide)
+    await direct.loadServers()
+    direct.advance()
+    XCTAssertEqual(direct.step, .detail)
+    XCTAssertTrue(direct.explainsLibraryDiscSearch)
+
+    root.firstUseGuide = nil
+    UserDefaults.standard.set(true, forKey: PlaybackPreferences.moviePilotOnlyKey)
+    root.openGuide(automatic: false)
+    let viaMP = try XCTUnwrap(root.firstUseGuide)
+    await viaMP.loadServers()
+    XCTAssertFalse(viaMP.onlyDirectEmby)
+    viaMP.advance()
+    XCTAssertEqual(viaMP.step, .disc)
+  }
+
+  func testFirstUseGuideRetryAndInterruptionKeepCustomSettings() async throws {
+    preserveGuideSettings()
+    await stub.reset()
+    let manager = launch()
+    let root = ContentViewModel(manager: manager)
+    try login(manager, id: 2, permissions: ["discovery": true, "subscribe": true, "manage": true])
+    let settings = SystemViewModel(apiService: manager.current)
+    settings.doubanCommentsInDetail = false
+    await stub.respond("/mediaserver/clients", status: 503)
+    root.openGuide(automatic: true)
+    let guide = try XCTUnwrap(root.firstUseGuide)
+    XCTAssertNil(guide.detail)
+    guide.advance()
+    await guide.loadServers()
+    XCTAssertNotNil(guide.serverState.failureMessage)
+    await stub.respond("/mediaserver/clients", json: #"[{"name":"A","type":"emby"},{"name":"B","type":"plex"}]"#)
+    await guide.loadServers(retry: true)
+    XCTAssertEqual(guide.serverState, .loaded)
+    guide.setServer("B", enabled: false)
+    XCTAssertFalse(guide.onlyDirectEmby)
+    guide.advance()
+    XCTAssertEqual(guide.step, .disc)
+    guide.chooseDisc(.hide)
+    guide.advance()
+    guide.chooseDetail(.unified)
+    root.firstUseGuide = nil
+    XCTAssertTrue(root.offersFirstUseGuide)
+    XCTAssertFalse(settings.doubanCommentsInDetail)
+    XCTAssertEqual(settings.mediaServerSelection, .all)
+    XCTAssertEqual(PlaybackPreferences.discSearchMode, .automatic)
+  }
+
+  func testFirstUseGuideIgnoresStaleLoadAndSaveAfterSwitch() async throws {
+    await stub.reset()
+    let manager = launch()
+    let root = ContentViewModel(manager: manager)
+    try login(manager, id: 2)
+    root.openGuide(automatic: true)
+    let guide = try XCTUnwrap(root.firstUseGuide)
+    guide.advance()
+    await stub.respond("/mediaserver/clients", json: #"[{"name":"A","type":"emby"}]"#)
+    await stub.holdNext("/mediaserver/clients")
+    let load = Task { await guide.loadServers() }
+    await stub.waitForRequest(path: "/api/v1/mediaserver/clients")
+    try login(manager, id: 1)
+    await stub.resumeHeld()
+    await load.value
+    guide.advance()
+    XCTAssertNil(root.firstUseGuide)
+    XCTAssertTrue(guide.servers.isEmpty)
+    XCTAssertTrue(root.offersFirstUseGuide)
+  }
+
   func testRoundTripReplacesClientsAndRestoresOnlySelectedCredentials() throws {
     let manager = launch()
     let accounts = book(manager)
@@ -1651,7 +2096,7 @@ final class AccountSwitchingTests: XCTestCase {
     let restarted = launch()
     let next = SystemViewModel(apiService: restarted.current)
     next.reloadPlaybackSettings()
-    XCTAssertTrue(try XCTUnwrap(next.playbackMemoryStatusLine).contains("发现选轨记忆丢失"))
+    XCTAssertTrue(try XCTUnwrap(next.playbackMemoryStatusLine).contains("部分影片的音轨字幕选择已丢失"))
     XCTAssertFalse(defaults.bool(forKey: "saved." + key))
   }
 
@@ -1755,11 +2200,11 @@ final class AccountSwitchingTests: XCTestCase {
     let restarted = launch()
     let restored = SystemViewModel(apiService: restarted.current)
     restored.reloadPlaybackSettings()
-    XCTAssertTrue(try XCTUnwrap(restored.playbackMemoryStatusLine).contains("发现选版记忆丢失"))
+    XCTAssertTrue(try XCTUnwrap(restored.playbackMemoryStatusLine).contains("部分影片的版本选择已丢失"))
     XCTAssertEqual(restarted.current.accountData.playbackMemoryLossDates()[.playbackVersionMemory], date)
     try FileManager.default.removeItem(at: files.directory)
     restored.reloadPlaybackSettings()
-    XCTAssertTrue(try XCTUnwrap(restored.playbackMemoryStatusLine).contains("发现选轨和选版记忆丢失"))
+    XCTAssertTrue(try XCTUnwrap(restored.playbackMemoryStatusLine).contains("部分影片的音轨字幕和版本选择已丢失"))
     let snapshot = restarted.current.sessionSnapshot()
     restored.clearPlaybackMemory(for: snapshot)
     XCTAssertNil(restored.playbackMemoryStatusLine)
@@ -1845,7 +2290,7 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
     XCTAssertEqual(account.playbackMemoryLossDates()[.seriesSkipMemory], date)
     settings.reloadPlaybackSettings()
-    XCTAssertTrue(try XCTUnwrap(settings.playbackMemoryStatusLine).contains("片头片尾记忆丢失"))
+    XCTAssertTrue(try XCTUnwrap(settings.playbackMemoryStatusLine).contains("片头片尾选择已丢失"))
     settings.clearPlaybackMemory(for: manager.current.sessionSnapshot())
     XCTAssertNil(account.playbackMemoryLossDates()[.seriesSkipMemory])
     XCTAssertNil(settings.playbackMemoryStatusLine)
@@ -1864,7 +2309,7 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertTrue(store.setMode(.manual, for: series))
     try FileManager.default.removeItem(at: manager.accountData.playbackMemory.file(.seriesSkipMemory, profile: row.profileKey))
     settings.reloadPlaybackSettings()
-    XCTAssertTrue(try XCTUnwrap(settings.playbackMemoryStatusLine).contains("发现片头片尾记忆丢失"))
+    XCTAssertTrue(try XCTUnwrap(settings.playbackMemoryStatusLine).contains("部分影片的片头片尾选择已丢失"))
     for corrupt in [PlaybackMemoryCodec.header, Data("invalid".utf8), try PlaybackMemoryCodec.packed(Data("{}".utf8))] {
       XCTAssertTrue(account.setData(corrupt, for: .seriesSkipMemory))
       XCTAssertNil(try store.selection(for: series).mode)
@@ -2803,6 +3248,7 @@ final class AccountSwitchingTests: XCTestCase {
   private func assertLaunchFocusesLibrary(
     selecting account: StoredAccount? = nil, delayVerification: Bool
   ) async throws {
+    FirstUseGuide.markCompleted(in: self.defaults)
     let defaults = UserDefaults.standard
     let presentedVersion = defaults.string(forKey: AppChangelog.presentedVersionKey)
     defaults.set("99.0.0", forKey: AppChangelog.presentedVersionKey)

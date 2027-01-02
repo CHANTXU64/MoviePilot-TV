@@ -512,7 +512,7 @@ enum ExploreContent {
 nonisolated enum ExploreSourcePolicy: Sendable {
   /// 探索页：权限 + 用户显隐 + 用户排序，并加载结果。
   case browse
-  /// 设置-数据源与顺序：全部来源 + 用户排序（含已隐藏，供列表展示），不加载结果。
+  /// 设置页「探索页来源与顺序」：全部来源 + 用户排序（含已隐藏，供列表展示），不加载结果。
   case contentSettings
   /// 主屏配置草稿：全部来源、默认顺序，不应用探索页显隐与排序，不加载结果。
   case topShelf
@@ -553,7 +553,7 @@ class ExploreViewModel: ObservableObject {
   @Published private(set) var sourceOrder: [String] = []
   /// 来源目录最近一次刷新状态：探索页据此显示加载中或可重试的失败页。
   @Published private(set) var sourceCatalogState: SourceCatalogState = .idle
-  /// 来源编辑会话编号：数据源与顺序页、探索页重试换编号后由 `.task(id:)` 重新请求目录。
+  /// 来源编辑会话编号：探索页来源与顺序页、探索页重试换编号后由 `.task(id:)` 重新请求目录。
   @Published private(set) var editingSessionID = 0
   /// 磁盘上保存的默认（没保存过时为初始默认），探索页据此显示「已是默认」。
   @Published private(set) var storedDefault = ExploreConfiguration()

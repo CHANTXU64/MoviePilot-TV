@@ -8,10 +8,10 @@ struct GroupedStaff: Identifiable {
   let names: [String]
 }
 
-/// 解析豆瓣条目的两条外部入口。默认实现是「IMDb 直查豆瓣 → 后端名称识别」，测试注入替身。
+/// 解析豆瓣条目的两条外部入口。默认实现是「按 IMDb 编号搜豆瓣 → 后端名称识别」，测试注入替身。
 @MainActor
 protocol DoubanDiscussionLookups {
-  /// 按 IMDb 编号直查豆瓣；nil 表示豆瓣确认没有这一条。
+  /// 按 IMDb 编号搜豆瓣；nil 表示豆瓣没有对上的条目。
   func doubanID(imdbID: String) async throws -> String?
   /// 后端按片名（+季）识别豆瓣；`aliases` 是详情里已知的原始片名和别名。
   /// nil 表示没识别到。
@@ -239,10 +239,11 @@ class MediaDetailViewModel: ObservableObject {
   private let doubanSourceBox: DoubanSourceBox
   /// 豆瓣条目解析任务（IMDb 直查 / 名称识别）。只在详情页进入后启动，预载不参与。
   private var doubanResolutionTask: Task<Void, Never>?
-  /// 是否已解析到可用的豆瓣条目；解析不到时整块不显示。
+  /// 是否已解析到可用的豆瓣条目。
   @Published private(set) var hasDoubanDiscussionSource = false
-  /// 最近一次解析失败（网络/接口错误，不是「确认没有」）。短评区块据此显示可重试的失败卡。
-  @Published private(set) var doubanResolutionFailed = false
+  /// 这一页没有任何可用豆瓣条目的原因；有条目或还没有结论时为 nil。短评区块据此显示说明或可重试的失败卡。
+  private enum MissingDoubanSourceReason { case notFound, failed }
+  @Published private var missingDoubanSourceReason: MissingDoubanSourceReason?
   /// 是否正在解析豆瓣条目：换季重解析期间 Hero 豆瓣按钮继续挂着并转圈，不整块消失。
   @Published private(set) var isResolvingDoubanSource = false
   /// 豆瓣解析的代际：取消或重新发起时推进，旧任务完成时据此丢弃，避免旧季结果落到新季页面。
@@ -1050,8 +1051,12 @@ class MediaDetailViewModel: ObservableObject {
     if let frozen = frozenDoubanRows[kind] { return frozen.state }
     // 重新解析期间（例如点失败卡上的重试）还没有条目：显示加载卡，区块和焦点都不消失。
     if isResolvingDoubanSource, doubanSourceBox.value == nil { return .loading }
-    // 豆瓣条目解析失败（网络/接口错误）时给可重试的失败卡，而不是整块消失。
-    if doubanResolutionFailed { return .failed }
+    // 没有豆瓣条目时说明原因，不整块消失：只有网络或接口出错才给重试，没找到对应条目时重试也没用。
+    switch missingDoubanSourceReason {
+    case .notFound: return .unmatched
+    case .failed: return .failed
+    case nil: break
+    }
     let paginator = doubanPaginator(for: kind)
     return DoubanDiscussionAvailability.rowState(
       hasRequested: requestedDoubanKinds.contains(kind),
@@ -1104,8 +1109,8 @@ class MediaDetailViewModel: ObservableObject {
   ///
   /// - 不参与首屏预载、不阻塞 `isFirstRowReady`，区块异步渐进显示。
   /// - 完整详情应用之前不发请求：入口卡片带来的部分详情里的豆瓣 ID / IMDb 编号 / 类型可能与完整详情不同。
-  /// - 后端版本或媒体类型不满足时**不发请求**，也不做 IMDb 直查和名称识别。
-  /// - 豆瓣条目按「详情自带 → IMDb 直查 → 名称识别」解析，解析完成才开始拉评论；解析不到整块不显示。
+  /// - 后端版本或媒体类型不满足时**不发请求**，也不做 IMDb 编号搜索和名称识别。
+  /// - 豆瓣条目按「详情自带 → IMDb 编号搜索 → 名称识别」解析，解析完成才开始拉评论；解析不到显示说明。
   /// - 条件在调用时重新求值，「设置晚到」时后续调用仍能补发；发起后不再重发。
   /// - 调用方负责 `allowsRequests` 门禁：启动会话准备期间不得调用。
   func loadDoubanDiscussionIfNeeded() {
@@ -1157,7 +1162,7 @@ class MediaDetailViewModel: ObservableObject {
     let season = pageSeason()
     if hasConcludedMissingDoubanSource(for: season), !hasCurrentDoubanSource(season: season) {
       // 别的入口可能刚确认了 TMDB → 豆瓣映射：重入时读一次本地确认关系，命中就重新解析；
-      // 没命中保持隐藏，不翻 loading 状态（Hero 按钮不闪）。
+      // 没命中保持原样，不翻 loading 状态（Hero 按钮不闪）。
       recheckConfirmedDoubanMappingIfNeeded(season: season)
       return
     }
@@ -1215,10 +1220,10 @@ class MediaDetailViewModel: ObservableObject {
     isTMDBDetailPage || DoubanDiscussionAvailability.normalizedDoubanID(detail.douban_id) != nil
   }
 
-  /// 评论区块是否显示：条目已解析（或解析失败、可以重试）。结果来自来源时不受开关影响；
+  /// 评论区块是否显示：条目已解析，或要说明为什么没有。结果来自来源时不受开关影响；
   /// 来自反向识别时看短评/影评开关。
   var hasDoubanComments: Bool {
-    guard hasDoubanDiscussionSource || (doubanResolutionFailed && doubanCommentsPaginator.items.isEmpty)
+    guard hasDoubanDiscussionSource || (missingDoubanSourceReason != nil && doubanCommentsPaginator.items.isEmpty)
     else { return false }
     return isCurrentDoubanFromRoute || apiService.accountData.bool(for: .doubanComments)
   }
@@ -1544,7 +1549,7 @@ class MediaDetailViewModel: ObservableObject {
   ) {
     lastResolutionSeason = season
     resolvingSeason = nil
-    doubanResolutionFailed = false
+    missingDoubanSourceReason = nil
     missingDoubanSeasons.removeValue(forKey: season)
     hasDoubanDiscussionSource = true
     let isSameSource = doubanSourceBox.value == resolution
@@ -1589,7 +1594,7 @@ class MediaDetailViewModel: ObservableObject {
     }
   }
 
-  /// 解析豆瓣条目：详情自带 → IMDb 直查 → 后端名称识别。成功后才拉评论第一页。
+  /// 解析豆瓣条目：详情自带 → IMDb 编号搜索 → 后端名称识别。成功后才拉评论第一页。
   /// 只在详情页进入后执行，预载链路不调用。
   private func startDoubanDiscussionResolution() {
     // 页面已离场：退场里不再起新的解析请求。
@@ -1631,7 +1636,7 @@ class MediaDetailViewModel: ObservableObject {
         self.applyResolvedDoubanDiscussion(resolution)
       case .notFound:
         self.lastResolutionSeason = season
-        self.doubanResolutionFailed = false
+        self.missingDoubanSourceReason = .notFound
         self.handleMissingDoubanResolution()
         // 结论属于「当前选中季」：只有页面上剩下的条目就是这一季自己的条目时才不记。
         // 详情给的未分季兜底条目、保留的上一季条目都不算这一季的专属条目，仍要记下来。
@@ -1644,7 +1649,7 @@ class MediaDetailViewModel: ObservableObject {
         self.missingDoubanSeasons.removeValue(forKey: season)
         self.lastResolutionSeason = season
         self.lastResolutionFailed = true
-        self.doubanResolutionFailed = true
+        self.missingDoubanSourceReason = .failed
         self.handleMissingDoubanResolution()
       }
     }
@@ -1654,7 +1659,7 @@ class MediaDetailViewModel: ObservableObject {
     if fixedDoubanJumpSource == nil {
       fixedDoubanJumpSource = resolution
     }
-    doubanResolutionFailed = false
+    missingDoubanSourceReason = nil
     doubanSourceBox.value = resolution
     lastResolvedDoubanSource = resolution
     hasDoubanDiscussionSource = true
@@ -1668,7 +1673,7 @@ class MediaDetailViewModel: ObservableObject {
   }
 
   /// 解析没给出条目：详情自带的不分季条目对任何季都可用，优先于「沿用上一季」；
-  /// 否则从别的季切回来会继续显示上一季的评论。没有兜底时才保留上一季，首次没解析到才按失败卡处理。
+  /// 否则从别的季切回来会继续显示上一季的评论。没有兜底时才保留上一季，首次没解析到才显示状态卡。
   private func handleMissingDoubanResolution() {
     // 详情给的未分季条目季号为空，适用于当前任何一季；上次可能已经显示了别的季的条目。
     if lastResolutionSeason != 0, let fallback = episodeDetailDoubanSource, fallback.season == nil {
@@ -1676,7 +1681,7 @@ class MediaDetailViewModel: ObservableObject {
       if let current = doubanSourceBox.value, current.season == nil,
         current.doubanID == fallback.doubanID
       {
-        doubanResolutionFailed = false
+        missingDoubanSourceReason = nil
         startDoubanDiscussionIfNeeded(doubanDiscussionKind)
         startDoubanRecommendIfNeeded()
         return
@@ -1687,7 +1692,7 @@ class MediaDetailViewModel: ObservableObject {
     guard doubanSourceBox.value == nil else {
       // 保留上一季的条目：这时也要补上评论/推荐加载（例如换季时短评开关是关的，
       // 解析查不到后回来，区块得能显示出来）。
-      doubanResolutionFailed = false
+      missingDoubanSourceReason = nil
       startDoubanDiscussionIfNeeded(doubanDiscussionKind)
       startDoubanRecommendIfNeeded()
       return
@@ -1695,8 +1700,8 @@ class MediaDetailViewModel: ObservableObject {
     discardDoubanSourceAfterFailedResolution()
   }
 
-  /// 解析没给出可用条目：停掉分页器和已经不对的旧条目。评论侧由失败卡提供重试入口，
-  /// 旧的短评条目要清空，否则失败卡不会出现、还会留着上一季的内容。
+  /// 解析没给出可用条目：停掉分页器和已经不对的旧条目。评论侧由状态卡说明原因，
+  /// 旧的短评条目要清空，否则状态卡不会出现、还会留着上一季的内容。
   private func discardDoubanSourceAfterFailedResolution() {
     doubanSourceBox.value = nil
     lastResolvedDoubanSource = nil
@@ -1707,7 +1712,7 @@ class MediaDetailViewModel: ObservableObject {
     // 清空而不只是取消：条目已作废，旧推荐条目不能留在内存里被下一次页面读到。
     doubanRecommendPaginator.clear()
     requestedDoubanKinds.removeAll()
-    // 短评和影评一起失效：否则当前分类是影评时，视图会继续渲染上一季的旧影评，也看不到失败卡。
+    // 短评和影评一起失效：否则当前分类是影评时，视图会继续渲染上一季的旧影评，也看不到状态卡。
     doubanCommentsPaginator.clear()
     doubanReviewsPaginator.clear()
   }
@@ -1732,7 +1737,7 @@ class MediaDetailViewModel: ObservableObject {
 
   /// 已确认「没有条目」的季重入时，读一次本地已确认的 TMDB → 豆瓣映射。
   /// 映射可能在别的入口（豆瓣卡片 → TMDB、按需识别）刚被确认，不能继续用旧的空结论挡住评论。
-  /// 没命中时保持隐藏且不进入 loading，Hero 按钮不会因为这次复查闪转圈。
+  /// 没命中时保持原样且不进入 loading，Hero 按钮不会因为这次复查闪转圈。
   private func recheckConfirmedDoubanMappingIfNeeded(season: Int?) {
     guard !isPopped, apiService.supportsSharedMediaMapping, allowsDoubanReverseRecognition else {
       return
@@ -1850,7 +1855,8 @@ class MediaDetailViewModel: ObservableObject {
       if fallback == nil || isShowingFallback {
         cancelDoubanResolution()
         // 结论状态也要切回这一季：否则上一季返回的失败卡和重试按钮会留在这一季画面上。
-        doubanResolutionFailed = false
+        // 还显示着别的季的条目时继续沿用，不换成说明。
+        missingDoubanSourceReason = doubanSourceBox.value == nil ? .notFound : nil
         lastResolutionSeason = season
         // 别的入口可能刚确认了映射：和页面重入走同一次复查，命中就重新解析。
         if allowsRequests {
@@ -1870,15 +1876,15 @@ class MediaDetailViewModel: ObservableObject {
     }
     // 行和已经加载的内容都留在视图里：新季查不到时沿用上一季的评论（豆瓣推荐也不随季刷新，
     // 不同季的推荐差别不大）。只有解析成功才原地换成新内容。
-    doubanResolutionFailed = false
+    // 上一季没有条目的结论也留到这次解析完再换：解析期间显示加载卡，先清掉会让整行消失再出现。
     startDoubanDiscussionResolution()
   }
 
   private enum DoubanResolutionOutcome {
     case resolved(DoubanDiscussionResolution)
-    /// 两个来源都给出了结论：没有对应的豆瓣条目。
+    /// 后端按片名也没找到对应的豆瓣条目。
     case notFound
-    /// 有来源出错（网络、接口、解码），不能据此断定「没有」。
+    /// 后端识别出错（网络、接口、解码），不能据此断定「没有」。
     case failed
     /// 解析途中会话变了：结论属于别的会话，整轮作废。
     case stale
@@ -1891,7 +1897,7 @@ class MediaDetailViewModel: ObservableObject {
     lookups: any DoubanDiscussionLookups,
     snapshot: APIServiceSessionSnapshot
   ) async -> DoubanResolutionOutcome {
-    // 会话快照由发起解析的外层任务冻结后传进来：整条解析链（IMDb 直查 + 后端识别）用同一个快照。
+    // 会话快照由发起解析的外层任务冻结后传进来：整条解析链（IMDb 编号搜索 + 后端识别）用同一个快照。
     guard !Task.isCancelled else { return .stale }
     // 1. 来源条目：这一季能直接用来源 ID 时不再发任何识别请求。
     if let routeResolution = routeDoubanResolution(season: season) {
@@ -1900,7 +1906,6 @@ class MediaDetailViewModel: ObservableObject {
     guard let mediaType = DoubanDiscussionAvailability.normalizedMediaType(detail.type) else {
       return .notFound
     }
-    var sawFailure = false
     // 2. 详情自带：能用详情 ID 时直接用，分季条目只在当前季匹配时使用。
     if let resolution = detailDoubanResolution(mediaType: mediaType, season: season) {
       return .resolved(resolution)
@@ -1915,9 +1920,10 @@ class MediaDetailViewModel: ObservableObject {
       return .resolved(resolution)
     }
     // 特别篇（第 0 季）：豆瓣按季分条目，搜索和识别都拿不到「这一季是特别篇」的证据，
-    // 与其把第一季的条目标成特别篇，不如整块不显示。
+    // 与其把第一季的条目标成特别篇，不如按没找到处理。
     if season == 0 { return .notFound }
-    // 4. IMDb 直查豆瓣：电影和第一季剧集可信，第 2 季起跳过（豆瓣剧集按季分条目）。
+    // 4. 按 IMDb 编号搜豆瓣：电影和第一季剧集可信，第 2 季起跳过（豆瓣剧集按季分条目）。
+    //    出错时不影响结论，以后端按片名找的结果为准：豆瓣这个接口长期用不了时，也不能一直提示加载失败。
     if DoubanDiscussionLookupPlan.shouldTryIMDb(mediaType: mediaType, season: season),
       let imdbID = DoubanDiscussionLookupPlan.normalizedIMDbID(detail.imdb_id)
     {
@@ -1933,16 +1939,13 @@ class MediaDetailViewModel: ObservableObject {
       } catch is CancellationError {
         return .failed
       } catch {
-        sawFailure = true
-        Logger.debug("IMDb 反查豆瓣失败: \(error)")
+        Logger.debug("按 IMDb 编号搜豆瓣失败: \(error)")
       }
     }
     // 5. 后端名称识别，剧集把季号拼进查询词。进入后端请求之前再核一次会话：
     // 会话变了就不能用新会话替原会话做识别。
     guard apiService.isSessionUnchanged(from: snapshot) else { return .stale }
-    guard let title = DoubanDiscussionIdentity.normalized(detail.title) else {
-      return sawFailure ? .failed : .notFound
-    }
+    guard let title = DoubanDiscussionIdentity.normalized(detail.title) else { return .notFound }
     do {
       let lookupYear = seasonYear ?? ((season ?? 0) < 2 ? detail.year : nil)
       if let doubanID = try await lookups.doubanID(
@@ -1957,10 +1960,10 @@ class MediaDetailViewModel: ObservableObject {
     } catch is CancellationError {
       return .failed
     } catch {
-      sawFailure = true
       Logger.debug("豆瓣名称识别失败: \(error)")
+      return .failed
     }
-    return sawFailure ? .failed : .notFound
+    return .notFound
   }
 
   /// 有剧集行时，详情 ID 只用在同一季。豆瓣卡片入口要求详情明确给出匹配的季号。
@@ -2031,7 +2034,7 @@ class MediaDetailViewModel: ObservableObject {
     fixedDoubanJumpSource = nil
     hasStartedDoubanResolution = false
     hasDoubanDiscussionSource = false
-    doubanResolutionFailed = false
+    missingDoubanSourceReason = nil
     lastResolutionFailed = false
     requestedDoubanKinds.removeAll()
     hasUserChosenDoubanKind = false

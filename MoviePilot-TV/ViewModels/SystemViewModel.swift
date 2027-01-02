@@ -155,6 +155,7 @@ class SystemViewModel: ObservableObject {
   struct MediaServerOption: Identifiable, Equatable {
     let name: String
     let type: String
+    var access: PlaybackServer.Access?
     var id: String { name }
 
     var displayName: String {
@@ -187,7 +188,7 @@ class SystemViewModel: ObservableObject {
   }
 
   /// 只读名单，不经过连接池，打开选项时不会逐台探测连接或统计媒体库。
-  func loadMediaServerOptions() async {
+  func loadMediaServerOptions(forceRefresh: Bool = true) async {
     let session = apiService.sessionSnapshot()
     mediaServerState = .loading
     do {
@@ -198,12 +199,13 @@ class SystemViewModel: ObservableObject {
         await playback.waitForPlaybackFinish()
         try apiService.validateSessionSnapshot(session)
       }
-      let servers = try await apiService.playbackServers(forceRefresh: true, requireComplete: true)
+      let servers = try await apiService.playbackServers(forceRefresh: forceRefresh, requireComplete: true)
       try apiService.validateSessionSnapshot(session)
       var seen = Set<String>()
       mediaServerOptions = servers.compactMap { server in
         guard server.isEnabled, server.type.nilIfBlank != nil, seen.insert(server.name).inserted else { return nil }
-        return MediaServerOption(name: server.name, type: server.type)
+        return MediaServerOption(name: server.name, type: server.type,
+          access: PlaybackServerPool.configuredAccess(for: server, version: apiService.backendVersion))
       }
       mediaServerState = .loaded
     } catch {
@@ -240,16 +242,20 @@ class SystemViewModel: ObservableObject {
 
   /// 打开豆瓣/Bangumi/AniList 条目时是否先识别 TMDB 并打开 TMDB 详情页；识别不到或超过等待时间再打开原来源详情页。
   /// 只在后端共享映射与按需识别/上报 API 可用（v3.2.9 起且版本可解析）时显示和生效。默认开启。
-  @Published var defaultOpenTMDBDetail: Bool = true {
-    didSet {
-      UserDefaults.standard.set(defaultOpenTMDBDetail, forKey: Self.defaultOpenTMDBDetailKey)
+  var defaultOpenTMDBDetail: Bool {
+    get { Self.shouldDefaultOpenTMDBDetail }
+    set {
+      objectWillChange.send()
+      UserDefaults.standard.set(newValue, forKey: Self.defaultOpenTMDBDetailKey)
     }
   }
 
   /// 是否在豆瓣/Bangumi 详情识别完成后预加载对应 TMDB 详情。默认开启。
-  @Published var preloadTMDBDetails: Bool = true {
-    didSet {
-      UserDefaults.standard.set(preloadTMDBDetails, forKey: Self.preloadTMDBDetailsKey)
+  var preloadTMDBDetails: Bool {
+    get { Self.shouldPreloadTMDBDetails }
+    set {
+      objectWillChange.send()
+      UserDefaults.standard.set(newValue, forKey: Self.preloadTMDBDetailsKey)
     }
   }
 
@@ -339,13 +345,13 @@ class SystemViewModel: ObservableObject {
     }
     let kinds = dates.filter { Calendar.current.isDate($0.value, inSameDayAs: latest) }
     let labels: [([AccountPreferenceID], String)] = [
-      ([.trackMemory], "选轨"), ([.playbackVersionMemory], "选版"), ([.seriesSkipMemory], "片头片尾"),
-      ([.episodeFileMemory, .movieFileMemory], "首选文件"),
+      ([.trackMemory], "音轨字幕"), ([.playbackVersionMemory], "版本"), ([.seriesSkipMemory], "片头片尾"),
+      ([.episodeFileMemory, .movieFileMemory], "文件"),
     ]
     let names = labels.compactMap { ids, name in ids.contains { kinds[$0] != nil } ? name : nil }
     let name = names.joined(separator: names.count == 2 ? "和" : "、")
     let date = latest.formatted(.dateTime.year().month().day().locale(Locale(identifier: "zh_CN")))
-    playbackMemoryStatusLine = "\(date)发现\(name)记忆丢失"
+    playbackMemoryStatusLine = "\(date)：部分影片的\(name)选择已丢失，需要重新选"
   }
 
   func clearPlaybackMemory(for snapshot: APIServiceSessionSnapshot) {
@@ -617,8 +623,6 @@ class SystemViewModel: ObservableObject {
     self.apiService = apiService
     self.siteFilter = SiteFilterViewModel(apiService: apiService)
     self.versionChecks = versionChecks
-    preloadTMDBDetails = Self.shouldPreloadTMDBDetails
-    defaultOpenTMDBDetail = Self.shouldDefaultOpenTMDBDetail
     inAppPlaybackEnabled = PlaybackPreferences.isInAppPlaybackEnabled
     reloadTrackSettings()
     versionChecks.objectWillChange

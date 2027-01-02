@@ -153,7 +153,7 @@ final class SessionManager: ObservableObject {
   var indexedAccountID: UUID? { store.index.account(recordID)?.id }
   private(set) var loginID = UUID()
   private var upgradingLogin = false
-  private let retainsAccounts: Bool
+  let retainsAccounts: Bool
   static let selectAtLaunchKey = "accounts.selectAtLaunch"
   let accountUpdates = PassthroughSubject<Void, Never>()
   enum AccountOperationFailure { case switching, removal, logout, expiredCredentials }
