@@ -996,6 +996,222 @@ final class FeaturePermissionTests: XCTestCase {
     XCTAssertEqual(groups.first?.name, "首选")
     XCTAssertEqual(FeaturePermissionProtocol.requests.compactMap(\.query), ["include_group_refs=false", "include_usage=false"])
   }
+
+  func testLibraryPermissionKeyUpdatesFingerprintAndLoginAccessibility() {
+    let libraryOnly = user(categories: ["library": true])
+    let libraryDenied = user(categories: ["library": false])
+    let adminDenied = user(categories: ["library": false], admin: true)
+
+    XCTAssertTrue(libraryOnly.canAccess(.library))
+    XCTAssertTrue(libraryOnly.hasLoginAccessibleFeature)
+    XCTAssertFalse(libraryDenied.canAccess(.library))
+    XCTAssertFalse(libraryDenied.hasLoginAccessibleFeature)
+    XCTAssertNotEqual(libraryOnly.userPermissions.fingerprint, libraryDenied.userPermissions.fingerprint)
+    XCTAssertTrue(adminDenied.canAccess(.library))
+    XCTAssertEqual(adminDenied.userPermissions.fingerprint, user(categories: ["library": true], admin: true).userPermissions.fingerprint)
+  }
+
+  func testLibraryPermissionVersionBoundariesAndLatestMediaShiftAt342() {
+    let discoveryOnly = user(categories: ["discovery": true, "search": true, "subscribe": true])
+    let explicitDenied = user(categories: ["discovery": true, "search": true, "subscribe": true, "library": false])
+    let libraryOnly = user(categories: ["library": true])
+    let subscribeOnly = user(categories: ["subscribe": true])
+    let none = user(categories: [:])
+    let admin = user(categories: ["library": false], admin: true)
+
+    // v3.4.2 与热修复：全部媒体库接口、最近入库与查库均只认 library
+    for raw in ["v3.4.2", "v3.4.2-1", "v3.5.0"] {
+      let version = BackendVersion(raw)
+      for denied in [discoveryOnly, explicitDenied] {
+        let policy = AccessPolicy(user: denied, version: version)
+        XCTAssertFalse(policy.canAccessLibrary, raw)
+        XCTAssertTrue(policy.isLibraryPermissionDenied, raw)
+        XCTAssertFalse(policy.canShowLibraryTab, raw)
+        XCTAssertFalse(policy.canReadLatestMedia, raw)
+        XCTAssertFalse(policy.canCheckLibraryExists, raw)
+        XCTAssertFalse(policy.canCheckMissingSeasons, raw)
+      }
+      let granted = AccessPolicy(user: libraryOnly, version: version)
+      XCTAssertTrue(granted.canAccessLibrary, raw)
+      XCTAssertFalse(granted.isLibraryPermissionDenied, raw)
+      XCTAssertTrue(granted.canShowLibraryTab, raw)
+      XCTAssertTrue(granted.canReadLatestMedia, raw)
+      XCTAssertTrue(granted.canCheckLibraryExists, raw)
+      XCTAssertTrue(granted.canCheckMissingSeasons, raw)
+
+      let adminPolicy = AccessPolicy(user: admin, version: version)
+      XCTAssertTrue(adminPolicy.canAccessLibrary, raw)
+      XCTAssertFalse(adminPolicy.isLibraryPermissionDenied, raw)
+      XCTAssertTrue(adminPolicy.canShowLibraryTab, raw)
+      XCTAssertTrue(adminPolicy.canReadLatestMedia, raw)
+      XCTAssertTrue(adminPolicy.canCheckLibraryExists, raw)
+      XCTAssertTrue(adminPolicy.canCheckMissingSeasons, raw)
+    }
+
+    // v3.4.0–v3.4.1（含刷新暂时失败）：无 library 分类，最近入库按 discovery，exists 按 discovery|search.resource|subscribe
+    for version in [BackendVersion("v3.4.0"), BackendVersion("v3.4.1"), BackendVersion("v3.4.1").afterRefreshFailure] {
+      let discovery = AccessPolicy(user: discoveryOnly, version: version)
+      XCTAssertTrue(discovery.canAccessLibrary)
+      XCTAssertFalse(discovery.isLibraryPermissionDenied)
+      XCTAssertTrue(discovery.canShowLibraryTab)
+      XCTAssertTrue(discovery.canReadLatestMedia)
+      XCTAssertTrue(discovery.canCheckLibraryExists)
+      XCTAssertTrue(discovery.canCheckMissingSeasons)
+
+      let sub = AccessPolicy(user: subscribeOnly, version: version)
+      XCTAssertTrue(sub.canAccessLibrary)
+      XCTAssertFalse(sub.canReadLatestMedia)
+      XCTAssertTrue(sub.canCheckLibraryExists)
+      XCTAssertTrue(sub.canCheckMissingSeasons)
+
+      let empty = AccessPolicy(user: none, version: version)
+      XCTAssertTrue(empty.canAccessLibrary)
+      XCTAssertFalse(empty.canReadLatestMedia)
+      XCTAssertFalse(empty.canCheckLibraryExists)
+      XCTAssertTrue(empty.canCheckMissingSeasons)
+    }
+
+    // v3.3.10 及更早版本：无操作权限限制
+    for version in [BackendVersion("v3.3.10"), BackendVersion("v3.3.10").afterRefreshFailure] {
+      let empty = AccessPolicy(user: none, version: version)
+      XCTAssertTrue(empty.canAccessLibrary)
+      XCTAssertTrue(empty.canReadLatestMedia)
+      XCTAssertTrue(empty.canCheckLibraryExists)
+      XCTAssertTrue(empty.canCheckMissingSeasons)
+    }
+
+    // 冷启动待核实：显式 library:false 或缓存版本 >= v3.4.2 立即拒绝；< v3.4.2 保留读取目录入口，写操作与查库等待确认
+    let pendingOld = BackendVersion("v3.4.1").pending
+    let pendingDiscovery = AccessPolicy(user: discoveryOnly, version: pendingOld)
+    XCTAssertTrue(pendingDiscovery.canShowLibraryTab)
+    XCTAssertTrue(pendingDiscovery.canAccessLibraryForReading)
+    XCTAssertFalse(pendingDiscovery.canAccessLibrary)
+    XCTAssertFalse(pendingDiscovery.isLibraryPermissionDenied)
+    XCTAssertFalse(pendingDiscovery.canReadLatestMedia)
+    XCTAssertFalse(pendingDiscovery.canCheckLibraryExists)
+
+    let pendingNew = BackendVersion("v3.4.2").pending
+    let pendingNewDiscovery = AccessPolicy(user: discoveryOnly, version: pendingNew)
+    XCTAssertFalse(pendingNewDiscovery.canShowLibraryTab)
+    XCTAssertFalse(pendingNewDiscovery.canAccessLibraryForReading)
+    XCTAssertFalse(pendingNewDiscovery.canAccessLibrary)
+    XCTAssertTrue(pendingNewDiscovery.isLibraryPermissionDenied)
+
+    let pendingDenied = AccessPolicy(user: explicitDenied, version: .unknown)
+    XCTAssertFalse(pendingDenied.canShowLibraryTab)
+    XCTAssertFalse(pendingDenied.canAccessLibraryForReading)
+    XCTAssertFalse(pendingDenied.canAccessLibrary)
+    XCTAssertTrue(pendingDenied.isLibraryPermissionDenied)
+
+    let pendingGranted = AccessPolicy(user: libraryOnly, version: .unknown)
+    XCTAssertTrue(pendingGranted.canShowLibraryTab)
+    XCTAssertTrue(pendingGranted.canAccessLibraryForReading)
+    XCTAssertTrue(pendingGranted.canAccessLibrary)
+    XCTAssertTrue(pendingGranted.canReadLatestMedia)
+    XCTAssertTrue(pendingGranted.canCheckLibraryExists)
+  }
+
+  func testLibraryPermissionGatesProductionEntriesAndTabsAt342() async throws {
+    let denied = user(categories: ["discovery": true, "search": true, "subscribe": true, "library": false])
+    let api = service(denied, version: "v3.4.2")
+    let availability = api.playbackAvailability
+
+    XCTAssertFalse(availability.isSupported)
+    XCTAssertFalse(availability.canReadMediaRows)
+    XCTAssertFalse(availability.canBrowseLibraries)
+    XCTAssertFalse(availability.offers(mediaType: "电影", userEnabled: true))
+    XCTAssertTrue(availability.isLibraryPermissionDenied)
+    XCTAssertEqual(availability.versionRequirementText(rawVersion: "v3.4.2").summary, "缺少权限")
+    XCTAssertTrue(availability.versionRequirementText(rawVersion: "v3.4.2").detail.contains("媒体库与播放权限"))
+    XCTAssertEqual(SystemViewModel.playbackSettingRows(availability: availability, inAppPlaybackEnabled: true, offersDiscSearch: false), [.versionRequirement])
+    XCTAssertEqual(SystemViewModel.playbackPreferenceSections(availability: availability, inAppPlaybackEnabled: true), [])
+    XCTAssertEqual(EpisodeTrialAvailability.memberRestriction(api), "当前账号没有媒体库与播放权限")
+
+    // 媒体库 Tab 隐藏且默认落点切到推荐，而不是搜索或隐藏的媒体库
+    let deniedTabs = ContentViewModel.visibleTabs(for: denied, backendVersion: BackendVersion("v3.4.2"))
+    XCTAssertEqual(deniedTabs, [.search, .subscriptions, .recommend, .explore, .system])
+    XCTAssertEqual(ContentViewModel.resolvedSelectedTab(.home, visibleTabs: deniedTabs), .recommend)
+
+    let libraryOnly = user(categories: ["library": true])
+    let libraryTabs = ContentViewModel.visibleTabs(for: libraryOnly, backendVersion: BackendVersion("v3.4.2"))
+    XCTAssertEqual(libraryTabs, [.home, .system])
+    XCTAssertEqual(ContentViewModel.resolvedSelectedTab(.home, visibleTabs: libraryTabs), .home)
+
+    // 生产入口不向 /mediaserver/* 或 /media/status 发请求
+    let home = HomeViewModel(apiService: api)
+    await home.loadData()
+    XCTAssertTrue(home.latestMedia.isEmpty)
+    XCTAssertTrue(home.continueWatching.isEmpty)
+
+    let movie = MediaInfo(tmdb_id: 17, source: "themoviedb", media_id: "17", title: "电影", type: "电影")
+    let ref = try await api.fetchMediaServerItemRef(media: movie)
+    XCTAssertNil(ref)
+    XCTAssertFalse(api.canReadCardStatus)
+
+    let series = MediaInfo(tmdb_id: 124, source: "themoviedb", media_id: "124", title: "剧集", type: "电视剧")
+    let seasons = SubscribeSeasonViewModel(mediaInfo: series, apiService: api)
+    await seasons.checkSeasonsStatus()
+    XCTAssertFalse(seasons.isSeasonAvailabilityLoaded)
+    XCTAssertTrue(seasons.seasonsNotExisted.isEmpty)
+
+    // 写操作补核拒绝无 library 权限的账号
+    XCTAssertThrowsError(try MutationRequirement.mediaFavorite.validate(from: .unknown, to: BackendVersion("v3.4.2"), user: denied))
+    XCTAssertThrowsError(try MutationRequirement.watchMark(local: false).validate(from: .unknown, to: BackendVersion("v3.4.2"), user: denied))
+    XCTAssertThrowsError(try MutationRequirement.episodeTrial.validate(from: .unknown, to: BackendVersion("v3.4.2"), user: denied))
+    XCTAssertNoThrow(try MutationRequirement.mediaFavorite.validate(from: .unknown, to: BackendVersion("v3.4.2"), user: libraryOnly))
+
+    // 播放协调器返回明确的权限错误，不误报版本过低
+    let coordinator = api.sessionScope.playbackCoordinator
+    await coordinator.play(.serverItem(serverName: "emby", itemID: "42"))
+    XCTAssertEqual(coordinator.failure?.message, PlaybackError.libraryAccessDenied.errorDescription)
+
+    XCTAssertTrue(FeaturePermissionProtocol.requests.isEmpty, "无 library 权限不应发出任何媒体库请求: \(FeaturePermissionProtocol.requests)")
+  }
+
+  func testContentViewModelHidesLibraryTabWhenBackendConfirms342WithoutLibraryPermission() {
+    let manager = APIService.isolatedManager()
+    let token = user(categories: ["discovery": true, "subscribe": true])
+    manager.current.replaceSessionForTesting(
+      baseURL: "https://permissions.local/tabs", token: token.access_token, currentUser: token)
+
+    let content = ContentViewModel(manager: manager)
+    XCTAssertTrue(content.visibleTabs.contains(.home))
+    XCTAssertEqual(content.selectedTab, .home)
+
+    manager.current.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.2")
+    XCTAssertFalse(content.visibleTabs.contains(.home))
+    XCTAssertEqual(content.selectedTab, .recommend)
+  }
+
+  func testSubscribeSeasonViewModelTracksMissingSeasonsAccessAcrossVersionChanges() async throws {
+    let legacySubscriber = user(categories: ["discovery": true, "subscribe": true])
+    let api = service(legacySubscriber, version: "v3.4.0", mode: "missing-seasons")
+    var pending = api.session
+    pending.backendVersion = pending.backendVersion.pending
+    api.installBaseSettings(nil, state: pending, failure: nil)
+
+    let seasonList = try JSONDecoder().decode([TmdbSeason].self, from: Data(#"[{"season_number":1}]"#.utf8))
+    let series = MediaInfo(tmdb_id: 124, source: "themoviedb", media_id: "124", title: "剧集", type: "电视剧", season_info: seasonList)
+    let seasons = SubscribeSeasonViewModel(mediaInfo: series, apiService: api)
+    await seasons.loadData()
+    XCTAssertFalse(seasons.isSeasonAvailabilityLoaded)
+    XCTAssertTrue(seasons.seasonsNotExisted.isEmpty)
+    XCTAssertFalse(FeaturePermissionProtocol.requests.contains { $0.path.hasSuffix("/mediaserver/notexists") })
+
+    // 确认后端低于 v3.4.2 后自动补查分季缺失状态。
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.0")
+    let deadline = ContinuousClock.now + .seconds(3)
+    while !seasons.isSeasonAvailabilityLoaded && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    XCTAssertTrue(seasons.isSeasonAvailabilityLoaded)
+    XCTAssertEqual(seasons.seasonsNotExisted[1], 1)
+
+    // 确认升级到 v3.4.2 且未授 library 后清空已缓存的分季缺失状态。
+    api.settingsForTesting = GlobalSettings(BACKEND_VERSION: "v3.4.2")
+    XCTAssertFalse(seasons.isSeasonAvailabilityLoaded)
+    XCTAssertTrue(seasons.seasonsNotExisted.isEmpty)
+  }
 }
 
 private final class FeaturePermissionProtocol: URLProtocol {
@@ -1085,6 +1301,8 @@ private final class FeaturePermissionProtocol: URLProtocol {
     case "mediaserver/notexists" where url.pathComponents[1] == "season":
       Self.lock.withLock { Self.pending = self }
       return
+    case "mediaserver/notexists" where url.pathComponents[1] == "missing-seasons":
+      body = #"[{"season":1,"episodes":[2],"total_episode":2,"start_episode":1}]"#
     case "media/17": body = #"{"tmdb_id":17,"title":"订阅资料","type":"电影"}"#
     case let other where other.hasPrefix("search/subtitle/") || other.hasPrefix("discover/"): body = "[]"
     default: status = 404; body = "{}"

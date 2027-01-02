@@ -236,7 +236,8 @@ extension APIService {
   }
 
   var canReadCardStatus: Bool {
-    isValid && isLoggedIn && backendVersion.supportsReading(Self.mediaStatusMinimumVersion)
+    isValid && isLoggedIn && accessPolicy.canCheckLibraryExists
+      && backendVersion.supportsReading(Self.mediaStatusMinimumVersion)
   }
 
   /// 只接手已有的卡片查询，不额外发起请求。页面只短暂等候首帧提示，

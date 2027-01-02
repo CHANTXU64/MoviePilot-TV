@@ -233,13 +233,31 @@ nonisolated struct InAppPlaybackAvailability {
 
   let canRequestSuperUserEndpoints: Bool
   let backendVersion: BackendVersion
+  let allowsLibraryAccess: Bool
+  let isLibraryPermissionDenied: Bool
+
+  init(
+    canRequestSuperUserEndpoints: Bool,
+    backendVersion: BackendVersion,
+    allowsLibraryAccess: Bool = true,
+    isLibraryPermissionDenied: Bool = false
+  ) {
+    self.canRequestSuperUserEndpoints = canRequestSuperUserEndpoints
+    self.backendVersion = backendVersion
+    self.allowsLibraryAccess = allowsLibraryAccess
+    self.isLibraryPermissionDenied = isLibraryPermissionDenied
+  }
 
   var minimumVersion: String {
     canRequestSuperUserEndpoints ? Self.directMinimumVersion : Self.moviePilotMinimumVersion
   }
 
-  var isSupported: Bool {
+  var isVersionSupported: Bool {
     BackendVersionGate.isAvailableForReading(since: minimumVersion, version: backendVersion)
+  }
+
+  var isSupported: Bool {
+    allowsLibraryAccess && isVersionSupported
   }
 
   /// 首页两行加载与目录可用的门槛：可读两行、本角色支持播放、支持经 MoviePilot 播放。
@@ -256,7 +274,7 @@ nonisolated struct InAppPlaybackAvailability {
   }
 
   /// 管理员在旧版也能浏览和跳转媒体库。浏览不受本机播放开关影响。
-  var canReadMediaRows: Bool { canRequestSuperUserEndpoints || isSupported }
+  var canReadMediaRows: Bool { allowsLibraryAccess && (canRequestSuperUserEndpoints || isVersionSupported) }
 
   /// 媒体库页能不能列出每个库和库里的内容。
   var canBrowseLibraries: Bool {
@@ -268,8 +286,9 @@ nonisolated struct InAppPlaybackAvailability {
     HomeMediaRowScope(
       canReadMediaRows: canReadMediaRows,
       isSupported: isSupported,
-      supportsMoviePilotPlayback: BackendVersionGate.isAvailableForReading(
-        since: Self.moviePilotMinimumVersion, version: backendVersion))
+      supportsMoviePilotPlayback: allowsLibraryAccess
+        && BackendVersionGate.isAvailableForReading(
+          since: Self.moviePilotMinimumVersion, version: backendVersion))
   }
 
   func isEnabled(userEnabled: Bool = PlaybackPreferences.isInAppPlaybackEnabled) -> Bool {
@@ -282,6 +301,12 @@ nonisolated struct InAppPlaybackAvailability {
 
   /// 版本流先于设置发布，不能用旧设置里的版本号替代会话版本。
   func versionRequirementText(rawVersion: String?) -> (summary: String, detail: String) {
+    if isLibraryPermissionDenied {
+      return ("缺少权限", "当前账号没有媒体库与播放权限，请联系 MoviePilot 管理员开启。")
+    }
+    if !allowsLibraryAccess && isVersionSupported {
+      return ("正在确认版本", "正在确认 MoviePilot 版本和媒体库权限，请稍后重试。")
+    }
     let requirement = "应用内播放需要 MoviePilot \(minimumVersion) 或更高版本。"
     if let version = backendVersion.readable {
       let label = backendVersion.confirmed == nil ? "上次确认的版本" : "当前版本"

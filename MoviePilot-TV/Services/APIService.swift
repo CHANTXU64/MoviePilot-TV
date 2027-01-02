@@ -335,11 +335,20 @@ class APIService: ObservableObject {
       if changed {
         mediaServerThumbnailSupported = MediaServerImageThumbnail.supports(backendVersion: backendVersion)
         let old = AccessPolicy(user: oldValue.currentUser, version: oldValue.backendVersion)
-        if old.canReadSubscriptionCalendar != accessPolicy.canReadSubscriptionCalendar {
+        let current = accessPolicy
+        if old.canReadSubscriptionCalendar != current.canReadSubscriptionCalendar {
           activeSessionScope?.subscriptionCalendarCache.invalidateAll()
         }
+        let libraryReadChanged = old.canAccessLibraryForReading != current.canAccessLibraryForReading
+        let libraryCheckChanged = old.canCheckLibraryExists != current.canCheckLibraryExists
+          || old.canCheckMissingSeasons != current.canCheckMissingSeasons
+        if libraryReadChanged {
+          mediaServerConfigCache.invalidateAll()
+        }
         activeSessionScope?.backendChanged(from: oldValue.backendVersion, to: backendVersion,
-          siteSourceChanged: old.searchSiteSource != accessPolicy.searchSiteSource)
+          siteSourceChanged: old.searchSiteSource != current.searchSiteSource,
+          libraryReadChanged: libraryReadChanged,
+          libraryCheckChanged: libraryCheckChanged)
       }
       // 拒绝时立即收回读取范围。页面等本次重登结束后统一更新，避免成功续期时先清空再重载。
       if session.ownership.credentialRejected != true { versionChanges.send(backendVersion) }
@@ -4143,11 +4152,10 @@ class APIService: ObservableObject {
   }
 
   private func readMissingSeasons(_ body: Data) async throws -> [NotExistMediaInfo] {
-    let data = try await bearerRequest(
-      endpoint: "/mediaserver/notexists",
-      semantics: .queryPost,
-      body: body
-    )
+    let data = try await bearerRequest(semantics: .queryPost, body: body) {
+      guard self.accessPolicy.canCheckMissingSeasons else { throw CancellationError() }
+      return "/mediaserver/notexists"
+    }
     return try await decodeOrUnwrap([NotExistMediaInfo].self, from: data)
   }
 

@@ -154,7 +154,8 @@ final class LibraryMovieDetailModel: ObservableObject {
   }
 
   var needsBrowseUpgrade: Bool {
-    movie.isSeries && !canPlayEpisodes && api.backendVersion.readable != nil && !api.playbackAvailability.canBrowseLibraries
+    movie.isSeries && !canPlayEpisodes && api.backendVersion.readable != nil
+      && api.playbackAvailability.allowsLibraryAccess && !api.playbackAvailability.canBrowseLibraries
   }
 
   var problem: String? { episodeError ?? (failed ? "媒体库详情读取失败" : nil) }

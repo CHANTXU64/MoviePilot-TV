@@ -117,6 +117,8 @@ class ContentViewModel: ObservableObject {
     isPreparingStartupSession = apiService.isLoggedIn
     currentUser = apiService.currentUser
     sessionInstanceID = apiService.session.instanceID
+    selectedTab = Self.resolvedSelectedTab(
+      .home, visibleTabs: Self.visibleTabs(for: currentUser, backendVersion: apiService.backendVersion))
     updateAccountPermissionWarning(for: currentUser)
 
     versionChecks.objectWillChange
@@ -139,6 +141,17 @@ class ContentViewModel: ObservableObject {
       .map { $0.accountData.changes(for: [.focusEmphasis]) }
       .switchToLatest()
       .sink { [weak self] _ in self?.objectWillChange.send() }
+      .store(in: &cancellables)
+
+    sessionManager.$current
+      .map(\.backendVersionChanges)
+      .switchToLatest()
+      .sink { [weak self] _ in
+        guard let self else { return }
+        self.objectWillChange.send()
+        let resolved = Self.resolvedSelectedTab(self.selectedTab, visibleTabs: self.visibleTabs)
+        if self.selectedTab != resolved { self.selectedTab = resolved }
+      }
       .store(in: &cancellables)
 
     // 单一会话权威：登录、登出、换账号、切服与权限变化都从同一原子状态发布。
@@ -710,12 +723,14 @@ class ContentViewModel: ObservableObject {
   }
 
   var visibleTabs: [Tab] {
-    Self.visibleTabs(for: currentUser)
+    Self.visibleTabs(for: currentUser, backendVersion: apiService.backendVersion)
   }
 
-  static func visibleTabs(for token: Token?) -> [Tab] {
-    let access = AccessPolicy(user: token, version: .unknown)
-    var tabs: [Tab] = access.canSearch ? [.search, .home] : [.home]
+  static func visibleTabs(for token: Token?, backendVersion: BackendVersion = .unknown) -> [Tab] {
+    let access = AccessPolicy(user: token, version: backendVersion)
+    var tabs: [Tab] = []
+    if access.canSearch { tabs.append(.search) }
+    if access.canShowLibraryTab { tabs.append(.home) }
     if access.canViewSubscriptions { tabs.append(.subscriptions) }
     if access.canRecommend { tabs.append(.recommend) }
     if access.canExplore { tabs.append(.explore) }
@@ -725,7 +740,9 @@ class ContentViewModel: ObservableObject {
   }
 
   static func resolvedSelectedTab(_ selectedTab: Tab, visibleTabs: [Tab]) -> Tab {
-    visibleTabs.contains(selectedTab) ? selectedTab : .home
+    if visibleTabs.contains(selectedTab) { return selectedTab }
+    let fallbackOrder: [Tab] = [.home, .recommend, .explore, .subscriptions, .status, .search, .system]
+    return fallbackOrder.first(where: visibleTabs.contains) ?? .system
   }
 
   func prepareStartupIfNeeded() async {
@@ -990,6 +1007,8 @@ private extension UserPermissionKey {
       return "资源与字幕搜索"
     case .subscribe:
       return "订阅"
+    case .library:
+      return "媒体库与播放"
     case .manage:
       return "管理"
     }

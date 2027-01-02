@@ -29,6 +29,54 @@ struct AccessPolicy {
     version.lastConfirmedForCredential == nil || version.supportsReadScope(since: "v3.4.0")
   }
 
+  /// v3.4.2 起，媒体库浏览、查库、收藏、已看、播放和最近入库统一归属独立的 `library` 分类。
+  static let libraryPermissionMinimumVersion = "v3.4.2"
+
+  private var hasExplicitLibraryDenial: Bool {
+    permissions.flags?.categories[UserPermissionKey.library.rawValue] == false
+  }
+
+  /// 明确写明 `library: false`、本凭据已确认达到 v3.4.2，或当前凭据版本待核实时，按 `library` 校验；
+  /// 同一凭据已确认低于 v3.4.2（含刷新暂时失败）沿用旧规则。
+  private var checksLibraryPermission: Bool {
+    hasExplicitLibraryDenial
+      || version.lastConfirmedForCredential == nil
+      || version.supportsReadScope(since: Self.libraryPermissionMinimumVersion)
+  }
+
+  /// 媒体库与播放的严格权限（写操作、最近入库、查库、缺失检查）：
+  /// 超级管理员和已显式授予 `library: true` 的账号始终放行；待核实版本时保守拒绝。
+  var canAccessLibrary: Bool {
+    !checksLibraryPermission || permissions.allows(.library)
+  }
+
+  /// 媒体库与播放的读取与目录入口：沿用上次可读版本，保证 `< v3.4.2` 冷启动平稳过渡；
+  /// 明确写有 `library: false`、可读版本 >= v3.4.2 或版本未知且未授 `library` 时拒绝。
+  var canAccessLibraryForReading: Bool {
+    if permissions.allows(.library) { return true }
+    if hasExplicitLibraryDenial { return false }
+    guard version.readable != nil else { return false }
+    return !version.supportsReading(Self.libraryPermissionMinimumVersion)
+  }
+
+  /// 明确因缺少 `library` 权限被拒（不含后端过旧或未知版本），用于设置页、引导页和播放错误提示。
+  var isLibraryPermissionDenied: Bool {
+    guard !permissions.allows(.library) else { return false }
+    return hasExplicitLibraryDenial
+      || version.supportsReading(Self.libraryPermissionMinimumVersion)
+  }
+
+  /// 「媒体库」Tab 入口展示。沿用上次可读版本，避免 `< v3.4.2` 冷启动时先隐藏再跳回；
+  /// 明确写有 `library: false` 或可读版本 >= v3.4.2 且未授 `library` 时隐藏。
+  var canShowLibraryTab: Bool {
+    if permissions.allows(.library) { return true }
+    if hasExplicitLibraryDenial { return false }
+    if version.readable != nil {
+      return !version.supportsReading(Self.libraryPermissionMinimumVersion)
+    }
+    return true
+  }
+
   func canSubscribe(to type: String?) -> Bool {
     guard canSubscribe else { return false }
     guard checksOperationPermissions else { return true }
@@ -40,8 +88,21 @@ struct AccessPolicy {
       && (!checksOperationPermissions || allows(.calendar))
   }
 
-  /// 最近入库按发现分类授权，与继续观看、浏览分库及发现下的两个功能开关无关。
-  var canReadLatestMedia: Bool { !checksOperationPermissions || permissions.allows(.discovery) }
+  /// 最近入库：v3.4.2 起按 `library` 分类授权；v3.4.0–v3.4.1 按 `discovery` 分类授权；更早版本无操作权限限制。
+  var canReadLatestMedia: Bool {
+    if checksLibraryPermission { return permissions.allows(.library) }
+    return !checksOperationPermissions || permissions.allows(.discovery)
+  }
+
+  /// 查询媒体库是否已入库（`GET /mediaserver/exists`、`/media/status` 入库字段）：
+  /// v3.4.2 起只认 `library`；v3.4.0–v3.4.1 认 `discovery`、`search.resource` 或 `subscribe`；更早版本无操作权限限制。
+  var canCheckLibraryExists: Bool {
+    if checksLibraryPermission { return permissions.allows(.library) }
+    return !checksOperationPermissions || permissions.allows(.discovery) || canSearchResources || canSubscribe
+  }
+
+  /// 查询媒体库各季缺失状态（`POST /mediaserver/notexists`）：v3.4.2 起要求 `library`，更早版本登录即可。
+  var canCheckMissingSeasons: Bool { canAccessLibrary }
 
   /// 从媒体库直接播放时，补全资料无需探索页入口。单集日程不接受单独的资源搜索权限。
   var canReadEpisodeSchedule: Bool {

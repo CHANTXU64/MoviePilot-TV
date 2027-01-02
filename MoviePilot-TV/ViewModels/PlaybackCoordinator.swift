@@ -177,6 +177,8 @@ nonisolated enum EpisodeMatchAcceptance: Comparable, Sendable {
 
 enum PlaybackError: LocalizedError, Equatable {
   case backendTooOld(minimum: String)
+  case libraryAccessDenied
+  case libraryAccessUnconfirmed
   case disabledInSettings
   case noPlayableServer
   case serverNotSupported(String)
@@ -199,6 +201,10 @@ enum PlaybackError: LocalizedError, Equatable {
     switch self {
     case .backendTooOld(let minimum):
       return "应用内播放需要 MoviePilot \(minimum) 及以上版本"
+    case .libraryAccessDenied:
+      return "当前账号没有媒体库与播放权限，请联系 MoviePilot 管理员开启"
+    case .libraryAccessUnconfirmed:
+      return "正在确认 MoviePilot 版本和媒体库权限，请稍后再试"
     case .disabledInSettings:
       return "应用内播放已在设置中关闭"
     case .noPlayableServer:
@@ -888,7 +894,9 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   private func checkPlaybackAccess() throws {
     guard let availability = apiService?.playbackAvailability else { throw CancellationError() }
-    guard availability.isSupported else { throw PlaybackError.backendTooOld(minimum: availability.minimumVersion) }
+    if availability.isLibraryPermissionDenied { throw PlaybackError.libraryAccessDenied }
+    guard availability.isVersionSupported else { throw PlaybackError.backendTooOld(minimum: availability.minimumVersion) }
+    guard availability.allowsLibraryAccess else { throw PlaybackError.libraryAccessUnconfirmed }
     guard isEnabledInSettings() else { throw PlaybackError.disabledInSettings }
   }
 

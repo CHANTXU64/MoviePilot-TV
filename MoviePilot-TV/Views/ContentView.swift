@@ -312,8 +312,10 @@ struct MainContentView: View {
         .accessibilityLabel("搜索")
       }
 
-      Tab("媒体库", systemImage: AppSymbol.tabHome, value: ContentViewModel.Tab.home) {
-        if allowsRequests { HomeView(apiService: apiService, isSelected: selectedTab == .home) }
+      if viewModel.visibleTabs.contains(.home) {
+        Tab("媒体库", systemImage: AppSymbol.tabHome, value: ContentViewModel.Tab.home) {
+          if allowsRequests { HomeView(apiService: apiService, isSelected: selectedTab == .home) }
+        }
       }
 
       if viewModel.visibleTabs.contains(.subscriptions) {

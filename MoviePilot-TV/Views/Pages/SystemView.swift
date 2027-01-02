@@ -2058,13 +2058,17 @@ struct SystemView: View {
   private func playbackSettingRow(_ item: SystemViewModel.PlaybackSettingRow) -> some View {
     switch item {
     case .versionRequirement:
-      Button {
-        Task { await viewModel.recheckBackendVersion() }
-      } label: {
-        row("应用内播放", value: versionRequirementValue, showsProgress: viewModel.isCheckingBackendVersion)
+      if apiService.playbackAvailability.isLibraryPermissionDenied {
+        readOnlySettingRow("应用内播放", value: versionRequirementValue, focus: .inAppPlayback)
+      } else {
+        Button {
+          Task { await viewModel.recheckBackendVersion() }
+        } label: {
+          row("应用内播放", value: versionRequirementValue, showsProgress: viewModel.isCheckingBackendVersion)
+        }
+        .accessibilityHint("重新检查 MoviePilot 版本")
+        .focused($focusedItem, equals: .inAppPlayback)
       }
-      .accessibilityHint("重新检查 MoviePilot 版本")
-      .focused($focusedItem, equals: .inAppPlayback)
     case .inAppPlayback:
       Toggle(
         isOn: Binding(
@@ -2251,8 +2255,12 @@ struct SystemView: View {
   }
 
   private var versionRequirementValue: String {
+    if apiService.playbackAvailability.isLibraryPermissionDenied { return "缺少权限" }
     if viewModel.isCheckingBackendVersion { return "正在检查…" }
     if viewModel.backendVersionCheckFailed { return "检查失败，按下重试" }
+    if !apiService.playbackAvailability.allowsLibraryAccess && apiService.playbackAvailability.isVersionSupported {
+      return "待确认权限"
+    }
     return Self.backendVersionRequirement(apiService.playbackAvailability.minimumVersion)
   }
 
@@ -2641,6 +2649,9 @@ struct SystemView: View {
       return viewModel.trackSettingUnavailableHint
     case .inAppPlayback:
       guard viewModel.backendSupportsInAppPlayback else {
+        if apiService.playbackAvailability.isLibraryPermissionDenied {
+          return playbackVersionRequirement.detail
+        }
         return playbackVersionRequirement.detail + "按一下重新检查。"
       }
       return viewModel.inAppPlaybackDescription
