@@ -213,10 +213,15 @@ extension MoviePilotEpisode {
     trimmedNonEmpty([name]) ?? episodeLabel ?? "单集"
   }
 
+  /// 沿用服务器给出的年月日，避免按设备时区换算后跨天。
+  private var cardAirDate: String? {
+    AirDateCheck.day(airDate?.nilIfBlank)?.text
+  }
+
   /// 卡片顶行小字：「第 N 集 · 45 分钟 · 2024-01-01」。
   /// 能播放的卡片时长跟着剧照角上的播放图标显示，这一行就不带时长（`includesRuntime` 为 false）。
   func eyebrow(includesRuntime: Bool) -> String {
-    [episodeLabel, includesRuntime ? runtimeText : nil, trimmedNonEmpty([airDate])]
+    [episodeLabel, includesRuntime ? runtimeText : nil, cardAirDate]
       .compactMap { $0 }.joined(separator: " · ")
   }
 
@@ -227,7 +232,7 @@ extension MoviePilotEpisode {
 
   /// 时长与播出日期（读屏用，不分能不能播都读出来）
   var metadata: [String] {
-    [runtimeText, trimmedNonEmpty([airDate])].compactMap { $0 }
+    [runtimeText, cardAirDate].compactMap { $0 }
   }
 
   var displayOverview: String? {

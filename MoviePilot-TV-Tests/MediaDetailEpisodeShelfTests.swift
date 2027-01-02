@@ -362,6 +362,30 @@ final class MediaDetailEpisodeShelfTests: XCTestCase {
     XCTAssertEqual(bare.displayTitle, "第 5 集")
   }
 
+  func testLibraryCardShowsOnlyTheDateFromEmbyPremiereTimestamp() throws {
+    let timestamp = "2007-01-08T16:00:00.0000000Z"
+    let data = Data("""
+      {"Id":"e3","Type":"Episode","SeriesId":"show","ParentIndexNumber":1,"IndexNumber":3,
+       "RunTimeTicks":28200000000,"PremiereDate":"\(timestamp)"}
+      """.utf8)
+    let file = try JSONDecoder().decode(EmbyItem.self, from: data).serverItem()
+    let series = LibrarySeries(server: .init(name: "Emby", destination: .init()), id: "show")
+    let directory = LibraryEpisodeDirectory(series: series, read: .init(items: [file]))
+    let episode = MoviePilotEpisode(library: try XCTUnwrap(directory.rows.first), index: 0)
+
+    XCTAssertEqual(episode.eyebrow(includesRuntime: false), "第 3 集 · 2007-01-08")
+    XCTAssertEqual(episode.eyebrow(includesRuntime: true), "第 3 集 · 47 分钟 · 2007-01-08")
+    XCTAssertEqual(episode.metadata, ["47 分钟", "2007-01-08"])
+    XCTAssertEqual(episode.airDate, timestamp)
+  }
+
+  func testCardOmitsUnrecognizedAirDate() {
+    let episode = MoviePilotEpisode(
+      TmdbEpisode(id: 1, episodeNumber: 3, airDate: "16:00:00", runtime: 47), season: 1, index: 2)
+    XCTAssertEqual(episode.eyebrow(includesRuntime: false), "第 3 集")
+    XCTAssertEqual(episode.metadata, ["47 分钟"])
+  }
+
   func testFocusedPlatterLinesUpWithScaledStill() {
     for width in [EpisodeCardLayout.stillSize.width, EpisodeCardLayout.gridStillSize.width] {
       XCTAssertEqual(
