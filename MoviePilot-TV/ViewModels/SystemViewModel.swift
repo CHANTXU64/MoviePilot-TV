@@ -155,6 +155,7 @@ class SystemViewModel: ObservableObject {
   struct MediaServerOption: Identifiable, Equatable {
     let name: String
     let type: String
+    var access: PlaybackServer.Access?
     var id: String { name }
 
     var displayName: String {
@@ -187,7 +188,7 @@ class SystemViewModel: ObservableObject {
   }
 
   /// 只读名单，不经过连接池，打开选项时不会逐台探测连接或统计媒体库。
-  func loadMediaServerOptions() async {
+  func loadMediaServerOptions(forceRefresh: Bool = true) async {
     let session = apiService.sessionSnapshot()
     mediaServerState = .loading
     do {
@@ -198,12 +199,13 @@ class SystemViewModel: ObservableObject {
         await playback.waitForPlaybackFinish()
         try apiService.validateSessionSnapshot(session)
       }
-      let servers = try await apiService.playbackServers(forceRefresh: true, requireComplete: true)
+      let servers = try await apiService.playbackServers(forceRefresh: forceRefresh, requireComplete: true)
       try apiService.validateSessionSnapshot(session)
       var seen = Set<String>()
       mediaServerOptions = servers.compactMap { server in
         guard server.isEnabled, server.type.nilIfBlank != nil, seen.insert(server.name).inserted else { return nil }
-        return MediaServerOption(name: server.name, type: server.type)
+        return MediaServerOption(name: server.name, type: server.type,
+          access: PlaybackServerPool.configuredAccess(for: server, version: apiService.backendVersion))
       }
       mediaServerState = .loaded
     } catch {
@@ -240,16 +242,20 @@ class SystemViewModel: ObservableObject {
 
   /// 打开豆瓣/Bangumi/AniList 条目时是否先识别 TMDB 并打开 TMDB 详情页；识别不到或超过等待时间再打开原来源详情页。
   /// 只在后端共享映射与按需识别/上报 API 可用（v3.2.9 起且版本可解析）时显示和生效。默认开启。
-  @Published var defaultOpenTMDBDetail: Bool = true {
-    didSet {
-      UserDefaults.standard.set(defaultOpenTMDBDetail, forKey: Self.defaultOpenTMDBDetailKey)
+  var defaultOpenTMDBDetail: Bool {
+    get { Self.shouldDefaultOpenTMDBDetail }
+    set {
+      objectWillChange.send()
+      UserDefaults.standard.set(newValue, forKey: Self.defaultOpenTMDBDetailKey)
     }
   }
 
   /// 是否在豆瓣/Bangumi 详情识别完成后预加载对应 TMDB 详情。默认开启。
-  @Published var preloadTMDBDetails: Bool = true {
-    didSet {
-      UserDefaults.standard.set(preloadTMDBDetails, forKey: Self.preloadTMDBDetailsKey)
+  var preloadTMDBDetails: Bool {
+    get { Self.shouldPreloadTMDBDetails }
+    set {
+      objectWillChange.send()
+      UserDefaults.standard.set(newValue, forKey: Self.preloadTMDBDetailsKey)
     }
   }
 
@@ -617,8 +623,6 @@ class SystemViewModel: ObservableObject {
     self.apiService = apiService
     self.siteFilter = SiteFilterViewModel(apiService: apiService)
     self.versionChecks = versionChecks
-    preloadTMDBDetails = Self.shouldPreloadTMDBDetails
-    defaultOpenTMDBDetail = Self.shouldDefaultOpenTMDBDetail
     inAppPlaybackEnabled = PlaybackPreferences.isInAppPlaybackEnabled
     reloadTrackSettings()
     versionChecks.objectWillChange

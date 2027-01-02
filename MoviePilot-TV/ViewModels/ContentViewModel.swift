@@ -48,6 +48,7 @@ class ContentViewModel: ObservableObject {
   @Published var accountPermissionWarning: AccountPermissionWarning?
   @Published var trialTrackingStopped = false
   @Published var remindsServerBinding = false
+  @Published var firstUseGuide: FirstUseGuide?
   @Published private(set) var currentUser: Token?
   @Published private(set) var sessionInstanceID: UUID
   /// 根视图就要换成另一个画面。必须在重绘之前同步发出，`ScreenHold` 才截得到旧画面。
@@ -160,6 +161,9 @@ class ContentViewModel: ObservableObject {
           && (self.currentUser?.user_id ?? 0) <= 0 && session.profileKey != nil
           && !self.sessionManager.manualSwitch
         let credentialChanged = self.observedCredential != session.credentialID
+        if let guide = self.firstUseGuide, sessionChanged || credentialChanged || !guide.isCurrent {
+          self.firstUseGuide = nil
+        }
         self.observedCredential = session.credentialID
         self.isLoggedIn = session.token != nil
         self.currentUser = session.currentUser
@@ -268,6 +272,27 @@ class ContentViewModel: ObservableObject {
 
   func logout() {
     sessionManager.logout()
+  }
+
+  var canOpenGuide: Bool {
+    !isPreparingStartupSession && !isOpeningTopShelf && !sessionManager.awaitsLaunchSelection
+      && !sessionManager.manualSwitch && accountForm == nil && FirstUseGuide.available(apiService)
+  }
+
+  var offersFirstUseGuide: Bool {
+    sessionManager.store.defaults.bool(forKey: FirstUseGuide.pendingKey)
+      && canOpenGuide && topShelfRoute == nil
+  }
+
+  func openGuide(automatic: Bool) {
+    guard firstUseGuide == nil, canOpenGuide, !automatic || offersFirstUseGuide else { return }
+    firstUseGuide = FirstUseGuide(api: apiService, automatic: automatic, versionChecks: versionChecks)
+  }
+
+  func acknowledgeGuideNotices(_ guide: FirstUseGuide) {
+    guard guide === firstUseGuide, guide.isCurrent, guide.step == .account || guide.step == .done else { return }
+    if let warning = accountPermissionWarning { acknowledgeAccountPermissionWarning(warning) }
+    remindsServerBinding = false
   }
 
   /// 没绑定也能播放和保存进度，只是 MP 会把进度记到同名用户、配置里的用户或管理员名下。
@@ -918,6 +943,11 @@ struct AccountPermissionWarning: Identifiable, Equatable {
   let title: String
   let message: String
   let missingPermissions: [UserPermissionKey]
+
+  var guideMessage: String {
+    let names = missingPermissions.map(\.displayName).joined(separator: "、")
+    return "当前账号缺少\(names)权限。如有需要，请联系 MoviePilot 管理员开通。"
+  }
 
   static func warning(
     for token: Token,

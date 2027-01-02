@@ -17,6 +17,8 @@ struct SystemView: View {
   private static let pageMaskTopOverflow: CGFloat = 160
 
   private let isSelected: Bool
+  private let isGuidePresented: Bool
+  private let openGuide: (() -> Void)?
 
   @Environment(\.scenePhase) private var scenePhase
   @Environment(\.topShelfPresentation) private var topShelfPresentation
@@ -78,9 +80,13 @@ struct SystemView: View {
     versionChecks: AppVersionChecks? = nil,
     initialPage: SystemSettingsPage = .root,
     pendingPage: Binding<SystemSettingsPage?> = .constant(nil),
-    accountForm: Binding<AccountFormRequest?> = .constant(nil)
+    accountForm: Binding<AccountFormRequest?> = .constant(nil),
+    isGuidePresented: Bool = false,
+    openGuide: (() -> Void)? = nil
   ) {
     self.isSelected = isSelected
+    self.isGuidePresented = isGuidePresented
+    self.openGuide = openGuide
     _pendingPage = pendingPage
     _accountForm = accountForm
     self.apiService = apiService
@@ -495,7 +501,7 @@ struct SystemView: View {
   }
 
   private var settingsCanHandleExit: Bool {
-    !topShelfPresentation.blocksInteraction && isSelected
+    !topShelfPresentation.blocksInteraction && isSelected && !isGuidePresented
       && !showAppInfo && updateNotice == nil && selectedDetail == nil
       && !showLogoutConfirmation && clearingMemory == nil && !showsEpisodeTrialRule && !showsDiscMappings
       && accountConfirmation == nil && accountForm == nil && revokingPlaintext == nil && orderResetPage == nil
@@ -1016,6 +1022,14 @@ struct SystemView: View {
         row("APP 信息", value: viewModel.appVersion)
       }
       .focused($focusedItem, equals: .appInfo)
+
+      if let openGuide {
+        Button(action: openGuide) {
+          row("首次使用引导", showsDisclosure: true)
+        }
+        .focused($focusedItem, equals: .firstUseGuide)
+        .disabled(!FirstUseGuide.available(apiService))
+      }
 
       Button {
         push(.changelog)
@@ -2583,6 +2597,8 @@ struct SystemView: View {
       return "控制最近添加和继续观看中未刮削条目的自动片名识别。已知编号和手动识别仍可用。"
     case .focusEmphasis:
       return "给选中的卡片加一圈白边。"
+    case .firstUseGuide:
+      return "重新选择常用的媒体服务器、蓝光原盘播放和影片详情页。"
     case .preloadTMDBDetails:
       return "打开豆瓣、Bangumi 或 AniList 的详情页后，提前加载 TMDB 详情。"
     case .simplifySingleSeason:
@@ -3025,7 +3041,7 @@ enum SystemSettingsNavigation {
       if availability.canConfigureSearchHistory { parts.append("搜索记录") }
       return joinedList(parts)
     case .about:
-      return joinedList(["APP 信息", "版本更新历史", "第三方软件许可", "日志", "高级选项"])
+      return joinedList(["APP 信息", "首次使用引导", "版本更新历史", "第三方软件许可", "日志", "高级选项"])
     default:
       return nil
     }
@@ -3138,6 +3154,7 @@ enum SystemSettingsFocus: Hashable {
 
   case connection
   case accounts
+  case firstUseGuide
   case librarySettings
   case displayAndPages
   case detailSettings

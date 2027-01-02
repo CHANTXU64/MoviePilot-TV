@@ -212,6 +212,11 @@ final class SessionManager: ObservableObject {
       && store.defaults.bool(forKey: Self.selectAtLaunchKey)
     awaitsLaunchSelection = waits
     let initial = store.loadInitialSession(waitForSelection: waits)
+    if retainsAccounts, store.defaults.object(forKey: FirstUseGuide.pendingKey) == nil {
+      // 首次启动也会写入登出标记，须在那之前区分新安装和升级。未完成引导的登录下次还可继续。
+      let existing = store.hasIndex || store.hasMarker || initial.state.token != nil || initial.loginDraft != nil
+      store.defaults.set(!existing, forKey: FirstUseGuide.pendingKey)
+    }
     accountData.migrateGlobalPreferences(to: initial.state.profileKey)
     current = serviceType.init(
       state: initial.state, sessionConfiguration: configuration, cookies: [], mediaStores: mediaStores,
