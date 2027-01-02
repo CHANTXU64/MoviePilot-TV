@@ -168,8 +168,8 @@ final class FirstUseGuide: Identifiable {
 
   var discSummary: String {
     switch discMode {
-    case .automatic: "显示查找入口"
-    case .show: "始终显示查找入口"
+    case .automatic: "显示查找按钮"
+    case .show: "始终显示查找按钮"
     case .hide: "已隐藏"
     }
   }

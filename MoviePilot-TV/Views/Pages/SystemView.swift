@@ -58,7 +58,7 @@ struct SystemView: View {
   @State private var accountConfirmation: AccountConfirmation?
   /// 添加账号、重新登录表单，由根视图呈现。
   @Binding private var accountForm: AccountFormRequest?
-  /// 「货架与顺序」「数据源与顺序」是否处于排序模式；同一时间只有一个排序页在前台。
+  /// 推荐页内容、探索页来源是否处于排序模式；同一时间只有一个排序页在前台。
   @State private var isOrderingContent = false
   /// 排序模式里当前拿起的行（货架或数据源 id）；拿起时返回键先放下。
   @State private var movingContentID: String?
@@ -811,7 +811,7 @@ struct SystemView: View {
             Button {
               openRecommendationPage()
             } label: {
-              row("推荐页货架与顺序", showsDisclosure: true)
+              row("推荐页内容与顺序", showsDisclosure: true)
             }
             .focused($focusedItem, equals: .recommendation)
           }
@@ -819,7 +819,7 @@ struct SystemView: View {
             Button {
               openExploreContentPage()
             } label: {
-              row("探索页数据源与顺序", showsDisclosure: true)
+              row("探索页来源与顺序", showsDisclosure: true)
             }
             .focused($focusedItem, equals: .exploreContent)
           }
@@ -950,18 +950,18 @@ struct SystemView: View {
             .focused($focusedItem, equals: .softFilter)
 
             if viewModel.isLoadingRules {
-              row("规则状态", value: "正在加载…")
+              row("过滤规则", value: "正在加载…")
                 .foregroundStyle(.secondary)
             } else if let reason = viewModel.rulesLoadError {
-              retryStatusRow("规则状态", reason: reason) {
+              retryStatusRow("过滤规则", reason: reason) {
                 Task { await viewModel.loadCustomFilterRules() }
               }
             } else if viewModel.customFilterRules.isEmpty {
-              row("规则状态", value: "暂无自定义过滤规则")
+              row("过滤规则", value: "暂无自定义过滤规则")
                 .foregroundStyle(.secondary)
             }
           } else if apiService.accessPolicy.ruleAccess == .pendingVersion {
-            row("规则状态", value: "服务器版本待核实，过滤规则暂不可用")
+            row("过滤规则", value: "还没读到 MoviePilot 版本")
               .foregroundStyle(.secondary)
           }
         }
@@ -1227,13 +1227,13 @@ struct SystemView: View {
       Button {
         revokingPlaintext = apiService.sessionSnapshot()
       } label: {
-        row("撤回明文保存授权", value: "当前账号")
+        row("不再允许明文保存密码", value: "当前账号")
       }
       .focused($focusedItem, equals: .revokePlaintext)
     }
   }
 
-  /// 「撤回明文保存授权」的确认和撤回后的焦点。连接页和账号页不会同时出现，各挂一份。
+  /// 「不再允许明文保存密码」的确认和撤回后的焦点。连接页和账号页不会同时出现，各挂一份。
   private func withPlaintextRevocation(_ content: some View, on page: SystemSettingsPage) -> some View {
     content
       .onChange(of: apiService.session.credentialID) { _, _ in revokingPlaintext = nil }
@@ -1243,14 +1243,14 @@ struct SystemView: View {
         moveFocus(to: .logout)
       }
       .alert(
-        "撤回当前账号的明文保存授权？",
+        "不再允许明文保存当前账号的密码？",
         isPresented: Binding(get: { revokingPlaintext != nil }, set: { if !$0 { revokingPlaintext = nil } }),
         presenting: revokingPlaintext
       ) { snapshot in
         Button("取消", role: .cancel) {}
-        Button("撤回", role: .destructive) {
+        Button("不再允许", role: .destructive) {
           if !viewModel.revokePlaintextConsent(for: snapshot) {
-            notificationManager.show(message: "未能撤回明文保存授权，请重试。", type: .error)
+            notificationManager.show(message: "没能保存这项更改，请重试。", type: .error)
           }
         }
       } message: { _ in
@@ -1488,8 +1488,8 @@ struct SystemView: View {
   }
 
   private var recommendationPage: some View {
-    section("推荐页货架与顺序") {
-      catalogStatusRow("货架列表", state: recommendViewModel.sourceCatalogState) {
+    section("推荐页内容与顺序") {
+      catalogStatusRow("内容列表", state: recommendViewModel.sourceCatalogState) {
         recommendViewModel.restartEditingSession()
       }
       orderingToggle(focus: .recommendationOrdering)
@@ -1515,7 +1515,7 @@ struct SystemView: View {
   }
 
   private var exploreContentPage: some View {
-    section("探索页数据源与顺序") {
+    section("探索页来源与顺序") {
       catalogStatusRow("来源列表", state: exploreContentSources.sourceCatalogState) {
         exploreContentSources.restartEditingSession()
       }
@@ -1864,7 +1864,7 @@ struct SystemView: View {
           let first = viewModel.availableSites.first { visible.contains($0.id) }
           moveFocus(to: first.map { siteFocus($0.id) } ?? allFocus)
         } label: {
-          row("仅保留已选的启用站点", value: "\(visible.count) 个")
+          row("去掉不可用的站点", value: "保留 \(visible.count) 个")
         }
       }
       ForEach(viewModel.availableSites, id: \.id) { site in
@@ -2217,7 +2217,7 @@ struct SystemView: View {
       .focused($focusedItem, equals: .moviePilotOnly)
     #if MPTV_YOUTUBE_IN_APP
     case .forceYouTubeApp:
-      playbackToggle("预告片强制跳转 YouTube", isOn: $forceYouTubeApp, focus: .forceYouTubeApp)
+      playbackToggle("用 YouTube App 看预告片", isOn: $forceYouTubeApp, focus: .forceYouTubeApp)
     #endif
     #if DEBUG || TESTING
     case .discScanDiagnostics:
@@ -2578,11 +2578,13 @@ struct SystemView: View {
     case .memoryOptimization:
       return pageDescription(for: .memoryOptimization)
     case .autoRecognizeLibraryItems where !canConfigureMediaLibraries:
-      return "按片名自动识别最近添加和继续观看里缺少影视信息的影片。"
-    case .autoRecognizeLibraryItems, .libraryFolder:
-      return "关闭后，该库的影片直接打开媒体库详情，不自动识别和补图。最近添加和继续观看不受影响。"
+      return "最近添加和继续观看的影片缺少影视信息时，按片名自动查找。"
+    case .autoRecognizeLibraryItems:
+      return "自动为媒体库的影片找到影视信息，并补上缺少的海报。"
+    case .libraryFolder:
+      return "自动为这个库的影片找到影视信息，并补上缺少的海报。"
     case .showIndependentVideos:
-      return "显示混合媒体库中不属于电影或剧集的视频。仅支持 Emby 和 Jellyfin。"
+      return "显示既不是电影也不是剧集的视频，比如演唱会、家庭录像。仅支持 Emby 和 Jellyfin。"
     case .mediaServers, .mediaServer:
       return pageDescription(for: .mediaServers)
     case .allMediaServers:
@@ -2591,20 +2593,18 @@ struct SystemView: View {
       return "只用一两台时，先全部关闭，再打开常用的。以后新增的服务器默认关闭。"
     case .showContinueWatching:
       return "关闭后仍会记录播放进度。"
-    case .showLatestMedia:
-      return "各媒体库自己的最新内容不受影响。"
     case .defaultLibraryDetail:
       return "从媒体库点开影片时，不跳转到 TMDB 详情页。"
     case .legacyRecognition:
-      return "按片名自动识别最近添加和继续观看里缺少影视信息的影片。"
+      return "影片缺少影视信息时，按片名自动查找。"
     case .focusEmphasis:
       return "给选中的卡片加一圈白边。"
     case .firstUseGuide:
       return "重新选择媒体服务器、蓝光原盘查找和详情页。"
     case .preloadTMDBDetails:
-      return "打开豆瓣、Bangumi 或 AniList 的详情页后，提前加载 TMDB 详情。"
+      return "从豆瓣、Bangumi 或 AniList 切换到 TMDB 详情页时更快。"
     case .simplifySingleSeason:
-      return "电视剧只有一季且没有剧集组时，在详情页顶部直接订阅，向下就能选集。"
+      return "只有一季的电视剧，在详情页顶部就能直接订阅。"
     case .defaultOpenTMDBDetail:
       return "豆瓣、Bangumi 和 AniList 的影片也直接打开 TMDB 详情页。"
     case .doubanCommentsInDetail, .doubanRecommendationsInDetail:
@@ -2647,11 +2647,11 @@ struct SystemView: View {
     case .upscaling, .upscaleMode, .preferAtmos:
       return focusedItem.upscaleDescription(unavailableHint: UpscaleAvailability.isSupported ? nil : upscaleUnavailableHint)
     case .dolbyVision:
-      return "电视支持杜比视界但不支持 HDR10+ 时，可尝试转换。P7 FEL 曲线增强能改善部分原盘的亮度，起播和跳转可能变慢。下次播放生效。"
+      return "电视支持杜比视界、但不支持 HDR10+ 时，可以试试转换。“P7 FEL”只对部分蓝光原盘有用，起播可能变慢。下次播放生效。"
     case .readAhead:
-      return "网速不稳时减少卡顿，但会多占流量和空间。高码率影片可能达不到所选时长。下次播放生效。"
+      return "提前多下载一段，网速不稳时不容易卡。会多占流量和空间，下次播放生效。"
     case .nativeVideoFrameRecovery:
-      return "进度在走但没有画面时自动恢复，可能短暂打断播放。下次播放生效。"
+      return "画面卡住、进度还在走时，自动恢复播放，可能会短暂停顿。下次播放生效。"
     case .fastStart:
       return "缩短起播和跳转的等待。如果反而变慢或卡顿，可以关闭。"
     #if DEBUG || TESTING
@@ -2661,7 +2661,7 @@ struct SystemView: View {
       return "下次打开播放器时，若有蓝光扫描结果，在下方面板显示跳过的播放列表和扫描中止原因。"
     #endif
     case .losslessSurroundAudio:
-      return "需要功放或支持 eARC 的回音壁。只支持 ARC 时会变成双声道。"
+      return "蓝光音轨按无损多声道播放，需要功放或支持 eARC 的回音壁。只支持 ARC 时会变成双声道。"
     case .audioLanguage, .subtitleLanguage:
       return "手动选过的影片会沿用上次的选择。"
     case .subtitleMode:
@@ -2671,27 +2671,27 @@ struct SystemView: View {
     case .skip(let kind):
       if let hint = viewModel.trackSettingUnavailableHint { return hint }
       return kind == .intro
-        ? "默认每季首集手动，后续集自动。手动时，出现提示后连按两下播放键跳过。播放器「…」里可以为单部剧设置。"
-        : "默认手动，出现提示后连按两下播放键播放下一集。自动切集可能错过彩蛋。播放器「…」里可以为单部剧设置。"
+        ? "手动时，出现提示后连按两下播放键跳过。单部剧可以在播放器的「…」里另外设置。"
+        : "手动时，出现提示后连按两下播放键看下一集。自动切换可能错过彩蛋，关闭后播完仍可连播。单部剧可以在播放器的「…」里另外设置。"
     case .clearMemory:
       guard apiService.accountData.hasPreferenceAccount else { return "账号信息恢复后才能清除。" }
-      return "清除为各部影片记住的音轨、字幕和版本等选择，不影响播放进度。记忆只保存在本机，空间不足时可能被系统清理。"
+      return "清除每部影片选过的音轨、字幕和版本等，不影响播放进度。记忆只存在本机，空间不足时可能被系统清理。"
     case .discSearchButton:
-      return "在播放选项里显示“查找蓝光原盘”。选“自动”时，有媒体库经 MoviePilot 播放才显示。选“关”不影响已经找到的原盘。"
+      return "有些蓝光原盘不在媒体库里，可以在播放选项中手动查找。选“自动”时，有媒体库经 MoviePilot 播放才显示。选“关”不影响已经找到的原盘。"
     case .discMappings:
       if viewModel.moviePilotOnly, apiService.backendVersion.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) {
         return "开着“只使用 MoviePilot 播放”时不生效，已有映射会保留。"
       }
-      let text = "仅适用于 Emby 直连。找不到原盘或对应错了才需要添加。"
+      let text = "蓝光原盘找不到或播错时才需要设置，只用于直连 Emby。"
       return apiService.canRequestSuperUserEndpoints ? text : text + "请切换到管理员账号修改，改好后当前账号也能用。"
     case .moviePilotOnly:
-      return "直连 Emby 播放有问题时可以开启。开启后看不到媒体库自带的预告片和花絮。更改后请重启 App。"
+      return "Emby 影片播放不正常时，可以打开试试。打开后看不到媒体库自带的预告片和花絮，重启 App 后生效。"
     #if MPTV_YOUTUBE_IN_APP
     case .forceYouTubeApp:
-      return "仅影响 YouTube 预告片。开启后直接打开 YouTube App，关闭后优先在应用内播放。本地预告片和花絮不受影响。"
+      return "只对 YouTube 预告片有效，媒体库自带的预告片和花絮不受影响。"
     #endif
     case .memoryOptimizationMode(.automatic):
-      return "能在应用内播放时关闭，其他情况下开启。"
+      return "能在应用内播放时关闭，滚动更流畅；其他情况下开启，节省内存。"
     case .memoryOptimizationMode(.disabled):
       return "滚动更流畅，但占用更多内存。"
     case .logout where page == .accounts:
@@ -3143,11 +3143,11 @@ enum SystemSettingsFocus: Hashable {
     let summary: String
     switch self {
     case .upscaling:
-      summary = "把清晰度较低的 SDR 影片放大到电视分辨率。会增加耗电，也可能影响全景声。下次播放生效。"
+      summary = "把清晰度较低的 SDR 影片放大到电视分辨率。更耗电，也可能影响全景声。下次播放生效。"
     case .upscaleMode:
-      summary = "日常观看选标准。Anime4K 适合动画，但也会用在真人影片上。模型越大越耗电，来不及处理会自动降档。"
+      summary = "日常观看选“标准”。Anime4K 是动画算法，对真人影片也会生效。模型越大越耗电，来不及处理会自动降档。"
     case .preferAtmos:
-      summary = "超分会让影片失去杜比全景声时，选择保留哪一个。"
+      summary = "有些影片超分后会失去杜比全景声，选择优先保留哪一个。"
     default:
       return nil
     }

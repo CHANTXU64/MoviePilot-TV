@@ -6,7 +6,7 @@ struct RecommendView: View {
   @ObservedObject var navigationCoordinator: ImageNavigationCoordinator
   var allowsRequests = true
   var onReturnToRoot: (UUID) -> Void = { _ in }
-  /// 空页面「打开设置」：跳到设置里的「推荐页货架与顺序」。
+  /// 空页面「打开设置」：跳到设置里的「推荐页内容与顺序」。
   var onOpenSettings: () -> Void = {}
   @Environment(\.scenePhase) private var scenePhase
 
@@ -115,7 +115,7 @@ private struct RecommendRootContent: View {
             }
           }
           EmptyDataView(
-            title: "没有已启用的推荐货架",
+            title: "没有已启用的推荐内容",
             systemImage: AppSymbol.tabRecommend,
             actionTitle: "打开设置",
             action: onOpenSettings)

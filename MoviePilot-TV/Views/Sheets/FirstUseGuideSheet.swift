@@ -15,7 +15,7 @@ struct FirstUseGuideSheet: View {
 
   private var title: String {
     switch guide.step {
-    case .account: "当前为普通账号"
+    case .account: "你登录的是普通账号"
     case .servers:
       if guide.isLoadingServers { "正在获取媒体服务器" }
       else if !guide.canChooseServers { "还不能选择媒体服务器" }
@@ -294,7 +294,7 @@ struct FirstUseGuideSheet: View {
       progressLine("正在确认这个账号能用哪些功能，可以先点「下一步」。")
     } else if !playback.isSupported {
       feature(AppSymbol.account,
-        guide.isVersionUnread ? "还不能确认能否在 App 内播放" : "当前 MoviePilot 版本不支持普通账号播放", requirement)
+        guide.isVersionUnread ? "暂时无法确认能不能播放" : "当前 MoviePilot 版本不支持普通账号播放", requirement)
     } else if !playback.isEnabled() {
       feature(AppSymbol.account, "应用内播放已关闭", "可以在「设置 → 播放」里打开。")
     } else {
@@ -310,7 +310,7 @@ struct FirstUseGuideSheet: View {
         progressLine("正在确认本机保存的管理员账号，可以先点「下一步」。")
       case .absent, .unavailable, .signInRequired:
         lead(admin == .absent
-          ? "可以正常播放媒体库的影片。在这台 Apple TV 上再保存同一 MoviePilot 的管理员账号，还能使用："
+          ? "可以正常播放媒体库的影片。再添加这个 MoviePilot 的管理员账号，还可以："
           : "可以正常播放媒体库的影片。本机保存的管理员账号暂时用不了，影响以下功能：")
         feature(AppSymbol.subscriptionTrial, "单集试看",
           canTry ? "追剧前先下载一集看看。" : "追剧前先下载一集看看，还需要电视剧订阅权限。")
@@ -318,7 +318,7 @@ struct FirstUseGuideSheet: View {
           feature(AppSymbol.bluRayDisc, "查找蓝光原盘", "播放媒体库没收录的蓝光文件夹。")
         }
         note(admin == .absent
-          ? "在「设置」顶部的账号页点「添加账号」，登录后再切回来。家人也能切换到这个账号。"
+          ? "在「设置」顶部的账号页点「添加账号」，登录后再切回来。注意：添加后，家人也能切换到管理员账号。"
           : "可以在「设置」顶部的账号页检查或重新登录。")
       }
     }
@@ -348,7 +348,9 @@ struct FirstUseGuideSheet: View {
       lead("可以重试，也可以直接继续，原来的选择不变。")
       retryButton
     } else if guide.servers.isEmpty {
-      lead("在 MoviePilot 里添加后，就能在电视上看片。")
+      lead(guide.api.canRequestSuperUserEndpoints
+        ? "在 MoviePilot 里添加后，就能在电视上看片。"
+        : "请管理员在 MoviePilot 里添加媒体服务器，之后就能在电视上看片。")
     } else if let only = guide.onlyEnabledServer {
       lead("目前只有这一台，继续即可。")
       HStack(alignment: .firstTextBaseline, spacing: 20) {
@@ -374,7 +376,7 @@ struct FirstUseGuideSheet: View {
       if guide.servers.count == 1 {
         lead("打开后才能浏览和播放里面的影片。")
       } else {
-        lead("只留常看的，媒体库加载更快。关闭的服务器不再用于浏览和播放。")
+        lead("只留常看的，媒体库加载更快。关闭后看不到里面的影片，以后可以再打开。")
         note("只影响这台 Apple TV，同一 MoviePilot 的账号共用。")
         HStack(spacing: 16) {
           // 全部关闭时原位换成提醒，列表不会上下跳。
@@ -400,10 +402,10 @@ struct FirstUseGuideSheet: View {
   }
 
   @ViewBuilder private var disc: some View {
-    lead("媒体库没收录的蓝光文件夹，可以手动查找后播放。")
-    choice("显示查找入口", "在播放选项里显示「查找蓝光原盘」。",
+    lead("有些蓝光原盘不会出现在媒体库里，要手动查找才能播放。")
+    choice("会看，显示查找按钮", "在播放选项里显示「查找蓝光原盘」。",
       selected: guide.discMode == .automatic) { guide.chooseDisc(.automatic) }
-    choice("隐藏", "播放选项更简洁，不影响媒体库已收录的原盘。",
+    choice("不看，隐藏按钮", "播放选项更简洁，不影响媒体库已收录的原盘。",
       selected: guide.discMode == .hide) { guide.chooseDisc(.hide) }
     if guide.discMode == .show {
       note("现在设为始终显示，不选就保持不变。")
@@ -411,7 +413,7 @@ struct FirstUseGuideSheet: View {
   }
 
   @ViewBuilder private var detail: some View {
-    lead("用于豆瓣、Bangumi、AniList 和媒体库的卡片。")
+    lead("点开豆瓣、Bangumi、AniList 或媒体库里的影片时，打开哪种页面。")
     choice("统一用 TMDB 详情页（推荐）", "选集、播放和订阅都在同一页，也显示豆瓣短评和推荐。",
       selected: guide.detail == .unified) { guide.chooseDetail(.unified) }
     choice("保留各自的详情页", "从哪里点开，就看哪里的详情页。",
@@ -421,7 +423,7 @@ struct FirstUseGuideSheet: View {
     case .original:
       if guide.explainsLibraryDiscSearch { note("查找蓝光原盘需要打开 TMDB 详情页。") }
     case nil:
-      note("现在是自定义的组合，不选就保持不变。")
+      note("你之前在设置里分别选过，不选就保持原样。")
     }
   }
 

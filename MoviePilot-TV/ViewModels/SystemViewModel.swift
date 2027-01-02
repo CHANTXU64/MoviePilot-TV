@@ -345,13 +345,13 @@ class SystemViewModel: ObservableObject {
     }
     let kinds = dates.filter { Calendar.current.isDate($0.value, inSameDayAs: latest) }
     let labels: [([AccountPreferenceID], String)] = [
-      ([.trackMemory], "选轨"), ([.playbackVersionMemory], "选版"), ([.seriesSkipMemory], "片头片尾"),
-      ([.episodeFileMemory, .movieFileMemory], "首选文件"),
+      ([.trackMemory], "音轨字幕"), ([.playbackVersionMemory], "版本"), ([.seriesSkipMemory], "片头片尾"),
+      ([.episodeFileMemory, .movieFileMemory], "文件"),
     ]
     let names = labels.compactMap { ids, name in ids.contains { kinds[$0] != nil } ? name : nil }
     let name = names.joined(separator: names.count == 2 ? "和" : "、")
     let date = latest.formatted(.dateTime.year().month().day().locale(Locale(identifier: "zh_CN")))
-    playbackMemoryStatusLine = "\(date)发现\(name)记忆丢失"
+    playbackMemoryStatusLine = "\(date)：部分影片的\(name)选择已丢失，需要重新选"
   }
 
   func clearPlaybackMemory(for snapshot: APIServiceSessionSnapshot) {
