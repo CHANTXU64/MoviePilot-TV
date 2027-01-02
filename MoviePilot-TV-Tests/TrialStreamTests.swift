@@ -765,6 +765,97 @@ extension TrialStreamTests {
     return try movies.map { ($0, try Data(contentsOf: dir.appendingPathComponent($0.name))) }
   }
 
+  func testReadAheadDoesNotSkipOrStallOnDistantHole() async throws {
+    try await checkDistantHole(pause: false)
+  }
+
+  #if !targetEnvironment(simulator)
+    func testLongPauseDoesNotWaitForDistantReadAheadHole() async throws {
+      try await checkDistantHole(pause: true)
+    }
+  #endif
+
+  private func checkDistantHole(pause: Bool) async throws {
+    let dir = try sampleDirectory()
+    let manifest = dir.appendingPathComponent("prefetch.json")
+    guard FileManager.default.fileExists(atPath: manifest.path) else {
+      throw XCTSkip("生成样本时加 --read-ahead 验证远端缺块")
+    }
+    let movie = try JSONDecoder().decode(Movie.self, from: Data(contentsOf: manifest))
+    let data = try Data(contentsOf: dir.appendingPathComponent(movie.name))
+    let fixture = TrialFixture(data, missing: movie.offset..<(movie.offset + movie.length), resumeMS: movie.resumeMS)
+    let server = try await PlaybackHTTPFixture.start(responseForRequest: fixture.respond)
+    defer { server.cancel() }
+    let original = UserDefaults.standard.object(forKey: "playbackTuning")
+    defer { UserDefaults.standard.set(original, forKey: "playbackTuning") }
+    PlaybackTuning(readAhead: .fiveMinutes).save()
+    let playback = try TrialPlayback(stream: source(server, size: Int64(data.count)))
+    let close = try presentTrial(playback)
+    defer { close() }
+    let player = playback.player
+    let deadline = ContinuousClock.now.advanced(by: .seconds(30))
+    while ContinuousClock.now < deadline, playback.state != .failed {
+      if player.trialWait?.offset == Int64(movie.offset), player.position > 1, playback.state == .playing { break }
+      try await Task.sleep(for: .milliseconds(100))
+    }
+    let wait = try XCTUnwrap(player.trialWait)
+    XCTAssertEqual(wait.offset, Int64(movie.offset))
+    XCTAssertEqual(wait.reason, .pending)
+    let generation = player.generation
+    let anchor = player.position
+    Logger.info("[试看实验] \(player.trialVideoRoute.rawValue) 预读到 105 秒缺口时 t=\(anchor)")
+    XCTAssertLessThan(anchor, 30)
+    #if !targetEnvironment(simulator)
+      XCTAssertEqual(player.trialVideoRoute, .loopback)
+    #endif
+    if pause {
+      playback.setPaused(true)
+      let paused = try XCTUnwrap(player.trialProgressClock)
+      XCTAssertGreaterThan(paused.buffered - paused.picture, 8)
+      let release = ContinuousClock.now.advanced(by: .seconds(35))
+      while player.generation == generation, ContinuousClock.now < release {
+        try await Task.sleep(for: .milliseconds(100))
+      }
+      XCTAssertTrue(playback.paused)
+      XCTAssertEqual(playback.state, .waiting)
+      XCTAssertFalse(player.hasFirstFrame)
+      playback.setPaused(false)
+      let resume = ContinuousClock.now.advanced(by: .seconds(15))
+      while player.position < anchor + 2, playback.state != .failed, ContinuousClock.now < resume {
+        try await Task.sleep(for: .milliseconds(100))
+      }
+      XCTAssertEqual(try XCTUnwrap(player.loadedStartTime), paused.picture, accuracy: 0.2)
+      XCTAssertEqual(playback.state, .playing)
+      XCTAssertGreaterThanOrEqual(player.position, anchor + 2)
+      XCTAssertEqual(player.trialVideoRoute, .loopback)
+      XCTAssertEqual(playback.budget.count, 0)
+      XCTAssertFalse(fixture.requests.contains { $0.hasPrefix("POST /trial/gap ") })
+      return
+    }
+    let hold = ProcessInfo.processInfo.environment["MPTV_TRIAL_LONG"] == "1" ? 90 : 3
+    for _ in 0..<hold {
+      try await Task.sleep(for: .seconds(1))
+      XCTAssertEqual(playback.state, .playing)
+      XCTAssertEqual(player.generation, generation)
+      XCTAssertEqual(player.trialWait?.offset, wait.offset)
+      XCTAssertEqual(playback.attempts, 0)
+    }
+    XCTAssertGreaterThan(player.position, anchor + Double(hold) - 1.5)
+    XCTAssertFalse(fixture.requests.contains { $0.hasPrefix("POST /trial/gap ") })
+    fixture.fill()
+    let resumed = ContinuousClock.now.advanced(by: .seconds(8))
+    while player.trialWait != nil, ContinuousClock.now < resumed {
+      try await Task.sleep(for: .milliseconds(100))
+    }
+    XCTAssertNil(player.trialWait)
+    XCTAssertEqual(player.generation, generation)
+    XCTAssertEqual(playback.state, .playing)
+    XCTAssertEqual(playback.budget.count, 0)
+    #if !targetEnvironment(simulator)
+      XCTAssertEqual(player.trialVideoRoute, .loopback)
+    #endif
+  }
+
   func testRealPlayerRetriesGapOnceOnTicketRotation() async throws {
     let (movie, data) = try XCTUnwrap(samples().first { $0.0.name == "head.mp4" })
     let fixture = TrialFixture(data, missing: movie.offset..<(movie.offset + movie.length), resumeMS: movie.resumeMS)
@@ -1552,7 +1643,36 @@ extension TrialStreamTests {
     }
     XCTAssertTrue(state.isProgressBarFocused)
     XCTAssertTrue(focus?.focusedItem is UISliderContainer<Double>)
-    XCTAssertTrue(state.supplements.isEmpty)
+    let panel = try XCTUnwrap(state.singleSupplement as? MediaDetailsSupplement)
+    let info = try XCTUnwrap(screen.readMediaInfo())
+    XCTAssertEqual(info.fileSize, PlaybackMediaInfo.fileSize(Int64(data.count)))
+    XCTAssertEqual(info.source, "边下边播插件")
+    let rows = MediaDetailsFullContent.liveRows(info).map(\.title)
+    XCTAssertTrue(rows.contains("取流速度"))
+    XCTAssertFalse(rows.contains("下载速度"))
+    XCTAssertTrue(rows.contains("缓冲"))
+    XCTAssertTrue(rows.contains("片源读取"))
+    state.selectedSupplementID = panel.id
+    let opened = ContinuousClock.now.advanced(by: .seconds(3))
+    while !state.focusCoordinator.focusedIDs.contains(panel.preferredFocusID), ContinuousClock.now < opened {
+      try await Task.sleep(for: .milliseconds(50))
+    }
+    XCTAssertTrue(state.isPresentingSupplement)
+    XCTAssertTrue(state.focusCoordinator.focusedIDs.contains(panel.preferredFocusID))
+    XCTAssertNotNil(focus?.focusedItem)
+    XCTAssertFalse(focus?.focusedItem is UISliderContainer<Double>)
+    state.showsDetailedMediaInfo = true
+    let dismiss = ContinuousClock.now
+    XCTAssertTrue(container.handleMenuBegan(from: .responder, at: dismiss))
+    container.handleMenuEnded(from: .responder, at: dismiss)
+    let returned = ContinuousClock.now.advanced(by: .seconds(3))
+    while !state.isProgressBarFocused, ContinuousClock.now < returned {
+      try await Task.sleep(for: .milliseconds(50))
+    }
+    XCTAssertFalse(state.isPresentingSupplement)
+    XCTAssertTrue(state.isProgressBarFocused)
+    XCTAssertTrue(focus?.focusedItem is UISliderContainer<Double>)
+    XCTAssertEqual(exits, 0)
     XCTAssertTrue(screen.playbackState.showsAudioButton)
     XCTAssertTrue(screen.playbackState.showsSubtitleButton)
     XCTAssertEqual(screen.playbackItem?.audioStreams.count, 2)
@@ -1772,7 +1892,13 @@ extension TrialStreamTests {
       XCTAssertEqual(try XCTUnwrap(player.loadedStartTime), resumeAnchor, accuracy: 0.15)
     }
     XCTAssertTrue(hadGap, summary)
-    if session != nil { XCTAssertNotNil(player.trialRead, summary) }
+    if session != nil {
+      XCTAssertNotNil(player.trialRead, summary)
+      let info = try XCTUnwrap(screen.readMediaInfo())
+      XCTAssertEqual(info.source, "已整理文件")
+      XCTAssertEqual(info.fileSize, PlaybackMediaInfo.fileSize(stream.size))
+      XCTAssertTrue(MediaDetailsFullContent.liveRows(info).contains { $0.title == "取流速度" })
+    }
     if hold != nil { XCTAssertNotNil(stalled, summary) }
     XCTAssertTrue(reached, summary)
     XCTAssertNotNil(initialAudio, summary)

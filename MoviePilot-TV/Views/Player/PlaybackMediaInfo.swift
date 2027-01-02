@@ -83,6 +83,7 @@ nonisolated struct PlaybackMediaInfo: Equatable {
   var buffered: String?
   var sourceBytes: String?
   var downloadSpeed: String?
+  var downloadSpeedTitle = "下载速度"
   var localThroughput: String?
   var cacheSize: String?
   var cacheHits: String?
@@ -427,7 +428,13 @@ extension MediaSession {
     info.container = PlaybackMediaInfo.container(playbackItem?.mediaSource.container, opened: info.container)
     // 起播时随片源一起读到的，这里不再向服务器要。
     info.fileSize = PlaybackMediaInfo.fileSize(playbackItem?.mediaSource.fileSize)
-    info.source = librarySession?.sourceDescription
+    if trial != nil {
+      // 这里只能测量电视收到的视频数据，和下载器从 BT 网络获取分片的速度无关。
+      info.source = enginePlayer.trialRead == nil ? "边下边播插件" : "已整理文件"
+      info.downloadSpeedTitle = "取流速度"
+    } else {
+      info.source = librarySession?.sourceDescription
+    }
     if let captions = overlayCaptions {
       info.subtitle = captions.label.map { captions.enabled ? .init(name: $0) : .off }
       info.subtitleTrackCount = info.subtitle == nil ? 0 : 1

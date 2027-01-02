@@ -184,7 +184,7 @@ struct MediaDetailsFullContent: View {
     [
       Row("来源", info.source),
       Row("实时码率", info.bitrate),
-      Row("下载速度", info.downloadSpeed),
+      Row(info.downloadSpeedTitle, info.downloadSpeed),
       Row("本机传输", info.localThroughput),
       Row("片源读取", info.sourceBytes),
       Row("缓冲", info.buffered),

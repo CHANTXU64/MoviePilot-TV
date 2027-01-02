@@ -379,7 +379,7 @@ final class MediaSession {
     userSession = UserSession(session: nil)
     var item = BaseItemDto(id: nil)
     item.name = title
-    playbackItem = MediaPlayerItem(baseItem: item, source: ServerMediaSource(id: "trial"),
+    playbackItem = MediaPlayerItem(baseItem: item, source: ServerMediaSource(id: "trial", fileSize: trial.fileSize),
       player: trial.player, startSeconds: 0, trial: trial)
   }
 

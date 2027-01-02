@@ -79,6 +79,25 @@ final class PlaybackTuningTests: XCTestCase {
     XCTAssertNil(local.sourceByteStoreMemoryBytes)
   }
 
+  func testTrialUsesNetworkReadAheadWithoutAdoptingLibraryOrTrailerBehavior() throws {
+    let endpoint = try XCTUnwrap(URL(string: "https://example.invalid/trial"))
+    let stream = try XCTUnwrap(TrialStream(endpoint: endpoint, sourceID: "sample", ticket: "fixture",
+      size: 64 << 20, videoStreamIndex: 0))
+    let payload = stream.payload
+    XCTAssertEqual(payload.trialLength, stream.size)
+    for option in PlaybackTuning.ReadAhead.allCases {
+      let tuning = PlaybackTuning(readAhead: option)
+      let trial = AetherPlayer.makeLoadOptions(
+        payload: payload, preferences: .init(), matchContentEnabled: false, tuning: tuning)
+      XCTAssertEqual(trial.forwardBufferSegments, option.forwardBufferSegments, option.title)
+      XCTAssertTrue(trial.vodStartsPromptly)
+      XCTAssertTrue(trial.skipsContainerAttachments)
+      XCTAssertNil(trial.sessionCacheByteBudget)
+      XCTAssertFalse(trial.retainsSessionCacheAfterStop)
+      XCTAssertNil(options(tuning, url: try XCTUnwrap(payload.url)).forwardBufferSegments)
+    }
+  }
+
   func testReadAheadIsSharedForLibraryVODAndKeepsEngineStorageLimits() {
     let key = "playbackTuning"
     let defaults = UserDefaults.standard

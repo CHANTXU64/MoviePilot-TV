@@ -12,9 +12,11 @@ final class TrialPlayback {
   let player = AetherPlayer()
   @ObservationIgnored var onPresentationChange: (() -> Void)?
   private var stream: TrialStream
+  var fileSize: Int64 { stream.size }
   private let selection: TrackSelectionPolicy
   private var reopening: (anchor: Int64, settings: AetherPlayer.RestartSettings)?
   private var lastResumeMS: Int64?
+  private static let maximumPrebufferSeconds = 8
   private var prebufferSeconds = 3
   private var duration: Double = 0
   private var quality = TrialPlaybackQuality()
@@ -158,7 +160,8 @@ final class TrialPlayback {
           if player.trialVideoRoute == .loopback, let wait = player.trialWait,
             player.trialRead == nil || wait.reason == .network, picture > 0,
             Self.shouldReleasePausedLoopback(wait, pausedSince: pausedSince, bufferedSeconds: clock.buffered - clock.picture) {
-            try await waitOutsidePlayer(at: wait.offset, anchor: picture, settings: player.restartSettings)
+            try await waitOutsidePlayer(at: wait.offset, anchor: picture, settings: player.restartSettings,
+              pausedBuffer: clock.buffered - clock.picture)
           }
           continue
         }
@@ -324,7 +327,7 @@ final class TrialPlayback {
   /// 按平均码率估算连续下载量，短时间反复断供时逐步增加。临近片尾只等剩下的字节。
   private func prebuffer(at offset: Int64, anchor: Int64) -> Int64 {
     if let previous = lastResumeMS, anchor >= previous, anchor - previous < 10_000 {
-      prebufferSeconds = min(8, prebufferSeconds + 2)
+      prebufferSeconds = min(Self.maximumPrebufferSeconds, prebufferSeconds + 2)
     } else {
       prebufferSeconds = 3
     }
@@ -333,10 +336,14 @@ final class TrialPlayback {
     return min(stream.size - offset, max(1, Int64(min(bytes.rounded(.up), Double(32 << 20)))))
   }
 
-  private func waitOutsidePlayer(at offset: Int64, anchor: Int64, settings: AetherPlayer.RestartSettings) async throws {
+  private func waitOutsidePlayer(at offset: Int64, anchor: Int64, settings: AetherPlayer.RestartSettings,
+    pausedBuffer: Double = 0) async throws {
     heldForGap = false
-    let minimum = prebuffer(at: offset, anchor: anchor)
     probeWait = player.trialWait
+    // 长暂停释放回环载入时，预读缺口可能远在播放点之后。已有足够连续画面就先从暂停点重开，
+    // 仍由读取器逐块校验。重开时真正缺数据才探测实际缺口。
+    let distantGap = probeWait?.reason == .pending && pausedBuffer >= Double(Self.maximumPrebufferSeconds)
+    let minimum = distantGap ? 1 : prebuffer(at: offset, anchor: anchor)
     player.stop(keepsDisplayMode: true)
     state = .waiting
     onPresentationChange?()
@@ -356,7 +363,8 @@ final class TrialPlayback {
           try await Task.sleep(for: .seconds(1))
           continue
         }
-      } else if let delay = try await probeDelay(at: offset, minimum: minimum), player.trialRead == nil {
+      } else if !distantGap || relocation != nil,
+        let delay = try await probeDelay(at: offset, minimum: minimum), player.trialRead == nil {
         try await Task.sleep(for: .seconds(delay))
         continue
       }

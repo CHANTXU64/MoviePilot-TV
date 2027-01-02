@@ -14,12 +14,25 @@ nonisolated struct PlaybackPayload: Sendable, Equatable {
   enum Origin: Sendable, Equatable {
     case standalone
     case library(container: String?)
+    case trial(length: Int64)
   }
 
   var media: Media
   var origin: Origin = .standalone
   /// 仅在边下边播时指定。文件总长来自已核实的打开回执，所有读取都必须匹配。
-  var trialLength: Int64? = nil
+  var trialLength: Int64? {
+    guard case .trial(let length) = origin else { return nil }
+    return length
+  }
+
+  var supportsNetworkReadAhead: Bool {
+    switch origin {
+    case .standalone: false
+    case .library(let container): !Self.isPlaylist(container: container, url: url)
+    case .trial: true  // 插件提供的是支持 Range 的单个视频文件。
+    }
+  }
+
   /// 仅供多版本代理使用。与所选版本等大的文件、未知大小均不参与判断。
   var otherVersionSizes: Set<Int64> = []
   /// HTTP 点播打开片源时等待首字节的秒数，nil 沿用引擎默认值。

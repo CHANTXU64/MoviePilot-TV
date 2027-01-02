@@ -23,7 +23,7 @@ nonisolated struct TrialStream: Sendable {
   }
 
   var payload: PlaybackPayload {
-    PlaybackPayload(media: .url(endpoint.appendingPathComponent("stream")), trialLength: size,
+    PlaybackPayload(media: .url(endpoint.appendingPathComponent("stream")), origin: .trial(length: size),
       headers: ["X-Trial-Ticket": ticket])
   }
 

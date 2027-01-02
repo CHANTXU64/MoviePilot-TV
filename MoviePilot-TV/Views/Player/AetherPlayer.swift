@@ -510,7 +510,7 @@ final class AetherPlayer {
       options.ewaLanczos = EWALanczosSettings()
     }
     options.upscaleYieldsToAtmos = upscaling && tuning.preferAtmos
-    if let url = payload.url, payload.isNetworkSource {
+    if payload.url != nil, payload.isNetworkSource {
       if payload.firstByteTimeout != nil || payload.sizeProbeTimeout != nil {
         let defaults = options.sourceOpenPolicy
         options.sourceOpenPolicy = .init(
@@ -519,8 +519,7 @@ final class AetherPlayer {
       }
       options.boundsResumedHeadFetch = tuning.fastStart
       options.vodStartsPromptly = tuning.fastStart
-      if case .library(let container) = payload.origin,
-        !PlaybackPayload.isPlaylist(container: container, url: url) {
+      if payload.supportsNetworkReadAhead {
         options.forwardBufferSegments = tuning.readAhead.forwardBufferSegments
       }
       options.sharesSourceBytes = true
