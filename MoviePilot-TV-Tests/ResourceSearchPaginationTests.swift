@@ -1155,7 +1155,18 @@ final class ResourceSearchPaginationTests: XCTestCase {
     session.start()
     try await settled(session)
     XCTAssertEqual(session.errorMessage, "搜索关键词过长，请缩短后重试")
+    XCTAssertEqual(session.emptyTitle, "资源搜索失败")
     XCTAssertEqual(PaginationURLProtocol.requests.count, 1, "打开失败的响应不能重连")
+  }
+
+  func testFinishedSearchWithoutResultsIsNotCalledAFailure() async throws {
+    let api = try service()
+    PaginationURLProtocol.enqueue(source: nil, page: 0, body: frame("replace", items: [], sources: []))
+    let session = ResourceSearchSession(query: .init(keyword: "nothing"), apiService: api)
+    session.start()
+    try await settled(session)
+    XCTAssertFalse(session.hasFailed)
+    XCTAssertEqual(session.emptyTitle, "未找到相关资源")
   }
 
   /// 只回状态行、响应体不结束的错误响应必须在超时内浮出，不能挂到请求超时。

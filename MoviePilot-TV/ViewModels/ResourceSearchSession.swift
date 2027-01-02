@@ -120,6 +120,9 @@ final class ResourceSearchSession: ObservableObject {
   var resultErrorMessage: String? {
     reachedCapacity ? ResourceSearchFailure.capacity.localizedDescription : errorMessage
   }
+  /// 第一次搜索就没成功，不知道有没有资源，不能说成没找到。
+  var hasFailed: Bool { resultErrorMessage != nil && retainedCount == 0 && !initialComplete }
+  var emptyTitle: String { hasFailed ? "资源搜索失败" : "未找到相关资源" }
   var emptyDescription: String {
     if let resultErrorMessage { return resultErrorMessage }
     if retainedCount == 0 { return "本次尚未找到资源。" }

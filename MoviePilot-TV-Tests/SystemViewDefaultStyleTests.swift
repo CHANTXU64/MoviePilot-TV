@@ -786,7 +786,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertTrue(source.contains("notificationManager.show(message: message, type: .error)"))
     XCTAssertFalse(source.contains("Image(systemName: \"film.stack.fill\")"))
     XCTAssertFalse(source.contains("Text(errorMessage)"))
-    XCTAssertFalse(source.contains(".foregroundColor(.red)"))
+    XCTAssertFalse(source.contains("(.red)"), "登录失败只用通知说明")
   }
 
   func testHomeMediaHeaderPickerRowIsFocusSection() throws {

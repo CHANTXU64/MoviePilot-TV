@@ -106,8 +106,8 @@ final class SessionStore {
   private static let loginDraftAccount = "loginDraft.v1"
   private static let loginDraftMarkerKey = "loginDraftMarker.v1"
   private static let serverURLKey = "serverURL"
-  /// 本机还没设置过服务器地址时登录页的默认值。
-  static let defaultBaseURL = "http://192.168.1.1:3000"
+  /// 没有保存过地址时留空，登录页的输入框显示示例。
+  private static let unsetBaseURL = ""
   /// 新格式标记引入前，各类凭据分别写在独立的钥匙串项里。
   private static let legacyCredentialAccounts = ["accessToken", "currentUser", "username", "password"]
 
@@ -210,9 +210,9 @@ final class SessionStore {
   // MARK: 启动恢复
 
   func loadInitialSession(waitForSelection: Bool = false) -> InitialSession {
-    if waitForSelection { return loggedOutInitialSession(baseURL: Self.defaultBaseURL) }
+    if waitForSelection { return loggedOutInitialSession(baseURL: Self.unsetBaseURL) }
     let storedBaseURL = Self.normalizedBaseURL(defaults.string(forKey: Self.serverURLKey))
-    let fallbackBaseURL = storedBaseURL ?? Self.defaultBaseURL
+    let fallbackBaseURL = storedBaseURL ?? Self.unsetBaseURL
     let persistedLoginDraft = loadLoginDraft()
     if hasIndex {
       // 已接管后即使索引为空或损坏，也绝不再尝试旧字段。

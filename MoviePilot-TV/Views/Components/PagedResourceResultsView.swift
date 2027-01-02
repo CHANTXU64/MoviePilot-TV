@@ -101,7 +101,7 @@ struct PagedResourceResultsView<Header: View>: View {
         }
         if search.rows.isEmpty {
           EmptyDataView(
-            title: "未找到相关资源", systemImage: AppSymbol.search, description: search.emptyDescription,
+            title: search.emptyTitle, systemImage: AppSymbol.search, description: search.emptyDescription,
             providesFocusFallback: !hasSearchAction && search.retainedCount == 0
           )
           .padding(.top, 50)
@@ -113,7 +113,7 @@ struct PagedResourceResultsView<Header: View>: View {
 
   private var controls: some View {
     HStack(spacing: 24) {
-      TorrentResultCount(count: search.rows.count)
+      if !search.hasFailed { TorrentResultCount(count: search.rows.count) }
       if search.canContinue {
         Button(action: continueSearch) { Label(search.continueTitle, systemImage: AppSymbol.search) }
           .disabled(downloadPresented)

@@ -237,7 +237,7 @@ final class SessionPlaintextConsentTests: XCTestCase {
     service.fixtureManager.revokePlaintextConsent(for: service.sessionSnapshot())
     service.fixtureManager.requireReauthentication(reason: .mfaUnsupported)
     let form = LoginViewModel(manager: service.fixtureManager)
-    XCTAssertTrue(form.showsMFAUnsupportedNotice)
+    XCTAssertTrue(form.errorMessage?.contains("MFA") == true)
     XCTAssertEqual(form.username, "test-user")
     XCTAssertEqual(form.password, "")
     await login(service)

@@ -650,13 +650,15 @@ nonisolated enum AppChangelog {
     entries.first { $0.version == AppVersionInfo.displayAppVersion(shortVersion: appVersion) }
   }
 
+  /// 还没看过说明的新版本。新安装的没有记录，没有更新过，只记下当前版本。
   static func pendingUpdate(
     appVersion: String,
     defaults: UserDefaults = .standard
   ) -> AppChangelogEntry? {
     guard let current = entry(for: appVersion) else { return nil }
     guard let presentedVersion = defaults.string(forKey: presentedVersionKey) else {
-      return current
+      markPresented(current, defaults: defaults)
+      return nil
     }
     guard presentedVersion != current.version else { return nil }
     guard

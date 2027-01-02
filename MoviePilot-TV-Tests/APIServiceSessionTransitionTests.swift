@@ -1300,7 +1300,14 @@ extension SystemSessionBehaviorTests {
     XCTAssertEqual(loginViewModel.serverURL, "https://session-refresh-tests.local")
     XCTAssertEqual(loginViewModel.username, "account-a")
     XCTAssertEqual(loginViewModel.password, "old-password")
-    XCTAssertFalse(loginViewModel.showsMFAUnsupportedNotice)
+    XCTAssertNil(loginViewModel.errorMessage)
+  }
+
+  func testLoginPageStartsWithEmptyAddressUntilOneIsSaved() {
+    let root = APIService.isolatedManager()
+    XCTAssertEqual(LoginViewModel(manager: root).serverURL, "", "没保存过地址时显示示例，不用先删掉填好的文字")
+    root.current.replaceSessionForTesting(baseURL: "http://192.168.1.1:3000", token: nil, currentUser: nil)
+    XCTAssertEqual(LoginViewModel(manager: root).serverURL, "http://192.168.1.1:3000")
   }
 
   func testAutomaticReloginMFARequirementExitsWithUnsupportedNotice() async throws {
@@ -1337,11 +1344,10 @@ extension SystemSessionBehaviorTests {
     XCTAssertEqual(service.fixtureManager.loginDraft?.password, "saved-password")
     XCTAssertEqual(service.fixtureManager.loginDraft?.reason, .mfaUnsupported)
     let loginViewModel = LoginViewModel(manager: service.fixtureManager)
-    XCTAssertTrue(loginViewModel.showsMFAUnsupportedNotice)
+    XCTAssertEqual(loginViewModel.errorMessage, "当前账号已开启 MFA，TV 端暂不支持，请关闭 MFA 后重试", "被自动退回登录页时也要说明原因")
 
     let didLogin = await loginViewModel.login()
     XCTAssertFalse(didLogin)
-    XCTAssertTrue(loginViewModel.showsMFAUnsupportedNotice)
     XCTAssertEqual(
       loginViewModel.errorMessage,
       "当前账号已开启 MFA，TV 端暂不支持，请关闭 MFA 后重试"
@@ -1352,7 +1358,6 @@ extension SystemSessionBehaviorTests {
     let rejectedRetry = await loginViewModel.login()
 
     XCTAssertFalse(rejectedRetry)
-    XCTAssertFalse(loginViewModel.showsMFAUnsupportedNotice)
     XCTAssertEqual(loginViewModel.errorMessage, "用户名或密码错误")
     XCTAssertEqual(service.fixtureManager.loginDraft?.reason, .credentialsRejected)
   }
