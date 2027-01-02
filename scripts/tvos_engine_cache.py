@@ -17,10 +17,11 @@ import xml.etree.ElementTree as ET
 PROJECT = "MoviePilot-TV.xcodeproj"
 LOCKFILE = "xcshareddata/swiftpm/Package.resolved"
 ENGINE = "AetherEngine"
+ENGINE_VERSION = "8.1.0"
 BUNDLE = "AetherEngine_AetherEngine.bundle"
 # Keep this adapter tied to the package graph it was verified against.
 REVISIONS = {
-    "aetherengine": "ce54e63fe1f8ac9b57044c18e47682ed03d74140",
+    "aetherengine": "ddfce11ee70606580a7e2987689367cb7fe36218",
     "ffmpegbuild-spm": "804de5f59c7eb51a49aeb2e1188919974cbc7b05",
     "libdovi": "3d77238a9be6d07d1a27c1b6bc8080e10bb3cbf7",
 }
@@ -82,7 +83,7 @@ def engine_traits(pbx):
         return None
     spec = matches[0]
     if (spec.get("isa") != "XCRemoteSwiftPackageReference"
-            or spec.get("requirement") != {"kind": "exactVersion", "version": "8.0.0"}
+            or spec.get("requirement") != {"kind": "exactVersion", "version": ENGINE_VERSION}
             or spec.keys() - {"isa", "repositoryURL", "requirement", "traits"}):
         return None
     traits = spec.get("traits", [])
@@ -112,7 +113,7 @@ def prepare(repo, cache, configuration, swift_flags=()):
     inputs = [read_tool("git", "-C", str(repo), "rev-parse", "--path-format=absolute", "--git-common-dir"),
               read_tool("xcodebuild", "-version"), read_tool("xcrun", "--sdk", "appletvsimulator",
                                                            "--show-sdk-build-version"),
-              configuration, package, "v2", *swift_flags]
+              configuration, package, sorted(REVISIONS.items()), "v2", *swift_flags]
     key = hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
     return EngineCache(cache / key / ENGINE, package, resolved, mirror.read_bytes() if mirror.is_file() else None,
                        configuration)
@@ -200,7 +201,7 @@ class EngineCache:
             (framework / "Info.plist").write_bytes(plistlib.dumps(dict(
                 CFBundleExecutable=ENGINE, CFBundleIdentifier="org.chantxu.MoviePilot-TV.LocalEngine",
                 CFBundlePackageType="FMWK", CFBundleName=ENGINE, CFBundleVersion="1",
-                CFBundleShortVersionString="8.0.0", MinimumOSVersion="17.4",
+                CFBundleShortVersionString=ENGINE_VERSION, MinimumOSVersion="17.4",
                 CFBundleSupportedPlatforms=["AppleTVSimulator"],
             )))
             sdk = ["xcrun", "--sdk", "appletvsimulator"]

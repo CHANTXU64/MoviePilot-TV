@@ -150,7 +150,7 @@ https://testflight.apple.com/join/UK3qEnVU
 
 #### 准备工作
 
-推荐使用 Xcode 27 系列（Swift 6.4）和 macOS Tahoe 26.6 或更高版本。其他组合请查看 [Apple 的 Xcode 系统要求](https://developer.apple.com/xcode/system-requirements)和 [AetherEngine 支持的工具链](https://github.com/superuser404notfound/AetherEngine/blob/8.0.0/docs/installation.md#requirements)。
+推荐使用 Xcode 27 系列（Swift 6.4）和 macOS Tahoe 26.6 或更高版本。其他组合请查看 [Apple 的 Xcode 系统要求](https://developer.apple.com/xcode/system-requirements)和 [AetherEngine 支持的工具链](https://github.com/superuser404notfound/AetherEngine/blob/8.1.0/docs/installation.md#requirements)。
 
 #### 构建步骤
 1. 克隆项目代码：

@@ -34,7 +34,7 @@ class EngineCacheTests(unittest.TestCase):
         ]}))
         self.pbx = self.project / "project.pbxproj"
         self.traits = "traits = (DolbyVisionFelCurves, DolbyVisionStillReshaping,);"
-        self.requirement = "requirement = {kind = exactVersion; version = 8.0.0;};"
+        self.requirement = "requirement = {kind = exactVersion; version = 8.1.0;};"
         self.pbx.write_text(f"""// !$*UTF8*$!
         {{ objects = {{
             A /* XCRemoteSwiftPackageReference "AetherEngine" */ = {{
@@ -178,6 +178,17 @@ class EngineCacheTests(unittest.TestCase):
         cache.publish(self.output, self.packages)
         self.assertTrue(cache.complete())
 
+    def test_new_engine_revision_cannot_reuse_binary_with_identical_dependencies(self):
+        original = engine.prepare(self.repo, self.cache, "Testing")
+        self.source_build()
+        original.publish(self.output, self.packages)
+        self.assertTrue(original.complete())
+        self.pins.write_text(self.pins.read_text().replace(engine.REVISIONS["aetherengine"], "new-revision"))
+        with patch.dict(engine.REVISIONS, aetherengine="new-revision"):
+            updated = engine.prepare(self.repo, self.cache, "Testing")
+            self.assertEqual(updated.package, original.package)
+            self.assertFalse(updated.complete())
+
     def test_unsupported_inputs_and_toolchain_changes_cannot_reuse_binary(self):
         original = engine.prepare(self.repo, self.cache, "Testing")
         self.assertNotEqual(engine.prepare(self.repo, self.cache, "Debug").root, original.root)
@@ -225,7 +236,7 @@ class EngineCacheTests(unittest.TestCase):
 
     def test_ambiguous_or_invalid_package_reference_disables_cache(self):
         spec = self.pbx.read_text()
-        for invalid in (spec.replace("8.0.0", "8.0.1"), spec.replace("exactVersion", "branch"),
+        for invalid in (spec.replace("8.1.0", "8.0.0"), spec.replace("exactVersion", "branch"),
                         spec.replace("https://example.org/Other", "https://github.com/superuser404notfound/AetherEngine"),
                         spec.replace("XCRemoteSwiftPackageReference", "XCLocalSwiftPackageReference"),
                         spec + " invalid"):
