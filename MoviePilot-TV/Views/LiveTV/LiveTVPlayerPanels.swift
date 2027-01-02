@@ -9,6 +9,9 @@ struct LiveTVChannelPanel: View {
     case channel(String)
   }
 
+  /// 第一行和最后一行离屏幕边缘的距离。留在滚动内容里，滚动时行一直滚到屏幕边缘，中间不截断。
+  private static let verticalInset = ViewLayout.platformDefault.edgePadding + 32
+
   @State private var category: LiveTVCategory
   @State private var didFocusCurrentChannel = false
   @Namespace private var panel
@@ -37,7 +40,8 @@ struct LiveTVChannelPanel: View {
               .disabled(!didFocusCurrentChannel || (!isInCategories && item != category))
             }
           }
-          .padding(8)
+          .padding(.horizontal, 8)
+          .padding(.vertical, Self.verticalInset)
         }
         .onChange(of: category, initial: true) { _, target in
           if !isInCategories { proxy.scrollTo(target, anchor: .center) }
@@ -51,7 +55,6 @@ struct LiveTVChannelPanel: View {
     }
     .focusScope(panel)
     .scrollIndicators(.hidden)
-    .padding(.vertical, 24)
     .frame(width: 980)
     .frame(maxHeight: .infinity)
     .onChange(of: model.guide.categories) { _, items in
@@ -80,8 +83,11 @@ struct LiveTVChannelPanel: View {
             .disabled(!didFocusCurrentChannel && channel.id != model.channel.id)
           }
         }
-        .padding(8)
+        .padding(.horizontal, 8)
+        .padding(.vertical, Self.verticalInset)
       }
+      // 系统会把靠近上下边缘的选中行往中间滚。从分类往右时不让它滚，直接停在同一高度的频道上。
+      .scrollDisabled(isInCategories)
       .id(category)
       .onAppear {
         if channels.contains(where: { $0.id == model.channel.id }) {

@@ -206,7 +206,6 @@ private struct LiveTVPlayerContent: View {
         LiveTVChannelPanel(model: model)
           .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
           .padding(.horizontal, ViewLayout.horizontalSafeInset)
-          .padding(.vertical, ViewLayout.platformDefault.edgePadding)
           .ignoresSafeArea()
           .transition(.identity)
       }

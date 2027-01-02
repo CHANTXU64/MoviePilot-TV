@@ -614,8 +614,17 @@ final class LiveTVPlaybackTests: XCTestCase {
     for row in [3, 42] { try await checkPanelFocus(row: row) }
   }
 
-  private func checkPanelFocus(row: Int) async throws {
-    let lineup = (0..<64).map { Self.channel("频道 \($0)") }
+  private struct PresentedPlayer {
+    let model: LiveTVPlayerModel
+    let playback: FakeLivePlayback
+    let controller: LiveTVPlayerController
+    let window: CardFocusWindow
+    let focus: UIFocusSystem
+    let close: () -> Void
+  }
+
+  /// 用真实焦点系统全屏打开播放器，已经在播第 `row` 个频道，没有显示任何界面。
+  private func presentedPlayer(lineup: [LiveTVChannel], row: Int) async throws -> PresentedPlayer {
     let store = store(playlist: { _ in LiveTVPlaylist(channels: lineup, guideURLs: []) })
     _ = try await store.connect(source)
     let guide = LiveGuideModel(store: store, favorites: LiveTVFavorites(apiService: manager.current))
@@ -637,13 +646,21 @@ final class LiveTVPlaybackTests: XCTestCase {
     await withCheckedContinuation { done in
       host.present(controller, animated: false) { done.resume() }
     }
-    defer {
-      model.close()
-      window.isHidden = true
-      window.rootViewController = nil
-      previous?.makeKeyAndVisible()
-    }
-    let focus = try XCTUnwrap(UIFocusSystem.focusSystem(for: window))
+    return PresentedPlayer(
+      model: model, playback: playback, controller: controller, window: window,
+      focus: try XCTUnwrap(UIFocusSystem.focusSystem(for: window)),
+      close: {
+        model.close()
+        window.isHidden = true
+        window.rootViewController = nil
+        previous?.makeKeyAndVisible()
+      })
+  }
+
+  private func checkPanelFocus(row: Int) async throws {
+    let player = try await presentedPlayer(lineup: (0..<64).map { Self.channel("频道 \($0)") }, row: row)
+    defer { player.close() }
+    let (model, controller, window, focus) = (player.model, player.controller, player.window, player.focus)
     func list(in view: UIView) -> UIScrollView? {
       if let scroll = view as? UIScrollView, scroll.contentSize.height > 3000 { return scroll }
       for child in view.subviews { if let result = list(in: child) { return result } }
@@ -653,8 +670,8 @@ final class LiveTVPlaybackTests: XCTestCase {
       guard let scroll = list(in: window), let item = candidate,
         let frame = HorizontalFocusVisibility.frame(of: item, in: scroll),
         scroll.bounds.contains(CGPoint(x: frame.midX, y: frame.midY)), frame.width > 400 else { return nil }
-      // 每行有 60pt 台标、上下各 12pt，行间 4pt，列表上下各 8pt。
-      return Int(((frame.midY - 50) / 88).rounded())
+      // 每行有 60pt 台标、上下各 12pt，行间 4pt，列表上下各 92pt。
+      return Int(((frame.midY - 134) / 88).rounded())
     }
     for entry in ["画面", "信息条", "按钮"] {
       if entry == "按钮" {
@@ -680,7 +697,46 @@ final class LiveTVPlaybackTests: XCTestCase {
       await wait("列表关闭后重新接管按键") { focus.focusedItem === controller.view }
       try await Task.sleep(for: .milliseconds(300))
     }
-    XCTAssertEqual(playback.loads.count, 1)
+    XCTAssertEqual(player.playback.loads.count, 1)
+  }
+
+  func testMovingFromCategoriesKeepsChannelListStill() async throws {
+    let lineup = (0..<64).map { Self.channel("频道 \($0)", group: "组 \($0 % 14)") }
+    let player = try await presentedPlayer(lineup: lineup, row: 30)
+    defer { player.close() }
+    let (model, window, focus) = (player.model, player.window, player.focus)
+    func scrolls(in view: UIView) -> [UIScrollView] {
+      (view as? UIScrollView).map { [$0] } ?? view.subviews.flatMap { scrolls(in: $0) }
+    }
+    XCTAssertTrue(model.handle(.left))
+    await wait("打开列表") { focus.focusedItem != nil && focus.focusedItem !== player.controller.view }
+    try await Task.sleep(for: .milliseconds(300))
+    let lists = scrolls(in: window)
+    let categories = try XCTUnwrap(lists.first { $0.bounds.width < 400 })
+    let channels = try XCTUnwrap(lists.first { $0.bounds.width > 400 })
+    for list in lists {
+      XCTAssertEqual(list.convert(list.bounds, to: nil).minY, 0, "滚动到屏幕上边缘")
+      XCTAssertEqual(list.convert(list.bounds, to: nil).maxY, window.bounds.maxY, "滚动到屏幕下边缘")
+    }
+    func frame(_ item: any UIFocusItem) -> CGRect {
+      HorizontalFocusVisibility.frame(of: item, in: channels) ?? .null
+    }
+    let start = channels.contentOffset.y
+    let visible = CardFocusWindow.cards(in: channels).map(frame).filter { channels.bounds.contains($0) }
+    for target in [try XCTUnwrap(visible.first), try XCTUnwrap(visible.last)] {
+      window.focus(try XCTUnwrap(CardFocusWindow.cards(in: categories).first { $0.canBecomeFocused }))
+      try await Task.sleep(for: .milliseconds(200))
+      channels.contentOffset.y = start
+      let row = try XCTUnwrap(CardFocusWindow.cards(in: channels).first { frame($0) == target })
+      window.focus(row)
+      try await Task.sleep(for: .milliseconds(450))
+      XCTAssertEqual(focus.focusedItem.map(frame), target)
+      XCTAssertEqual(channels.contentOffset.y, start, accuracy: 0.5, "从分类往右时不滚动")
+    }
+    // 进了频道列表以后，继续往下照常滚动。
+    let last = try XCTUnwrap(visible.last)
+    window.focus(try XCTUnwrap(CardFocusWindow.cards(in: channels).first { frame($0).minY > last.maxY }))
+    await wait("继续往下时滚动") { channels.contentOffset.y > start + 50 }
   }
 
   func testPreviousStreamIsReturnedBeforeOpeningNext() async throws {
