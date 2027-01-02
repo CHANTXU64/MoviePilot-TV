@@ -1169,6 +1169,37 @@ final class ResourceSearchPaginationTests: XCTestCase {
     XCTAssertEqual(session.emptyTitle, "未找到相关资源")
   }
 
+  /// 站点全部失败时，MoviePilot 仍会返回完整的空结果，只在各来源里写上错误。
+  func testEverySourceFailingIsCalledAFailureUntilOneAnswers() async throws {
+    let api = try service()
+    PaginationURLProtocol.enqueue(source: nil, page: 0, body: frame("replace", items: [],
+      sources: [fact("a", page: 0, error: "timeout"), fact("b", page: 0, error: "timeout")]))
+    let session = ResourceSearchSession(query: .init(keyword: "test"), apiService: api)
+    session.start(); try await settled(session)
+    XCTAssertEqual(session.emptyTitle, "资源搜索失败")
+    XCTAssertEqual(session.emptyDescription, "所有搜索来源都失败了，没有收到结果。")
+    XCTAssertTrue(session.canContinue)
+    XCTAssertEqual(session.continueTitle, "重试搜索")
+
+    PaginationURLProtocol.enqueue(source: "a", page: 0, body: frame("append", items: []))
+    session.continueSearch(); try await settled(session)
+    XCTAssertEqual(session.emptyTitle, "资源搜索失败", "重试仍失败，还是不知道有没有资源")
+
+    PaginationURLProtocol.enqueue(source: "b", page: 0, body: frame("replace", items: [], sources: [fact("b", page: 0, more: false)]))
+    session.continueSearch(); try await settled(session)
+    XCTAssertEqual(session.emptyTitle, "未找到相关资源", "有来源成功返回了空结果")
+  }
+
+  func testEmptyResultWithOneWorkingSourceIsNotCalledAFailure() async throws {
+    let api = try service()
+    PaginationURLProtocol.enqueue(source: nil, page: 0, body: frame("replace", items: [],
+      sources: [fact("a", page: 0, more: false), fact("b", page: 0, error: "timeout")]))
+    let session = ResourceSearchSession(query: .init(keyword: "test"), apiService: api)
+    session.start(); try await settled(session)
+    XCTAssertEqual(session.emptyTitle, "未找到相关资源")
+    XCTAssertEqual(session.resultErrorMessage, "部分搜索来源失败，已保留成功结果。")
+  }
+
   /// 只回状态行、响应体不结束的错误响应必须在超时内浮出，不能挂到请求超时。
   func testFailedStreamOpenEndsEvenWhenErrorBodyNeverFinishes() async throws {
     let api = try service()

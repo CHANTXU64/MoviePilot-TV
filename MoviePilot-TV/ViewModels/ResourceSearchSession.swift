@@ -52,6 +52,8 @@ final class ResourceSearchSession: ObservableObject {
   private var sessionSubscription: AnyCancellable?
   private var ruleAccessObservation: AnyCancellable?
   private var started = false
+  /// 本轮有来源成功返回过，结果为空也算。站点全部失败时首轮照样会完整返回，不能只看 `initialComplete`。
+  private var hasSourceAnswered = false
   private var collectionStartCount = 0
   private var publishedPages: [String: Int] = [:]
   private var detachedPublishedCost = 0
@@ -120,8 +122,8 @@ final class ResourceSearchSession: ObservableObject {
   var resultErrorMessage: String? {
     reachedCapacity ? ResourceSearchFailure.capacity.localizedDescription : errorMessage
   }
-  /// 第一次搜索就没成功，不知道有没有资源，不能说成没找到。
-  var hasFailed: Bool { resultErrorMessage != nil && retainedCount == 0 && !initialComplete }
+  /// 没有任何来源成功返回过，不知道有没有资源，不能说成没找到。
+  var hasFailed: Bool { resultErrorMessage != nil && retainedCount == 0 && !hasSourceAnswered }
   var emptyTitle: String { hasFailed ? "资源搜索失败" : "未找到相关资源" }
   var emptyDescription: String {
     if let resultErrorMessage { return resultErrorMessage }
@@ -156,6 +158,7 @@ final class ResourceSearchSession: ObservableObject {
     pages = [:]; pageOrder = []; cursors = [:]; queue = []
     retainedCount = 0
     initialComplete = false
+    hasSourceAnswered = false
     rulesBypassed = false
     ruleNotice = nil
     prepareRules()
@@ -354,14 +357,18 @@ final class ResourceSearchSession: ObservableObject {
       let inputs = store(final, key: attempt.key, replacing: true, candidate: false, cost: attempt.finalCost)
       if attempt.transaction.source == nil {
         initialComplete = true
+        hasSourceAnswered = facts.isEmpty || facts.contains { $0.error == nil }
         cursors = [:]; queue = []
         for fact in facts where fact.can_continue {
           cursors[fact.source] = Cursor(page: fact.error == nil ? fact.page + 1 : fact.page,
             name: fact.site_name ?? "搜索来源", failed: fact.error != nil)
           queue.append(fact.source)
         }
-        if facts.contains(where: { $0.error != nil }) { errorMessage = "部分搜索来源失败，已保留成功结果。" }
+        if facts.contains(where: { $0.error != nil }) {
+          errorMessage = hasSourceAnswered ? "部分搜索来源失败，已保留成功结果。" : "所有搜索来源都失败了，没有收到结果。"
+        }
       } else if let fact = facts.first {
+        hasSourceAnswered = true
         if fact.can_continue {
           cursors[fact.source] = Cursor(page: fact.page + 1, name: fact.site_name ?? "搜索来源", failed: false)
         } else { cursors[fact.source] = nil; queue.removeAll { $0 == fact.source } }

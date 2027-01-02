@@ -23,7 +23,7 @@ class LoginViewModel: ObservableObject {
       username = draft.username
       password = draft.password ?? ""
       showsUnsavedSessionNotice = draft.reason == .sessionNotSaved
-      // 自动重新登录时才发现账号开了 MFA：人是被退回登录页的，要说明原因。
+      // 上次因为 MFA 没登录成功，重新打开登录页时再说明一次。已保存的账号走账号列表，原因写在重新登录页里。
       if draft.reason == .mfaUnsupported { errorMessage = LoginFailureMessage.text(for: APIError.mfaUnsupported) }
     } else {
       serverURL = manager.session.baseURL
