@@ -379,6 +379,12 @@ struct EpisodeActionSheet: View {
     }
     // 挂在整个面板上：只挂在左栏时，打开面板的默认焦点仍会落到右上的正文。
     .defaultFocus($focusedButton, focus)
+    .onChange(of: panel.buttons) { old, new in
+      guard case .action(let index) = focusedButton, old.indices.contains(index),
+        (old + new).contains(where: { if case .stream = $0 { return true }; return false }) else { return }
+      if let kept = new.firstIndex(of: old[index]) { focusedButton = .action(kept) }
+      else { focusedButton = focus }
+    }
   }
 
   private func reconcileSelection() {
@@ -649,6 +655,9 @@ struct EpisodeActionSheet: View {
       systemImage = AppSymbol.play
       // 刷新和核对选择时灰着但不禁用，焦点能留在「播放」上，读完直接能按。
       isWaiting = isRechecking || isRestoringChoice
+    case .stream:
+      title = "边下边播"
+      systemImage = AppSymbol.play
     case .startTrial(let isRetry):
       title = cautious ? "仍要试看" : isRetry ? "重新试看" : "试看"
       systemImage = AppSymbol.subscriptionTrial

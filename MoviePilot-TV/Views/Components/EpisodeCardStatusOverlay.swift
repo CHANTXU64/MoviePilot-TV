@@ -33,7 +33,6 @@ struct EpisodeCardStatusOverlay: View {
           Text(indicator.label)
             .font(.caption.bold())
             .lineLimit(1)
-            // 下载剩余时间按小时写时字多，展开页的小卡片上缩一点也要放得下。
             .minimumScaleFactor(0.75)
             .padding(.horizontal, 12)
           if let stage = indicator.stage {
@@ -77,20 +76,26 @@ struct EpisodeTrialRing: View {
   var body: some View {
     let lineWidth = max(4, diameter * 0.08)
     ZStack {
-      if let fraction = indicator.fraction, let percentageText = indicator.percentageText {
+      if indicator.canStream || indicator.fraction != nil {
         Circle()
           .stroke(Color.white.opacity(0.25), lineWidth: lineWidth)
         Circle()
-          .trim(from: 0, to: max(0.02, fraction))
+          .trim(from: 0, to: indicator.fraction.map { max(0.02, $0) } ?? 0)
           .stroke(Color.white, style: StrokeStyle(lineWidth: lineWidth, lineCap: .round))
           .rotationEffect(.degrees(-90))
-          .animation(reduceMotion ? nil : .easeInOut(duration: 0.4), value: fraction)
-        Text(percentageText)
-          .font(.caption2.bold())
-          .monospacedDigit()
-          .minimumScaleFactor(0.6)
-          .lineLimit(1)
-          .padding(lineWidth)
+          .animation(reduceMotion ? nil : .easeInOut(duration: 0.4), value: indicator.fraction)
+        if indicator.canStream {
+          Image(systemName: AppSymbol.play)
+            .font(.system(size: diameter * 0.42, weight: .bold))
+            .offset(x: diameter * 0.025)
+        } else if let text = indicator.percentageText {
+          Text(text)
+            .font(.caption2.bold())
+            .monospacedDigit()
+            .minimumScaleFactor(0.6)
+            .lineLimit(1)
+            .padding(lineWidth)
+        }
       } else {
         ProgressView()
           .tint(.white)

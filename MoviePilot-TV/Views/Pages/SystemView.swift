@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 import UIKit
 
@@ -2003,9 +2004,23 @@ struct SystemView: View {
     .focused($focusedItem, equals: .dolbyVision)
   }
 
+  @State private var streamDetection = TrialStreamClient.Detection.unknown
+
   private var playbackPage: some View {
     VStack(spacing: 38) {
       playbackSections(viewModel.playbackSettingSections)
+      section("试看") {
+        Button {
+          Task {
+            await apiService.sessionScope.episodeTrial.detectStreaming(refreshVersion: true)
+          }
+        } label: {
+          row("边下边播", value: streamDetection.title, isShared: isShared(.trialStreaming))
+        }
+        .accessibilityHint("重新检测边下边播")
+        .focused($focusedItem, equals: .trialStreaming)
+        .onReceive(apiService.sessionScope.episodeTrial.$streamDetection.removeDuplicates()) { streamDetection = $0 }
+      }
     }
   }
 
@@ -2580,6 +2595,8 @@ struct SystemView: View {
       return "只影响在 TV 端新增的订阅。"
     case .episodeTrialRule:
       return "试看一集时使用的站点、规则组和下载设置。"
+    case .trialStreaming:
+      return streamDetection.detail
     case .mediaSourceSelection:
       return pageDescription(for: .mediaSourceSelection)
     case .siteSelection:
@@ -3081,7 +3098,7 @@ enum SystemSettingsFocus: Hashable {
   ) -> Bool {
     guard accountCount > 1 else { return false }
     switch self {
-    case .selectAccountAtLaunch, .preloadTMDBDetails, .memoryOptimization, .logRecording, .losslessSurroundAudio,
+    case .trialStreaming, .selectAccountAtLaunch, .preloadTMDBDetails, .memoryOptimization, .logRecording, .losslessSurroundAudio,
       .moviePilotOnly, .readAhead, .fastStart, .nativeVideoFrameRecovery, .dolbyVision, .discSearchButton, .mediaServers,
       .defaultLibraryDetail, .showIndependentVideos, .libraryFolder:
       return true
@@ -3163,6 +3180,7 @@ enum SystemSettingsFocus: Hashable {
   case libraryFolder(String)
   case legacyRecognition
   case episodeTrialRule
+  case trialStreaming
   case playbackSettings
   case playbackPreferences
   case inAppPlayback

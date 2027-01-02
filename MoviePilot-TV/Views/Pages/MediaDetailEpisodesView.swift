@@ -992,6 +992,8 @@ private struct EpisodeBrowser: View {
     let entry = entry(for: episode)
     if let disc = gapDisc(episode, entry: entry) {
       play(episode, accepting: .confirmedOnly, disc: disc)
+    } else if case .stream(let id) = entry?.primaryAction {
+      presentStream(episode, id: id)
     } else if entry?.primaryAction == .play {
       play(episode, accepting: .confirmedOnly)
     } else {
@@ -1007,6 +1009,7 @@ private struct EpisodeBrowser: View {
       return
     }
     switch entry?.playPauseAction {
+    case .stream(let id): presentStream(episode, id: id)
     case .play: play(episode, accepting: .confirmedOnly)
     case .openPanel: presentEpisode(episode)
     case .explain(let message): notificationManager.show(message: message, type: .info)
@@ -1027,6 +1030,9 @@ private struct EpisodeBrowser: View {
         play(episode, accepting: acceptance, choice: choice)
       }
       panelEpisode = nil
+    case .stream(let id):
+      afterPanelDismiss = { presentStream(episode, id: id) }
+      panelEpisode = nil
     case .startTrial:
       // 进度显示在卡片正中，不用开着面板等：关掉面板，焦点回到这张卡。
       panelEpisode = nil
@@ -1038,6 +1044,16 @@ private struct EpisodeBrowser: View {
       retryAvailability(season: episode.seasonNumber)
     case .trialUnavailable: break
     }
+  }
+
+  private func presentStream(_ episode: MoviePilotEpisode, id: UUID) {
+    guard allowsRequests, entry(for: episode)?.primaryAction == .stream(id),
+      let key = trialKey(for: episode), let offer = trial.streamOffer(key), offer.id == id,
+      apiService.isSessionUnchanged(from: offer.snapshot) else { return }
+    let coordinator = apiService.sessionScope.playbackCoordinator
+    playbackFocusHandoff.play(
+      returningTo: .episode(ownerID: focusOwnerID, seriesID: tmdbID, id: episode.id), on: coordinator
+    ) { coordinator.playTrial(offer) }
   }
 
   private func runAfterPanelDismiss() {

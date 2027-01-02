@@ -1015,6 +1015,44 @@ class APIService: ObservableObject {
     return .body(data)
   }
 
+  /// 可选插件不参与登录恢复。复用本账号的传输和重定向限制，凭据变化后丢弃回包。
+  func trialPluginRequest(_ route: TrialStreamClient.Route, body: Data? = nil, credential: UUID,
+    timeout: TimeInterval = 5) async throws -> Data {
+    guard TrialStreamClient.eligible(self), session.credentialID == credential else { throw CancellationError() }
+    let lease = currentLease()
+    guard lease.token != nil else { throw CancellationError() }
+    let result = try await performRequest(endpoint: route.endpoint,
+      semantics: route.semantics, body: body, timeoutInterval: timeout, lease: lease, requireCurrentLease: true)
+    guard TrialStreamClient.eligible(self), session.credentialID == credential else { throw CancellationError() }
+    // 整理交接至多带 100 万个 BT v1 分片的 Base64 摘要。
+    let limit = route == .handoff ? 27 * 1024 * 1024 : (route == .installed ? 4 * 1024 * 1024 : 64 * 1024)
+    let data = try result.bodyWithoutRecovery()
+    guard data.count <= limit else { throw APIError.invalidResponse("边下边播响应过大") }
+    return data
+  }
+
+  /// 只用本次登录在 MP 的固定文件接口读整理结果。插件短票不随请求发出。
+  func readTrialRange(_ file: TrialFile, range: Range<Int64>, credential: UUID) async throws -> Data {
+    try Task.checkCancellation()
+    guard TrialStreamClient.eligible(self), session.credentialID == credential,
+      range.lowerBound >= 0, range.upperBound <= file.size, !range.isEmpty, range.count <= 32 << 20
+    else { throw CancellationError() }
+    let lease = currentLease()
+    try validate(lease)
+    guard lease.token != nil else { throw CancellationError() }
+    var request = try buildRequest(endpoint: "/storage/download", semantics: .queryPost,
+      body: file.item.storageRequestBody(), timeoutInterval: 20, lease: lease)
+    request.httpShouldHandleCookies = false
+    request.cachePolicy = .reloadIgnoringLocalCacheData
+    request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+    request.setValue("bytes=\(range.lowerBound)-\(range.upperBound - 1)", forHTTPHeaderField: "Range")
+    let transfer = MPStorageTransfer(size: file.size, video: nil, range: range,
+      redirect: redirectDelegate(for: request, lease: lease, semantics: .queryPost))
+    let bytes = try await transfer.run(request, on: lease.runtime.discTransport)
+    try validate(lease, receiving: .queryPost)
+    return bytes
+  }
+
   /// 只对已核实的本地文件开放。认证重发仅发生在收到任何文件字节之前。
   func readDiscFile(_ file: DiscFileItem, video: MPStorageTransfer.Video? = nil,
     authorize: @MainActor (_ renewed: Bool) async throws -> Void = { _ in }) async throws -> Data {
@@ -1156,7 +1194,8 @@ class APIService: ObservableObject {
   ) throws -> MPAuthenticationChallenge? {
     let success = (200...299).contains(response.statusCode)
     let errorPayload = success ? nil : Self.decodeErrorPayload(from: data)
-    let failure = success ? nil : Self.httpError(response, payload: errorPayload)
+    let failure = success ? nil : Self.httpError(response, payload: errorPayload,
+      isTrialOpen: endpoint == TrialStreamClient.Route.open.endpoint)
     // 核对被限流时只记录冷却时间，不让该响应替换当前的资源 Cookie。
     if let failure, failure.retryAfter != nil,
       endpoint == "/user/current" || endpoint == "/system/global?token=moviepilot" {
@@ -1193,10 +1232,10 @@ class APIService: ObservableObject {
     throw failure
   }
 
-  private static func httpError(_ response: HTTPURLResponse, payload: ErrorPayload?) -> APIError {
+  private static func httpError(_ response: HTTPURLResponse, payload: ErrorPayload?, isTrialOpen: Bool = false) -> APIError {
     .httpStatus(
       statusCode: response.statusCode, message: payload?.localizedMessage,
-      retryAfter: response.statusCode == 429 ? retryDate(response) : nil)
+      retryAfter: response.statusCode == 429 || (isTrialOpen && [409, 503].contains(response.statusCode)) ? retryDate(response) : nil)
   }
 
   private struct ErrorPayload: Decodable {

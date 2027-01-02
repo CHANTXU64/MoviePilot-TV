@@ -50,9 +50,21 @@ struct PlaybackPresentationModifier: ViewModifier {
           }
         }
       ) { request in
-        InAppPlaybackScreen(coordinator: coordinator, request: request)
-          .modifier(DiscPickerHost(picker: coordinator.discPicker, host: .player))
-          .presentationBackground(.clear)
+        if let offer = request.trial {
+          if let api = coordinator.trialAPI {
+            TrialPlayerView(api: api, service: api.sessionScope.episodeTrial, offer: offer) { failed in
+              guard coordinator.presentation?.id == request.id else { return }
+              coordinator.dismissPresentation(request)
+              if failed, api.isSessionUnchanged(from: offer.snapshot) {
+                notificationManager.show(message: "暂时无法边下边播，仍会继续跟踪入库", type: .info)
+              }
+            }
+          }
+        } else {
+          InAppPlaybackScreen(coordinator: coordinator, request: request)
+            .modifier(DiscPickerHost(picker: coordinator.discPicker, host: .player))
+            .presentationBackground(.clear)
+        }
       }
       .transaction(value: presented?.id) { $0.disablesAnimations = true }
       .onChange(of: presented?.id) { previous, current in

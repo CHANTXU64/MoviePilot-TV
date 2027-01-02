@@ -59,7 +59,7 @@ extension TrailerPlan {
 }
 
 extension MediaSession {
-  var trailerCaptions: TrailerCaptions? { (session.connection as? TrailerConnection)?.captions }
+  var trailerCaptions: TrailerCaptions? { (librarySession?.connection as? TrailerConnection)?.captions }
   var overlayCaptions: TrailerCaptions? {
     guard let trailerCaptions, !trailerCaptions.usesNative else { return nil }
     return trailerCaptions

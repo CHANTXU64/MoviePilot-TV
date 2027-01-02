@@ -1,6 +1,7 @@
 import AVFoundation
 import enum AetherEngine.PlaybackState
 import Foundation
+import Network
 import SwiftUI
 import UIKit
 import XCTest
@@ -165,7 +166,7 @@ final class TrailerTests: XCTestCase {
     let engine = EngineSignalsStandIn()
     let player = AetherPlayer(signalsForTesting: engine.signals, canSeek: true, openStream: engine.openStream)
     let screen = try await playback(api, reply: .chinese, player: player)
-    defer { screen.trailerCaptions?.stop(); screen.stop(); screen.session.stop() }
+    defer { screen.trailerCaptions?.stop(); screen.stop(); screen.librarySession?.stop() }
     let captions = try XCTUnwrap(screen.overlayCaptions)
     screen.start()
     try await engine.waitUntilEngineTakesOver(player)
@@ -240,7 +241,7 @@ final class TrailerTests: XCTestCase {
   func testChineseCaptionsFollowSourceTimeAndTrackToggleWithoutLeakingCredentials() async throws {
     let api = viewer()
     let state = try await playback(api, reply: .chinese)
-    defer { state.trailerCaptions?.stop(); state.session.stop() }
+    defer { state.trailerCaptions?.stop(); state.librarySession?.stop() }
     XCTAssertEqual(state.trailerCaptions?.label, "简体中文")
     let requests = TrailerProtocol.requests
     XCTAssertEqual(requests.count, 3)
@@ -283,7 +284,7 @@ final class TrailerTests: XCTestCase {
       let settings = TrackSettings(subtitle: language, mode: mode)
       XCTAssertTrue(store.saveSettings(settings))
       let screen = try await playback(api, reply: .chinese)
-      defer { screen.trailerCaptions?.stop(); screen.session.stop() }
+      defer { screen.trailerCaptions?.stop(); screen.librarySession?.stop() }
       let captions = try XCTUnwrap(screen.overlayCaptions)
       screen.enginePlayer.sourceTimeDidChange(35)
       XCTAssertTrue(TrailerProtocol.requests.last?.url?.query?.contains("&lang=\(code)&") == true)
@@ -301,7 +302,7 @@ final class TrailerTests: XCTestCase {
     defer { XCTAssertTrue(api.accountData.setData(previous, for: .trackSettings)) }
     XCTAssertTrue(TrackMemoryStore(accountData: api.accountData).saveSettings(.init(subtitle: .japanese)))
     let screen = try await playback(api, reply: .translate)
-    defer { screen.trailerCaptions?.stop(); screen.session.stop() }
+    defer { screen.trailerCaptions?.stop(); screen.librarySession?.stop() }
     XCTAssertTrue(TrailerProtocol.requests.last?.url?.query?.contains("&tlang=ja") == true)
     XCTAssertEqual(screen.trailerCaptions?.label, "日语 · 自动翻译")
   }
@@ -310,7 +311,7 @@ final class TrailerTests: XCTestCase {
     let api = viewer()
     for reply in [TrailerProtocol.Reply.translate, .limited] {
       let state = try await playback(api, reply: reply)
-      defer { state.trailerCaptions?.stop(); state.session.stop() }
+      defer { state.trailerCaptions?.stop(); state.librarySession?.stop() }
       state.enginePlayer.sourceTimeDidChange(35)
       let translated = reply == .translate
       XCTAssertEqual(state.trailerCaptions?.snapshot?.text, translated ? "译文！" : "Hello！")
@@ -326,7 +327,7 @@ final class TrailerTests: XCTestCase {
     let api = viewer()
     for reply in [TrailerProtocol.Reply.mixedLanguages, .emptySource] {
       let screen = try await playback(api, reply: reply)
-      defer { screen.trailerCaptions?.stop(); screen.session.stop() }
+      defer { screen.trailerCaptions?.stop(); screen.librarySession?.stop() }
       screen.enginePlayer.sourceTimeDidChange(35)
       let source = "v=aBC1234_-XY&lang=ja&signature=a%2Bb%26c%3D&fmt=json3"
       var expected = [source + "&tlang=zh-Hans", source]
@@ -341,7 +342,7 @@ final class TrailerTests: XCTestCase {
   func testAutomaticCaptionsReplaceOldLineWithoutRequestingUnadvertisedTranslation() async throws {
     let api = viewer()
     let screen = try await playback(api, reply: .automatic)
-    defer { screen.trailerCaptions?.stop(); screen.session.stop() }
+    defer { screen.trailerCaptions?.stop(); screen.librarySession?.stop() }
     XCTAssertEqual(TrailerProtocol.requests.count, 3)
     XCTAssertTrue(screen.trailerCaptions?.label?.contains("自动生成") == true)
     screen.enginePlayer.sourceTimeDidChange(35)
@@ -354,7 +355,7 @@ final class TrailerTests: XCTestCase {
     let api = viewer()
     for reply in [TrailerProtocol.Reply.stream, .unsafe, .badCaptions, .captionRedirect] {
       let state = try await playback(api, reply: reply)
-      defer { state.trailerCaptions?.stop(); state.session.stop() }
+      defer { state.trailerCaptions?.stop(); state.librarySession?.stop() }
       XCTAssertFalse(state.showsSubtitleButton)
       XCTAssertTrue(TrailerProtocol.requests.allSatisfy { $0.url?.host == "www.youtube.com" })
       XCTAssertEqual(TrailerProtocol.requests.count, reply == .captionRedirect ? 3 : 2)
@@ -407,7 +408,7 @@ final class TrailerTests: XCTestCase {
     for reply in [TrailerProtocol.Reply.chinese, .badCaptions] {
       let screen = try await playback(api, reply: reply, media: media)
       let captions = try XCTUnwrap(screen.trailerCaptions)
-      defer { captions.stop(); screen.stop(); screen.session.stop() }
+      defer { captions.stop(); screen.stop(); screen.librarySession?.stop() }
       let player = screen.enginePlayer
       for _ in 0..<400 {
         if screen.canControlPlayback, !player.subtitleTracks.isEmpty,
@@ -467,7 +468,7 @@ final class TrailerTests: XCTestCase {
     let api = viewer()
     let state = try await playback(api, reply: .waitForCaptions)
     for _ in 0..<200 where TrailerProtocol.requests.count < 3 { try await Task.sleep(for: .milliseconds(10)) }
-    defer { state.session.stop() }
+    defer { state.librarySession?.stop() }
     let captions = try XCTUnwrap(state.trailerCaptions)
     captions.stop()
     await captions.loading?.value
@@ -529,11 +530,12 @@ final class TrailerTests: XCTestCase {
         return try XCTUnwrap(image.cgImage)
       }
       XCTAssertTrue(screen.enginePlayer === player)
-      XCTAssertTrue(screen.session.isPlayingExtra)
-      XCTAssertNil(screen.session.trackKey)
+      let session = try XCTUnwrap(screen.librarySession)
+      XCTAssertTrue(session.isPlayingExtra)
+      XCTAssertNil(session.trackKey)
       XCTAssertEqual(player.subtitleStyle, settings.subtitleStyle)
       XCTAssertEqual(player.loadedPreferences?.audioLanguages, [])
-      XCTAssertTrue(screen.session.playback.stream.capabilities.isEmpty)
+      XCTAssertTrue(session.playback.stream.capabilities.isEmpty)
       XCTAssertNil(screen.queue)
       XCTAssertTrue(screen.showsSubtitleButton)
       XCTAssertEqual(screen.trailerCaptions?.snapshot?.text, TrailerProtocol.longLine + "！")
@@ -586,7 +588,7 @@ final class TrailerTests: XCTestCase {
       XCTAssertEqual(screen.timelineSeconds, .seconds(81))
       XCTAssertEqual(screen.timelineRuntime, .seconds(140))
       _ = try snapshot("TrailerPlaying")
-      screen.session.saveProgress()
+      session.saveProgress()
       XCTAssertFalse(api.sessionScope.playbackCoordinator.reporterForTesting.hasPendingProgress)
       engine.publishTransport(.ended)
     }

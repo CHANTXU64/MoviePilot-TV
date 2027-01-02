@@ -1312,6 +1312,12 @@ extension VideoPlayer.UIContainerViewController {
 
         fileprivate let defaultAction: () -> Void
 
+        #if TESTING
+        static func testing(_ type: UIPress.PressType, _ phase: UIPress.Phase) -> Self {
+            Self(type: type, phase: phase, defaultAction: {})
+        }
+        #endif
+
         func resolve(_ resolution: Resolution) {
             if resolution == .fallback {
                 defaultAction()
