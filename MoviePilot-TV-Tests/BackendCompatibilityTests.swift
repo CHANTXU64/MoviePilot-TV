@@ -462,6 +462,29 @@ private enum BackendCompatibilityAccessRequirement {
   }
 }
 
+/// v3.4.2 起「媒体库」Tab 归独立的 `library` 分类，更早版本所有账号都有。
+/// 起始版本直接写在这里，不引用生产代码的常量，避免两边一起写错时测不出来。
+private func expectedSinglePermissionTabs(
+  for permission: UserPermissionKey, backendVersion: BackendVersion
+) -> [ContentViewModel.Tab] {
+  let tabs: [ContentViewModel.Tab] = switch permission {
+  case .discovery: [.search, .home, .recommend, .explore, .system]
+  case .search: [.search, .home, .system]
+  case .subscribe: [.home, .subscriptions, .system]
+  case .library: [.home, .system]
+  case .manage: [.home, .status, .system]
+  }
+  guard permission != .library, backendVersion.supportsReading("v3.4.2") else { return tabs }
+  return tabs.filter { $0 != .home }
+}
+
+/// 分季缺失检查从 v3.4.2 起要求 `library`，更早版本登录即可。`surface` 是该步骤所在页面原有的权限。
+private func missingSeasonsRequirement(
+  surface: UserPermissionKey, backendVersion: BackendVersion
+) -> BackendCompatibilityAccessRequirement {
+  backendVersion.supportsReading("v3.4.2") ? .permissions([surface, .library]) : .permission(surface)
+}
+
 @MainActor
 private final class BackendCompatibilityCoverage {
   private var executedLabels = Set<String>()
@@ -623,7 +646,7 @@ final class BackendCompatibilityEnvironmentParsingTests: XCTestCase {
 
   func testPermissionBehaviorAccountMappingParsesUsernamesAndExpectedPermissions() {
     let specs = BackendCompatibilityConfig.parsePermissionBehaviorAccounts(
-      "discovery_user=discovery,search_user:search,subscribe_user=subscribe,manage_user=manage"
+      "discovery_user=discovery,search_user:search,subscribe_user=subscribe,manage_user=manage,library_user=library"
     )
 
     XCTAssertEqual(
@@ -633,6 +656,7 @@ final class BackendCompatibilityEnvironmentParsingTests: XCTestCase {
         BackendPermissionBehaviorAccountSpec(username: "search_user", permission: .search),
         BackendPermissionBehaviorAccountSpec(username: "subscribe_user", permission: .subscribe),
         BackendPermissionBehaviorAccountSpec(username: "manage_user", permission: .manage),
+        BackendPermissionBehaviorAccountSpec(username: "library_user", permission: .library),
       ]
     )
   }
@@ -672,6 +696,48 @@ final class BackendCompatibilityEnvironmentParsingTests: XCTestCase {
         requirement: .none
       )
     )
+  }
+
+  @MainActor
+  func testLibraryPermissionExpectationsFollowBackendVersion() {
+    func token(_ permission: UserPermissionKey, library: Bool? = nil) -> Token {
+      var categories = [permission.rawValue: true]
+      if let library { categories["library"] = library }
+      return Token(
+        access_token: "token", token_type: "bearer", super_user: FlexibleBool(false),
+        permissions: categories, user_name: "test", avatar: nil)
+    }
+    let old = BackendVersion("v3.4.1")
+    let current = BackendVersion("v3.4.2")
+
+    for permission in UserPermissionKey.allCases {
+      XCTAssertTrue(expectedSinglePermissionTabs(for: permission, backendVersion: old).contains(.home))
+      XCTAssertEqual(
+        expectedSinglePermissionTabs(for: permission, backendVersion: current).contains(.home),
+        permission == .library)
+      XCTAssertEqual(
+        ContentViewModel.visibleTabs(for: token(permission), backendVersion: old),
+        expectedSinglePermissionTabs(for: permission, backendVersion: old))
+      // 新版后端对没有这项权限的账号可能返回 false，也可能不带这个键。
+      for library in permission == .library ? [true] : [false, nil] {
+        XCTAssertEqual(
+          ContentViewModel.visibleTabs(
+            for: token(permission, library: library), backendVersion: current),
+          expectedSinglePermissionTabs(for: permission, backendVersion: current))
+      }
+    }
+
+    let account = BackendCompatibilityAccount(
+      label: "additional-1", username: "test", password: "password")
+    func allows(_ token: Token, _ version: BackendVersion) -> Bool {
+      BackendCompatibilityConfig.testValue().activating(account: account, token: token)
+        .allows(missingSeasonsRequirement(surface: .subscribe, backendVersion: version))
+    }
+    XCTAssertTrue(allows(token(.subscribe), old))
+    XCTAssertFalse(allows(token(.subscribe), current))
+    XCTAssertFalse(allows(token(.subscribe, library: false), current))
+    XCTAssertTrue(allows(token(.subscribe, library: true), current))
+    XCTAssertFalse(allows(token(.library), current))
   }
 
   @MainActor
@@ -869,6 +935,11 @@ final class BackendCompatibilityPermissionBehaviorTests: XCTestCase {
         service: service,
         config: config.activating(account: account.account, token: account.token)
       )
+      // 换账号会重置会话和后端版本。先重新读取，再按实际版本核对入口。
+      _ = try await service.fetchSettings()
+      XCTAssertNotNil(
+        service.backendVersion.confirmed,
+        "\(account.account.username) could not confirm the backend version.")
       await assertTVPermissionBehavior(for: account, service: service)
     }
   }
@@ -920,8 +991,9 @@ final class BackendCompatibilityPermissionBehaviorTests: XCTestCase {
     let canManage = token.canAccess(.manage)
 
     XCTAssertEqual(
-      ContentViewModel.visibleTabs(for: token),
-      expectedVisibleTabs(for: account.expectedPermission),
+      ContentViewModel.visibleTabs(for: token, backendVersion: service.backendVersion),
+      expectedSinglePermissionTabs(
+        for: account.expectedPermission, backendVersion: service.backendVersion),
       "\(account.account.username) should only see tabs for \(account.expectedPermission.rawValue)"
     )
 
@@ -977,6 +1049,18 @@ final class BackendCompatibilityPermissionBehaviorTests: XCTestCase {
       XCTAssertTrue(loaded, "\(account.account.username) subscription surface failed to load.")
       XCTAssertFalse(subscriptions.subscriptionsLoadFailed)
 
+    case .library:
+      let home = HomeViewModel(apiService: service)
+      XCTAssertTrue(
+        home.canReadMediaRows,
+        "\(account.account.username) should be allowed to read the library surface."
+      )
+      await home.loadData()
+      XCTAssertNil(
+        home.catalogFailureReason,
+        "\(account.account.username) library surface failed to load its media servers."
+      )
+
     case .manage:
       let reorganize = ReorganizeViewModel(fileItem: nil, apiService: service)
       await reorganize.loadConfig()
@@ -994,19 +1078,6 @@ final class BackendCompatibilityPermissionBehaviorTests: XCTestCase {
     config.permissionBehaviorAccounts.isEmpty
       ? BackendCompatibilityConfig.defaultPermissionBehaviorAccounts
       : config.permissionBehaviorAccounts
-  }
-
-  private func expectedVisibleTabs(for permission: UserPermissionKey) -> [ContentViewModel.Tab] {
-    switch permission {
-    case .discovery:
-      return [.search, .home, .recommend, .explore, .system]
-    case .search:
-      return [.search, .home, .system]
-    case .subscribe:
-      return [.home, .subscriptions, .system]
-    case .manage:
-      return [.home, .status, .system]
-    }
   }
 
   private func expectedExploreSources(
@@ -2638,11 +2709,13 @@ final class BackendCompatibilityReadOnlyTests: XCTestCase {
   @MainActor
   func testReadOnlyMediaInfoRequestContractCompatibility() async throws {
     try await withReadOnlyBackend(requiring: ["media info request contract"]) { service, config in
+      _ = try await service.fetchSettings()
       await runBackendCompatibilityStep(
         "media info request contract",
         service: service,
         config: config,
-        requirement: .permission(.discovery)
+        requirement: missingSeasonsRequirement(
+          surface: .discovery, backendVersion: service.backendVersion)
       ) {
         let items = try await service.fetchRecommend(
           path: "recommend/tmdb_tvs?with_original_language=zh|en|ja|ko",
@@ -3156,7 +3229,8 @@ final class BackendCompatibilityReadOnlyTests: XCTestCase {
       "season availability status",
       service: service,
       config: config,
-      requirement: .permission(.subscribe)
+      requirement: missingSeasonsRequirement(
+        surface: .subscribe, backendVersion: service.backendVersion)
     ) {
       for media in series {
         let missingItems = try await service.checkSeasonsNotExists(mediaInfo: media)

@@ -50,13 +50,13 @@ struct PlaybackPresentationModifier: ViewModifier {
           }
         }
       ) { request in
-        if let offer = request.trial {
+        if let (offer, metadata) = request.trial {
           if let api = coordinator.trialAPI {
-            TrialPlayerView(api: api, service: api.sessionScope.episodeTrial, offer: offer) { failed in
+            TrialPlayerView(api: api, service: api.sessionScope.episodeTrial, offer: offer, metadata: metadata) { failed in
               guard coordinator.presentation?.id == request.id else { return }
               coordinator.dismissPresentation(request)
               if failed, api.isSessionUnchanged(from: offer.snapshot) {
-                notificationManager.show(message: "暂时无法边下边播，仍会继续跟踪入库", type: .info)
+                notificationManager.show(message: TrialStreamClient.unavailableMessage, type: .info)
               }
             }
           }

@@ -105,11 +105,29 @@ nonisolated struct BaseItemDto: Identifiable {
     id = item.id
     type = BaseItemKind(item.kind)
     runTimeTicks = item.runtimeSeconds.map(Self.ticks(seconds:))
-    // 「第 1 集」这类集名没有信息量：信息面板的标题改显示季集号，与播放界面的标题一致。
-    if item.kind == .episode, let title = metadata.title,
+    apply(metadata)
+    if let episode {
+      queuedEpisode = episode
+      if let program = episode.discProgram { id = program.queueID(episode.episode) }
+      seriesID = String(episode.context.tmdbID)
+      seasonID = UserSession.queueSeasonID(episode.episode.seasonNumber)
+    }
+  }
+
+  /// 只携带本次从详情页选中的集信息，不能用作媒体库身份或连播队列。
+  init(trial metadata: PlaybackMetadata) {
+    self.init(id: nil)
+    type = .episode
+    apply(metadata, trial: true)
+    if seriesName == nil, name == nil { name = seasonEpisodeLabel ?? episodeLocator }
+  }
+
+  private mutating func apply(_ metadata: PlaybackMetadata, trial: Bool = false) {
+    if type == .episode, let title = metadata.title,
       PlaybackTitles.isPlaceholderEpisodeName(title, episodeNumber: metadata.episodeNumber)
     {
-      name = metadata.playerTitles(isEpisode: true).primary
+      // 试看工具栏另有季集号。正式播放的信息面板仍用季集号代替占位集名。
+      name = trial ? nil : metadata.playerTitles(isEpisode: true).primary
     } else {
       name = metadata.title
     }
@@ -122,12 +140,6 @@ nonisolated struct BaseItemDto: Identifiable {
     officialRating = metadata.officialRating
     portraitImageURL = metadata.posterURL
     landscapeImageURL = metadata.thumbnailURL
-    if let episode {
-      queuedEpisode = episode
-      if let program = episode.discProgram { id = program.queueID(episode.episode) }
-      seriesID = String(episode.context.tmdbID)
-      seasonID = UserSession.queueSeasonID(episode.episode.seasonNumber)
-    }
   }
 
   /// 正在播的条目。片长按所播文件（所选片源的，见 `PlaybackDuration`），信息面板、选集里的当前一集都读这份；

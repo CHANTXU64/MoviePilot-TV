@@ -335,11 +335,20 @@ class APIService: ObservableObject {
       if changed {
         mediaServerThumbnailSupported = MediaServerImageThumbnail.supports(backendVersion: backendVersion)
         let old = AccessPolicy(user: oldValue.currentUser, version: oldValue.backendVersion)
-        if old.canReadSubscriptionCalendar != accessPolicy.canReadSubscriptionCalendar {
+        let current = accessPolicy
+        if old.canReadSubscriptionCalendar != current.canReadSubscriptionCalendar {
           activeSessionScope?.subscriptionCalendarCache.invalidateAll()
         }
+        let libraryReadChanged = old.canAccessLibraryForReading != current.canAccessLibraryForReading
+        let libraryCheckChanged = old.canCheckLibraryExists != current.canCheckLibraryExists
+          || old.canCheckMissingSeasons != current.canCheckMissingSeasons
+        if libraryReadChanged {
+          mediaServerConfigCache.invalidateAll()
+        }
         activeSessionScope?.backendChanged(from: oldValue.backendVersion, to: backendVersion,
-          siteSourceChanged: old.searchSiteSource != accessPolicy.searchSiteSource)
+          siteSourceChanged: old.searchSiteSource != current.searchSiteSource,
+          libraryReadChanged: libraryReadChanged,
+          libraryCheckChanged: libraryCheckChanged)
       }
       // 拒绝时立即收回读取范围。页面等本次重登结束后统一更新，避免成功续期时先清空再重载。
       if session.ownership.credentialRejected != true { versionChanges.send(backendVersion) }
@@ -1035,7 +1044,8 @@ class APIService: ObservableObject {
   func readTrialRange(_ file: TrialFile, range: Range<Int64>, credential: UUID) async throws -> Data {
     try Task.checkCancellation()
     guard TrialStreamClient.eligible(self), session.credentialID == credential,
-      range.lowerBound >= 0, range.upperBound <= file.size, !range.isEmpty, range.count <= 32 << 20
+      range.lowerBound >= 0, range.upperBound <= file.size, !range.isEmpty,
+      Int64(range.count) <= TrialFile.maximumChunkBytes
     else { throw CancellationError() }
     let lease = currentLease()
     try validate(lease)
@@ -1058,6 +1068,7 @@ class APIService: ObservableObject {
     authorize: @MainActor (_ renewed: Bool) async throws -> Void = { _ in }) async throws -> Data {
     guard file.isReadable, let size = file.size, video != nil || size <= DiscFileItem.metadataLimit,
       video == nil || file.name.lowercased().hasSuffix(".m2ts") else { throw DiscError.malformed }
+    try video?.validate(size: size)
     let body = try file.storageRequestBody()
     let credential = session.credentialID
     return try await performMPRequest(authentication: .bearer, semantics: .queryPost, preserveRecoveryFailure: true) {
@@ -1073,8 +1084,8 @@ class APIService: ObservableObject {
       request.cachePolicy = .reloadIgnoringLocalCacheData
       request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
       if let video {
-        request.setValue("bytes=\(video.start)-", forHTTPHeaderField: "Range")
-        request.setValue(video.revision.ifRange, forHTTPHeaderField: "If-Range")
+        // If-Range 失配会让 MP 返回整个文件。始终请求有限区间，交付前由 DiscRevision 核对版本。
+        request.setValue("bytes=\(video.start)-\(video.range.upperBound - 1)", forHTTPHeaderField: "Range")
       }
       let transfer = MPStorageTransfer(size: size, video: video,
         redirect: redirectDelegate(for: request, lease: lease, semantics: .queryPost))
@@ -4141,11 +4152,10 @@ class APIService: ObservableObject {
   }
 
   private func readMissingSeasons(_ body: Data) async throws -> [NotExistMediaInfo] {
-    let data = try await bearerRequest(
-      endpoint: "/mediaserver/notexists",
-      semantics: .queryPost,
-      body: body
-    )
+    let data = try await bearerRequest(semantics: .queryPost, body: body) {
+      guard self.accessPolicy.canCheckMissingSeasons else { throw CancellationError() }
+      return "/mediaserver/notexists"
+    }
     return try await decodeOrUnwrap([NotExistMediaInfo].self, from: data)
   }
 

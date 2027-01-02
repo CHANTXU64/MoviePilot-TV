@@ -10,7 +10,6 @@ class LoginViewModel: ObservableObject {
   @Published var serverURL: String = ""
   @Published var username: String = ""
   @Published var password: String = ""
-  @Published private(set) var showsMFAUnsupportedNotice = false
   @Published private(set) var showsUnsavedSessionNotice = false
   @Published var isLoading = false
   @Published var errorMessage: String?
@@ -23,8 +22,9 @@ class LoginViewModel: ObservableObject {
       serverURL = draft.serverURL
       username = draft.username
       password = draft.password ?? ""
-      showsMFAUnsupportedNotice = draft.reason == .mfaUnsupported
       showsUnsavedSessionNotice = draft.reason == .sessionNotSaved
+      // 上次因为 MFA 没登录成功，重新打开登录页时再说明一次。已保存的账号走账号列表，原因写在重新登录页里。
+      if draft.reason == .mfaUnsupported { errorMessage = LoginFailureMessage.text(for: APIError.mfaUnsupported) }
     } else {
       serverURL = manager.session.baseURL
     }
@@ -49,7 +49,6 @@ class LoginViewModel: ObservableObject {
         serverURL: serverURL,
         fromLoginPage: true
       )
-      showsMFAUnsupportedNotice = false
       return true
     } catch APIError.mfaUnsupported {
       manager.updateLoginDraft(
@@ -58,7 +57,6 @@ class LoginViewModel: ObservableObject {
         password: password,
         reason: .mfaUnsupported
       )
-      showsMFAUnsupportedNotice = true
       errorMessage = LoginFailureMessage.text(for: APIError.mfaUnsupported)
       return false
     } catch APIError.credentialsRejected {
@@ -68,7 +66,6 @@ class LoginViewModel: ObservableObject {
         password: password,
         reason: .credentialsRejected
       )
-      showsMFAUnsupportedNotice = false
       errorMessage = LoginFailureMessage.text(for: APIError.credentialsRejected)
       return false
     } catch {

@@ -11,12 +11,12 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     let recommendationPage = source[start.lowerBound..<end.lowerBound]
     XCTAssertFalse(recommendationPage.contains("topShelfManager"))
     XCTAssertFalse(recommendationPage.contains("Picker("))
-    XCTAssertTrue(source.contains("section(\"主屏显示内容\")"))
+    XCTAssertTrue(source.contains("section(\"Apple TV 主屏与搜索页推荐\")"))
     let rootStart = try XCTUnwrap(source.range(of: "private var rootPage:"))
     let rootEnd = try XCTUnwrap(source.range(of: "private var displayAndPagesPage:"))
     let rootPage = source[rootStart.lowerBound..<rootEnd.lowerBound]
     XCTAssertTrue(rootPage.contains("if canConfigureTopShelf"))
-    XCTAssertTrue(rootPage.contains("\"Apple TV 主屏\""))
+    XCTAssertTrue(rootPage.contains("\"Apple TV 主屏与搜索页推荐\""))
     XCTAssertTrue(rootPage.contains("push(.topShelfSelection)"))
   }
 
@@ -534,7 +534,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
       "默认来源、搜索站点、过滤规则、新增订阅后立即搜索、试看订阅规则和搜索记录。")
     XCTAssertEqual(
       SystemSettingsNavigation.rootCategorySummary(for: .about, availability: full),
-      "APP 信息、版本更新历史、第三方软件许可、日志和高级选项。")
+      "APP 信息、首次使用引导、版本更新历史、第三方软件许可、日志和高级选项。")
 
     var minimal = SystemSettingsAvailability(
       hasCurrentAccount: true,
@@ -559,7 +559,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
       "聚焦增强显示。")
     XCTAssertEqual(
       SystemSettingsNavigation.rootCategorySummary(for: .about, availability: minimal),
-      "APP 信息、版本更新历史、第三方软件许可、日志和高级选项。")
+      "APP 信息、首次使用引导、版本更新历史、第三方软件许可、日志和高级选项。")
     XCTAssertEqual(
       SystemSettingsNavigation.rootCategorySummary(for: .searchSettings, availability: minimal),
       "新增订阅后立即搜索。")
@@ -611,10 +611,33 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertNotNil(UIImage(named: "SettingsLogoGlass"))
     XCTAssertEqual(SystemSettingsArtwork.logo, .image("SettingsLogoGlass"))
 
-    // 设置首页：只有账号那一行换成头像。
+    // 设置首页：账号显示头像；停在哪一行，就和进去以后的子页同一张图。
     XCTAssertEqual(artwork(.root, .accounts, currentAccountID: current), .account(current))
-    XCTAssertEqual(artwork(.root, .playbackSettings, currentAccountID: current), .logo)
     XCTAssertEqual(artwork(.root, nil, currentAccountID: current), .logo)
+    XCTAssertEqual(artwork(.root, .about, currentAccountID: current), .logo)
+    let categories: [(row: SystemSettingsFocus, image: String, pages: [SystemSettingsPage])] = [
+      (.topShelfRecommendation, "SettingsIconTopShelf",
+        [.topShelfSelection, .topShelfRecommendations, .topShelfExplore, .topShelfExploreSources,
+          .topShelfExploreField("sort")]),
+      (.playbackSettings, "SettingsIconPlayback", [.playback]),
+      (.playbackPreferences, "SettingsIconPlaybackPreferences", [.playbackPreferences]),
+      (.librarySettings, "SettingsIconLibrary",
+        [.librarySettings, .libraryRecognition, .mediaServers, .mediaLibraries]),
+      (.displayAndPages, "SettingsIconDisplayAndPages", [.displayAndPages, .recommendation, .exploreContent]),
+      (.detailSettings, "SettingsIconDetail", [.detail]),
+      (.searchSettings, "SettingsIconSearch",
+        [.search, .mediaSourceSelection, .siteSelection, .subtitleSiteSelection, .hardFilter, .softFilter]),
+    ]
+    for category in categories {
+      XCTAssertNotNil(UIImage(named: category.image), category.image)
+      XCTAssertEqual(artwork(.root, category.row, currentAccountID: current), .image(category.image))
+      for page in category.pages {
+        XCTAssertEqual(artwork(page, nil, currentAccountID: current), .image(category.image))
+      }
+    }
+    for page: SystemSettingsPage in [.about, .advanced, .memoryOptimization, .changelog, .licenses, .logs] {
+      XCTAssertEqual(artwork(page, nil, currentAccountID: current), .logo)
+    }
 
     // 账号页：跟着停留的账号；停在其他按钮上，或那个账号已被移除，显示当前账号。
     XCTAssertEqual(artwork(.accounts, .account(other), currentAccountID: current), .account(other))
@@ -624,13 +647,6 @@ final class SystemViewDefaultStyleTests: XCTestCase {
       XCTAssertEqual(artwork(.accounts, item, currentAccountID: current), .account(current))
     }
     XCTAssertEqual(artwork(.accounts, .addAccount, currentAccountID: nil), .logo)
-
-    XCTAssertEqual(artwork(.playbackPreferences, .audioLanguage, currentAccountID: current), .logo)
-    XCTAssertEqual(artwork(.displayAndPages, .focusEmphasis, currentAccountID: current), .logo)
-    XCTAssertEqual(artwork(.detail, .preloadTMDBDetails, currentAccountID: current), .logo)
-    XCTAssertEqual(artwork(.search, .siteSelection, currentAccountID: current), .logo)
-    XCTAssertEqual(artwork(.search, .autoSearch, currentAccountID: current), .logo)
-    XCTAssertEqual(artwork(.about, .appInfo, currentAccountID: current), .logo)
   }
 
   func testPreviewKeepsSettingsListAtOriginalLeadingPosition() throws {
@@ -786,7 +802,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertTrue(source.contains("notificationManager.show(message: message, type: .error)"))
     XCTAssertFalse(source.contains("Image(systemName: \"film.stack.fill\")"))
     XCTAssertFalse(source.contains("Text(errorMessage)"))
-    XCTAssertFalse(source.contains(".foregroundColor(.red)"))
+    XCTAssertFalse(source.contains("(.red)"), "登录失败只用通知说明")
   }
 
   func testHomeMediaHeaderPickerRowIsFocusSection() throws {
@@ -961,27 +977,17 @@ final class SystemViewDefaultStyleTests: XCTestCase {
         ["viewModel.mutationRetryMessage = nil", "dismiss()"]
       )
     )
-    XCTAssertTrue(source.contains("private struct ReorganizePreviewSheet: View"))
     XCTAssertFalse(source.contains("@FocusState private var focusedPreviewIndex: Int?"))
     XCTAssertFalse(source.contains(".focusable()"))
     XCTAssertFalse(source.contains(".focused($focusedPreviewIndex, equals: index)"))
-    XCTAssertTrue(source.contains(".buttonStyle(TextCardButtonStyle())"))
+    XCTAssertTrue(source.contains(".buttonStyle(TextCardButtonStyle(emphasizesFocus: true, isFullWidthRow: true))"))
     XCTAssertFalse(source.contains(".scaleEffect(isFocused"))
-    XCTAssertTrue(
-      source.contains(".contentMargins(.horizontal, Self.horizontalPadding, for: .scrollContent)"))
     XCTAssertFalse(source.contains(".scrollClipDisabled()"))
-    XCTAssertFalse(source.contains(".padding(20)"))
     XCTAssertTrue(source.contains("Text(\"整理预览\")"))
     XCTAssertFalse(source.contains("Label(\"整理预览\""))
     XCTAssertFalse(source.contains("Button(\"关闭\")"))
     XCTAssertFalse(source.contains("确认整理前后的文件路径"))
-    XCTAssertFalse(
-      containsTrimmedLineSequence(source, ["Text(value.formatted())", ".font("])
-    )
     XCTAssertFalse(containsTrimmedLineSequence(source, ["Text(name)", ".font("]))
-    XCTAssertFalse(
-      containsTrimmedLineSequence(source, ["Image(systemName: icon)", ".font("])
-    )
     XCTAssertFalse(
       containsTrimmedLineSequence(
         source,
@@ -989,12 +995,6 @@ final class SystemViewDefaultStyleTests: XCTestCase {
       )
     )
     XCTAssertTrue(containsTrimmedLineSequence(source, ["Text(\"整理预览\")", ".font(.title3.bold())"]))
-    XCTAssertTrue(source.contains("HStack(spacing: 16)"))
-    XCTAssertTrue(
-      containsTrimmedLineSequence(source, [".padding(14)", ".padding(.leading, 10)"])
-    )
-    XCTAssertTrue(source.contains(".padding(.top, ReadingSheetLayout.verticalPadding)"))
-    XCTAssertTrue(source.contains("width: ReadingSheetLayout.sheetWidth"))
     XCTAssertTrue(source.contains("manualTransferPreviewFileName(from: item.source)"))
     XCTAssertTrue(source.contains("title: \"开始整理\""))
     XCTAssertTrue(source.contains("loadingTitle: viewModel.isLoading ? \"加载中\" : \"整理中\""))
@@ -1055,19 +1055,13 @@ final class SystemViewDefaultStyleTests: XCTestCase {
     XCTAssertTrue(source.contains("source: viewModel.source"))
     XCTAssertTrue(source.contains("GridItem(.fixed(500), spacing: 36)"))
     XCTAssertFalse(source.contains(".padding(36)"))
-    XCTAssertTrue(source.contains(".contentMargins(.vertical, 28, for: .scrollContent)"))
     XCTAssertFalse(source.contains(".scrollClipDisabled()"))
     XCTAssertEqual(
       source.components(separatedBy: ".padding(.horizontal, 56)").count - 1,
       2
     )
     XCTAssertFalse(source.contains(".padding(.horizontal, 40)"))
-    XCTAssertTrue(
-      containsTrimmedLineSequence(
-        source,
-        [".padding(.top, 52)", "}", ".frame(width: 1148, height: 820)"]
-      )
-    )
+    XCTAssertTrue(source.contains(".sheetPanelFrame(width: 1148, height: 820)"))
     XCTAssertFalse(source.contains(".frame(width: 1120, height: 780)"))
     XCTAssertFalse(source.contains(".frame(width: 1140, height: 820)"))
     XCTAssertFalse(source.contains(".frame(width: 1200, height: 820)"))

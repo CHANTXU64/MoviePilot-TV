@@ -48,6 +48,7 @@ class ContentViewModel: ObservableObject {
   @Published var accountPermissionWarning: AccountPermissionWarning?
   @Published var trialTrackingStopped = false
   @Published var remindsServerBinding = false
+  @Published var firstUseGuide: FirstUseGuide?
   @Published private(set) var currentUser: Token?
   @Published private(set) var sessionInstanceID: UUID
   /// 根视图就要换成另一个画面。必须在重绘之前同步发出，`ScreenHold` 才截得到旧画面。
@@ -116,6 +117,8 @@ class ContentViewModel: ObservableObject {
     isPreparingStartupSession = apiService.isLoggedIn
     currentUser = apiService.currentUser
     sessionInstanceID = apiService.session.instanceID
+    selectedTab = Self.resolvedSelectedTab(
+      .home, visibleTabs: Self.visibleTabs(for: currentUser, backendVersion: apiService.backendVersion))
     updateAccountPermissionWarning(for: currentUser)
 
     versionChecks.objectWillChange
@@ -140,6 +143,17 @@ class ContentViewModel: ObservableObject {
       .sink { [weak self] _ in self?.objectWillChange.send() }
       .store(in: &cancellables)
 
+    sessionManager.$current
+      .map(\.backendVersionChanges)
+      .switchToLatest()
+      .sink { [weak self] _ in
+        guard let self else { return }
+        self.objectWillChange.send()
+        let resolved = Self.resolvedSelectedTab(self.selectedTab, visibleTabs: self.visibleTabs)
+        if self.selectedTab != resolved { self.selectedTab = resolved }
+      }
+      .store(in: &cancellables)
+
     // 单一会话权威：登录、登出、换账号、切服与权限变化都从同一原子状态发布。
     sessionManager.sessions
       .sink { [weak self] session in
@@ -160,6 +174,9 @@ class ContentViewModel: ObservableObject {
           && (self.currentUser?.user_id ?? 0) <= 0 && session.profileKey != nil
           && !self.sessionManager.manualSwitch
         let credentialChanged = self.observedCredential != session.credentialID
+        if let guide = self.firstUseGuide, sessionChanged || credentialChanged || !guide.isCurrent {
+          self.firstUseGuide = nil
+        }
         self.observedCredential = session.credentialID
         self.isLoggedIn = session.token != nil
         self.currentUser = session.currentUser
@@ -268,6 +285,34 @@ class ContentViewModel: ObservableObject {
 
   func logout() {
     sessionManager.logout()
+  }
+
+  var canOpenGuide: Bool {
+    !isPreparingStartupSession && !isOpeningTopShelf && !sessionManager.awaitsLaunchSelection
+      && !sessionManager.manualSwitch && accountForm == nil && FirstUseGuide.available(apiService)
+  }
+
+  var offersFirstUseGuide: Bool {
+    sessionManager.retainsAccounts
+      && !FirstUseGuide.isCompleted(in: sessionManager.store.defaults)
+      && canOpenGuide && topShelfRoute == nil
+  }
+
+  /// 首次自动引导待弹出或正在进行时，暂缓挂载底层各 Tab，避免选好常用服务器前首页先拉一轮全部服务器。
+  /// 手动从设置重开引导时不卸载底层设置页。
+  var defersHomeForFirstUseGuide: Bool {
+    offersFirstUseGuide || firstUseGuide?.automatic == true
+  }
+
+  func openGuide(automatic: Bool) {
+    guard firstUseGuide == nil, canOpenGuide, !automatic || offersFirstUseGuide else { return }
+    firstUseGuide = FirstUseGuide(api: apiService, automatic: automatic, versionChecks: versionChecks)
+  }
+
+  func acknowledgeGuideNotices(_ guide: FirstUseGuide) {
+    guard guide === firstUseGuide, guide.isCurrent, guide.step == .account || guide.step == .done else { return }
+    if let warning = accountPermissionWarning { acknowledgeAccountPermissionWarning(warning) }
+    remindsServerBinding = false
   }
 
   /// 没绑定也能播放和保存进度，只是 MP 会把进度记到同名用户、配置里的用户或管理员名下。
@@ -678,12 +723,14 @@ class ContentViewModel: ObservableObject {
   }
 
   var visibleTabs: [Tab] {
-    Self.visibleTabs(for: currentUser)
+    Self.visibleTabs(for: currentUser, backendVersion: apiService.backendVersion)
   }
 
-  static func visibleTabs(for token: Token?) -> [Tab] {
-    let access = AccessPolicy(user: token, version: .unknown)
-    var tabs: [Tab] = access.canSearch ? [.search, .home] : [.home]
+  static func visibleTabs(for token: Token?, backendVersion: BackendVersion = .unknown) -> [Tab] {
+    let access = AccessPolicy(user: token, version: backendVersion)
+    var tabs: [Tab] = []
+    if access.canSearch { tabs.append(.search) }
+    if access.canShowLibraryTab { tabs.append(.home) }
     if access.canViewSubscriptions { tabs.append(.subscriptions) }
     if access.canRecommend { tabs.append(.recommend) }
     if access.canExplore { tabs.append(.explore) }
@@ -693,7 +740,9 @@ class ContentViewModel: ObservableObject {
   }
 
   static func resolvedSelectedTab(_ selectedTab: Tab, visibleTabs: [Tab]) -> Tab {
-    visibleTabs.contains(selectedTab) ? selectedTab : .home
+    if visibleTabs.contains(selectedTab) { return selectedTab }
+    let fallbackOrder: [Tab] = [.home, .recommend, .explore, .subscriptions, .status, .search, .system]
+    return fallbackOrder.first(where: visibleTabs.contains) ?? .system
   }
 
   func prepareStartupIfNeeded() async {
@@ -919,6 +968,11 @@ struct AccountPermissionWarning: Identifiable, Equatable {
   let message: String
   let missingPermissions: [UserPermissionKey]
 
+  var guideMessage: String {
+    let names = missingPermissions.map(\.displayName).joined(separator: "、")
+    return "当前账号缺少\(names)权限，需要时请联系 MoviePilot 管理员。"
+  }
+
   static func warning(
     for token: Token,
     profileIdentity: String? = nil
@@ -933,7 +987,7 @@ struct AccountPermissionWarning: Identifiable, Equatable {
       id:
         "account-permission-\(warningIdentity)-\(missingPermissions.map(\.rawValue).joined(separator: "-"))",
       title: "账号权限不足",
-      message: "当前账号缺少\(missingText)权限。部分入口会隐藏，页面布局或焦点可能不完整。你可以继续使用其他功能。",
+      message: "当前账号缺少\(missingText)权限，部分入口会隐藏。如有需要，请联系 MoviePilot 管理员开通。",
       missingPermissions: missingPermissions
     )
   }
@@ -953,6 +1007,8 @@ private extension UserPermissionKey {
       return "资源与字幕搜索"
     case .subscribe:
       return "订阅"
+    case .library:
+      return "媒体库与播放"
     case .manage:
       return "管理"
     }

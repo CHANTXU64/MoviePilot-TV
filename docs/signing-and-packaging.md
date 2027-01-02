@@ -12,7 +12,7 @@
 
 ## YouTube 预告片构建选项
 
-`MPTV_YOUTUBE_IN_APP` 决定是否编入 YouTube 预告片解析器和「预告片强制跳转 YouTube」开关。关闭时仍可用 YouTube App 打开链接，本地预告片和花絮的播放方式不变。
+`MPTV_YOUTUBE_IN_APP` 决定是否编入 YouTube 预告片解析器和「用 YouTube App 看预告片」开关。关闭时仍可用 YouTube App 打开链接，本地预告片和花絮的播放方式不变。
 
 | 构建方式 | 默认值 |
 | --- | --- |

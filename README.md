@@ -2,7 +2,7 @@
 
 <p align="center">
   <a href="https://github.com/CHANTXU64/MoviePilot-TV/releases"><img src="https://img.shields.io/badge/Release-v0.101.0-blue?style=flat-square" alt="release"></a>
-  <a href="https://github.com/jxxghp/MoviePilot"><img src="https://img.shields.io/badge/MoviePilot-v3.4.1-darkviolet?style=flat-square" alt="MoviePilot Backend Version"></a>
+  <a href="https://github.com/jxxghp/MoviePilot"><img src="https://img.shields.io/badge/MoviePilot-v3.4.2-darkviolet?style=flat-square" alt="MoviePilot Backend Version"></a>
   <img src="https://img.shields.io/badge/platform-tvOS_18%2B-lightgrey.svg" alt="Platform">
   <a href="#协议声明"><img src="https://img.shields.io/badge/license-CC0--1.0_%2B_MPL--2.0-blue.svg?style=flat-square" alt="License: CC0-1.0 + MPL-2.0"></a>
 </p>
@@ -37,8 +37,9 @@
 ## ⚠️ 兼容性与已知问题
 
 - **tvOS 版本**: 支持 **tvOS 18.4+**。本项目主要在 **tvOS 26.0+** 环境下开发，建议使用最新的 tvOS 系统获得最佳体验。
-- **MoviePilot 版本**: 最低兼容 MoviePilot **v2.15.6**，本分支已适配到 **v3.4.1**。具体版本请查阅[已验证的兼容版本](docs/backend-version-records.json)。
+- **MoviePilot 版本**: 最低兼容 MoviePilot **v2.15.6**，本分支已适配到 **v3.4.2**。具体版本请查阅[已验证的兼容版本](docs/backend-version-records.json)。
 - **MoviePilot Lite**　已适配 **v3.4.0**。按原有方式登录，设置页会显示 `Lite v3.4.0`。可使用已配置的外部媒体服务器。Lite 不提供内置本地媒体库和 AI 重新整理。
+- **首次使用引导**　首次打开（包括新安装和从旧版本升级）并登录后，会引导选择常用的媒体服务器、蓝光原盘查找入口和默认详情页。点「保存设置」后生效，也可以直接跳过，之后不再自动弹出。以后可以从「设置 → 关于 → 首次使用引导」重新打开。
 - **更新提醒**　如果当前连接的 MoviePilot 与这版 TV 已确认不兼容，且有新版 TV 可下载，App 会提醒你在原安装渠道查看更新。若新版也已确认不兼容，App 不会推荐它。点「知道了」可以继续使用。仅超出已验证范围时，可在设置页查看兼容风险。
 - **筛选媒体服务器**　在「设置 → 媒体库 → 媒体服务器」里选这台 Apple TV 要用的服务器。从「全部启用」开始，只排除手动关闭的服务器，其他账号可见的服务器和以后新增的服务器仍会启用。只用一两台时，可以先点「全部关闭」，再打开常用的几台，以后新增的服务器默认关闭。同一台 Apple TV 上连接同一个 MoviePilot 的账号共用这份选择，每个账号仍只能访问自己有权限的内容。筛选只在本机生效，不改动 MoviePilot 配置。手动选择后，最近添加、继续观看、媒体库、收藏和播放查找只使用所选服务器。多选时，收藏按页分服务器显示。
 - **应用内播放**: 需要先在 MoviePilot 中配置好媒体服务器，其中 Emby 服务器要能被 Apple TV 访问到。管理员账号播放 Emby 需要 MoviePilot **v3.2.6 或更高版本**，播放 Plex 或使用普通账号播放需要 **v3.3.2 或更高版本**。
@@ -54,7 +55,6 @@
 
 在「设置 → 播放」中调整，下一次载入影片时生效。
 
-- **单集试看**　在 MoviePilot 安装并启用[「边下边播」插件](https://github.com/CHANTXU64/MoviePilot-Plugins)后，管理员自己发起的 qBittorrent 单集试看可在下载期间提前播放。插件从 0.1.12 起支持季包中只选一个视频文件。下载速度和分片进度满足条件时，集卡片会显示播放图标，按确认键或播放键即可开始。多选文件或无法校验时继续等入库。
 - **网络预读**默认自动，也适用于边下边播。远程看影片时，如果网速偶尔变慢，可以试试约 1、5 或 10 分钟，也可以选「尽可能多」。播放器会边播边读，实际预读时长受网速、码率和可用空间限制。软件播放还受内存限制，高码率影片即使选了 10 分钟，也可能只预读几秒。预读越多，越可能用掉额外流量和临时空间。HLS 点播和直播都不受此设置影响。系统直接播放 HLS 时，缓冲由系统管理。
 - **快速起播和续播**在「设置 → 关于 → 高级」中，默认开启。播放器会尝试提前结束缓冲，并缩小续播时的首次视频请求。部分服务器会因此多一次请求，感觉变慢或容易卡顿时可以关掉。
 - **超分辨率**默认关闭，需要 tvOS 26 或更高版本。开启后会自动将适合的 SDR 影片放大到电视分辨率，无需为不同清晰度分别设置。
@@ -70,6 +70,12 @@
 播放时，倍速菜单会根据当前播放方式调整。原生播放最高支持 2 倍速，软件播放路径还可选 2.5 和 3 倍速。
 
 正在使用 Anime4K 时，可以在播放器的「… → Anime4K」里切换处理方式和模型大小。菜单会立即勾选新选项，暂停时也可以改回原来的选择，恢复播放后才能看到画面效果。设备自动降档后，菜单会显示实际使用的档位。中断后重试同一文件会保留本次选择，换集、换版本或退出后恢复全局设置。
+
+### 边下边播
+
+在 MoviePilot 安装并启用[「边下边播」插件](https://github.com/CHANTXU64/MoviePilot-Plugins)后，管理员自己发起的 qBittorrent 单集试看可在下载期间提前播放。可在「设置 → 播放 → 边下边播」查看插件状态和配置提示。
+
+插件 0.1.12 支持在季包中只选一集，0.1.13 起还可向自己的原任务追加一集，电视按这一集显示进度。下载跟得上时，集卡片会显示播放图标，按确认键或播放键即可开始。无法核对唯一新增文件时继续等入库。
 
 ### 蓝光文件夹（BDMV）
 
@@ -103,7 +109,7 @@ Plex 等媒体库可能没有收录原盘。有媒体库通过 MoviePilot 中转
 
 YouTube 预告片沿用账号的字幕模式、首选字幕语言和默认文本样式。默认优先显示简体中文，找不到匹配字幕时会尝试 YouTube 提供的自动翻译，翻译不可用时回退到原文。有字幕时，可以用底部的字幕按钮开关字幕，在「…」里调整字幕延迟。应用内字幕不可用时会尝试使用片源自带的字幕，系统直接显示的字幕无法调整延迟。没有可用字幕时，视频仍可播放。
 
-想直接打开 YouTube App，可在「设置 → 关于 → 高级」开启「预告片强制跳转 YouTube」。这个开关默认关闭，不影响本地预告片和花絮。普通 Xcode Release 构建默认直接打开 YouTube App，不显示这个开关。
+想直接打开 YouTube App，可在「设置 → 关于 → 高级」开启「用 YouTube App 看预告片」。这个开关默认关闭，不影响本地预告片和花絮。普通 Xcode Release 构建默认直接打开 YouTube App，不显示这个开关。
 
 - Emby 直连和 Jellyfin 可提供本地预告片和 YouTube 链接。Plex 可提供本地预告片。找不到本地和 YouTube 预告片时，有幕后制作、特辑或访谈的作品会显示「花絮」。Plex Pass 的授权在线花絮不在支持范围内。
 - Jellyfin 和 Plex 的预告片需要 MoviePilot 管理员账号能读取服务器配置，且 Apple TV 能直连该服务器。开启「只使用 MoviePilot 播放」时不直连查询。

@@ -515,6 +515,8 @@ struct SubscribeSeasonContentView: View {
       ratingText: (season.vote_average ?? 0) > 0
         ? String(format: "%.1f", season.vote_average!) : nil,
       bottomLeftText: bottomLeft,
+      // 和「已订阅」一起放不下时不写集数。
+      bottomLeftShorterTexts: statusText.map { [$0] } ?? [],
       bottomLeftSecondaryText: panel.subscriptionBadge,
       source: nil,
       showBadges: showBadges,

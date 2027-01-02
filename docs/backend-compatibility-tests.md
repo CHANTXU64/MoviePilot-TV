@@ -85,7 +85,7 @@ GitHub CI 没有真实后端账号，`ci.yml` 通过标准入口显式跳过只�
 
 这组测试不会新增订阅、删除订阅、添加下载、暂停/恢复下载、重置订阅、触发订阅搜索或执行整理任务。可选的 `MOVIEPILOT_COMPAT_METADATA_QUERY` / `MOVIEPILOT_COMPAT_METADATA_QUERIES` 只用于媒体元数据搜索和详情读取；人物搜索使用独立的 `MOVIEPILOT_COMPAT_PERSON_QUERY` / `MOVIEPILOT_COMPAT_PERSON_QUERIES`，未配置时默认查询“易中天”，避免拿媒体标题作为人物搜索词。如果媒体搜索结果包含合集，还会继续读取合集详情。也可以用 `MOVIEPILOT_COMPAT_COLLECTION_ID` / `MOVIEPILOT_COMPAT_COLLECTION_IDS` 直接指定合集 ID。
 
-默认还会检查标题识别、TMDB ID 识别、整理历史读取、整理预览和订阅状态读取，以覆盖 TV 端现有后台能力。整理预览只读取最近一条已有整理历史，经 `ReorganizeViewModel` 的生产表单组装入口，以 `preview=true` 调用 `/transfer/manual?background=false`，并校验可选媒体来源/ID 成对省略、请求不返回 422、预览 envelope、汇总计数以及每个条目的 `success` 值；该检查不执行文件写入或后台整理任务。若要额外检查资源搜索兼容性，可配置 `MOVIEPILOT_COMPAT_RESOURCE_QUERY` / `MOVIEPILOT_COMPAT_RESOURCE_QUERIES` 或 `MOVIEPILOT_COMPAT_RESOURCE_MEDIA_ID` / `MOVIEPILOT_COMPAT_RESOURCE_MEDIA_IDS`；每个显式配置的查询都必须解码出至少一条结果，否则测试失败，不再允许用开关把空结果算作通过。这只会搜索和解码，不会添加下载。`MOVIEPILOT_COMPAT_TEST_RESOURCE_SEARCH_STREAMS=true` 会额外检查资源搜索 SSE 流式接口及至少一条资源项，耗时更长，默认关闭。若要检查分季已入库状态，可设置 `MOVIEPILOT_COMPAT_CHECK_SEASON_AVAILABILITY=true`；该检查只读取媒体服务器状态，不会创建订阅。
+默认还会检查标题识别、TMDB ID 识别、整理历史读取、整理预览和订阅状态读取，以覆盖 TV 端现有后台能力。整理预览只读取最近一条已有整理历史，经 `ReorganizeViewModel` 的生产表单组装入口，以 `preview=true` 调用 `/transfer/manual?background=false`，并校验可选媒体来源/ID 成对省略、请求不返回 422、预览 envelope、汇总计数以及每个条目的 `success` 值；该检查不执行文件写入或后台整理任务。若要额外检查资源搜索兼容性，可配置 `MOVIEPILOT_COMPAT_RESOURCE_QUERY` / `MOVIEPILOT_COMPAT_RESOURCE_QUERIES` 或 `MOVIEPILOT_COMPAT_RESOURCE_MEDIA_ID` / `MOVIEPILOT_COMPAT_RESOURCE_MEDIA_IDS`；每个显式配置的查询都必须解码出至少一条结果，否则测试失败，不再允许用开关把空结果算作通过。这只会搜索和解码，不会添加下载。`MOVIEPILOT_COMPAT_TEST_RESOURCE_SEARCH_STREAMS=true` 会额外检查资源搜索 SSE 流式接口及至少一条资源项，耗时更长，默认关闭。若要检查分季已入库状态，可设置 `MOVIEPILOT_COMPAT_CHECK_SEASON_AVAILABILITY=true`；该检查只读取媒体服务器状态，不会创建订阅。MoviePilot v3.4.2 起分季缺失接口要求「媒体库与播放」权限，没有这项权限的账号会在请求前跳过。
 
 MoviePilot v3.0.4 媒体业务只读巡检还会覆盖：
 
@@ -131,12 +131,14 @@ v3.1.2-1 及以上使用 `manual_paging`（布尔）、`page`（整数）和 `so
 
 `MOVIEPILOT_COMPAT_ADDITIONAL_PASSWORDS` 与额外用户名按顺序对应；本地确实共用密码时可以留空，测试会回退使用 `MOVIEPILOT_COMPAT_PASSWORD`。如果某个密码本身包含逗号，在同一行中把该逗号写成 `\,`，例如 `first-password,pa\,ssword` 会解析为两个密码 `first-password` 和 `pa,ssword`。模板文件中应填写自己的测试账号用户名和密码，不要复用示例值。
 
-四个单权限账号不要放进 `MOVIEPILOT_COMPAT_ADDITIONAL_USERNAMES`。它们使用下面的专用配置，只运行 `BackendCompatibilityPermissionBehaviorTests`，不会参加只读巡检或副作用套件；即使用户名误留在 `MOVIEPILOT_COMPAT_ADDITIONAL_USERNAMES` 中，也会从普通兼容矩阵里排除。该套件除了校验 token 和 Tab，还会分别通过发现分页、搜索站点、订阅页读取和整理配置的生产 ViewModel 验证唯一权限确实可用：
+单权限账号不要放进 `MOVIEPILOT_COMPAT_ADDITIONAL_USERNAMES`。它们使用下面的专用配置，只运行 `BackendCompatibilityPermissionBehaviorTests`，不会参加只读巡检或副作用套件；即使用户名误留在 `MOVIEPILOT_COMPAT_ADDITIONAL_USERNAMES` 中，也会从普通兼容矩阵里排除。该套件除了校验 token 和 Tab，还会分别通过发现分页、搜索站点、订阅页读取、整理配置和媒体库页的生产 ViewModel 验证唯一权限确实可用：
 
 ```sh
 MOVIEPILOT_COMPAT_PERMISSION_BEHAVIOR_ACCOUNTS=test_discovery=discovery,test_search=search,test_subscribe=subscribe,test_manage=manage
 MOVIEPILOT_COMPAT_PERMISSION_PASSWORDS=discovery-password,search-password,subscribe-password,manage-password
 ```
+
+MoviePilot v3.4.2 新增独立的「媒体库与播放」权限，升级时会给当时已有的账号自动打开。升级后要在 MoviePilot 的用户管理里给上面四个账号关掉它，否则它们不再是单权限账号，用例会失败。v3.4.2 及以上可以另建一个只开「媒体库与播放」的账号，在账号列表末尾加上 `test_library=library`，密码也按同样顺序补在末尾；更早版本不要配置这一项。
 
 `MOVIEPILOT_COMPAT_PERMISSION_PASSWORDS` 按 `MOVIEPILOT_COMPAT_PERMISSION_BEHAVIOR_ACCOUNTS` 的顺序对应；留空项会回退使用 `MOVIEPILOT_COMPAT_PASSWORD`。只想验证权限行为时，直接跑这一小组即可：
 

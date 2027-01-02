@@ -286,17 +286,12 @@ final class AppChangelogTests: XCTestCase {
     let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
     defer { defaults.removePersistentDomain(forName: suiteName) }
 
-    let firstNotice = try XCTUnwrap(
-      AppChangelog.pendingUpdate(appVersion: "v0.3.7", defaults: defaults)
-    )
-    XCTAssertEqual(firstNotice.version, "v0.3.7")
-
-    AppChangelog.markPresented(firstNotice, defaults: defaults)
+    XCTAssertNil(AppChangelog.pendingUpdate(appVersion: "v0.3.7", defaults: defaults), "新安装的没有更新过")
     XCTAssertNil(AppChangelog.pendingUpdate(appVersion: "v0.3.7", defaults: defaults))
-    XCTAssertEqual(
-      AppChangelog.pendingUpdate(appVersion: "v0.3.8", defaults: defaults)?.version,
-      "v0.3.8"
-    )
+    let notice = try XCTUnwrap(AppChangelog.pendingUpdate(appVersion: "v0.3.8", defaults: defaults))
+    XCTAssertEqual(notice.version, "v0.3.8")
+    AppChangelog.markPresented(notice, defaults: defaults)
+    XCTAssertNil(AppChangelog.pendingUpdate(appVersion: "v0.3.8", defaults: defaults))
 
     defaults.set("v0.3.9", forKey: AppChangelog.presentedVersionKey)
     XCTAssertNil(AppChangelog.pendingUpdate(appVersion: "v0.3.9", defaults: defaults))

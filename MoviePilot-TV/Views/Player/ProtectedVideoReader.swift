@@ -221,6 +221,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
   private static let startupRangeBytes: Int64 = 32 << 20
   // 与 AetherEngine 的 resumedHeadFetchBytes 一致。自定义 IOReader 自行发送 Range。
   private static let resumedHeadBytes = 4 << 20
+  private static let trialRangeBytes: Int64 = MPStorageTransfer.Video.maximumLength
   private var closed = false
   // 请求耗时在续期、重连或取消后仍会送达。只留计量信息，不延长任务及其认证头的生命周期。
   private struct RequestTrace {
@@ -494,7 +495,12 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
     // 首次探测的重定向和凭据续期沿用同一范围。拿到文件长度后，回到开头也按正常播放读取。
     let bounded = source.strmPolicy != nil && !receivedData && recovery.attempts > 0 ? !boundsInitialFetch : boundsInitialFetch
     let range: String
-    if bounded && position == 0 && length == nil {
+    if let trialLength = source.trialLength {
+      guard position < trialLength else { return nil }
+      // 插件单次最多返回 4 MiB。显式限定区间，避免代理或暂停留下开放式连接。
+      let last = min(position + Self.trialRangeBytes, trialLength) - 1
+      range = "bytes=\(position)-\(last)"
+    } else if bounded && position == 0 && length == nil {
       range = "bytes=0-\(Self.resumedHeadBytes - 1)"
     } else if openingSTRM != nil, recovery.canRetryStartup, let length, length - position > Self.startupRangeBytes {
       // 解封装器跳过大附件后，按引擎的 32 MiB 窗口取首段；重连和正常播放沿用开放范围。
@@ -872,7 +878,8 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
       switch http.statusCode {
       case 206:
         guard let (last, total) = validatedRange(http, startingAt: position),
-          source.trialLength == nil || (http.expectedContentLength == last - position + 1
+          source.trialLength == nil || (last < min(position + Self.trialRangeBytes, total)
+            && http.expectedContentLength == last - position + 1
             && (http.value(forHTTPHeaderField: "Content-Encoding") ?? "identity").lowercased() == "identity")
         else { fail(.sourceFabricatesRanges); return false }
         guard acceptsFileSize(total) else { return false }
@@ -955,7 +962,7 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
       if let check = rangeCheck, check.probe == nil, source.window?.isComplete == true {
         finishRangeCheck(total: length)
       }
-      if !suspended, buffer.count >= 4 << 20 {
+      if source.trialLength == nil, !suspended, buffer.count >= 4 << 20 {
         suspended = true
         dataTask.suspend()
       }

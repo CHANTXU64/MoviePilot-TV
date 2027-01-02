@@ -45,8 +45,12 @@ nonisolated struct MediaServerBindingEntry: Decodable, Sendable {
 /// 接口方法只描述业务操作和认证方式；凭据选择、跳转、重登和重发由请求通道统一处理。
 extension APIService {
   var playbackAvailability: InAppPlaybackAvailability {
-    InAppPlaybackAvailability(
-      canRequestSuperUserEndpoints: canRequestSuperUserEndpoints, backendVersion: backendVersion)
+    let policy = accessPolicy
+    return InAppPlaybackAvailability(
+      canRequestSuperUserEndpoints: canRequestSuperUserEndpoints,
+      backendVersion: backendVersion,
+      allowsLibraryAccess: policy.canAccessLibraryForReading,
+      isLibraryPermissionDenied: policy.isLibraryPermissionDenied)
   }
 
   func usesMediaServer(_ name: String) -> Bool {
@@ -202,8 +206,10 @@ extension APIService {
 
   /// 保留所有同服记录。连接确认服务器身份后才能判断重名时有没有可沿用的个人绑定。
   func fetchMediaServerBindings() async throws -> [MediaServerBindingEntry] {
-    let data = try await bearerRequest(
-      endpoint: "/mediaserver/account-bindings", timeoutInterval: MediaServerHTTP.quickTimeout)
+    let data = try await bearerRequest(timeoutInterval: MediaServerHTTP.quickTimeout) {
+      guard self.accessPolicy.canAccessLibraryForReading else { throw CancellationError() }
+      return "/mediaserver/account-bindings"
+    }
     let entries = try await decodeOrUnwrap([LossyDecodable<MediaServerBindingEntry>].self, from: data)
     return try LossyDecodable.validValues(entries)
   }
@@ -231,7 +237,7 @@ extension APIService {
   func fetchMediaServerPlaying(server: String, count: Int) async throws -> [MediaServerPlayItem] {
     let requestedAt = ContinuousClock.now
     let data = try await bearerRequest {
-      guard self.usesMediaServer(server) else { throw CancellationError() }
+      guard self.accessPolicy.canAccessLibraryForReading, self.usesMediaServer(server) else { throw CancellationError() }
       return try self.buildEndpoint(path: "/mediaserver/playing", params: ["server": server, "count": String(count)])
     }
     let rows = try await decodeOrUnwrap([MediaServerPlayItem].self, from: data)
@@ -352,6 +358,7 @@ extension APIService {
   ///   v3.2.6 起 `data.item.server` 是条目所属服务器的配置名称，与 ID 取自同一条记录；更早的版本或旧缓存没有这个键，
   ///   这时配置多台服务器需要调用方逐台确认归属。服务器名称只是候选，不代替逐台查找。
   func fetchMediaServerItemRef(media: MediaInfo, sourceSeason: Int? = nil) async throws -> MediaServerItemRef? {
+    guard accessPolicy.canCheckLibraryExists else { return nil }
     let spec = backendEndpoints.mediaServerExistsEndpoint(identity: media.identity, media: media)
     var params = spec.params
     if let sourceSeason { params["season"] = String(sourceSeason) }
@@ -368,6 +375,7 @@ extension APIService {
     let identity = media.identity
     var endpoints = backendEndpoints
     let data = try await bearerRequest {
+      guard self.accessPolicy.canCheckLibraryExists else { throw CancellationError() }
       endpoints = backendEndpoints
       let spec = endpoints.mediaServerExistsEndpoint(identity: identity, media: media)
       var params = spec.params
@@ -406,7 +414,8 @@ extension APIService {
     let scopedServer = supportsNamedPlayLink ? server : nil
     let selection = accountData.mediaServerSelection
     let data = try await bearerRequest {
-      guard selection == self.accountData.mediaServerSelection, server.map(self.usesMediaServer) != false,
+      guard self.accessPolicy.canAccessLibraryForReading,
+        selection == self.accountData.mediaServerSelection, server.map(self.usesMediaServer) != false,
         scopedServer == nil || self.supportsNamedPlayLink else { throw CancellationError() }
       return try self.buildEndpoint(path: "/mediaserver/play/\(encoded)", params: ["server": scopedServer])
     }
@@ -475,6 +484,7 @@ extension APIService {
     appendPercentEncodedQueryParams(to: &parts, params: ["server": server.name])
     guard let endpoint = parts.string else { throw APIError.invalidURL }
     let data = try await bearerRequest(semantics: .freshRead, timeoutInterval: timeout) {
+      guard self.accessPolicy.canAccessLibraryForReading else { throw CancellationError() }
       try validate()
       return endpoint
     }

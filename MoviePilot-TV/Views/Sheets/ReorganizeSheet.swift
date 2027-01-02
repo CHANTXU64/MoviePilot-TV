@@ -8,6 +8,16 @@ nonisolated func manualTransferPreviewFileName(from path: String?) -> String? {
   return normalized.split(separator: "/").last.map(String.init)
 }
 
+/// 文件所在的目录，按原样保留分隔符；路径里没有目录时返回 nil。
+nonisolated func manualTransferPreviewDirectory(from path: String?) -> String? {
+  let separators = CharacterSet(charactersIn: "/\\")
+  guard var path = path?.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+  while path.count > 1, path.unicodeScalars.last.map(separators.contains) == true { path.removeLast() }
+  guard let slash = path.rangeOfCharacter(from: separators, options: .backwards),
+    slash.upperBound < path.endIndex else { return nil }
+  return slash.lowerBound == path.startIndex ? String(path[slash]) : String(path[..<slash.lowerBound])
+}
+
 /// 重新整理面板：一打开就是三栏大面板，和编辑订阅一致。
 ///
 /// 左栏是要整理的记录（单条是文件名、识别结果和整理状态；多条是记录数量与成功失败数），
@@ -655,83 +665,43 @@ enum ReorganizeSettingField: Hashable, CaseIterable {
 
 }
 
-private struct ReorganizePreviewSheet: View {
+/// 翻回第一条时，系统滚到看得见它就停，标题会贴着面板顶边。停下的位置离顶部不远时直接回到最上面，
+/// 焦点所在的那条仍在屏内。
+private nonisolated struct ReorganizePreviewTop: ScrollTargetBehavior {
+  func updateTarget(_ target: inout ScrollTarget, context: TargetContext) {
+    if target.rect.minY < 120 { target.rect.origin.y = 0 }
+  }
+}
+
+struct ReorganizePreviewSheet: View {
   let preview: ManualTransferPreviewData
   @State private var detail: ManualTransferPreviewItem?
 
-  /// 与统一阅读 Sheet 同规格：1500×900，左右边距 72、顶部 64，标题 `.title3` 加粗。
-  /// 列表卡片的左右边距放在滚动内容上，卡片与标题对齐，聚焦放大时也不会被裁掉。
-  private static let horizontalPadding = ReadingSheetLayout.horizontalPadding
-
+  /// 与统一阅读 Sheet 同规格：1500×900，内边距 72/64，标题 `.title3` 加粗。
+  /// 标题和统计跟着列表一起滚，上下边距也在滚动内容里，往下翻时整个面板都用来显示列表。
   var body: some View {
-    VStack(alignment: .leading, spacing: 24) {
-      Text("整理预览")
-        .font(.title3.bold())
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, Self.horizontalPadding)
-
-      HStack(spacing: 12) {
-        summaryCard(
-          title: "全部",
-          value: preview.summary.total,
-          icon: AppSymbol.allItems,
-          color: .blue
-        )
-        summaryCard(
-          title: "可整理",
-          value: preview.summary.success,
-          icon: AppSymbol.success,
-          color: .green
-        )
-        let skipped = preview.items.filter { $0.overwrite_skipped == true }.count
-        if skipped > 0 {
-          summaryCard(title: "将跳过", value: skipped, icon: AppSymbol.info, color: .orange)
-        }
-        summaryCard(
-          title: "失败",
-          value: preview.summary.failed,
-          icon: AppSymbol.failure,
-          color: .red
-        )
-      }
-      .padding(.horizontal, Self.horizontalPadding)
-
-      if let message = preview.message, !message.isEmpty {
-        Label(message, systemImage: AppSymbol.info)
-          .font(.body)
-          .foregroundStyle(.secondary)
-          .frame(maxWidth: .infinity, alignment: .leading)
-          .padding(.horizontal, Self.horizontalPadding)
-      }
-
-      if preview.items.isEmpty {
-        EmptyDataView(title: "暂无预览结果")
-          .frame(maxWidth: .infinity, maxHeight: .infinity)
-      } else {
-        ScrollView {
-          LazyVStack(spacing: 16) {
-            ForEach(Array(preview.items.enumerated()), id: \.offset) { _, item in
-              Button {
-                detail = item
-              } label: {
-                previewRow(item)
-              }
-              .buttonStyle(TextCardButtonStyle())
-            }
+    ScrollView {
+      LazyVStack(alignment: .leading, spacing: 16) {
+        header
+          .padding(.bottom, 12)
+        ForEach(Array(preview.items.enumerated()), id: \.offset) { _, item in
+          Button {
+            detail = item
+          } label: {
+            previewRow(item)
           }
+          .buttonStyle(TextCardButtonStyle(emphasizesFocus: true, isFullWidthRow: true))
         }
-        .contentMargins(.horizontal, Self.horizontalPadding, for: .scrollContent)
-        .contentMargins(.top, 4, for: .scrollContent)
-        .contentMargins(.bottom, ReadingSheetLayout.verticalPadding, for: .scrollContent)
-        .focusSection()
       }
+      .padding(.horizontal, ReadingSheetLayout.horizontalPadding)
+      .padding(.vertical, ReadingSheetLayout.verticalPadding)
     }
-    .padding(.top, ReadingSheetLayout.verticalPadding)
-    .frame(
-      width: ReadingSheetLayout.sheetWidth,
-      height: ReadingSheetLayout.sheetHeight,
-      alignment: .topLeading
-    )
+    .scrollTargetBehavior(ReorganizePreviewTop())
+    .focusSection()
+    .overlay {
+      if preview.items.isEmpty { EmptyDataView(title: "暂无预览结果") }
+    }
+    .sheetPanelFrame(width: ReadingSheetLayout.sheetWidth, height: ReadingSheetLayout.sheetHeight)
     .sheet(isPresented: Binding(get: { detail != nil }, set: { if !$0 { detail = nil } })) {
       if let detail {
         ReadingSheet(title: "整理预览详情", blocks: detail.readingBlocks)
@@ -739,73 +709,83 @@ private struct ReorganizePreviewSheet: View {
     }
   }
 
-  private func summaryCard(
-    title: String,
-    value: Int,
-    icon: String,
-    color: Color
-  ) -> some View {
-    HStack(spacing: 16) {
-      // 图标与小标签同字号。
-      Image(systemName: icon)
+  private var header: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      Text("整理预览")
+        .font(.title3.bold())
+      summary
         .font(.caption)
-        .foregroundStyle(color)
-      VStack(alignment: .leading, spacing: 1) {
-        Text(title)
+        .foregroundStyle(.secondary)
+        .monospacedDigit()
+      if let message = preview.message, !message.isEmpty {
+        // 再高的话，翻回第一条时标题露不出来，见 `ReorganizePreviewTop`。每个文件的完整原因在详情里，
+        // 没有条目时没有详情可看，全部写出来。
+        Text(message)
           .font(.caption)
           .foregroundStyle(.secondary)
-        Text(value.formatted())
+          .lineLimit(preview.items.isEmpty ? nil : 3)
       }
-      Spacer()
     }
-    .padding(14)
-    .padding(.leading, 10)
-    .frame(maxWidth: .infinity)
-    .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 16))
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .accessibilityElement(children: .combine)
   }
 
+  /// 「共 12 个 · 可整理 11 · 将跳过 2 · 失败 1」，没有跳过或失败时不写。
+  private var summary: Text {
+    let skipped = preview.items.count { $0.overwrite_skipped == true }
+    let failed = preview.summary.failed
+    var text = Text(verbatim: "共 \(preview.summary.total) 个 · 可整理 \(preview.summary.success)")
+    if skipped > 0 {
+      text = Text("\(text) · \(Text(verbatim: "将跳过 \(skipped)").foregroundStyle(.orange))")
+    }
+    if failed > 0 {
+      text = Text("\(text) · \(Text(verbatim: "失败 \(failed)").foregroundStyle(.red))")
+    }
+    return text
+  }
+
+  /// 左边是原文件，右边是整理后的文件，都只写文件名和所在目录；完整路径在详情里。
   private func previewRow(_ item: ManualTransferPreviewItem) -> some View {
-    HStack(spacing: 20) {
-      pathCard(
-        title: "整理前",
+    let isSkipped = item.overwrite_skipped == true
+    return HStack(alignment: .firstTextBaseline, spacing: 20) {
+      fileColumn(
         name: manualTransferPreviewFileName(from: item.source) ?? item.title ?? "未知文件",
-        path: item.source ?? "未提供来源路径"
+        directory: manualTransferPreviewDirectory(from: item.source)
       )
 
       Image(systemName: AppSymbol.arrowRight)
         .foregroundStyle(item.previewTint ?? .secondary)
+        .accessibilityLabel(isSkipped ? "将跳过" : item.success ? "整理后" : "无法整理")
 
-      pathCard(
-        title: item.overwrite_skipped == true ? "将跳过" : (item.success ? "整理后" : "无法整理"),
+      fileColumn(
         name: manualTransferPreviewFileName(from: item.target)
-          ?? (item.success == false ? "无法生成目标文件" : item.title ?? "未生成目标文件"),
-        path: item.target ?? "未生成目标路径",
+          ?? (item.success ? item.title ?? "未生成目标文件" : "无法生成目标文件"),
+        directory: manualTransferPreviewDirectory(from: item.target) ?? item.target_dir,
         tint: item.previewTint,
-        message: item.overwrite_skipped == true ? "按覆盖规则跳过已有文件" : item.message
+        message: isSkipped ? "按覆盖规则跳过已有文件" : item.message
       )
     }
-    .padding(24)
+    .padding(.horizontal, 24)
+    .padding(.vertical, 18)
   }
 
-  private func pathCard(
-    title: String,
+  private func fileColumn(
     name: String,
-    path: String,
+    directory: String?,
     tint: Color? = nil,
     message: String? = nil
   ) -> some View {
-    VStack(alignment: .leading, spacing: 8) {
-      Text(title)
-        .font(.caption.bold())
-        .foregroundStyle(.secondary)
+    VStack(alignment: .leading, spacing: 6) {
       Text(name)
         .foregroundStyle(tint ?? .primary)
         .lineLimit(2)
-      Text(path)
-        .font(.caption)
-        .foregroundStyle(.secondary)
-        .lineLimit(2)
-        .frame(maxWidth: .infinity, alignment: .leading)
+      if let directory, !directory.isEmpty {
+        Text(directory)
+          .font(.caption)
+          .foregroundStyle(.secondary)
+          .lineLimit(1)
+          .truncationMode(.middle)
+      }
       if let message, !message.isEmpty {
         Text(message)
           .font(.caption)
@@ -813,9 +793,9 @@ private struct ReorganizePreviewSheet: View {
           .lineLimit(2)
       }
     }
+    .multilineTextAlignment(.leading)
     .frame(maxWidth: .infinity, alignment: .leading)
   }
-
 }
 
 extension ManualTransferPreviewItem {

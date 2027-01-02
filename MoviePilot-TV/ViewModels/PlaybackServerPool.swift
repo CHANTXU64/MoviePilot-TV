@@ -968,6 +968,11 @@ final class PlaybackServerPool {
     return catalog
   }
 
+  /// 草稿里还未选中的服务器也能判断接入方式，不用先改动播放目录。
+  static func configuredAccess(for server: MediaServerConf, version: BackendVersion) -> PlaybackServer.Access? {
+    availability(for: server, version: version, moviePilotOnly: PlaybackPreferences.moviePilotOnly).access
+  }
+
   /// 开关只决定由谁提供播放信息。经 MP 接入后，所有服务器共用同一套播放地址选择规则。
   private static func availability(
     for server: MediaServerConf, version: BackendVersion, moviePilotOnly: Bool

@@ -215,6 +215,7 @@ nonisolated struct BackendCompatibilityRegistry: Equatable, Sendable {
       "v3.3.10",
       "v3.4.0",
       "v3.4.1",
+      "v3.4.2",
     ].map { MoviePilotVersion($0)! }
   )
 }

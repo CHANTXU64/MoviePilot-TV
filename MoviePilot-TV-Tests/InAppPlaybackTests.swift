@@ -22855,6 +22855,34 @@ extension PlaybackCoordinatorTests {
     })
   }
 
+  func testLibraryDetailResumesServerBluRayWithoutOpeningTMDB() async throws {
+    enableInAppPlaybackPreferenceForTest()
+    let (coordinator, api, _) = mpPlayback(version: "v3.3.9")
+    defer { coordinator.endCurrentSession() }
+    coordinator.serverPoolForTesting.moviePilotConnector = MoviePilotConnector()
+    PlaybackURLProtocol.stub.configure {
+      $0.browse["mp|detail|42"] = """
+        {"item_id":"42","item_type":"Movie","title":"电影","duration_ms":3600000,"resume_position_ms":61000,
+         "media_sources":[{"id":"v42","name":"电影/Bluray","container":"bluray","duration_ms":3600000}]}
+        """
+      $0.browse["mp|stream-info|42|v42"] = Self.manifest()
+    }
+    _ = try await mpConnection(coordinator)
+    let server = try XCTUnwrap(coordinator.favoriteCatalog?.server(named: "mp"))
+    let card = MediaServerPlayItem(id: "42", title: "电影", type: "电影", server_type: .jellyfin,
+      item_id: FlexibleString("42"), item_type: "Movie")
+    let movie = LibraryMovie(server: .init(name: server.name, destination: server.destination),
+      itemID: "42", card: card, library: nil)
+    let model = LibraryMovieDetailModel(api: api, movie: movie)
+    await model.load()
+    XCTAssertNil(model.serverTMDBID)
+    await run(coordinator, try XCTUnwrap(model.playbackTarget))
+    let playback = try XCTUnwrap(coordinator.session, coordinator.failure?.message ?? "")
+    XCTAssertTrue(playback.playback.versionSource.isBluRayFolder)
+    XCTAssertEqual(playback.startSeconds, 61)
+    XCTAssertEqual(titleSearchCount(), 0)
+  }
+
   func testLibraryDiscGuideChecksSelectedEpisodeAndOpensSeries() async throws {
     enableInAppPlaybackPreferenceForTest()
     let defaults = UserDefaults.standard
@@ -31111,10 +31139,9 @@ private final class PlaybackURLProtocol: URLProtocol {
       } else if url.path == "/api/v1/storage/download" {
         let file = try? JSONDecoder().decode(DiscFileItem.Input.self, from: recorded.body)
         if let file, let bytes = scenario.discBytes[file.path] {
-          if let range = request.value(forHTTPHeaderField: "Range"), range.hasPrefix("bytes="),
-            let start = Int(range.dropFirst(6).dropLast()), bytes.indices.contains(start) {
-            respond(206, bytes.subdata(in: start..<bytes.count), contentType: "video/mp2t",
-              headers: ["Content-Range": "bytes \(start)-\(bytes.count - 1)/\(bytes.count)", "ETag": "\"sample\""])
+          if let range = request.discRangeForTesting(size: bytes.count) {
+            respond(206, bytes.subdata(in: range), contentType: "video/mp2t",
+              headers: ["Content-Range": "bytes \(range.lowerBound)-\(range.upperBound - 1)/\(bytes.count)", "ETag": "\"sample\""])
           } else {
             respond(200, bytes, contentType: "application/octet-stream")
           }

@@ -148,7 +148,7 @@ final class DiscAccess {
   private weak var owner: APIService?
   private var lastVideoCheck: VideoCheck?
 
-  /// 仅复用上次完整核对的同片段。续取不会延长有效期，响应仍须通过 If-Range 和版本校验。
+  /// 仅复用上次完整核对的同片段。续取不会延长有效期，每段响应仍须核对文件版本。
   struct VideoCheck {
     let file: DiscFileItem
     let revision: DiscRevision
@@ -157,7 +157,7 @@ final class DiscAccess {
 
     func permits(_ file: DiscFileItem, video: MPStorageTransfer.Video, owner: UUID, reader: UUID,
       now: ContinuousClock.Instant = .now) -> Bool {
-      video.continuesWindow && video.start > 0 && video.revision === revision && revision.ifRange != nil
+      video.continuesWindow && video.start > 0 && video.revision === revision && revision.strongETag != nil
         && file.sameFile(as: self.file) && self.owner == owner && self.reader == reader
         && time.duration(to: now) < .seconds(10)
     }
@@ -415,8 +415,8 @@ final class DiscAccess {
   func download(_ file: DiscFileItem, video: MPStorageTransfer.Video? = nil) async throws -> Data {
     guard file.isReadable else { throw DiscError.malformed }
     if let video {
-      guard let size = file.size, (0..<size).contains(video.start) else { throw DiscError.range }
-      if video.start > 0, video.revision.ifRange == nil, file.modify_time_ns == nil && file.modify_time == nil {
+      try video.validate(size: file.size)
+      if video.start > 0, video.revision.strongETag == nil, file.modify_time_ns == nil && file.modify_time == nil {
         throw DiscError.changed
       }
     }

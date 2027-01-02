@@ -792,6 +792,23 @@
           "- 仅对照官方源码、离线快照和本地替身。未连接真实 MoviePilot 或媒体服务器，未做 Apple TV 真机验收。"
         ]
       }
+    },
+    {
+      "tag": "v3.4.2",
+      "commit": "7afd6c179b0bb98f311e8af7438cdad2b353aec7",
+      "web": "v3.4.2",
+      "webCommit": "1c1ddff1230c02f63a4c9523bfbc788279e0a171",
+      "summary": "新增独立的 library（媒体库与播放）权限分类，媒体服务器浏览/播放/最近入库/查库与缺失检查均收归该权限；TV 已同步权限模型、版本门禁与入口隐藏。",
+      "review": {
+        "range": "v3.4.1 → v3.4.2",
+        "body": [
+          "对照官方后端 61e20d0cf345cddbe63a41913b57fdb62aedca54 → 7afd6c179b0bb98f311e8af7438cdad2b353aec7 与配套 Web v3.4.2（1c1ddff1230c02f63a4c9523bfbc788279e0a171）源码核对。",
+          "核心权限改动（后端 c52f152d3 / Web 2efe1a8b）：新增顶层权限分类 library（媒体库与播放），存量账号迁移自动授予 library=true，新建账号默认 false。30+ 个 /mediaserver/* 接口统一要求 library.browse，/mediaserver/latest 从 discovery 改为 library，/mediaserver/exists 从 discovery|search.resource|subscribe 收窄为 library，/mediaserver/notexists 改为 library，/media/status 无 library 权限时跳过查库。TV 已新增 UserPermissionKey.library（纳入会话权限指纹和登录准入）、在 AccessPolicy 与 InAppPlaybackAvailability 按 v3.4.2 边界区分权限、无权限时隐藏媒体库 Tab 并跳过 /mediaserver/* 与 /media/status 查询，低版本保持原有规则。",
+          "本地媒体库播放租约（后端 f0ba86f24 / Web a190aae4）：仅在安装并启用注册播放策略插件、且当前成员被标记受控时生效，默认部署不触发；本轮暂不接入租约续期协议，未受控成员沿用原有本地播放流程。",
+          "其余改动（/subscribe/page、/plugin/market/page、ScrapingArtwork、继续观看过滤音乐、卡片新增 overview/backdrop/genres、仪表盘统计放宽权限、/module/* 与 /system/nettest* 收紧超管、fMP4 直通与弹幕/日志流式压缩）为增量能力或 TV 未调用路径，不影响现有 TV 契约。",
+          "compatibility.json 为已发布 TV 0.101.0 标注 incompatibleMoviePilotFrom: v3.4.2（不含本轮 library 权限适配），并移除更早的 0.100.0 段仅保留最近 3 个 TV 版本。"
+        ]
+      }
     }
   ],
   "liteVersions": [

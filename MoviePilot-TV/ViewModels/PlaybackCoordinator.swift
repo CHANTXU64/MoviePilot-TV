@@ -177,6 +177,8 @@ nonisolated enum EpisodeMatchAcceptance: Comparable, Sendable {
 
 enum PlaybackError: LocalizedError, Equatable {
   case backendTooOld(minimum: String)
+  case libraryAccessDenied
+  case libraryAccessUnconfirmed
   case disabledInSettings
   case noPlayableServer
   case serverNotSupported(String)
@@ -199,6 +201,10 @@ enum PlaybackError: LocalizedError, Equatable {
     switch self {
     case .backendTooOld(let minimum):
       return "应用内播放需要 MoviePilot \(minimum) 及以上版本"
+    case .libraryAccessDenied:
+      return "当前账号没有媒体库与播放权限，请联系 MoviePilot 管理员开启"
+    case .libraryAccessUnconfirmed:
+      return "正在确认 MoviePilot 版本和媒体库权限，请稍后再试"
     case .disabledInSettings:
       return "应用内播放已在设置中关闭"
     case .noPlayableServer:
@@ -534,7 +540,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// 一次被接受的播放请求只呈现一次。解析、确认绑定、自动换版和最终报错共享这个身份。
   struct Presentation: Identifiable {
     let id = UUID()
-    var trial: TrialStreamClient.Offer? = nil
+    var trial: (offer: TrialStreamClient.Offer, metadata: PlaybackMetadata)? = nil
 
     func log(_ event: String) {
       Logger.info("[Playback] 起播界面 \(id.uuidString.prefix(8)) \(event)")
@@ -697,14 +703,14 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   }
 
   // 试看复用同一个全屏呈现和焦点交接，不创建媒体库会话。
-  func playTrial(_ offer: TrialStreamClient.Offer) {
+  func playTrial(_ offer: TrialStreamClient.Offer, metadata: PlaybackMetadata) {
     guard !isBusy, scope.canContinue, let apiService,
       apiService.isSessionUnchanged(from: offer.snapshot),
       apiService.sessionScope.episodeTrial.streamOffer(offer.key) == offer else { return }
     cardFocus.cancel()
     dismissPlayback()
     objectWillChange.send()
-    presentation = Presentation(trial: offer)
+    presentation = Presentation(trial: (offer, metadata))
   }
 
   var trialAPI: APIService? { scope.apiService }
@@ -888,7 +894,9 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
 
   private func checkPlaybackAccess() throws {
     guard let availability = apiService?.playbackAvailability else { throw CancellationError() }
-    guard availability.isSupported else { throw PlaybackError.backendTooOld(minimum: availability.minimumVersion) }
+    if availability.isLibraryPermissionDenied { throw PlaybackError.libraryAccessDenied }
+    guard availability.isVersionSupported else { throw PlaybackError.backendTooOld(minimum: availability.minimumVersion) }
+    guard availability.allowsLibraryAccess else { throw PlaybackError.libraryAccessUnconfirmed }
     guard isEnabledInSettings() else { throw PlaybackError.disabledInSettings }
   }
 

@@ -237,6 +237,8 @@ class SubscribeSeasonViewModel: ObservableObject {
   private var seasonLoadRevision = 0
   private var seasonAvailabilityRevision = 0
   private var seasonAvailabilityScope: SeasonAvailabilityScope
+  private var missingSeasonsAccessObservation: AnyCancellable?
+  private var needsAvailabilityRecheck = false
 
   init(
     mediaInfo: MediaInfo,
@@ -259,6 +261,26 @@ class SubscribeSeasonViewModel: ObservableObject {
       owner: apiService.sessionSnapshot(),
       episodeGroup: selectedGroupId.isEmpty ? nil : selectedGroupId
     )
+    missingSeasonsAccessObservation = apiService.backendVersionChanges
+      .map { [weak apiService] _ in apiService?.accessPolicy.canCheckMissingSeasons == true }
+      .prepend(apiService.accessPolicy.canCheckMissingSeasons)
+      .removeDuplicates()
+      .dropFirst()
+      .sink { [weak self] allowed in
+        guard let self else { return }
+        if !allowed {
+          self.needsAvailabilityRecheck = false
+          self.seasonAvailabilityRevision &+= 1
+          self.seasonsNotExisted = [:]
+          self.isSeasonAvailabilityLoaded = false
+        } else if self.isLoading {
+          self.needsAvailabilityRecheck = true
+        } else if self.hasLoaded {
+          Task { [weak self] in
+            await self?.checkSeasonsStatus()
+          }
+        }
+      }
   }
 
   private static func episodeGroupTMDBID(for mediaInfo: MediaInfo) -> Int? {
@@ -457,6 +479,23 @@ class SubscribeSeasonViewModel: ObservableObject {
       try validateSeasonLoad(load, snapshot: snapshot)
       applySubscriptionSummaries([:])
     }
+
+    if needsAvailabilityRecheck {
+      needsAvailabilityRecheck = false
+      seasonAvailabilityRevision &+= 1
+      let recheckRevision = seasonAvailabilityRevision
+      do {
+        try await checkSeasonsStatus(
+          snapshot: snapshot,
+          episodeGroup: load.episodeGroup,
+          preserveVisibleState: false,
+          isCurrent: {
+            self.seasonAvailabilityRevision == recheckRevision
+              && self.isSeasonLoadOwnerCurrent(load)
+          }
+        )
+      } catch is CancellationError {}
+    }
   }
 
   /// 调用后端接口，比对媒体库中已有的集数，确定每一季的完整性
@@ -518,11 +557,14 @@ class SubscribeSeasonViewModel: ObservableObject {
       }
     }
 
-    guard apiService.accessPolicy.canSubscribe(to: "电视剧") else {
+    guard apiService.accessPolicy.canSubscribe(to: "电视剧"),
+      apiService.accessPolicy.canCheckMissingSeasons
+    else {
       seasonsNotExisted = [:]
       isSeasonAvailabilityLoaded = false
       return
     }
+    needsAvailabilityRecheck = false
 
     do {
       let result = try await apiService.checkSeasonsNotExists(

@@ -41,6 +41,7 @@ struct SheetInlineTextField: View {
   var keyboardType: UIKeyboardType = .default
 
   @State private var fieldWidth: CGFloat = 0
+  @FocusState private var isFocused: Bool
 
   /// 与系统输入框内文字的左右缩进一致，项名和占位文字在同一位置。
   static let horizontalInset: CGFloat = 30
@@ -76,12 +77,13 @@ struct SheetInlineTextField: View {
       TextField(title, text: $text)
         .keyboardType(keyboardType)
         .multilineTextAlignment(text.isEmpty ? .leading : .trailing)
+        .focused($isFocused)
         .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { fieldWidth = $0 }
         .overlay(alignment: .leading) {
           if showsTitle {
-            // 框聚焦时变白、不聚焦时是深色，用中灰在两种底色上都看得清。
+            // 面板会把框外文字的灰色往亮里混，聚焦后的白底上就看不见了，这时要改用深色。
             Text(title)
-              .foregroundStyle(Color.gray)
+              .foregroundStyle(isFocused ? Color.black.opacity(0.6) : Color.gray)
               .lineLimit(1)
               .padding(.leading, Self.horizontalInset)
               .allowsHitTesting(false)

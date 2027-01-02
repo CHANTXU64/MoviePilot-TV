@@ -90,7 +90,7 @@ nonisolated struct TrialStream: Sendable {
             guard wait < timeout else { throw error }
             if wait > 0 { delay = max(delay, .seconds(wait)) }
           }
-        } else if !DiscError.transientNetwork(error) { throw error }
+        } else if error as? DiscError != .interrupted && !DiscError.transientNetwork(error) { throw error }
         let wake = ContinuousClock.now.advanced(by: delay)
         if let deadline, wake >= deadline { throw error }
         attempt += 1

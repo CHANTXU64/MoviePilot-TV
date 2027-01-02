@@ -608,48 +608,63 @@ final class PlaybackHTTPFixture: @unchecked Sendable {
     listener.newConnectionHandler = { [weak fixture] connection in
       let currentFixture = fixture
       connection.start(queue: queue)
-      connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { data, _, _, _ in
-        let request = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-        if let responseForRequest {
-          let response = responseForRequest(request)
-          let tail = heldTail.flatMap { response.count > $0.count ? $0 : nil }
-          connection.send(content: response.dropLast(tail?.count ?? 0), completion: .contentProcessed { error in
-            if let tail, error == nil {
-              Task {
-                await tail.wait()
-                connection.send(content: response.suffix(tail.count), completion: .contentProcessed { _ in
-                  connection.cancel()
-                })
+      func readRequest(buffer: Data = Data()) {
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { data, _, isComplete, _ in
+          var combined = buffer
+          if let data { combined.append(data) }
+          if !isComplete,
+            let headerEnd = combined.range(of: Data("\r\n\r\n".utf8)),
+            let header = String(data: combined[..<headerEnd.lowerBound], encoding: .utf8),
+            let lengthLine = header.split(whereSeparator: \.isNewline)
+              .first(where: { $0.lowercased().hasPrefix("content-length:") }),
+            let expected = Int(lengthLine.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)),
+            combined.count - headerEnd.upperBound < expected {
+            readRequest(buffer: combined)
+            return
+          }
+          let request = String(data: combined, encoding: .utf8) ?? ""
+          if let responseForRequest {
+            let response = responseForRequest(request)
+            let tail = heldTail.flatMap { response.count > $0.count ? $0 : nil }
+            connection.send(content: response.dropLast(tail?.count ?? 0), completion: .contentProcessed { error in
+              if let tail, error == nil {
+                Task {
+                  await tail.wait()
+                  connection.send(content: response.suffix(tail.count), completion: .contentProcessed { _ in
+                    connection.cancel()
+                  })
+                }
+                return
               }
-              return
-            }
-            guard let beforeClosing else { return connection.cancel() }
-            Task {
-              await beforeClosing()
-              connection.cancel()
-            }
-          })
-          return
-        }
-        let path = request.split(separator: " ").dropFirst().first.map(String.init) ?? ""
-        let file = path.hasPrefix("/") ? String(path.dropFirst()) : path
-        let success = currentFixture?.shouldServe(file) ?? false
-        let delay = currentFixture?.delayMilliseconds(for: file) ?? 0
-        let status = success ? "200 OK" : "404 Not Found"
-        let body = success ? "1\n00:00:04,000 --> 00:00:05,500\nExternal fixture\n" : ""
-        let response = "HTTP/1.1 \(status)\r\nContent-Type: text/plain\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
-        let send = {
-          connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in connection.cancel() })
-        }
-        if let currentFixture, currentFixture.enqueueIfHeld(file, send: send) {
-          return
-        }
-        if delay > 0 {
-          queue.asyncAfter(deadline: .now() + .milliseconds(delay), execute: send)
-        } else {
-          send()
+              guard let beforeClosing else { return connection.cancel() }
+              Task {
+                await beforeClosing()
+                connection.cancel()
+              }
+            })
+            return
+          }
+          let path = request.split(separator: " ").dropFirst().first.map(String.init) ?? ""
+          let file = path.hasPrefix("/") ? String(path.dropFirst()) : path
+          let success = currentFixture?.shouldServe(file) ?? false
+          let delay = currentFixture?.delayMilliseconds(for: file) ?? 0
+          let status = success ? "200 OK" : "404 Not Found"
+          let body = success ? "1\n00:00:04,000 --> 00:00:05,500\nExternal fixture\n" : ""
+          let response = "HTTP/1.1 \(status)\r\nContent-Type: text/plain\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+          let send = {
+            connection.send(content: Data(response.utf8), completion: .contentProcessed { _ in connection.cancel() })
+          }
+          if let currentFixture, currentFixture.enqueueIfHeld(file, send: send) {
+            return
+          }
+          if delay > 0 {
+            queue.asyncAfter(deadline: .now() + .milliseconds(delay), execute: send)
+          } else {
+            send()
+          }
         }
       }
+      readRequest()
     }
     listener.start(queue: queue)
     do {

@@ -83,7 +83,7 @@ final class DoubanDiscussionAvailabilityTests: XCTestCase {
     XCTAssertEqual(state(), .failed)
   }
 
-  /// 两类都未请求或都确认为空时整块隐藏；任一类加载中、失败或有内容时展示。
+  /// 两类都未请求或都确认为空时整块隐藏；任一类加载中、没找到条目、失败或有内容时展示。
   func testSectionVisibility() {
     let visible = DoubanDiscussionAvailability.isSectionVisible
     XCTAssertFalse(visible(.idle, .idle))
@@ -91,6 +91,7 @@ final class DoubanDiscussionAvailabilityTests: XCTestCase {
     XCTAssertFalse(visible(.empty, .empty))
     XCTAssertTrue(visible(.loading, .idle))
     XCTAssertTrue(visible(.failed, .idle))
+    XCTAssertTrue(visible(.unmatched, .unmatched), "没找到条目时要说明，不能整块隐藏")
     XCTAssertTrue(visible(.ready, .idle))
     XCTAssertTrue(visible(.empty, .loading))
     XCTAssertTrue(visible(.empty, .ready))

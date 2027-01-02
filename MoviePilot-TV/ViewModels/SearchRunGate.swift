@@ -66,7 +66,7 @@ final class SearchRunGate {
       return apiService.accessPolicy.canSearchMedia
     case .search:
       return apiService.accessPolicy.canSearchResources
-    case .subscribe, .manage:
+    case .subscribe, .library, .manage:
       return false
     }
   }

@@ -3,6 +3,9 @@ import Foundation
 
 /// 整理只改变文件位置。每次读取整片校验，通过后从原读指针继续交付。
 nonisolated struct TrialFile: Sendable {
+  /// 单次向 MoviePilot `/storage/download` 请求的上限，与蓝光目录分段保持一致。
+  static let maximumChunkBytes: Int64 = MPStorageTransfer.Video.maximumLength
+
   let item: DiscFileItem
   let size: Int64
   private let piece: Int64
@@ -42,8 +45,18 @@ nonisolated struct TrialFile: Sendable {
     let aligned = firstPiece * piece - pieceOffset
     let start = max(0, aligned)
     let end = min(aligned + max(piece, 2 << 20), size)
-    let bytes = try await fetch(start..<end)
-    guard bytes.count == end - start else { throw URLError(.cannotDecodeContentData) }
+    // 大分片拆成多个有界区间依次读取，取消或超时后服务端只需读完当前段，拼齐后仍按整片校验。
+    var bytes = Data()
+    bytes.reserveCapacity(Int(end - start))
+    var cursor = start
+    while cursor < end {
+      try Task.checkCancellation()
+      let chunkEnd = min(cursor + Self.maximumChunkBytes, end)
+      let chunk = try await fetch(cursor..<chunkEnd)
+      guard Int64(chunk.count) == chunkEnd - cursor else { throw URLError(.cannotDecodeContentData) }
+      bytes.append(chunk)
+      cursor = chunkEnd
+    }
     for index in stride(from: aligned, to: end, by: Int(piece)) {
       try Task.checkCancellation()
       let first = bytes.startIndex + Int(max(index, start) - start)

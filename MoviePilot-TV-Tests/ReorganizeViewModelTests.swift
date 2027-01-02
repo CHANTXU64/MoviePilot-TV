@@ -211,6 +211,13 @@ final class ReorganizeViewModelTests: XCTestCase {
       "Movie.2025.1080p.mkv"
     )
     XCTAssertNil(manualTransferPreviewFileName(from: nil))
+
+    for (path, directory) in [
+      ("/media/电影/名称 (2025)/名称.mkv", "/media/电影/名称 (2025)"), (#"D:\Media\Movie.mkv"#, #"D:\Media"#),
+      ("/media/原盘/", "/media"), ("/名称.mkv", "/"), ("名称.mkv", nil), ("/", nil), ("", nil), (nil, nil),
+    ] as [(String?, String?)] {
+      XCTAssertEqual(manualTransferPreviewDirectory(from: path), directory, path ?? "nil")
+    }
   }
 
   func testRejectedDuplicatePreviewDoesNotPresentStaleResult() async {

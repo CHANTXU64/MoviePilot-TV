@@ -356,10 +356,13 @@ struct MoviePilotMediaClient: Sendable {
   func check() throws {
     if server.isMoviePilotLocal, scope.apiService?.backendEdition == .lite { throw PlaybackError.notFound }
     try validate()
-    if server.isMoviePilotLocal, scope.apiService?.supportsLocalMediaServer != true {
+    guard let api = scope.apiService else { throw CancellationError() }
+    if api.playbackAvailability.isLibraryPermissionDenied { throw PlaybackError.libraryAccessDenied }
+    guard api.playbackAvailability.allowsLibraryAccess else { throw PlaybackError.libraryAccessUnconfirmed }
+    if server.isMoviePilotLocal, !api.supportsLocalMediaServer {
       throw PlaybackError.moviePilotTooOld(server.name)
     }
-    guard scope.apiService?.backendVersion.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion) == true
+    guard api.backendVersion.supportsReading(InAppPlaybackAvailability.moviePilotMinimumVersion)
     else { throw PlaybackError.moviePilotTooOld(server.name) }
   }
 

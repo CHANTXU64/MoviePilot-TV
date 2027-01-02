@@ -197,16 +197,16 @@ struct SessionAlerts: ViewModifier {
 
   private var prompts: [Prompt] {
     // 主屏入口等待根弹窗关闭才能入栈。只收起弹窗，登录信息的保存决定仍留在管理器中。
-    guard !viewModel.isOpeningTopShelf, !manager.awaitsLaunchSelection,
+    guard viewModel.firstUseGuide == nil, !viewModel.isOpeningTopShelf, !manager.awaitsLaunchSelection,
       !manager.manualSwitch else { return [] }
     // 先完成启动核对，避免对已经失效的登录询问保存决定。
     let consent = viewModel.isPreparingStartupSession ? nil : manager.pendingPlaintextConsent
     return [
       consent.map(Prompt.consent),
-      viewModel.accountPermissionWarning.map(Prompt.permission),
+      viewModel.offersFirstUseGuide ? nil : viewModel.accountPermissionWarning.map(Prompt.permission),
       viewModel.backendVersionWarningPresentation.map(Prompt.version),
       viewModel.trialTrackingStopped ? Prompt.trialTrackingStopped : nil,
-      viewModel.remindsServerBinding ? Prompt.serverBinding : nil,
+      viewModel.remindsServerBinding && !viewModel.offersFirstUseGuide ? Prompt.serverBinding : nil,
       viewModel.compatibilityUpdateNotice.map(Prompt.update),
     ].compactMap { $0 }
   }
@@ -230,9 +230,16 @@ struct SessionAlerts: ViewModifier {
         if let check { await viewModel.checkCompatibilityUpdate(for: check.connection) }
       }
       .background(PresentationReadyAction(
-        isEnabled: scenePhase == .active && presented == nil && !prompts.isEmpty,
-        action: { presented = prompts.first }
+        isEnabled: scenePhase == .active && presented == nil && viewModel.firstUseGuide == nil
+          && (!prompts.isEmpty || viewModel.offersFirstUseGuide),
+        action: {
+          if let prompt = prompts.first { presented = prompt }
+          else if viewModel.pendingBackendVersionWarning == nil { viewModel.openGuide(automatic: true) }
+        }
       ))
+      .sheet(item: $viewModel.firstUseGuide) { guide in
+        FirstUseGuideSheet(guide: guide, root: viewModel)
+      }
       .onChange(of: prompts) { _, current in
         if let presented, !current.contains(presented) { self.presented = nil }
       }
@@ -280,7 +287,9 @@ struct MainContentView: View {
   @Environment(\.scenePhase) private var scenePhase
 
   private var selectedTab: ContentViewModel.Tab { viewModel.selectedTab }
-  private var allowsRequests: Bool { !viewModel.isPreparingStartupSession }
+  private var allowsRequests: Bool {
+    !viewModel.isPreparingStartupSession && !viewModel.defersHomeForFirstUseGuide
+  }
 
   /// tvOS 的原生标签栏从标题读取按钮名称，VoiceOver 开启时提供完整标题。
   @ViewBuilder
@@ -303,8 +312,10 @@ struct MainContentView: View {
         .accessibilityLabel("搜索")
       }
 
-      Tab("媒体库", systemImage: AppSymbol.tabHome, value: ContentViewModel.Tab.home) {
-        if allowsRequests { HomeView(apiService: apiService, isSelected: selectedTab == .home) }
+      if viewModel.visibleTabs.contains(.home) {
+        Tab("媒体库", systemImage: AppSymbol.tabHome, value: ContentViewModel.Tab.home) {
+          if allowsRequests { HomeView(apiService: apiService, isSelected: selectedTab == .home) }
+        }
       }
 
       if viewModel.visibleTabs.contains(.subscriptions) {
@@ -343,7 +354,9 @@ struct MainContentView: View {
         if allowsRequests {
           SystemView(
             isSelected: selectedTab == .system, apiService: apiService, versionChecks: viewModel.versionChecks,
-            pendingPage: $viewModel.pendingSettingsPage, accountForm: $viewModel.accountForm)
+            pendingPage: $viewModel.pendingSettingsPage, accountForm: $viewModel.accountForm,
+            isGuidePresented: viewModel.firstUseGuide != nil,
+            openGuide: { viewModel.openGuide(automatic: false) })
         }
       } label: {
         iconTabLabel("设置", systemImage: AppSymbol.tabSettings)

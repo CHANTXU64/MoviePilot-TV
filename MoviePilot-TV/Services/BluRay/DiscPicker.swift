@@ -135,15 +135,29 @@ struct DiscPickerHost: ViewModifier {
       }
   }
 
+  /// 宽度、标题和边距同「播放中断」，两者会在同一个 Sheet 里切换。内容高过面板时整体滚动，在面板边缘截断。
   private func choices(_ request: DiscPicker.Request, close: @escaping () -> Void) -> some View {
-    VStack(spacing: 24) {
-      Text(request.heading).font(.title2.bold())
-      if let work = request.work { Text(work).font(.headline) }
-      if let note = request.note {
-        Text(note).foregroundStyle(.secondary).multilineTextAlignment(.center)
-      }
-      ScrollView {
-        VStack(spacing: 24) {
+    ScrollView(.vertical, showsIndicators: false) {
+      VStack(spacing: 0) {
+        Text(request.heading)
+          .font(.title3.bold())
+          .accessibilityAddTraits(.isHeader)
+        if let work = request.work {
+          Text(work)
+            .font(.headline)
+            .padding(.top, 16)
+        }
+        VStack(spacing: 14) {
+          if let note = request.note { Text(note) }
+          if let feedback = request.feedback ?? (request.partial ? "有些目录没读到，可能还有别的盘。" : nil) {
+            Text(feedback)
+          }
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .padding(.top, 20)
+
+        VStack(spacing: 20) {
           ForEach(request.options) { option in
             Button {
               picker.pick(option, for: request.id)
@@ -155,6 +169,7 @@ struct DiscPickerHost: ViewModifier {
                   Text(detail).font(.caption).foregroundStyle(.secondary)
                 }
               }
+              .multilineTextAlignment(.leading)
               .frame(maxWidth: .infinity, alignment: .leading)
               .monospacedDigit()
             }
@@ -169,14 +184,16 @@ struct DiscPickerHost: ViewModifier {
           }
           Button(role: .cancel) { close() } label: { Text("取消").frame(maxWidth: .infinity) }
         }
-        .padding(44)
+        .padding(.top, 32)
       }
-      if let feedback = request.feedback ?? (request.partial ? "有些目录没读到，可能还有别的盘。" : nil) {
-        Text(feedback).font(.caption).foregroundStyle(.secondary)
-      }
+      .multilineTextAlignment(.center)
+      .frame(maxWidth: .infinity)
+      .padding(.horizontal, 56)
+      .padding(.vertical, SheetPanelMetrics.verticalPadding)
     }
-    .frame(width: 800)
-    .padding(60)
+    .scrollBounceBehavior(.basedOnSize)
+    .frame(width: PlaybackInterruptionView.width)
+    .sheetPanelHugsHeight()
     .applySheetStyles()
     .onExitCommand { close() }
   }

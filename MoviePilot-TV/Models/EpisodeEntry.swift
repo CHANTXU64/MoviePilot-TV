@@ -18,6 +18,17 @@ nonisolated struct EpisodeTrialSnapshot: Equatable, Sendable {
   var isStarting = false
   var streamID: UUID?
   var canStreamEarly = false
+  /// 季包里的百分比和剩余时间是否来自插件核实的当前集。
+  var hasEpisodeProgress = false
+
+  var downloadEstimate: String? {
+    switch progress {
+    case .downloading(let percent, let seconds?, _), .downloadingResource(let percent, let seconds?, _):
+      guard let percent, (0..<100).contains(percent), seconds > 0 else { return nil }
+      return "还需" + EpisodeTrialDownloadETA.text(seconds: seconds)
+    default: return nil
+    }
+  }
 
   init(
     progress: EpisodeTrialProgress? = nil, subscriptionID: Int? = nil, isFollowingDownload: Bool = false,
@@ -253,10 +264,13 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     if trial.isCancelRequested { return TrialIndicator(label: "正在取消试看", percentage: nil, stage: nil) }
     switch trial.progress {
     case .searching: return TrialIndicator(label: "搜索资源中", percentage: nil, stage: .search)
-    case .downloading(let progress, _, _):
-      return TrialIndicator(label: "下载中", percentage: progress, stage: .download)
-    case .downloadingResource(let progress, _, _):
-      return TrialIndicator(label: "下载中", percentage: progress, stage: .download, accessibilityLabel: "资源包下载中")
+    case .downloading(let progress, _, _), .downloadingResource(let progress, _, _):
+      let label = trial.downloadEstimate.map { "下载" + $0 } ?? "下载中"
+      if case .downloadingResource = trial.progress {
+        return TrialIndicator(label: label, percentage: progress, stage: .download,
+          accessibilityLabel: (trial.hasEpisodeProgress ? "本集" : "资源包") + label)
+      }
+      return TrialIndicator(label: label, percentage: progress, stage: .download)
     case .waitingForOrganization: return TrialIndicator(label: "等待整理", percentage: 100, stage: .organize)
     case .organizing: return TrialIndicator(label: "整理中", percentage: 100, stage: .organize)
     case .waitingForLibrary: return TrialIndicator(label: "等待入库", percentage: 100, stage: .library)
@@ -430,7 +444,8 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     if trial.isInProgress {
       let buttons: [PanelButton] = cancellableSubscriptionID.map { [.cancelTrial(subscriptionID: $0)] } ?? []
       if let earlyStream {
-        return Panel(.ready, "可以边下边播", "小段未下载的内容会自动跳过，试看进度暂不写入媒体库。",
+        let estimate = trial.downloadEstimate.map { "下载\($0)。" } ?? ""
+        return Panel(.ready, "可以边下边播", estimate + "小段未下载的内容会自动跳过，试看进度暂不写入媒体库。",
           buttons: [.stream(earlyStream)] + buttons)
       }
       return Panel(.working, "试看中", Self.inProgressMessage(trial), buttons: buttons)
@@ -550,14 +565,16 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     switch trial.progress {
     case .searching:
       return "正在搜索资源，找到后还要下载、整理和入库才能播放"
-    case .downloading:
-      let percent = trialIndicator(trial)?.percentageText.map { " \($0)" } ?? ""
-      return trial.canStreamEarly ? "正在下载\(percent)，可提前播放时会显示「边下边播」"
-        : "正在下载\(percent)，下完还要整理和入库才能播放"
-    case .downloadingResource:
-      let percent = trialIndicator(trial)?.percentageText.map { "已下载 \($0)" } ?? "正在下载"
-      return trial.canStreamEarly ? "资源包\(percent)，这一集可提前播放时会显示「边下边播」"
-        : "资源包\(percent)，下完还要整理和入库才能播放"
+    case .downloading, .downloadingResource:
+      let percent = trialIndicator(trial)?.percentageText
+      let estimate = trial.downloadEstimate.map { "，" + $0 } ?? ""
+      if case .downloadingResource = trial.progress {
+        let scope = trial.hasEpisodeProgress ? "本集" : "资源包"
+        let progress = scope + (percent.map { "已下载 " + $0 } ?? "正在下载") + estimate
+        return progress + (trial.canStreamEarly ? "，这一集可提前播放时会显示「边下边播」" : "，下完还要整理和入库才能播放")
+      }
+      let progress = "正在下载" + (percent.map { " " + $0 } ?? "") + estimate
+      return progress + (trial.canStreamEarly ? "，可提前播放时会显示「边下边播」" : "，下完还要整理和入库才能播放")
     case .waitingForOrganization:
       return "等 MoviePilot 整理，整理完还要入库才能播放"
     case .organizing:

@@ -58,7 +58,7 @@ extension VideoPlayer.PlaybackControls {
                         .modifier(OverlayBarButtonStyleModifier())
                 }
 
-                TitleView(item: mediaSession.item)
+                TitleView(item: mediaSession.item, isTrial: mediaSession.trial != nil)
                     .frame(maxWidth: .infinity, alignment: .leading)
 
                 ActionButtons()
@@ -85,6 +85,7 @@ extension VideoPlayer.PlaybackControls.Toolbar {
         private var subtitleContentSize: CGSize = .zero
 
         var item: BaseItemDto
+        let isTrial: Bool
 
         private var _titleSubtitle: (title: String, subtitle: String?) {
             if item.type == .episode, let parentTitle = item.parentTitle {
@@ -104,10 +105,25 @@ extension VideoPlayer.PlaybackControls.Toolbar {
                 .trackingSize($subtitleContentSize)
         }
 
+        private var title: some View {
+            HStack(spacing: 12) {
+                Text(_titleSubtitle.title)
+                    .fontWeight(.semibold)
+                    .lineLimit(1)
+                if isTrial {
+                    Text("边下边播")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 3)
+                        .background(.white.opacity(0.18), in: RoundedRectangle(cornerRadius: 6))
+                        .fixedSize()
+                }
+            }
+        }
+
         var standardView: some View {
-            Text(_titleSubtitle.title)
-                .fontWeight(.semibold)
-                .lineLimit(1)
+            title
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .overlay(alignment: .bottomLeading) {
                     if let subtitle = _titleSubtitle.subtitle {
@@ -126,9 +142,7 @@ extension VideoPlayer.PlaybackControls.Toolbar {
                         .fontWeight(.semibold)
                 }
 
-                Text(_titleSubtitle.title)
-                    .font(.title2)
-                    .fontWeight(.semibold)
+                title.font(.title2)
             }
             .lineLimit(1)
             .foregroundStyle(.white)

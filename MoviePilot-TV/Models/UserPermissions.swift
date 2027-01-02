@@ -4,6 +4,7 @@ enum UserPermissionKey: String, Codable, CaseIterable {
   case discovery
   case search
   case subscribe
+  case library
   case manage
 }
 
@@ -160,6 +161,7 @@ struct Token: Codable, Equatable {
       UserPermissionKey.discovery,
       .search,
       .subscribe,
+      .library,
       .manage,
     ].contains { canAccess($0) }
   }

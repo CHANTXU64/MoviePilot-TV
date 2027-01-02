@@ -4,7 +4,7 @@ import Foundation
 extension MoviePilotMediaClient {
   var canWriteLocalProgress: Bool {
     guard server.isMoviePilotLocal, let api = scope.apiService else { return false }
-    return api.supportsLocalMediaServer && api.session.canMaintainAccount
+    return api.supportsLocalMediaServer && api.accessPolicy.canAccessLibrary && api.session.canMaintainAccount
       && api.backendVersion.confirmedSupports(APIService.localMediaServerMinimumVersion)
   }
 }
@@ -53,8 +53,8 @@ extension MoviePilotServerConnection {
     }
 
     private var hasWriteAccess: Bool {
+      guard let api = client.scope.apiService, api.accessPolicy.canAccessLibrary else { return false }
       if client.server.isMoviePilotLocal { return hasServerSession && sourceID != nil && client.canWriteLocalProgress }
-      guard let api = client.scope.apiService else { return false }
       return api.session.canMaintainAccount
         && api.backendVersion.confirmedSupports(InAppPlaybackAvailability.moviePilotMinimumVersion)
     }
