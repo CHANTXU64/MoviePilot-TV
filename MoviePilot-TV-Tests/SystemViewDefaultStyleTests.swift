@@ -791,7 +791,7 @@ final class SystemViewDefaultStyleTests: XCTestCase {
 
   func testHomeMediaHeaderPickerRowIsFocusSection() throws {
     let source = try Self.source(at: "MoviePilot-TV/Views/Pages/HomeView.swift")
-    let start = try XCTUnwrap(source.range(of: "private struct MediaSectionView"))
+    let start = try XCTUnwrap(source.range(of: "struct MediaSectionView:"))
     let end = try XCTUnwrap(source.range(of: "struct MediaServerSearchMenuItems", range: start.upperBound..<source.endIndex))
     let mediaSection = String(source[start.lowerBound..<end.lowerBound])
 

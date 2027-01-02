@@ -132,8 +132,7 @@ struct EpisodeCardContent: View {
           url: stillURL,
           processor: DownsamplingImageProcessor(size: stillSize),
           isEnabled: loadsImage,
-          participatesInPageLifecycle: true,
-          skipsMemoryCache: true
+          participatesInPageLifecycle: true
         )
         // 下沿浅渐变每张剧照都铺，不论能不能播：一行里画面相近的剧照不会有的压暗、有的不压暗。
         ImageBadgeScrim.bottomLayer(imageHeight: stillSize.height)

@@ -163,9 +163,13 @@ struct SubscribeSeasonContentView: View {
 
   @Environment(\.scenePhase) private var scenePhase
   /// 打开着季面板的那一季：按下季卡片打开，订阅、取消订阅都在面板里。
-  @State private var selectedSeasonDetail: SeasonCard?
+  @State var selectedSeasonDetail: SeasonCard? = nil
+  #if TESTING
+    /// Sheet 不继承外层的按钮样式，在面板内部挂载按键探针。
+    var decorateSeasonSheetForTesting: ((SeasonDetailSheet) -> AnyView)?
+  #endif
   /// 季面板关掉后要做的事：订阅表单、取消确认不能叠在面板上弹出，先关面板再弹。
-  @State private var afterSeasonSheetDismiss: (() -> Void)?
+  @State private var pendingSeasonAction: (card: SeasonCard, action: SeasonDetailSheet.Action)?
   @State private var seasonPageOffset = 0
   @FocusState private var focusedSeasonId: String?
   @FocusState private var focusedStatus: Bool
@@ -177,7 +181,7 @@ struct SubscribeSeasonContentView: View {
 
   @ViewBuilder
   private var seasonEntryAction: some View {
-    if let seasonEntry, seasonEntry.wrappedValue, isEnabled, !viewModel.showsLoadingState {
+    if let seasonEntry, seasonEntry.wrappedValue, isEnabled, !viewModel.isAwaitingSeasonData {
       PresentationReadyAction(
         isEnabled: scenePhase == .active,
         requiresNavigationTop: true,
@@ -193,13 +197,6 @@ struct SubscribeSeasonContentView: View {
           focusedStatus = true
         }
       }
-    }
-  }
-
-  private func performSeasonAction(_ season: TmdbSeason, isSubscribed: Bool) {
-    let source = navigationCoordinator.sourceToken()
-    viewModel.startSeasonAction(season: season, isSubscribed: isSubscribed) {
-      navigationCoordinator.isCurrent(source) && selectedSeasonDetail == nil && afterSeasonSheetDismiss == nil
     }
   }
 
@@ -219,15 +216,17 @@ struct SubscribeSeasonContentView: View {
   }
 
   var body: some View {
+    let refresh = viewModel.pendingGroupRefresh
     Group {
       switch layout {
       case .shelf:
         VStack(spacing: 0) {
           shelfHeader
-          if viewModel.seasonInfos.isEmpty || viewModel.isLoading || viewModel.hasSeasonLoadError {
+          if viewModel.seasonInfos.isEmpty || viewModel.hasSeasonLoadError {
             status
           } else {
             shelf
+              .environment(\.cardImageRetention, .episodeShelf)
           }
         }
         .focusLiftRow(cardImageSize: MediaCard.defaultPosterSize)
@@ -240,23 +239,38 @@ struct SubscribeSeasonContentView: View {
         expandedGrid(imageLifecycle: imageLifecycle)
       }
     }
+    .onChange(of: viewModel.selectedGroupId) { _, _ in seasonPageOffset = 0 }
+    .task(id: refresh) {
+      guard let refresh, viewModel.pendingGroupRefresh == refresh else { return }
+      await viewModel.fetchSeasons()
+    }
     .background {
       if hostsSubscriptionActions {
         SeasonSubscriptionPresentation(viewModel: viewModel, allowsEpisodeGroupRequests: allowsEpisodeGroupRequests)
       }
     }
     .onReceive(apiService.navigationResets) { _ in
-      afterSeasonSheetDismiss = nil
+      pendingSeasonAction = nil
       selectedSeasonDetail = nil
     }
+    .onChange(of: selectedSeasonDetail != nil && selectedSeasonDetail?.current(in: viewModel) == nil, initial: true) { _, expired in
+      if expired { selectedSeasonDetail = nil }
+    }
     .sheet(item: $selectedSeasonDetail, onDismiss: runAfterSeasonSheetDismiss) { card in
-      let season = card.season
-      let favorites = apiService.sessionScope.favorites
-      SeasonDetailSheet(
-        season: season, mediaInfo: viewModel.mediaInfo, panel: seasonPanel(for: season),
-        favorites: favorites, watchMarks: apiService.sessionScope.watchMarks, favoriteChild: card.favoriteChild(series: favoriteSeries, viewModel: viewModel)
-      ) { action in
-        performPanelAction(action, on: season)
+      if let current = card.current(in: viewModel) {
+        let sheet = SeasonDetailSheet(
+          season: current.season, mediaInfo: viewModel.mediaInfo, panel: seasonPanel(for: current.season),
+          favorites: apiService.sessionScope.favorites, watchMarks: apiService.sessionScope.watchMarks,
+          favoriteChild: viewModel.isAwaitingSeasonData ? nil : current.favoriteChild(series: favoriteSeries, viewModel: viewModel)
+        ) { action in
+          pendingSeasonAction = (current, action)
+          selectedSeasonDetail = nil
+        }
+        #if TESTING
+          if let decorateSeasonSheetForTesting { decorateSeasonSheetForTesting(sheet) } else { sheet }
+        #else
+          sheet
+        #endif
       }
     }
   }
@@ -266,26 +280,46 @@ struct SubscribeSeasonContentView: View {
     let id: String
     let season: TmdbSeason
     let group: String
+    private let hasUniqueNumber: Bool
+
+    /// 季表刷新可能补全资料或改变排序。只有同组且新旧季表中季号都唯一时才按季号更新面板。
+    func current(in model: SubscribeSeasonViewModel) -> Self? {
+      guard group == model.selectedGroupId, !model.hasSeasonLoadError else { return nil }
+      let seasons = model.seasonInfos
+      if seasons.contains(season) { return self }
+      guard hasUniqueNumber, let number = season.subscriptionSeason else { return nil }
+      let matches = seasons.indices.filter { seasons[$0].subscriptionSeason == number }
+      guard matches.count == 1, let index = matches.first else { return nil }
+      return Self(seasons[index], group: group, index: index, hasUniqueNumber: true)
+    }
 
     func favoriteChild(series: FavoriteTarget?, viewModel: SubscribeSeasonViewModel) -> FavoriteChild? {
       guard group == viewModel.selectedGroupId else { return nil }
       return .season(season, series: series, media: viewModel.mediaInfo, group: group, seasons: viewModel.seasonInfos)
     }
 
-    init(_ season: TmdbSeason, group: String, index: Int) {
+    init(_ season: TmdbSeason, group: String, index: Int, hasUniqueNumber: Bool = false) {
       self.season = season
       self.group = group
+      self.hasUniqueNumber = hasUniqueNumber
       let number = season.season_number.map(String.init) ?? "missing"
       id = "season:\(group):\(number):\(index)"
     }
   }
 
   func seasonCards(_ seasons: ArraySlice<TmdbSeason>) -> [SeasonCard] {
-    seasons.indices.map { SeasonCard(seasons[$0], group: viewModel.selectedGroupId, index: $0) }
+    let counts = viewModel.seasonInfos.reduce(into: [Int: Int]()) { counts, season in
+      if let number = season.subscriptionSeason { counts[number, default: 0] += 1 }
+    }
+    return seasons.indices.map { index in
+      let season = seasons[index]
+      return SeasonCard(season, group: viewModel.selectedGroupId, index: index,
+        hasUniqueNumber: season.subscriptionSeason.flatMap { counts[$0] } == 1)
+    }
   }
 
   private func expandedGrid(imageLifecycle: PageImageLifecycle) -> some View {
-    let allSeasons = viewModel.isLoading || viewModel.hasSeasonLoadError ? [] : viewModel.seasonInfos
+    let allSeasons = viewModel.hasSeasonLoadError ? [] : viewModel.seasonInfos
     let page = DetailPageRanges.current(
       count: allSeasons.count, size: Self.seasonPageSize, offset: seasonPageOffset
     )
@@ -351,12 +385,7 @@ struct SubscribeSeasonContentView: View {
   }
 
   private var episodeGroupPicker: some View {
-    episodeGroupMenu
-      .control(defaultSeasons: viewModel.defaultSeasonInfos)
-      .onChange(of: viewModel.selectedGroupId) { _, _ in
-        seasonPageOffset = 0
-        Task { await viewModel.fetchSeasons() }
-      }
+    episodeGroupMenu.control(defaultSeasons: viewModel.defaultSeasonInfos)
   }
 
   /// 控件不上移，聚焦的海报长高后靠这段留白隔开；只有文字标题时标题自己上移，不用补。
@@ -516,29 +545,29 @@ struct SubscribeSeasonContentView: View {
     } else {
       panel.action = .subscribe
     }
+    // 可以先看季简介，等当前编排的状态核对完成再提供订阅操作。
+    if viewModel.isAwaitingSeasonData { panel.action = nil }
     panel.isProcessing = isProcessing
     if isProcessing || isCancellingTrial { panel.subscriptionBadge = isHeldByTrial ? "取消试看中" : "处理中" }
     return panel
   }
 
-  /// 面板里的操作：先关面板，关掉后再弹订阅表单或取消确认。按下时的意图原样交出，状态变了由下游拒绝。
-  private func performPanelAction(_ action: SeasonDetailSheet.Action, on season: TmdbSeason) {
-    guard let seasonNumber = season.subscriptionSeason else { return }
-    switch action {
-    case .subscribe:
-      afterSeasonSheetDismiss = { performSeasonAction(season, isSubscribed: false) }
-    case .unsubscribe:
-      afterSeasonSheetDismiss = { performSeasonAction(season, isSubscribed: true) }
-    case .cancelTrial:
-      afterSeasonSheetDismiss = { viewModel.episodeTrialNoticeSeason = seasonNumber }
-    }
-    selectedSeasonDetail = nil
-  }
-
+  /// 面板退出和订阅复核期间都可能换组或更新季表，只执行按下时的那一季和操作。
   private func runAfterSeasonSheetDismiss() {
-    let action = afterSeasonSheetDismiss
-    afterSeasonSheetDismiss = nil
-    action?()
+    guard let pending = pendingSeasonAction else { return }
+    pendingSeasonAction = nil
+    guard let card = pending.card.current(in: viewModel), let number = card.season.subscriptionSeason,
+      seasonPanel(for: card.season).action == pending.action else { return }
+    switch pending.action {
+    case .subscribe, .unsubscribe:
+      let source = navigationCoordinator.sourceToken()
+      viewModel.startSeasonAction(season: card.season, isSubscribed: pending.action == .unsubscribe) {
+        navigationCoordinator.isCurrent(source) && selectedSeasonDetail == nil && pendingSeasonAction == nil
+          && !viewModel.isAwaitingSeasonData && card.current(in: viewModel) != nil
+      }
+    case .cancelTrial:
+      viewModel.episodeTrialNoticeSeason = number
+    }
   }
 
   @ViewBuilder

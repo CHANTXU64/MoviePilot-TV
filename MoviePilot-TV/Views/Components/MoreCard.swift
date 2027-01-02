@@ -54,8 +54,7 @@ struct MoreCard: View {
         processor: DownsamplingImageProcessor(size: Self.blurredBackdropSize)
           |> BlurImageProcessor(blurRadius: 5),
         isEnabled: loadsImage,
-        participatesInPageLifecycle: true,
-        skipsMemoryCache: true
+        participatesInPageLifecycle: true
       )
       .frame(width: width, height: height)
       .clipped()

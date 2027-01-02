@@ -203,7 +203,7 @@ private struct MediaDetailStableBackgroundLayer: View {
       url: backdropURL,
       processor: backdropProcessor,
       role: .detailBackdrop,
-      skipsMemoryCache: true,
+      retention: .transient,
       fadeDuration: DetailPageBackground.heroBackdropFadeDuration,
       scaleFactor: backdropScaleFactor, apiService: apiService
     )

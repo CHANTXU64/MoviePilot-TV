@@ -1,4 +1,5 @@
 import Combine
+import Kingfisher
 import SwiftUI
 import XCTest
 
@@ -340,7 +341,7 @@ final class FocusScrollTests: XCTestCase {
       let entries = (1...count).map { BestResultItem.media(MediaInfo(tmdb_id: $0, title: "卡\($0)", type: "电影")) }
       var frames: [Int: CGRect] = [:]
       let content = FocusedCardScrollView {
-        BestResultColumns(items: entries) { index, _ in
+        BestResultColumns(items: entries, anchorID: nil, usesFocusWindow: true) { index, _, _ in
           Button {} label: { Color.blue.frame(width: 500, height: 190) }
             .buttonStyle(.plain)
             .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frames[index] = $0 }
@@ -355,6 +356,28 @@ final class FocusScrollTests: XCTestCase {
           XCTAssertEqual(frame.minX - first.minX, CGFloat(i / rows) * 526, accuracy: 1)
           XCTAssertEqual(frame.minY - first.minY, CGFloat(i % rows) * 216, accuracy: 1)
         }
+      }
+    }
+  }
+
+  func testBestResultsLoadBothPostersInEveryVisibleColumn() async throws {
+    for (count, anchor, optimized, expected) in [
+      (3, nil, true, 0..<3), (8, nil, true, 0..<8), (12, nil, true, 0..<8),
+      (12, 1, true, 0..<8), (12, 10, true, 4..<12), (11, 10, true, 4..<11),
+      (12, nil, false, 0..<12),
+    ] as [(Int, Int?, Bool, Range<Int>)] {
+      let items = (1...count).map { BestResultItem.media(MediaInfo(tmdb_id: $0, title: "卡\($0)", type: "电影")) }
+      var loads: [Int: Bool] = [:]
+      let row = FocusedCardScrollView {
+        BestResultColumns(items: items, anchorID: anchor.map { items[$0].id }, usesFocusWindow: optimized) {
+          index, _, nearby in
+          BestResultCard(title: "卡\(index)", loadsImage: nearby, action: {})
+            .onAppear { loads[index] = nearby }
+        }
+      }
+      try await withWindow(row) { _ in
+        try await wait { loads.count == count }
+        XCTAssertEqual(loads.filter(\.value).keys.sorted(), Array(expected))
       }
     }
   }
@@ -444,13 +467,41 @@ final class FocusScrollTests: XCTestCase {
     api.replaceSessionForTesting(baseURL: "https://focus-search.invalid", token: "test",
       currentUser: Token(access_token: "test", token_type: "bearer", super_user: FlexibleBool(false),
         permissions: ["discovery": true], user_id: 302, user_name: "test", avatar: nil))
+    let suite = "BestResults.\(UUID())"
+    let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
+    preferences.set(MemoryOptimizationMode.enabled.rawValue, forKey: MemoryOptimizationSettings.modeKey)
+    defer { preferences.removePersistentDomain(forName: suite) }
+    let cache = KingfisherManager.shared.cache
+    let processors: [any ImageProcessor] = [
+      ResizingImageProcessor(referenceSize: CGSize(width: 100, height: 150), mode: .aspectFill),
+      MediaCard.posterProcessor(for: MediaCard.defaultPosterSize),
+    ]
+    let images = try ["film", "tv"].map { try XCTUnwrap(UIImage(systemName: $0)) }
+    defer {
+      for url in api.posters.values {
+        for processor in processors {
+          cache.removeImage(forKey: api.imageSource(for: url).cacheKey, processorIdentifier: processor.identifier, fromDisk: false)
+        }
+      }
+    }
+    for (i, query) in ["第一批", "第二批"].enumerated() {
+      let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).jpg")
+      api.posters[query] = url
+      for processor in processors {
+        try await cache.store(images[i], forKey: api.imageSource(for: url).cacheKey,
+          processorIdentifier: processor.identifier, toDisk: false)
+      }
+    }
     let coordinator = ImageNavigationCoordinator(apiService: api)
+    coordinator.setStackForeground(true)
+    defer { coordinator.retire() }
     let search = SearchViewModel(apiService: api)
     search.mediaSearchSource = .bangumi
     search.query = "第一批"
     await search.submitCurrentSearch()
     let first = try XCTUnwrap(search.moviePaginator)
     XCTAssertEqual(first.items.count, 40)
+    XCTAssertEqual(search.bestResults.count, 12)
     let results = VStack {
       Button("搜索框") {}
       UnifiedSearchResult(viewModel: search, imageLifecycle: coordinator.rootLifecycle,
@@ -459,7 +510,30 @@ final class FocusScrollTests: XCTestCase {
     .environmentObject(coordinator)
     .environmentObject(MediaActionHandler(apiService: api))
     .environmentObject(api)
-    try await withWindow(results) { window in
+    .defaultAppStorage(preferences)
+    try await withWindow(results, makeWindow: { CardFocusWindow(windowScene: $0) }) { window in
+      let host = try XCTUnwrap(window as? CardFocusWindow)
+      @MainActor func best() -> UIScrollView? {
+        self.horizontalScroll(in: window, minWidth: 3000, maxWidth: 3400)
+      }
+      @MainActor func loaded(_ scroll: UIScrollView, image: UIImage) -> [Int] {
+        imageViews(in: scroll).compactMap { surface in
+          guard surface.image === image, surface.lastInstallFadeDuration == 0 else { return nil }
+          return Int(surface.convert(surface.bounds, to: scroll).midX / 526)
+        }.sorted()
+      }
+      let initialBest = try XCTUnwrap(best())
+      let system = try XCTUnwrap(UIFocusSystem.focusSystem(for: host))
+      let last = try XCTUnwrap(cardsInScroll(initialBest).max { $0.frame.midX < $1.frame.midX })
+      host.focus(last)
+      try await wait("最佳结果未进入末列") {
+        initialBest.contentOffset.x > 1000 && loaded(initialBest, image: images[0]) == [2, 2, 3, 3, 4, 4, 5, 5]
+      }
+      let field = try XCTUnwrap(headerItems(in: host).first?.item)
+      XCTAssertFalse(initialBest.contains(field))
+      host.focus(field)
+      try await wait { system.focusedItem === field }
+      XCTAssertGreaterThan(initialBest.contentOffset.x, 1000)
       let original = try XCTUnwrap(horizontalScroll(in: window, minWidth: 8000))
       original.setContentOffset(CGPoint(x: 5000, y: 0), animated: false)
       try await wait { original.contentOffset.x > 4000 }
@@ -468,10 +542,119 @@ final class FocusScrollTests: XCTestCase {
       let replacement = try XCTUnwrap(search.moviePaginator)
       XCTAssertNotEqual(first.listID, replacement.listID)
       XCTAssertEqual(replacement.items.count, first.items.count)
+      XCTAssertEqual(search.bestResults.count, 12)
+      try await wait("最佳结果换词后未恢复首屏，偏移 \(best()?.contentOffset.x ?? -1)") {
+        guard let scroll = best() else { return false }
+        return abs(scroll.contentOffset.x + scroll.adjustedContentInset.left) < 1
+          && loaded(scroll, image: images[1]) == [0, 0, 1, 1, 2, 2, 3, 3]
+          && loaded(scroll, image: images[0]).isEmpty
+      }
       let current = { @MainActor in self.horizontalScroll(in: window, minWidth: 8000) }
       try await wait("换词后 x=\(current()?.contentOffset.x ?? -1)，留白 \(current()?.adjustedContentInset.left ?? -1)") {
         guard let scroll = current() else { return false }
         return abs(scroll.contentOffset.x + scroll.adjustedContentInset.left) < 1
+      }
+    }
+  }
+
+  private func imageViews(in view: UIView) -> [PageManagedImageView] {
+    if let surface = view as? PageManagedImageView { return [surface] }
+    return view.subviews.flatMap { imageViews(in: $0) }
+  }
+
+  func testSwitchingHomeServersAfterDeepScrollRestartsWithFirstVisibleImages() async throws {
+    let api = APIService.isolatedTestingInstance()
+    api.baseURLForTesting = "https://home-images.invalid"
+    let navigation = ImageNavigationCoordinator(apiService: api)
+    navigation.setStackForeground(true)
+    defer { navigation.retire() }
+    let cache = KingfisherManager.shared.cache
+    for continuing in [false, true] {
+      let processor: any ImageProcessor = continuing
+        ? DownsamplingImageProcessor(size: ContinueWatchingCard.stillSize)
+        : MediaCard.posterProcessor(for: MediaCard.defaultPosterSize)
+      let model = HomeServerFixture()
+      var items: [String: [MediaServerPlayItem]] = [:]
+      var images: [String: [UIImage]] = [:]
+      var keys: [String] = []
+      defer {
+        for key in keys { cache.removeImage(forKey: key, processorIdentifier: processor.identifier, fromDisk: false) }
+      }
+      for server in ["A", "B"] {
+        for i in 0..<18 {
+          // 两台服务器的条目编号可以重叠，只有图片地址不同。
+          let item = MediaServerPlayItem(id: "\(i)", title: "\(server)-\(i)", type: "电影",
+            image: "https://image.invalid/\(UUID()).jpg")
+          items[server, default: []].append(item)
+          let url = try XCTUnwrap(api.getMediaServerPosterImageURL(
+            image: item.image, useCookies: nil,
+            cardPosterPixelWidth: continuing ? nil : MediaServerPosterCard.posterPixelWidth))
+          let key = api.imageSource(for: url).cacheKey
+          keys.append(key)
+          let image = UIGraphicsImageRenderer(size: CGSize(width: 16, height: 16)).image { context in
+            (server == "A" ? UIColor.red : UIColor.blue).setFill()
+            context.fill(CGRect(x: 0, y: 0, width: 16, height: 16))
+          }
+          try await cache.store(image, forKey: key, processorIdentifier: processor.identifier, toDisk: false)
+          images[server, default: []].append(image)
+        }
+      }
+      let row = HomeServerHost(model: model, home: HomeViewModel(apiService: api), items: items, continuing: continuing)
+        .frame(width: 1760)
+        .environmentObject(MediaActionHandler(apiService: api))
+        .environmentObject(NotificationManager(manager: api.fixtureManager))
+        .environmentObject(navigation)
+        .environmentObject(api)
+        .environment(\.pageImageLifecycle, navigation.rootLifecycle)
+      try await withWindow(row, makeWindow: { CardFocusWindow(windowScene: $0) }) { window in
+        let host = try XCTUnwrap(window as? CardFocusWindow)
+        let system = try XCTUnwrap(UIFocusSystem.focusSystem(for: host))
+        let original = try XCTUnwrap(horizontalScroll(in: host))
+        let last = try XCTUnwrap(cardsInScroll(original).max { $0.frame.minX < $1.frame.minX })
+        host.focus(last)
+        try await wait("未滚到横排后段") {
+          system.focusedItem === last && original.contentOffset.x > 2000
+            && self.imageViews(in: original).contains { $0.image === images["A"]?.last }
+        }
+        try await wait("尾卡尚未进入可见区") {
+          guard let rect = HorizontalFocusVisibility.frame(of: last, in: original) else { return false }
+          return original.bounds.contains(rect) && !original.isScrollAnimating
+        }
+        let picker = try XCTUnwrap(headerItems(in: host).last)
+        XCTAssertFalse(original.contains(picker.item))
+        XCTAssertTrue(picker.item.canBecomeFocused)
+        host.focus(picker.item)
+        // Picker 可以重新生成内部的焦点对象，按行头实际位置判断。
+        @MainActor func pickerIsFocused() -> Bool {
+          guard let frame = focusFrame(in: host), let item = system.focusedItem,
+            let scroll = horizontalScroll(in: host) else { return false }
+          return !scroll.contains(item) && picker.frame.intersects(frame)
+        }
+        try await wait("选择器 \(picker.frame)，实际焦点 \(String(describing: focusFrame(in: host)))") {
+          pickerIsFocused()
+        }
+        for server in ["B", "A"] {
+          model.server = server
+          let expected = try XCTUnwrap(images[server])
+          @MainActor func state() -> String {
+            guard let scroll = horizontalScroll(in: host) else { return "没有横排" }
+            let sources = imageViews(in: scroll).compactMap { view in
+              expected.firstIndex { $0 === view.image }
+            }
+            return "\(continuing ? "继续观看" : "最近添加") \(server)，偏移 \(scroll.contentOffset.x)，已显示 \(sources.sorted())"
+          }
+          try await wait(state()) {
+            guard let scroll = self.horizontalScroll(in: host),
+              abs(scroll.contentOffset.x + scroll.adjustedContentInset.left) < 1 else { return false }
+            let visible = self.imageViews(in: scroll).filter {
+              let rect = $0.convert($0.bounds, to: scroll)
+              return scroll.bounds.contains(CGPoint(x: rect.midX, y: rect.midY))
+            }.sorted { $0.convert($0.bounds, to: scroll).minX < $1.convert($1.bounds, to: scroll).minX }
+            return visible.count >= (continuing ? 4 : 6)
+              && zip(visible, expected).allSatisfy { $0.image === $1 && $0.lastInstallFadeDuration == 0 }
+          }
+          XCTAssertTrue(pickerIsFocused(), "服务器变更后焦点离开选择器 \(String(describing: focusFrame(in: host)))")
+        }
       }
     }
   }
@@ -823,12 +1006,13 @@ final class FocusScrollTests: XCTestCase {
     }
   }
 
-  /// 集行上方那一排按钮的位置，从左到右。
+  /// 横排上方的按钮位置，从左到右。
   private func headerItems(in window: CardFocusWindow) throws -> [(item: any UIFocusItem, frame: CGRect)] {
     typealias Item = (item: any UIFocusItem, frame: CGRect)
     @MainActor func leaves(_ container: any UIFocusItemContainer) -> [Item] {
       container.focusItems(in: container.coordinateSpace.bounds).flatMap { item -> [Item] in
-        let children = item.focusItemContainer.map(leaves) ?? []
+        // 菜单按钮本身可聚焦，内部承载标题的视图不能接收焦点。
+        let children = item.canBecomeFocused ? [] : item.focusItemContainer.map(leaves) ?? []
         return children.isEmpty ? [(item, container.coordinateSpace.convert(item.frame, to: window))] : children
       }
     }
@@ -1191,7 +1375,7 @@ final class FocusScrollTests: XCTestCase {
     task.fullDetail = media
     task.isDetailReady = true
     let shelf = SubscribeSeasonViewModel(mediaInfo: media, apiService: api)
-    shelf.isLoading = true
+    XCTAssertTrue(shelf.isAwaitingSeasonData)
     task.seasonViewModel = shelf
     let navigation = ImageNavigationCoordinator(apiService: api)
     var changes: [Bool] = []
@@ -1217,7 +1401,8 @@ final class FocusScrollTests: XCTestCase {
       root.present(modal, animated: false)
       try await wait { sheetOwnsFocus(in: window) }
       try await wait("离开订阅按钮应取消请求 \(changes)") { changes == [true, false] }
-      shelf.isLoading = false
+      await shelf.loadData()
+      XCTAssertFalse(shelf.isAwaitingSeasonData)
       task.isSeasonDataLoaded = true
       await nextMainTurn()
       XCTAssertTrue(sheetOwnsFocus(in: window))
@@ -1303,6 +1488,7 @@ final class FocusScrollTests: XCTestCase {
       #"[{"season_number":1,"name":"第一季"},{"season_number":2,"name":"第二季"}]"#.utf8))
     let model = SeasonEntryFixture(SubscribeSeasonViewModel(
       mediaInfo: MediaInfo(title: "分季入口", type: "电视剧", season_info: state == .cards ? seasons : []), apiService: api))
+    if state == .cards { await model.seasons.loadData() }
     if state == .empty {
       // 无媒体标识时季接口直接返回空列表，走完真实加载流程后才显示空态。
       XCTAssertNil(model.seasons.mediaInfo.identity)
@@ -2089,6 +2275,56 @@ final class FocusScrollTests: XCTestCase {
     }
   }
 
+  func testCalendarDateStripRestoresCachedPostersAfterUnmountAcrossSeveralDays() async throws {
+    let dates = ["2026-12-24", "2026-12-25", "2026-12-26"]
+    let model = CalendarFixture(try schedule(dates: dates.flatMap { Array(repeating: $0, count: 8) }))
+    let processor = MediaCard.posterProcessor(for: MediaCard.defaultPosterSize)
+    let cache = KingfisherManager.shared.cache
+    let api = APIService.isolatedTestingInstance()
+    var posters: [String: UIImage] = [:]
+    defer {
+      for url in model.posterURLs.values {
+        cache.removeImage(forKey: api.imageSource(for: url).cacheKey, processorIdentifier: processor.identifier, fromDisk: false)
+      }
+    }
+    for day in model.schedule.days {
+      for item in day.items {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID()).jpg")
+        let image = UIGraphicsImageRenderer(size: CGSize(width: 16, height: 16)).image { context in
+          UIColor.blue.setFill()
+          context.fill(CGRect(x: 0, y: 0, width: 16, height: 16))
+        }
+        try await cache.store(image, forKey: api.imageSource(for: url).cacheKey,
+          processorIdentifier: processor.identifier, toDisk: false)
+        model.posterURLs[item.id] = url
+        posters[item.id] = image
+      }
+    }
+    try await withWindow(CalendarHost(model: model), makeWindow: { CardFocusWindow(windowScene: $0) }) { window in
+      let host = try XCTUnwrap(window as? CardFocusWindow)
+      try await wait { model.ready && model.selection == dates.first }
+      let strip = try XCTUnwrap(horizontalScroll(in: host, minWidth: 800, maxWidth: 2400))
+      let buttons = cardsInScroll(strip).filter { $0.canBecomeFocused }.sorted { $0.frame.minX < $1.frame.minX }
+      XCTAssertEqual(buttons.count, dates.count)
+      guard buttons.count == dates.count else { return }
+      for day in [2, 0, 1, 2, 0] {
+        host.focus(buttons[day])
+        try await wait(model.focusDescription) { model.selection == dates[day] }
+        let first = try XCTUnwrap(model.schedule.days[day].items.first?.id)
+        let image = try XCTUnwrap(posters[first])
+        XCTAssertTrue(imageViews(in: host).contains { $0.image === image && $0.lastInstallFadeDuration == 0 })
+        try await focus(first, model: model, window: window)
+        try await assertSettled(first, model: model, window: window)
+        let visible = try XCTUnwrap(imageViews(in: host).first { $0.image === image })
+        XCTAssertTrue(host.bounds.intersects(visible.convert(visible.bounds, to: host)))
+        if day != 1 {
+          let opposite = try XCTUnwrap(model.schedule.days[2 - day].items.first?.id)
+          XCTAssertFalse(imageViews(in: host).contains { $0.image === posters[opposite] })
+        }
+      }
+    }
+  }
+
   func testCalendarFocusMovesBeyondFirstViewportAndReverses() async throws {
     let model = CalendarFixture(try schedule(sameDay: true))
     try await withCalendar(model) { window in
@@ -2488,7 +2724,7 @@ final class FocusScrollTests: XCTestCase {
 
 /// 首次焦点可能早于展示动画结束，短用例也要等宿主就绪后再读几何和拆窗。
 @MainActor
-private final class FocusScrollHost<Content: View>: UIHostingController<Content> {
+final class FocusScrollHost<Content: View>: UIHostingController<Content> {
   nonisolated deinit {}
   private(set) var appeared = false
 
@@ -2574,13 +2810,16 @@ final class CardFocusWindow: UIWindow {
 @MainActor
 private final class FocusSearchService: APIService {
   nonisolated deinit {}
+  var posters: [String: URL] = [:]
 
   override func searchMedia(
     query: String, page: Int, count: Int?, source: MediaSearchSource?
   ) async throws -> [MediaInfo] {
     guard page == 1 else { return [] }
     let base = query == "第一批" ? 100 : 200
-    return (0..<40).map { index in MediaInfo(tmdb_id: base + index, title: "\(query)\(index)", type: "电影") }
+    return (0..<40).map { index in
+      MediaInfo(tmdb_id: base + index, title: "\(query)\(index)", type: "电影", poster_path: posters[query]?.absoluteString)
+    }
   }
 }
 
@@ -3486,7 +3725,27 @@ private struct PlaybackHost: View {
 }
 
 @MainActor
+private final class HomeServerFixture: ObservableObject {
+  @Published var server = "A"
+}
+
+private struct HomeServerHost: View {
+  @ObservedObject var model: HomeServerFixture
+  let home: HomeViewModel
+  let items: [String: [MediaServerPlayItem]]
+  let continuing: Bool
+
+  var body: some View {
+    MediaSectionView(
+      content: continuing ? .continueWatching : .latest, title: continuing ? "继续观看" : "最近添加",
+      items: items[model.server] ?? [], servers: ["A", "B"], selectedServer: $model.server,
+      failure: nil, onRetry: {}, isPageActive: false, loadsPageImages: true, viewModel: home)
+  }
+}
+
+@MainActor
 private final class CalendarFixture: ObservableObject {
+  var posterURLs: [String: URL] = [:]
   @Published var schedule: SubscriptionCalendarSchedule
   @Published var request: String?
   @Published var showSheet = false
@@ -3530,8 +3789,9 @@ private struct CalendarHost: View {
       Button("订阅分段") {}
         .focused($requested, equals: "segment")
         .onChange(of: requested) { _, id in model.segmentFocused = id == "segment" }
-      SubscriptionCalendarView(schedule: model.schedule, isCovered: model.showSheet) { item, _, selected in
-        MediaCard(title: item.id, dimsPoster: !selected, loadsImage: false, action: {}, onFocus: { active in
+      SubscriptionCalendarView(schedule: model.schedule, isCovered: model.showSheet) { item, loads, selected in
+        MediaCard(title: item.id, posterUrl: model.posterURLs[item.id], dimsPoster: !selected,
+          loadsImage: loads && !model.posterURLs.isEmpty, action: {}, onFocus: { active in
           if active { model.actual = item.id } else if item.id == model.actual { model.actual = nil }
         })
         .focused($requested, equals: item.id)

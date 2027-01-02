@@ -43,7 +43,7 @@ enum MediaDetailCreditKind: String, CaseIterable, Identifiable {
 
 /// 「演员 / 职员」合并成一行，顶部胶囊切换；只有一类有内容时直接显示标题。
 ///
-/// 只渲染选中的那一类：另一类的卡片不在视图树里，不会加载头像，切走时已加载的图片随卡片一起释放。
+/// 只渲染选中的那一类，切走时释放卡片，切回来可以复用已缓存的头像。
 /// 切换后行回到开头，图片窗口的锚点同步清空，否则窗口仍停在上次浏览的位置，开头几张卡片拿不到图。
 struct DetailCreditsRow: View {
   @EnvironmentObject private var apiService: APIService

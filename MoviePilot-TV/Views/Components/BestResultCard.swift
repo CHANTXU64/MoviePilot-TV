@@ -26,8 +26,7 @@ struct BestResultCard: View {
   let action: () -> Void
 
   @FocusState private var isFocused: Bool
-  @State private var isImageFailed: Bool = false
-  @State private var isUsingFallback: Bool = false
+  @State private var failedPosterURL: URL?
 
   init(
     title: String,
@@ -121,27 +120,21 @@ struct BestResultCard: View {
         )
 
       PageManagedImage(
-        url: isUsingFallback ? posterFallbackUrl : posterUrl,
+        url: posterUrl == nil || failedPosterURL == posterUrl ? posterFallbackUrl : posterUrl,
         processor: ResizingImageProcessor(
           referenceSize: CGSize(width: 100, height: 150),
           mode: .aspectFill
         ),
-        isEnabled: loadsImage && !isImageFailed,
+        isEnabled: loadsImage,
         participatesInPageLifecycle: true,
-        skipsMemoryCache: true,
+        cachedFallbackURL: posterFallbackUrl,
         onFailure: {
-          // 降尺寸海报加载失败时回退到原始 URL 重试一次，仍失败才隐藏。
-          if !isUsingFallback, posterFallbackUrl != nil {
-            isUsingFallback = true
-          } else {
-            isImageFailed = true
-          }
+          // 只记录失败的主图。备用图的失败由对应 URL 的图片槽处理，换地址就能重新加载。
+          guard let posterUrl, failedPosterURL != posterUrl else { return }
+          failedPosterURL = posterUrl
         }
       )
     }
-    .onChange(of: posterUrl) { _, _ in
-      isImageFailed = false
-      isUsingFallback = false
-    }
+    .onChange(of: posterUrl) { failedPosterURL = nil }
   }
 }

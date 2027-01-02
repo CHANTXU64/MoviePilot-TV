@@ -336,6 +336,7 @@ struct EpisodeShelfRow<Card: View>: View {
       .padding(.top, 25)
       .padding(.bottom, 30)
     }
+    .environment(\.cardImageRetention, .episodeShelf)
     .scrollClipDisabled()
     .focusSection()
     .onChange(of: focusedEpisodeID, initial: true) { _, id in

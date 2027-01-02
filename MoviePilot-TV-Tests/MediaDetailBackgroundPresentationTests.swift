@@ -982,7 +982,7 @@ final class MediaDetailEntryPlaceholderTests: XCTestCase {
       PageImageSlot(
         key: key, url: url,
         processor: MediaCard.posterProcessor(for: MediaCard.defaultPosterSize), role: .content,
-        skipsMemoryCache: true, loadsDiskFileSynchronously: false, fadeDuration: 0,
+        retention: .transient, loadsDiskFileSynchronously: false, fadeDuration: 0,
         performsImageRetrieval: false, lifecycle: lifecycle, apiService: service)
     }
     let lease = PageImageDemandLease()
