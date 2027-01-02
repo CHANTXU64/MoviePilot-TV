@@ -153,8 +153,13 @@ nonisolated final class MPStorageTransfer: NSObject, URLSessionDataDelegate, @un
 
   static func length(of response: HTTPURLResponse, start: Int64?, size: Int64, revision: DiscRevision? = nil) throws -> Int64 {
     let status = response.statusCode
-    if (200...299).contains(status), response.mimeType?.lowercased().contains("json") == true {
-      throw DiscError.downloadRejected
+    if (200...299).contains(status), let type = response.mimeType?.lowercased() {
+      if type.contains("json") { throw DiscError.downloadRejected }
+      // 代理错误页的长度和版本头不属于视频。合法的 206 分段也可能被推断为 text/plain。
+      let isPage = type == "text/html" || type == "application/xhtml+xml"
+      if start != nil, revision != nil, isPage || (status == 200 && type.hasPrefix("text/")) {
+        throw DiscError.range
+      }
     }
     let identity = (response.value(forHTTPHeaderField: "Content-Encoding") ?? "identity").lowercased() == "identity"
     if status == 200, start != nil, let revision {

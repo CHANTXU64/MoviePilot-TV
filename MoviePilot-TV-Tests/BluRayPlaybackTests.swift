@@ -849,6 +849,20 @@ extension BluRayPlaybackTests {
       XCTAssertEqual($0 as? DiscError, .downloadRejected)
     }
     XCTAssertEqual(try MPStorageTransfer.length(of: valid, start: 4, size: 10), 6)
+    let text = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+      headerFields: ["Content-Type": "text/plain", "Content-Length": "10"]))
+    XCTAssertEqual(try MPStorageTransfer.length(of: text, start: nil, size: 10), 10)
+    XCTAssertThrowsError(try MPStorageTransfer.length(of: text, start: 4, size: 12, revision: revision)) {
+      XCTAssertEqual($0 as? DiscError, .range)
+    }
+    let part = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 206, httpVersion: nil,
+      headerFields: ["Content-Type": "text/plain", "Content-Range": "bytes 4-9/10", "Content-Length": "6"]))
+    XCTAssertEqual(try MPStorageTransfer.length(of: part, start: 4, size: 10, revision: revision), 6)
+    let forbidden = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 403, httpVersion: nil,
+      headerFields: ["Content-Type": "text/html"]))
+    XCTAssertThrowsError(try MPStorageTransfer.length(of: forbidden, start: 4, size: 10, revision: revision)) {
+      XCTAssertEqual($0 as? DiscError, .http(403))
+    }
     for status in [200, 401, 403, 416, 429, 500] {
       XCTAssertThrowsError(try MPStorageTransfer.length(of: response(status, "bytes 4-9/10"), start: 4, size: 10))
     }
@@ -1320,6 +1334,44 @@ extension BluRayPlaybackTests {
     XCTAssertEqual(requests.withLock { $0 }, ranges.map { "range: bytes=\($0.lowerBound)-\($0.upperBound - 1)" })
     XCTAssertEqual(continuations, [false, true, true, false])
     XCTAssertNil(failure.error)
+  }
+
+  func testDiscPOSTRejectsProxyErrorPagesWithoutReportingFileChanges() async throws {
+    let file = DiscFileItem(storage: "local", path: "/film/00001.m2ts", type: "file", name: "00001.m2ts", size: 16)
+    let server = try await PlaybackHTTPFixture.start { request in
+      let lines = request.lowercased().components(separatedBy: "\r\n")
+      if lines.contains("range: bytes=0-3") {
+        return Data("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/16\r\nContent-Length: 4\r\nETag: \"disc\"\r\nConnection: close\r\n\r\nabcd".utf8)
+      }
+      if lines.contains("range: bytes=4-7") {
+        return Data("HTTP/1.1 200 OK\r\nContent-Type: Text/HTML; charset=utf-8\r\nContent-Length: 5\r\nConnection: close\r\n\r\nerror".utf8)
+      }
+      if lines.contains("range: bytes=8-11") {
+        // 错误页与原文件等长，只有代理自己的 ETag 不同。
+        return Data("HTTP/1.1 200 OK\r\nContent-Type: application/xhtml+xml\r\nETag: \"proxy\"\r\nContent-Length: 16\r\nConnection: close\r\n\r\n<html>err</html>".utf8)
+      }
+      return Data("HTTP/1.1 206 Partial Content\r\nContent-Type: text/html\r\nContent-Range: bytes 12-15/16\r\nContent-Length: 4\r\nETag: \"disc\"\r\nConnection: close\r\n\r\noops".utf8)
+    }
+    defer { server.cancel() }
+    let api = try discAPI(server)
+    defer { api.invalidate() }
+    let revision = DiscRevision()
+    let starts: [Int64] = [4, 0, 4, 8, 12]
+    for (index, start) in starts.enumerated() {
+      let video = MPStorageTransfer.Video(range: start..<(start + 4), revision: revision) { _ in
+        XCTAssertEqual(start, 0, "代理错误页不能交给播放器")
+        return true
+      }
+      do {
+        _ = try await api.readDiscFile(file, video: video)
+        XCTAssertEqual(start, 0)
+      } catch {
+        XCTAssertNotEqual(start, 0)
+        XCTAssertEqual(error as? DiscError, .range)
+        XCTAssertTrue(DiscError.allowsServerFallback(error))
+      }
+      XCTAssertEqual(revision.strongETag, index == 0 ? nil : "\"disc\"")
+    }
   }
 
   func testDiscPOSTStopsBeforeDeliveringReplacedOrResizedFile() async throws {
