@@ -381,13 +381,17 @@ final class TrialStreamClient {
     try checkPlaying(api, offer)
     let read: ProtectedVideoReader.TrialRead = { [weak api] offset in
       guard let api else { throw CancellationError() }
-      return try await DiscError.readingDisc(window: .seconds(10)) {
-        try await withPlaybackCredential(api, offer) { credential in
-          try await file.read(at: offset) { range in
+      try checkPlaying(api, offer)
+      let data = try await file.read(at: offset) { range in
+        try await DiscError.readingDisc(window: .seconds(10)) {
+          try await withPlaybackCredential(api, offer) { credential in
             try await api.readTrialRange(file, range: range, credential: credential)
           }
         }
       }
+      try Task.checkCancellation()
+      try checkPlaying(api, offer)
+      return data
     }
     // 先读断点所在分片并校验。原下载读取器在这期间仍能从临时搬移中自行恢复。
     var first: Data?

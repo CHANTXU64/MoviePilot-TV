@@ -204,6 +204,89 @@ final class TrialStreamTests: XCTestCase {
     }
   }
 
+  func testHandoffSplitsLargePieceIntoBoundedChunksAndStillVerifiesWholeDigest() async throws {
+    let chunk = Int(TrialFile.maximumChunkBytes)
+    let pieceSize = 8 << 20
+    let offset = 1 << 20
+    let total = 16 << 20
+    let payload = Data((0..<total).map { UInt8(truncatingIfNeeded: $0 &* 31 &+ 7) })
+    let boundaries = [0..<(pieceSize - offset), (pieceSize - offset)..<(2 * pieceSize - offset), (2 * pieceSize - offset)..<total]
+    let hashes = boundaries.reduce(into: Data()) { $0.append(contentsOf: Insecure.SHA1.hash(data: payload[$1])) }
+    let file = #"{"storage":"local","name":"ep.mkv","path":"/library/ep.mkv","type":"file","size":\#(total)}"#
+    let reply = Data(#"{"state":"ready","file":\#(file),"source_id":"s","session_id":"id","piece_size":\#(pieceSize),"piece_offset":\#(offset),"piece_hashes":"\#(hashes.base64EncodedString())"}"#.utf8)
+    let decoded = try await TrialFile.decode(reply, source: "s", session: "id", size: Int64(total))
+    let verified = try XCTUnwrap(decoded)
+
+    let firstRanges = OSAllocatedUnfairLock(initialState: [Range<Int64>]())
+    let readStart = Int64(2 << 20)
+    let firstData = try await verified.read(at: readStart) { range in
+      firstRanges.withLock { $0.append(range) }
+      XCTAssertLessThanOrEqual(Int64(range.count), TrialFile.maximumChunkBytes)
+      return payload[Int(range.lowerBound)..<Int(range.upperBound)]
+    }
+    XCTAssertEqual(firstRanges.withLock { $0 }, [0..<Int64(chunk), Int64(chunk)..<Int64(pieceSize - offset)])
+    XCTAssertEqual(firstData, payload[Int(readStart)..<(pieceSize - offset)])
+
+    let middleRanges = OSAllocatedUnfairLock(initialState: [Range<Int64>]())
+    let middleOffset = Int64(pieceSize - offset + (1 << 20))
+    let middleData = try await verified.read(at: middleOffset) { range in
+      middleRanges.withLock { $0.append(range) }
+      XCTAssertLessThanOrEqual(Int64(range.count), TrialFile.maximumChunkBytes)
+      return payload[Int(range.lowerBound)..<Int(range.upperBound)]
+    }
+    XCTAssertEqual(middleRanges.withLock { $0 }, [
+      Int64(pieceSize - offset)..<Int64(pieceSize - offset + chunk),
+      Int64(pieceSize - offset + chunk)..<Int64(2 * pieceSize - offset),
+    ])
+    XCTAssertEqual(middleData, payload[Int(middleOffset)..<(2 * pieceSize - offset)])
+
+    do {
+      _ = try await verified.read(at: 0) { range in
+        var slice = Data(payload[Int(range.lowerBound)..<Int(range.upperBound)])
+        if range.lowerBound == Int64(chunk) { slice[slice.count - 1] ^= 1 }
+        return slice
+      }
+      XCTFail("后半段损坏仍必须被整片 SHA-1 拒绝")
+    } catch {}
+  }
+
+  func testTrialReaderRequestsBoundedRangesAndRejectsOversizedRangeReply() async throws {
+    let chunk = Int(MPStorageTransfer.Video.maximumLength)
+    let total = chunk + 1024
+    let seen = OSAllocatedUnfairLock(initialState: [String]())
+    let server = try await PlaybackHTTPFixture.start { request in
+      let line = request.lowercased().split(whereSeparator: \.isNewline).first(where: { $0.hasPrefix("range: ") })
+      if let line { seen.withLock { $0.append(String(line)) } }
+      if request.lowercased().contains("range: bytes=0-\(chunk - 1)") {
+        let body = Data(repeating: 0x2A, count: chunk)
+        return Data("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-\(chunk - 1)/\(total)\r\nContent-Length: \(chunk)\r\nConnection: close\r\n\r\n".utf8) + body
+      }
+      if request.lowercased().contains("range: bytes=\(chunk)-\(total - 1)") {
+        let body = Data(repeating: 0x5B, count: 1024)
+        return Data("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes \(chunk)-\(total - 1)/\(total)\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n".utf8) + body
+      }
+      return Data("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+    }
+    defer { server.cancel() }
+    let validReader = try reader(source(server, size: Int64(total)))
+    defer { validReader.retire() }
+    let received = await Task.detached { Self.readToEnd(validReader) }.value
+    XCTAssertEqual(received.count, total)
+    XCTAssertNil(validReader.failure)
+    XCTAssertEqual(seen.withLock { $0 }, ["range: bytes=0-\(chunk - 1)", "range: bytes=\(chunk)-\(total - 1)"])
+
+    let oversizeServer = try await PlaybackHTTPFixture.start { _ in
+      let body = Data(repeating: 0, count: total)
+      return Data("HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-\(total - 1)/\(total)\r\nContent-Length: \(total)\r\nConnection: close\r\n\r\n".utf8) + body
+    }
+    defer { oversizeServer.cancel() }
+    let rejecting = try reader(source(oversizeServer, size: Int64(total)))
+    defer { rejecting.retire() }
+    let bad = await Task.detached { Self.readToEnd(rejecting) }.value
+    XCTAssertTrue(bad.isEmpty)
+    XCTAssertEqual(rejecting.failure?.kind, PlaybackErrorKind.sourceFabricatesRanges.rawValue)
+  }
+
   func testTrialReaderProbesLastByteAtEOFWithoutRewinding() async throws {
     let fixture = TrialFixture(Data(0...15), missing: 0..<0)
     let server = try await PlaybackHTTPFixture.start(responseForRequest: fixture.respond)
