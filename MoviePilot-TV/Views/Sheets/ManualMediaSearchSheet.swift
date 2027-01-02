@@ -143,29 +143,24 @@ struct ManualMediaSearchSheet: View {
 
   /// 查询媒体 ID：只在添加下载、重新整理、下载字幕的媒体 ID 旁按🔍打开，选中结果后自动填入。
   ///
-  /// 不放大标题：顶部一行是整行的「片名」输入框和「搜索」，下面是结果；还没搜、搜索中、
+  /// 不放大标题：顶部一行是整行的「片名」输入框和「搜索」，下面是结果，往下翻时一起滚走；还没搜、搜索中、
   /// 没有结果时在结果区居中显示一行说明，搜索失败用统一的出错提示和「重试」。尺寸固定，状态切换时不跳。
   var body: some View {
     NavigationStack {
-      VStack(spacing: 24) {
-        HStack(spacing: 20) {
-          SheetInlineTextField(title: "片名", text: $viewModel.keyword)
+      ScrollView {
+        VStack(spacing: 52) {
+          HStack(spacing: 20) {
+            SheetInlineTextField(title: "片名", text: $viewModel.keyword)
 
-          SheetActionButton(
-            title: "搜索", systemImage: AppSymbol.search, loadingTitle: "搜索中",
-            isLoading: viewModel.isLoading, focus: $isSearchFocused, action: startSearch
-          )
-          .frame(width: 240)
-        }
-        .focusSection()
-        .padding(.horizontal, 56)
+            SheetActionButton(
+              title: "搜索", systemImage: AppSymbol.search, loadingTitle: "搜索中",
+              isLoading: viewModel.isLoading, focus: $isSearchFocused, action: startSearch
+            )
+            .frame(width: 240)
+          }
+          .focusSection()
 
-        if viewModel.items.isEmpty {
-          statusArea
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .padding(.horizontal, 56)
-        } else {
-          ScrollView {
+          if !viewModel.items.isEmpty {
             LazyVGrid(
               columns: [
                 GridItem(.fixed(500), spacing: 36),
@@ -191,13 +186,22 @@ struct ManualMediaSearchSheet: View {
               }
             }
           }
-          .contentMargins(.vertical, 28, for: .scrollContent)
+        }
+        // 边距与其他面板一致，放在滚动内容里，结果在面板边缘被截断。
+        // 两列 500 宽的结果卡片加间距 36 正好放下。
+        .padding(.horizontal, 56)
+        .padding(.vertical, SheetPanelMetrics.verticalPadding)
+      }
+      .overlay {
+        if viewModel.items.isEmpty {
+          statusArea
+            .padding(.horizontal, 56)
+            // 让出顶部的搜索栏，在剩下的区域居中。
+            .padding(.top, 152)
         }
       }
-      // 边距与其他面板一致（左右 56、上 52）；两列 500 宽的结果卡片加间距 36 正好放下。
-      .padding(.top, 52)
     }
-    .frame(width: 1148, height: 820)
+    .sheetPanelFrame(width: 1148, height: 820)
     .onAppear {
       viewModel.presentationDidAppear()
     }

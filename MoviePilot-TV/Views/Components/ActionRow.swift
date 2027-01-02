@@ -116,9 +116,6 @@ struct ActionButton: View {
 }
 
 private enum ActionRowMetrics {
-  /// 行几乎与屏幕同宽，放大一点点就有十来点，左右不伸出太多。
-  static let focusedScale: CGFloat = 1.01
-  static let pressedScale: CGFloat = 1.004
   /// 主内容卡与操作按钮、按钮与按钮之间的距离。
   static let actionSpacing: CGFloat = 16
 }
@@ -147,8 +144,8 @@ private struct ActionRowContentButtonStyle: ButtonStyle {
             isFocused: isFocused,
             isPressed: allowsPressFeedback && configuration.isPressed && !ignoresPress,
             emphasizesFocus: true,
-            focusedScale: ActionRowMetrics.focusedScale,
-            pressedScale: ActionRowMetrics.pressedScale
+            focusedScale: TextCardFocusAppearance.rowFocusedScale,
+            pressedScale: TextCardFocusAppearance.rowPressedScale
           )
         )
         .onChange(of: isFocused) { _, focused in

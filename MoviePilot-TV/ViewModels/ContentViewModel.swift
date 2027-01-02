@@ -970,7 +970,7 @@ struct AccountPermissionWarning: Identifiable, Equatable {
       id:
         "account-permission-\(warningIdentity)-\(missingPermissions.map(\.rawValue).joined(separator: "-"))",
       title: "账号权限不足",
-      message: "当前账号缺少\(missingText)权限。部分入口会隐藏，页面布局或焦点可能不完整。你可以继续使用其他功能。",
+      message: "当前账号缺少\(missingText)权限，部分入口会隐藏。如有需要，请联系 MoviePilot 管理员开通。",
       missingPermissions: missingPermissions
     )
   }

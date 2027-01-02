@@ -141,19 +141,26 @@ struct DiscMappingSheet: View {
 
   var body: some View {
     // 尺寸和 `SheetQuickPanel` 一样。左栏也能聚焦，两栏都撑满高度，长短不一时仍能左右移动。
-    HStack(alignment: .top, spacing: 56) {
-      overview
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .focusSection()
+    HStack(alignment: .top, spacing: 32) {
+      // 左栏整列滚动，边距在滚动内容里：映射多时在面板边缘截断，聚焦放大的行也不会被裁掉。
+      ScrollView(.vertical, showsIndicators: false) {
+        overview
+          .padding(.leading, 56)
+          .padding(.trailing, 24)
+          .padding(.vertical, SheetPanelMetrics.verticalPadding)
+      }
+      .scrollBounceBehavior(.basedOnSize)
+      .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+      .focusSection()
       VStack(spacing: 0) { form }
         .frame(width: 600)
+        .padding(.vertical, SheetPanelMetrics.verticalPadding)
         .frame(maxHeight: .infinity, alignment: .top)
         .focusSection()
     }
-    .fixedSize(horizontal: false, vertical: true)
-    .padding(.horizontal, 56)
-    .padding(.vertical, 52)
+    .padding(.trailing, 56)
     .frame(width: 1400, alignment: .topLeading)
+    .sheetPanelHugsHeight()
     .applySheetStyles()
     .defaultFocus($isServerFocused, true)
     .onReceive(api.automaticWriteConditionsChanged) {
@@ -202,15 +209,7 @@ struct DiscMappingSheet: View {
           .font(.caption)
           .foregroundStyle(.secondary)
       } else {
-        // 放得下时不套滚动视图，聚焦放大的行不会被裁掉。
-        ViewThatFits(in: .vertical) {
-          mappings
-          ScrollView {
-            mappings.padding(24)
-          }
-          .padding(.horizontal, -24)
-        }
-        .frame(maxHeight: 560, alignment: .top)
+        mappings
       }
     }
   }

@@ -772,7 +772,7 @@ class SubscribeSheetViewModel: ObservableObject {
       subscribe.id = nil
       clearLoadedOptions()
       canRetryLoad = false
-      loadErrorMessage = "这一季已有订阅，但当前账号无法查看或修改它。"
+      loadErrorMessage = (isTV ? "这一季" : "这部电影") + "已有订阅，但当前账号无法查看或修改它。"
       return .stop
     case .created(let row):
       baseline = (row, apiService.subscriptionOrigin)

@@ -149,7 +149,29 @@ struct SheetContainerStyleModifier: ViewModifier {
   }
 }
 
+/// 有滚动区的 Sheet 共用的尺寸。上下边距都放在滚动内容里，滚动区铺到面板上下边，内容在面板边缘被截断。
+enum SheetPanelMetrics {
+  /// tvOS 在 Sheet 内容上下各补的高度。内容按固定高度排时，滚动区永远差这一条贴不到面板边。
+  static let systemMargin: CGFloat = 10
+  /// 其他面板的内容边距是 52，外面还有系统补的一条；滚动区铺满面板后要自己算上，看起来才一样宽。
+  static let verticalPadding: CGFloat = 52 + systemMargin
+}
+
 extension View {
+  /// 固定尺寸的 Sheet。`height` 只用来定面板大小，内容撑满系统实际给的高度，包括补的那一条。
+  func sheetPanelFrame(width: CGFloat, height: CGFloat) -> some View {
+    frame(width: width, alignment: .topLeading)
+      .frame(idealHeight: height, maxHeight: .infinity, alignment: .topLeading)
+  }
+
+  /// 高度跟着内容走的 Sheet，内容太高时由里面的滚动区滚动。
+  /// 大小由内容决定，不能像固定尺寸那样再撑开，所以反过来少报系统会补的那一条，滚动区正好铺到面板上下边。
+  func sheetPanelHugsHeight() -> some View {
+    frame(maxHeight: ReadingSheetLayout.sheetHeight + SheetPanelMetrics.systemMargin * 2)
+      .fixedSize(horizontal: false, vertical: true)
+      .padding(.vertical, -SheetPanelMetrics.systemMargin)
+  }
+
   /// 将按钮样式应用于容器（如 Form、VStack 等）
   func applySheetStyles() -> some View {
     self.modifier(SheetContainerStyleModifier())

@@ -39,11 +39,7 @@ struct LoginView: View {
           SecureField("密码", text: $viewModel.password)
             .textContentType(.password)
 
-          if viewModel.showsMFAUnsupportedNotice {
-            Text("当前账号已开启 MFA，TV 端暂不支持，请关闭 MFA 后重试")
-              .font(.callout)
-              .foregroundStyle(.red)
-          } else if viewModel.showsUnsavedSessionNotice {
+          if viewModel.showsUnsavedSessionNotice {
             Text("上次未保存登录信息，请重新登录。")
               .font(.callout)
               .foregroundStyle(.secondary)
@@ -99,7 +95,7 @@ struct LoginView: View {
         用密码只需登录一次，TV 端会安全保存账号密码，自动重新登录。
         """)
     }
-    .onChange(of: viewModel.errorMessage) { _, newValue in
+    .onChange(of: viewModel.errorMessage, initial: true) { _, newValue in
       if let message = newValue {
         notificationManager.show(message: message, type: .error)
         viewModel.errorMessage = nil

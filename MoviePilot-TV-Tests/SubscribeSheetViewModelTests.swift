@@ -2775,28 +2775,30 @@ final class SubscribeSheetViewModelTests: XCTestCase {
     let snapshot = SubscribeSheetServiceSnapshot.capture(service: service)
     defer { snapshot.restore(to: service) }
 
-    // MoviePilot 对当前账号无权查看的订阅返回空对象。
-    await stubCreate(tmdbID: 123493, existingList: "[]", returnedID: 833, readBack: "{}")
-    service.baseURLForTesting = "http://subscribe-sheet-tests.local"
-    configureSubscriber(service)
+    for (type, season, subject) in [("电视剧", 1, "这一季"), ("电影", nil, "这部电影")] as [(String, Int?, String)] {
+      // MoviePilot 对当前账号无权查看的订阅返回空对象。
+      await stubCreate(tmdbID: 123493, existingList: "[]", returnedID: 833, readBack: "{}")
+      service.baseURLForTesting = "http://subscribe-sheet-tests.local"
+      configureSubscriber(service)
 
-    let viewModel = SubscribeSheetViewModel(
-      subscribe: Subscribe(name: "别人的订阅", type: "电视剧", season: 1, tmdbid: 123493),
-      isNewSubscription: true,
-      apiService: service
-    )
-    let loaded = await viewModel.loadData()
-    await viewModel.cancel()
+      let viewModel = SubscribeSheetViewModel(
+        subscribe: Subscribe(name: "别人的订阅", type: type, season: season, tmdbid: 123493),
+        isNewSubscription: true,
+        apiService: service
+      )
+      let loaded = await viewModel.loadData()
+      await viewModel.cancel()
 
-    let pauseCount = await SubscribeSheetURLProtocol.stub.requestCount(
-      method: "PUT", path: "/api/v1/subscribe/status/833")
-    let deleteCount = await SubscribeSheetURLProtocol.stub.requestCount(
-      method: "DELETE", path: "/api/v1/subscribe/833")
-    XCTAssertFalse(loaded)
-    XCTAssertEqual(viewModel.loadErrorMessage, "这一季已有订阅，但当前账号无法查看或修改它。")
-    XCTAssertTrue(viewModel.mustClose)
-    XCTAssertEqual(pauseCount, 0)
-    XCTAssertEqual(deleteCount, 0)
+      let pauseCount = await SubscribeSheetURLProtocol.stub.requestCount(
+        method: "PUT", path: "/api/v1/subscribe/status/833")
+      let deleteCount = await SubscribeSheetURLProtocol.stub.requestCount(
+        method: "DELETE", path: "/api/v1/subscribe/833")
+      XCTAssertFalse(loaded)
+      XCTAssertEqual(viewModel.loadErrorMessage, subject + "已有订阅，但当前账号无法查看或修改它。")
+      XCTAssertTrue(viewModel.mustClose)
+      XCTAssertEqual(pauseCount, 0)
+      XCTAssertEqual(deleteCount, 0)
+    }
   }
 
   func testCreatedReceiptForEpisodeTrialRowIsNeitherEditedNorRolledBack() async throws {

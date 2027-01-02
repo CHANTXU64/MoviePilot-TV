@@ -130,7 +130,7 @@ final class TokenPermissionCompatibilityTests: XCTestCase {
 
     let warning = AccountPermissionWarning.warning(for: token)
     XCTAssertEqual(warning?.missingPermissions, [.discovery, .search, .subscribe])
-    XCTAssertTrue(warning?.message.contains("页面布局或焦点可能不完整") == true)
+    XCTAssertEqual(warning?.message, "当前账号缺少探索与媒体详情、资源与字幕搜索、订阅权限，部分入口会隐藏。如有需要，请联系 MoviePilot 管理员开通。")
   }
 
   func testRecommendedContentPermissionsDoNotShowWarning() {

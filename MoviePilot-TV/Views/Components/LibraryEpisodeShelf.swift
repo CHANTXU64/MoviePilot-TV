@@ -198,21 +198,24 @@ struct LibraryEpisodeOptions: View {
         }
       }
     } footer: {
-      VStack(alignment: .leading, spacing: 16) {
-        if copies.count > 1 {
-          ShelfMenuPicker(title: "播放文件", selection: $fileID, options: copies.enumerated().map { index, copy in
-            PickerOption(title: "\(index + 1) · \(copy.path?.nilIfBlank ?? copy.name ?? copy.id)", value: copy.id)
-          })
+      // 没有文件可选时整个底栏都不放，只留一个空容器也会占掉底部一条。
+      if copies.count > 1 || target != nil {
+        VStack(alignment: .leading, spacing: 16) {
+          if copies.count > 1 {
+            ShelfMenuPicker(title: "播放文件", selection: $fileID, options: copies.enumerated().map { index, copy in
+              PickerOption(title: "\(index + 1) · \(copy.path?.nilIfBlank ?? copy.name ?? copy.id)", value: copy.id)
+            })
+          }
+          if target != nil, let visible = selection, visible.details.file.itemID == file.id {
+            EpisodeFileSection(selection: Binding(get: { visible }, set: { selection = $0 }))
+          } else if target != nil, failed {
+            Text("无法读取版本和轨道，可尝试直接播放").font(.caption)
+          } else if target != nil {
+            PlaybackFileLoading(message: "正在读取版本和轨道")
+          }
         }
-        if target != nil, let visible = selection, visible.details.file.itemID == file.id {
-          EpisodeFileSection(selection: Binding(get: { visible }, set: { selection = $0 }))
-        } else if target != nil, failed {
-          Text("无法读取版本和轨道，可尝试直接播放").font(.caption)
-        } else if target != nil {
-          PlaybackFileLoading(message: "正在读取版本和轨道")
-        }
+        .padding(.top, 24)
       }
-      .padding(.top, 24)
     }
     .defaultFocus(missing ? $focusesFavorite : $focusesPlay, true)
     .onChange(of: status) { previous, current in
