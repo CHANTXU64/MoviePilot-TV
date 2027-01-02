@@ -280,8 +280,15 @@ class ContentViewModel: ObservableObject {
   }
 
   var offersFirstUseGuide: Bool {
-    sessionManager.store.defaults.bool(forKey: FirstUseGuide.pendingKey)
+    sessionManager.retainsAccounts
+      && !FirstUseGuide.isCompleted(in: sessionManager.store.defaults)
       && canOpenGuide && topShelfRoute == nil
+  }
+
+  /// 首次自动引导待弹出或正在进行时，暂缓挂载底层各 Tab，避免选好常用服务器前首页先拉一轮全部服务器。
+  /// 手动从设置重开引导时不卸载底层设置页。
+  var defersHomeForFirstUseGuide: Bool {
+    offersFirstUseGuide || firstUseGuide?.automatic == true
   }
 
   func openGuide(automatic: Bool) {

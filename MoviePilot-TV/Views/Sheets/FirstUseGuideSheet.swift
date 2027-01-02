@@ -1,3 +1,4 @@
+import Combine
 import SwiftUI
 
 struct FirstUseGuideSheet: View {
@@ -14,29 +15,47 @@ struct FirstUseGuideSheet: View {
 
   private var title: String {
     switch guide.step {
-    case .account: "你登录的是 MoviePilot 普通账号"
+    case .account: "当前为普通账号"
     case .servers:
-      if !guide.canChooseServers { "媒体服务器" }
-      else if guide.serverState.failureMessage != nil { "暂时无法获取媒体服务器列表" }
-      else if guide.serverState != .loaded { "正在获取媒体服务器" }
-      else if guide.servers.isEmpty { "暂时没有可用的媒体服务器" }
-      else if let only = guide.onlyEnabledServer {
-        "已为你启用 \(only.displayName)"
-      } else { "你常用哪些媒体服务器？" }
-    case .disc: "你需要播放蓝光原盘吗？"
-    case .detail: "你喜欢哪种影片详情页？"
-    case .done: "设置完成"
+      if guide.isLoadingServers { "正在获取媒体服务器" }
+      else if !guide.canChooseServers { "暂无法筛选媒体服务器" }
+      else if guide.serverState.failureMessage != nil { "暂时无法获取媒体服务器" }
+      else if guide.servers.isEmpty { "尚未配置媒体服务器" }
+      else if let only = guide.onlyEnabledServer { "已为你启用 \(only.displayName)" }
+      else if guide.servers.count == 1 { "要启用这台媒体服务器吗？" }
+      else { "选择这台电视常看的媒体服务器" }
+    case .disc: "平时会看蓝光原盘（BDMV）吗？"
+    case .detail: "选择影片详情页的打开方式"
+    case .done: "设置已保存，准备就绪"
     }
   }
 
   private var loading: Bool {
-    guide.step == .servers && guide.canChooseServers && (guide.serverState == .loading || guide.serverState == .idle)
+    guide.step == .servers && guide.isLoadingServers
   }
 
   private var nextTitle: String {
     if guide.step == .done { return "开始使用" }
-    if guide.isLast { return "完成设置" }
+    if guide.isLast { return "保存设置" }
     return "下一步"
+  }
+
+  /// 当前页是否有可聚焦的交互控件。纯阅读页溢出时允许文本块聚焦滚动；带选项或长列表的页面由控件带动滚动。
+  private var hasInteractiveControls: Bool {
+    switch guide.step {
+    case .account, .done:
+      return false
+    case .disc, .detail:
+      return true
+    case .servers:
+      guard !loading, guide.canChooseServers else { return false }
+      if guide.serverState.failureMessage != nil { return true }
+      return !guide.servers.isEmpty && guide.onlyEnabledServer == nil
+    }
+  }
+
+  private var allowsReadingFocus: Bool {
+    voiceOver || (overflows && !hasInteractiveControls)
   }
 
   var body: some View {
@@ -50,14 +69,42 @@ struct FirstUseGuideSheet: View {
         else { CostlyModalPresentation.unregister(token) }
       }
       .task(id: retry) { await guide.loadServers(retry: retry > 0) }
+      .onReceive(guide.api.objectWillChange) { _ in guide.refreshEnvironment() }
       .onReceive(guide.api.sessionScope.playbackCoordinator.libraryCatalogChanges) { _ in guide.updateAccess() }
+  }
+
+  private var header: some View {
+    HStack {
+      Text("首次使用引导")
+      Spacer()
+      if guide.step == .done {
+        HStack(spacing: 8) {
+          Image(systemName: AppSymbol.success)
+            .foregroundStyle(.green)
+          Text("已完成")
+        }
+      } else if let index = guide.steps.firstIndex(of: guide.step) {
+        if guide.hasStableStepCount {
+          Text("\(guide.step.rawValue) · 第 \(index + 1) / \(guide.steps.count) 步")
+            .monospacedDigit()
+        } else {
+          Text("\(guide.step.rawValue) · 第 \(index + 1) 步")
+            .monospacedDigit()
+        }
+      }
+    }
+    .font(.caption)
+    .foregroundStyle(.secondary)
   }
 
   private var pageContent: some View {
     ScrollView {
-      VStack(alignment: .leading, spacing: 18) {
-        Text(title).font(.title2.bold()).fixedSize(horizontal: false, vertical: true)
-          .focusable(overflows || voiceOver)
+      VStack(alignment: .leading, spacing: 20) {
+        Text(title)
+          .font(.title2.bold())
+          .fixedSize(horizontal: false, vertical: true)
+          .focusable(allowsReadingFocus)
+          .focusEffectDisabled(!voiceOver)
         switch guide.step {
         case .account: account
         case .servers: servers
@@ -99,15 +146,7 @@ struct FirstUseGuideSheet: View {
 
   private var panel: some View {
     SheetCompactPanel(width: 1400) {
-      HStack {
-        Text("MoviePilot-TV")
-        Spacer()
-        if let index = guide.steps.firstIndex(of: guide.step) {
-          Text("\(guide.step.rawValue)　\(index + 1) / \(guide.steps.count)").monospacedDigit()
-        }
-      }
-      .font(.caption)
-      .foregroundStyle(.secondary)
+      header
       pageContent
       if let problem = guide.problem {
         SheetMessageBlock(message: problem).padding(.bottom, 18)
@@ -127,23 +166,57 @@ struct FirstUseGuideSheet: View {
     }
   }
 
-  private func note(_ text: String) -> some View {
-    Text(text).font(.caption).foregroundStyle(.secondary)
+  private func lead(_ text: String) -> some View {
+    Text(text)
+      .font(.callout)
+      .foregroundStyle(.secondary)
       .fixedSize(horizontal: false, vertical: true)
-      .focusable(overflows || voiceOver)
+      .focusable(allowsReadingFocus)
+      .focusEffectDisabled(!voiceOver)
   }
 
-  private func feature(_ symbol: String, _ title: String, _ description: String) -> some View {
-    HStack(alignment: .firstTextBaseline, spacing: 22) {
-      Image(systemName: symbol).frame(width: 44).accessibilityHidden(true)
+  private func note(_ text: String) -> some View {
+    Text(text)
+      .font(.caption)
+      .foregroundStyle(.secondary)
+      .fixedSize(horizontal: false, vertical: true)
+      .focusable(allowsReadingFocus)
+      .focusEffectDisabled(!voiceOver)
+  }
+
+  private func feature(
+    _ symbol: String, _ title: String, _ description: String, tint: Color = .primary
+  ) -> some View {
+    HStack(alignment: .firstTextBaseline, spacing: 20) {
+      Image(systemName: symbol)
+        .foregroundStyle(tint)
+        .frame(width: 36)
+        .accessibilityHidden(true)
       VStack(alignment: .leading, spacing: 6) {
         Text(title).font(.headline.bold())
-        Text(description).font(.caption).foregroundStyle(.secondary)
+        Text(description).font(.callout).foregroundStyle(.secondary)
       }
     }
     .fixedSize(horizontal: false, vertical: true)
     .accessibilityElement(children: .combine)
-    .focusable(overflows || voiceOver)
+    .focusable(allowsReadingFocus)
+    .focusEffectDisabled(!voiceOver)
+  }
+
+  private func noticeLine(_ symbol: String, _ text: String, tint: Color = .orange) -> some View {
+    HStack(alignment: .firstTextBaseline, spacing: 14) {
+      Image(systemName: symbol)
+        .foregroundStyle(tint)
+        .frame(width: 28)
+        .accessibilityHidden(true)
+      Text(text)
+        .font(.callout)
+        .foregroundStyle(.secondary)
+    }
+    .fixedSize(horizontal: false, vertical: true)
+    .accessibilityElement(children: .combine)
+    .focusable(allowsReadingFocus)
+    .focusEffectDisabled(!voiceOver)
   }
 
   private func choice(_ title: String, _ description: String, selected: Bool, action: @escaping () -> Void) -> some View {
@@ -163,137 +236,222 @@ struct FirstUseGuideSheet: View {
     .accessibilityAddTraits(selected ? .isSelected : [])
   }
 
+  private func summaryRow(_ label: String, value: String) -> some View {
+    HStack(alignment: .firstTextBaseline, spacing: 24) {
+      Text(label)
+        .font(.callout)
+        .foregroundStyle(.secondary)
+      Spacer()
+      Text(value)
+        .font(.callout.weight(.semibold))
+        .foregroundStyle(.primary)
+        .multilineTextAlignment(.trailing)
+    }
+    .accessibilityElement(children: .combine)
+    .focusable(allowsReadingFocus)
+    .focusEffectDisabled(!voiceOver)
+  }
+
   @ViewBuilder private var account: some View {
     let playback = guide.api.playbackAvailability
-    if !playback.isSupported {
+    if guide.isCheckingEnvironment {
+      lead("你已可以正常浏览片单。正在确认当前账号在这台电视上的可用功能…")
+      HStack(spacing: 16) {
+        ProgressView()
+        Text("你可以直接点「下一步」继续配置，稍后会自动完成检查。")
+          .font(.callout)
+          .foregroundStyle(.secondary)
+      }
+      .padding(.top, 4)
+    } else if !playback.isSupported {
       feature(AppSymbol.account, "当前 MoviePilot 版本暂不支持普通账号播放",
-        playback.versionRequirementText(rawVersion: nil).detail)
+        playback.versionRequirementText(rawVersion: nil).detail + " 你仍可正常浏览推荐和订阅影片。")
     } else if !playback.isEnabled() {
-      feature(AppSymbol.account, "应用内播放已关闭", "想在电视上试看或播放蓝光原盘，可到「设置 → 播放」开启应用内播放。")
+      feature(AppSymbol.account, "应用内播放已关闭",
+        "如需直接在电视上播放影片或使用单集试看，可随时到「设置 → 播放」中重新开启。")
     } else {
       let admin = guide.api.adminSessionProxy?.availability ?? .absent
       switch admin {
       case .ready:
-        feature(AppSymbol.account, "这台电视已登录 MoviePilot 管理员账号",
-          "继续用自己的账号即可。App 会按需借用管理员权限，帮你试看或为你能看到的影片查找原盘。你的账号权限不变。")
+        lead("你已可以正常浏览片单与播放媒体库影片。")
+        feature(AppSymbol.success, "进阶功能已就绪",
+          "这台 Apple TV 已保存同一台 MoviePilot 的管理员账号，单集试看与手动查找蓝光原盘会自动协作完成，无需切换账号。",
+          tint: .green)
       case .checking:
-        note("正在确认这台电视上的 MoviePilot 管理员账号。你可以继续设置。")
+        lead("你已可以正常浏览片单与播放媒体库影片。")
+        HStack(spacing: 16) {
+          ProgressView()
+          Text("正在确认这台 Apple TV 上已保存的管理员账号状态，你可以直接点「下一步」继续。")
+            .font(.callout)
+            .foregroundStyle(.secondary)
+        }
       case .absent, .unavailable, .signInRequired:
-        Text(admin == .absent
-          ? "部分高级功能暂不可用。请在这台电视上登录 MoviePilot 管理员账号。"
-          : "部分高级功能暂不可用。请检查连接，或重新登录 MoviePilot 管理员账号。")
-          .fixedSize(horizontal: false, vertical: true)
-          .focusable(overflows || voiceOver)
-        feature(AppSymbol.subscriptionTrial, "单集试看", "先下载一集看看，再决定要不要追剧。")
+        lead(admin == .absent
+          ? "你已可以正常浏览片单与播放媒体库影片。以下进阶功能需要在这台 Apple TV 上额外保存同一台 MoviePilot 的管理员账号后才能使用："
+          : "你已可以正常浏览片单与播放媒体库影片。这台 Apple TV 上已保存的管理员账号目前无法连接，以下进阶功能暂不可用：")
+        let trialDetail = guide.api.accessPolicy.canSubscribe(to: "电视剧")
+          ? "追剧前先下载一集看看，满意再决定是否订阅整季。"
+          : "追剧前先下载一集看看，满意再决定是否订阅整季。（此功能同时需要管理员为你开通“电视剧订阅”权限。）"
+        feature(AppSymbol.subscriptionTrial, "单集试看", trialDetail)
         if !guide.api.canReadLocalDisc {
-          feature(AppSymbol.bluRayDisc, "查找蓝光原盘（BDMV）", "手动查找硬盘上的原盘。媒体库已收录的原盘仍可播放。")
+          feature(AppSymbol.bluRayDisc, "手动查找蓝光原盘（BDMV）",
+            "当媒体库未收录硬盘里的蓝光文件夹时，可手动定位播放。媒体库已收录的原盘不受影响。")
         }
         if admin == .absent {
-          note("完成引导后，在「设置」里选中你的账号，点「添加账号」，登录同一台 MoviePilot 的管理员账号。")
+          note("如果你本人就是管理员，或由管理员协助配置这台电视，完成引导后可在「设置」顶部进入当前账号，点「添加账号」登录管理员账号，再切回自己的账号即可。注意：共用这台电视的成员也能切换到已保存的账号，请仅在可信设备上添加。")
+        } else {
+          note("完成引导后，可在「设置」顶部进入当前账号，检查连接或重新登录管理员账号。")
         }
-        note("登录后切回自己的账号即可。App 只在需要时借用管理员权限，你的账号权限不变。")
       }
-      if !guide.api.accessPolicy.canSubscribe(to: "电视剧") {
-        note("单集试看还需要 MoviePilot 的电视剧订阅权限。")
-      }
-      note("共用这台电视的人也可以切换到已保存的管理员账号。")
     }
-    accountNotices
+    if root.accountPermissionWarning != nil || root.remindsServerBinding {
+      Divider()
+      accountNotices
+    }
   }
 
   @ViewBuilder private var accountNotices: some View {
-    if let warning = root.accountPermissionWarning { note(warning.guideMessage) }
+    if let warning = root.accountPermissionWarning {
+      noticeLine(AppSymbol.warning, warning.guideMessage)
+    }
     if root.remindsServerBinding {
-      note("想和家人分开记录观看进度？请到 MoviePilot 网页的「个人信息 → 账号绑定」绑定自己的媒体服务器账号。")
+      noticeLine(AppSymbol.info,
+        "想和家人分开记录观看进度？可在 MoviePilot 网页端的「个人信息 → 账号绑定」里关联自己的媒体服务器账号。",
+        tint: .secondary)
     }
   }
 
   @ViewBuilder private var servers: some View {
-    if !guide.canChooseServers {
-      note(guide.api.playbackAvailability.versionRequirementText(rawVersion: nil).detail)
-    } else if loading {
-      ProgressView().frame(maxWidth: .infinity)
+    if loading {
+      VStack(spacing: 20) {
+        ProgressView()
+        Text("正在读取当前 MoviePilot 配置的媒体服务器…")
+          .font(.callout)
+          .foregroundStyle(.secondary)
+      }
+      .frame(maxWidth: .infinity, minHeight: 340, alignment: .center)
+    } else if !guide.canChooseServers {
+      lead(guide.api.playbackAvailability.versionRequirementText(rawVersion: nil).detail
+        + " 升级 MoviePilot 后，即可在这里筛选常用服务器。")
     } else if guide.serverState.failureMessage != nil {
-      note("可以重试，也可以直接继续。你的服务器和蓝光设置会保持不变。")
-      Button("重试") { retry += 1 }
+      lead("你可以点击下方重试，也可以直接点「下一步」继续，原有的服务器设置会保持不变。")
+      Button("重试") {
+        nextFocused = true
+        retry += 1
+      }
     } else if guide.servers.isEmpty {
-      note("你可以先在 MoviePilot 添加媒体服务器，或请 MoviePilot 管理员确认你能访问哪些服务器。")
-      feature(AppSymbol.playbackServer, "添加后，在这里选择常用的服务器", "设置 → 媒体库 → 媒体服务器")
-    } else {
-      if guide.onlyEnabledServer != nil {
-        note("目前只有一台媒体服务器，无需调整。以后添加更多服务器时，在「设置 → 媒体库 → 媒体服务器」里关掉不用的，有助于大幅提升 App 性能。")
-      } else {
-        note("共 \(guide.servers.count) 台。只保留常用的媒体服务器，有助于大幅提升 App 性能。")
-        ForEach(guide.servers) { server in
-          Toggle(isOn: Binding(
-            get: { guide.selection.contains(server.name) },
-            set: { guide.setServer(server.name, enabled: $0) }
-          )) {
-            Text(server.displayName).font(.body.bold()).fixedSize(horizontal: false, vertical: true)
-          }
+      lead("当前账号下还没有可用的媒体服务器。你仍可正常使用推荐、探索和订阅功能；如需看片，请先在 MoviePilot 中添加媒体服务器（或请管理员分配权限）。")
+      feature(AppSymbol.playbackServer, "添加后可随时在这里筛选", "设置 → 媒体库 → 媒体服务器")
+    } else if let only = guide.onlyEnabledServer {
+      lead("当前只有这一台媒体服务器，直接继续即可。")
+      HStack(alignment: .firstTextBaseline, spacing: 20) {
+        Image(systemName: AppSymbol.playbackServer)
+          .frame(width: 36)
+          .accessibilityHidden(true)
+        Text(only.displayName)
+          .font(.headline.bold())
+        Spacer()
+        HStack(spacing: 8) {
+          Image(systemName: AppSymbol.success)
+            .foregroundStyle(.green)
+          Text("已启用")
+            .foregroundStyle(.secondary)
         }
-        note("关闭后，该服务器的影片会从这台电视的媒体库中隐藏。连接同一台 MoviePilot 的账号共用这项设置。")
+        .font(.callout)
+      }
+      .accessibilityElement(children: .combine)
+      .focusable(allowsReadingFocus)
+      .focusEffectDisabled(!voiceOver)
+      Divider()
+      note("日后在 MoviePilot 添加更多服务器时，可随时到「设置 → 媒体库 → 媒体服务器」中筛选这台电视常看的。")
+    } else {
+      if guide.servers.count == 1 {
+        lead("这台服务器目前处于关闭状态，打开后才能在首页「媒体库」中看到里面的影片。")
+      } else {
+        lead("首页每次打开都会向已选服务器加载片单。只保留平时常看的几台，加载更快，片单也更清爽。")
+        HStack(spacing: 16) {
+          Text("已选 \(guide.selected.count) / \(guide.servers.count) 台")
+            .font(.callout)
+            .foregroundStyle(.secondary)
+            .monospacedDigit()
+          Spacer()
+          Button("全部开启") { guide.selectAllServers() }
+          Button("全部关闭") { guide.clearAllServers() }
+        }
+      }
+      ForEach(guide.servers) { server in
+        Toggle(isOn: Binding(
+          get: { guide.selection.contains(server.name) },
+          set: { guide.setServer(server.name, enabled: $0) }
+        )) {
+          Text(server.displayName).font(.body.bold()).fixedSize(horizontal: false, vertical: true)
+        }
       }
       if guide.selected.isEmpty {
-        note("已全部关闭。想看媒体库里的影片，请至少选一台服务器。")
-      } else if guide.onlyDirectEmby && guide.api.playbackAvailability.isEnabled() {
-        feature(AppSymbol.bluRayDisc, "Emby 已支持蓝光原盘播放",
-          "这台电视直接连接 Emby。你可以像看普通影片一样播放已收录的蓝光原盘（BDMV），无需额外设置。")
-      } else if guide.onlyEmby && !guide.offersDisc && guide.api.playbackAvailability.isEnabled() {
-        note("Emby 里已有的蓝光原盘仍可播放。如果想查找 Emby 没有收录的原盘，可以在这台电视上添加 MoviePilot 管理员账号。")
+        noticeLine(AppSymbol.warning, "当前已全部关闭，首页「媒体库」将不会显示影片。如需看片，请至少保留一台。")
       }
+      note("关闭仅在当前 Apple TV 上隐藏，不会改动 MoviePilot 或服务器内容。同一 MoviePilot 下的本机账号共用此设置。")
     }
   }
 
   @ViewBuilder private var disc: some View {
-    note(guide.discIntro)
-    choice("我要播放蓝光原盘（BDMV）", guide.onlyEmby
-      ? "在「播放选项」里加上「查找蓝光原盘」按钮。"
-      : "在「播放选项」里自动显示「查找蓝光原盘」按钮，帮你找硬盘里的 BDMV 文件夹。",
+    lead(guide.discIntro)
+    choice("显示「查找蓝光原盘」入口",
+      "在影片的「播放选项」中显示手动查找按钮，帮你从硬盘里定位 BDMV 文件夹。",
       selected: guide.discMode == .automatic) { guide.chooseDisc(.automatic) }
-    choice("我不需要播放蓝光原盘（BDMV）", guide.onlyEmby
-      ? "隐藏查找按钮。Emby 里已有的原盘仍然可以播放。"
-      : "隐藏查找按钮。媒体库里已有的原盘仍然可以播放。",
+    choice("隐藏查找入口（只看普通视频推荐）",
+      "让播放菜单更简洁。媒体库里已收录的蓝光原盘仍可直接播放，不受影响。",
       selected: guide.discMode == .hide) { guide.chooseDisc(.hide) }
-    if guide.discMode == .show { note("当前已设置为始终显示查找按钮。不选则保持原样。") }
-    note("点「查找蓝光原盘」时才会扫描目录，可能唤醒 NAS。你可以随时在「设置 → 播放」里更改，本机所有账号共用。")
+    if guide.discMode == .show {
+      note("当前设置为「始终显示」。如不更改，将继续保留原设置。")
+    }
+    note("只有在你主动点击查找时才会扫描目录，可能唤醒休眠中的硬盘或 NAS。随时可在「设置 → 播放」中修改，本机所有账号共用。")
   }
 
   @ViewBuilder private var detail: some View {
-    note("这个选择适用于豆瓣、Bangumi、AniList 和你的媒体库。")
-    choice("统一用 TMDB 详情页（推荐）", "从哪里点开都能在同一页选集、播放、订阅，还能看豆瓣短评和推荐。",
+    lead("决定点击豆瓣、Bangumi、AniList 和媒体库卡片时，默认进入哪种详情页：")
+    choice("统一使用 TMDB 详情页（推荐）",
+      "无论从哪里点开，都在同一套页面里选集、播放、订阅，并附带豆瓣短评与相关推荐。",
       selected: guide.detail == .unified) { guide.chooseDetail(.unified) }
-    let libraryTip = guide.explainsLibraryDiscSearch
-      ? "媒体库已收录的蓝光原盘可以直接播放。手动查找原盘需要打开 TMDB 详情，首页续播不受影响。"
-      : "这样也能减少额外的网络请求。"
-    choice("保留各自的详情页", "从豆瓣点开就看豆瓣详情，从媒体库点开就看库里的介绍和分集。" + libraryTip,
+    choice("保留各来源和媒体库自己的详情页",
+      "从豆瓣、Bangumi 等点开就看原站详情，从媒体库点开就看库里的介绍与分集，同时关闭额外匹配与扩展信息，加载更轻量。",
       selected: guide.detail == .original) { guide.chooseDetail(.original) }
     switch guide.detail {
-    case .unified: note("想看豆瓣原文？长按豆瓣影片卡片，选择「豆瓣详情页」。")
-    case .original: note("想看另一版介绍？长按豆瓣影片卡片，选择「TMDB 详情页」。")
-    case nil: note("不选则保持原样。")
+    case .unified:
+      note("想看原站信息时，长按豆瓣、Bangumi 或 AniList 卡片即可打开对应详情页。随时可在「设置 → 详情页」与「设置 → 媒体库」中单独微调。")
+    case .original:
+      let discNote = guide.explainsLibraryDiscSearch ? "手动查找蓝光原盘需在 TMDB 详情页中操作。" : ""
+      note("想看更完整的 TMDB 信息时，长按豆瓣、Bangumi 或 AniList 卡片选择「TMDB详情页」，或在媒体库详情页点「TMDB」按钮。\(discNote)随时可在「设置 → 详情页」与「设置 → 媒体库」中单独微调。")
+    case nil:
+      note("你当前使用的是自定义详情页组合，不选择将保留原有设置。随时可在「设置 → 详情页」与「设置 → 媒体库」中单独微调。")
     }
   }
 
   @ViewBuilder private var done: some View {
-    note("以后想重新选择，可以到「设置 → 关于 → 首次使用引导」。")
-    if guide.serverState == .loaded {
-      let selected = guide.selected
-      if guide.servers.isEmpty { note("媒体服务器　暂无可用服务器") }
-      else if selected.isEmpty { note("媒体服务器　全部关闭") }
-      else if selected.count > 3 { note("媒体服务器　已启用 \(selected.count) 台") }
-      else { note("媒体服务器　" + selected.map(\.displayName).joined(separator: "、")) }
-    } else if guide.canChooseServers {
-      note("媒体服务器　保留原有设置")
+    let summaryRows: [(String, String)] = {
+      var rows: [(String, String)] = []
+      if let servers = guide.serverSummary { rows.append(("媒体服务器", servers)) }
+      if guide.offersDisc { rows.append(("蓝光原盘查找", guide.discSummary)) }
+      if guide.canChooseDetails { rows.append(("默认详情页", guide.detail?.rawValue ?? "保留原有设置")) }
+      return rows
+    }()
+    if !summaryRows.isEmpty {
+      VStack(alignment: .leading, spacing: 16) {
+        ForEach(summaryRows, id: \.0) { row in
+          summaryRow(row.0, value: row.1)
+        }
+      }
+      Divider()
     }
-    if guide.offersDisc {
-      note("蓝光原盘查找按钮　" + (guide.discMode == .automatic ? "自动" : guide.discMode.title(automaticIsOn: true)))
-    } else if guide.onlyDirectEmby && guide.api.playbackAvailability.isEnabled() {
-      note("蓝光原盘播放　Emby 已支持")
+    if root.accountPermissionWarning != nil || root.remindsServerBinding {
+      accountNotices
+      Divider()
     }
-    if guide.canChooseDetails { note("默认详情页　" + (guide.detail?.rawValue ?? "保留原有设置")) }
-    accountNotices
-    feature(AppSymbol.info, "长按影片卡片，发现更多功能",
-      "选中一张影片卡片，长按遥控器的确认键，就能看到搜索资源、订阅或收藏等操作。")
+    let favoriteSuffix = guide.api.canUseFavorites ? "在媒体库卡片上还可以快速收藏。" : ""
+    let shortcutDescription = guide.canUseResourceOrSubscribeShortcuts
+      ? "选中影片卡片后，长按遥控器确认键，可快捷打开或切换详情页、订阅、搜索资源和字幕。\(favoriteSuffix)"
+      : "选中影片卡片后，长按遥控器确认键，可快捷打开或切换详情页或跳转媒体库。\(favoriteSuffix)"
+    feature(AppSymbol.info, "小贴士：长按影片卡片看更多操作", shortcutDescription, tint: .secondary)
+    note("以上偏好随时可在「设置」中修改，或从「设置 → 关于 → 首次使用引导」重新打开。")
   }
 }

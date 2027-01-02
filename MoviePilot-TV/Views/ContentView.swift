@@ -287,7 +287,9 @@ struct MainContentView: View {
   @Environment(\.scenePhase) private var scenePhase
 
   private var selectedTab: ContentViewModel.Tab { viewModel.selectedTab }
-  private var allowsRequests: Bool { !viewModel.isPreparingStartupSession }
+  private var allowsRequests: Bool {
+    !viewModel.isPreparingStartupSession && !viewModel.defersHomeForFirstUseGuide
+  }
 
   /// tvOS 的原生标签栏从标题读取按钮名称，VoiceOver 开启时提供完整标题。
   @ViewBuilder

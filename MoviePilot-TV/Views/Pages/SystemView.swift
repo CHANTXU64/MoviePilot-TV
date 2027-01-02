@@ -2598,7 +2598,7 @@ struct SystemView: View {
     case .focusEmphasis:
       return "给选中的卡片加一圈白边。"
     case .firstUseGuide:
-      return "重新选择常用的媒体服务器、蓝光原盘播放和影片详情页。"
+      return "重新配置常用的媒体服务器、蓝光原盘查找和影片详情页偏好。"
     case .preloadTMDBDetails:
       return "打开豆瓣、Bangumi 或 AniList 的详情页后，提前加载 TMDB 详情。"
     case .simplifySingleSeason:

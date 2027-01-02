@@ -173,13 +173,27 @@ final class AccountSwitchingTests: XCTestCase {
   func testFirstUseGuideOnlyAfterLoginAndOnceAcrossServers() async throws {
     preserveGuideSettings()
     await stub.reset()
+    await stub.respond("/system/global", json: #"{"data":{"BACKEND_VERSION":"unknown"}}"#)
     await stub.respond("/mediaserver/clients", status: 503)
     let manager = launch()
     let root = ContentViewModel(manager: manager)
     root.openGuide(automatic: true)
     XCTAssertNil(root.firstUseGuide)
+    // 后端版本尚未确认时也可以提前弹出第一页；后续按实际确认结果收紧能力。
     try login(manager, id: 2, backendVersion: "unknown")
-    XCTAssertFalse(root.offersFirstUseGuide)
+    XCTAssertTrue(root.offersFirstUseGuide)
+    XCTAssertTrue(root.defersHomeForFirstUseGuide)
+    root.openGuide(automatic: true)
+    let early = try XCTUnwrap(root.firstUseGuide)
+    XCTAssertEqual(early.step, .account)
+    XCTAssertFalse(early.hasStableStepCount)
+    XCTAssertTrue(early.isCheckingEnvironment)
+    await early.loadServers()
+    XCTAssertFalse(early.isCheckingEnvironment)
+    XCTAssertTrue(early.hasStableStepCount)
+    XCTAssertFalse(early.canChooseServers)
+    root.firstUseGuide = nil
+
     try login(manager, id: 2)
     XCTAssertTrue(root.offersFirstUseGuide)
     root.openGuide(automatic: true)
@@ -201,10 +215,12 @@ final class AccountSwitchingTests: XCTestCase {
     root.acknowledgeGuideNotices(guide)
     XCTAssertFalse(root.remindsServerBinding)
     root.firstUseGuide = nil
+    XCTAssertFalse(root.defersHomeForFirstUseGuide)
     try login(manager, id: 1, base: server + "/other")
     XCTAssertFalse(root.offersFirstUseGuide)
     root.openGuide(automatic: false)
     XCTAssertEqual(root.firstUseGuide?.step, .servers)
+    XCTAssertFalse(root.defersHomeForFirstUseGuide, "手动从设置重开引导不能卸载底层页面")
     let relaunch = launch()
     let restored = ContentViewModel(manager: relaunch)
     restored.isPreparingStartupSession = false
@@ -213,18 +229,55 @@ final class AccountSwitchingTests: XCTestCase {
     XCTAssertFalse(restored.offersFirstUseGuide)
   }
 
-  func testFirstUseGuideDistinguishesInterruptedLoginAndUpgrade() throws {
-    let fresh = launch()
-    try login(fresh, id: 1)
-    let resumed = launch()
-    XCTAssertTrue(resumed.store.defaults.bool(forKey: FirstUseGuide.pendingKey))
-    defaults.removeObject(forKey: FirstUseGuide.pendingKey)
+  func testFirstUseGuideShowsForUpgradedUsersAndKeepsFocusWhileLoading() async throws {
+    preserveGuideSettings()
+    await stub.reset()
+    // 模拟老版本升级：已有历史账号，且持久化完成标记为 nil。
+    let prior = launch()
+    try login(prior, id: 1)
+    defaults.removeObject(forKey: FirstUseGuide.completedVersionKey)
     let upgraded = launch()
     let root = ContentViewModel(manager: upgraded)
     root.isPreparingStartupSession = false
-    try login(upgraded, id: 2)
-    XCTAssertTrue(root.canOpenGuide)
-    XCTAssertFalse(root.offersFirstUseGuide)
+    XCTAssertTrue(root.offersFirstUseGuide)
+    XCTAssertTrue(root.defersHomeForFirstUseGuide)
+
+    await stub.respond("/system/setting/MediaServers", json: """
+      {"value":[{"name":"客厅","type":"emby","enabled":true},{"name":"书房","type":"plex","enabled":true}]}
+      """)
+    await stub.holdNext("/system/setting/MediaServers")
+    root.openGuide(automatic: true)
+    let guide = try XCTUnwrap(root.firstUseGuide)
+    XCTAssertEqual(guide.step, .servers)
+    XCTAssertFalse(guide.hasStableStepCount)
+
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
+    let previous = scene.windows.first(where: \.isKeyWindow)
+    let window = CardFocusWindow(windowScene: scene)
+    let host = AccountPickerHost(rootView: FirstUseGuideSheet(guide: guide, root: root))
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    defer {
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKey()
+    }
+    let focus = try XCTUnwrap(UIFocusSystem.focusSystem(for: window))
+    await stub.waitForRequest(path: "/api/v1/system/setting/MediaServers")
+    try await waitFor { host.appeared && guide.isLoadingServers && focus.focusedItem != nil }
+    let loadingAction = try XCTUnwrap(focus.focusedItem)
+    guide.advance()
+    XCTAssertEqual(guide.step, .servers, "加载中不能提前跳到下一步")
+
+    await stub.resumeHeld()
+    try await waitFor { guide.serverState == .loaded && guide.hasStableStepCount }
+    XCTAssertTrue(focus.focusedItem === loadingAction, "加载完成后焦点仍停留在下一步按钮上")
+    guide.clearAllServers()
+    XCTAssertTrue(guide.selected.isEmpty)
+    guide.setServer("书房", enabled: true)
+    XCTAssertEqual(guide.selection, .only(["书房"]))
+    guide.selectAllServers()
+    XCTAssertEqual(guide.selection, .all)
   }
 
   private func preserveGuideSettings() {
@@ -3130,7 +3183,7 @@ final class AccountSwitchingTests: XCTestCase {
   private func assertLaunchFocusesLibrary(
     selecting account: StoredAccount? = nil, delayVerification: Bool
   ) async throws {
-    self.defaults.set(false, forKey: FirstUseGuide.pendingKey)
+    FirstUseGuide.markCompleted(in: self.defaults)
     let defaults = UserDefaults.standard
     let presentedVersion = defaults.string(forKey: AppChangelog.presentedVersionKey)
     defaults.set("99.0.0", forKey: AppChangelog.presentedVersionKey)
