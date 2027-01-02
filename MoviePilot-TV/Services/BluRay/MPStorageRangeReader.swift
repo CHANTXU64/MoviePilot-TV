@@ -74,6 +74,7 @@ nonisolated final class MPStorageRangeReader: IOReader, @unchecked Sendable {
   private let revision: DiscRevision
   private let lifetime: DiscLifetime
   private let failure: DiscReadFailure
+  private let onReceive: @Sendable (Int) -> Void
   private let load: Load
   // 同一个拼接流的片段共享唤醒信号。下一段异步失败时，前一段也必须停止交付。
   private var condition: NSCondition { failure.condition }
@@ -91,11 +92,13 @@ nonisolated final class MPStorageRangeReader: IOReader, @unchecked Sendable {
   private var stoppedAtWindow = false
   private var continuesWindow = false
 
-  init(size: Int64, revision: DiscRevision, lifetime: DiscLifetime, failure: DiscReadFailure, load: @escaping Load) {
+  init(size: Int64, revision: DiscRevision, lifetime: DiscLifetime, failure: DiscReadFailure,
+    onReceive: @escaping @Sendable (Int) -> Void = { _ in }, load: @escaping Load) {
     self.size = size
     self.revision = revision
     self.lifetime = lifetime
     self.failure = failure
+    self.onReceive = onReceive
     self.load = load
     lifetime.attach(self)
   }
@@ -163,7 +166,8 @@ nonisolated final class MPStorageRangeReader: IOReader, @unchecked Sendable {
         condition.broadcast()
         return false
       }
-      // suspend 前已经排队的数据仍会到达。只接收窗口内的前缀，读完再从准确偏移续取。
+      // 已校验的响应正文都已下载。suspend 前排队的数据可能超出窗口，只有保留的前缀推进续读位置。
+      onReceive(bytes.count)
       let room = max(0, 8 * 1024 * 1024 - Int(end - position))
       let count = min(room, bytes.count)
       window.append(bytes.prefix(count))

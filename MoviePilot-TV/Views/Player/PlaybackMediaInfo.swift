@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 
 /// 「媒体信息」面板显示的内容，读一次播放器得到一份。
-/// 都是写好的文字：每秒读一次，文字没变时整份相等，界面不重算。读不到的项为 nil，界面不显示那一项。
+/// 都是写好的文字：每秒读一次，文字没变时整份相等，界面不重算。不适用的项为 nil，等待采样的读数用「—」占位。
 nonisolated struct PlaybackMediaInfo: Equatable {
   struct Video: Equatable {
     /// 清晰度和动态范围，如「4K 杜比视界」。
@@ -16,10 +16,38 @@ nonisolated struct PlaybackMediaInfo: Equatable {
     var bitrate: String?
     /// 硬件解码还是软件解码。
     var decoding: String?
-    /// 电视此刻显示的动态范围；电视还没确认时为 nil，不拿片源的格式充数。
+    /// 播放器送出的信号和电视是否确认，独立于片源格式与转换。
     var output: String?
+    var conversion: String?
     /// 「超分辨率」正在放大到的尺寸；这部片没有放大时为 nil。
     var upscale: String?
+
+    mutating func setDynamicRange(
+      _ state: VideoDynamicRangeState, conversion: DolbyVisionConversion?, fold: DolbyVisionFoldState?
+    ) {
+      switch state {
+      case .confirmed(let format): output = PlaybackMediaInfo.rangeName(format)
+      case .unconfirmedSent(let format): output = PlaybackMediaInfo.rangeName(format) + "（待确认）"
+      }
+      switch conversion {
+      case nil:
+        self.conversion = nil
+      case .hdr10PlusToProfile81:
+        self.conversion = "HDR10+ → 杜比视界 P8.1"
+      case .profile7ToProfile81:
+        let status: String? = switch fold {
+        case .active: "增强中"
+        case .off(.loadOption): "已关闭"
+        case .off: "未启用"
+        case .notBuilt: "不可用"
+        case .notApplicable: "不适用"
+        case .paused: "已暂停"
+        case .failed: "增强失败"
+        case nil: nil
+        }
+        self.conversion = "P7 → P8.1" + (status.map { " · FEL " + $0 } ?? "")
+      }
+    }
   }
 
   struct Audio: Equatable {
@@ -54,7 +82,7 @@ nonisolated struct PlaybackMediaInfo: Equatable {
   var bitrate: String?
   var buffered: String?
   var sourceBytes: String?
-  var networkThroughput: String?
+  var downloadSpeed: String?
   var localThroughput: String?
   var cacheSize: String?
   var cacheHits: String?
@@ -63,22 +91,66 @@ nonisolated struct PlaybackMediaInfo: Equatable {
 
   var audioTracks: String? { audioTrackCount > 0 ? "\(audioTrackCount) 条音轨" : nil }
   var subtitleTracks: String? { subtitleTrackCount > 0 ? "\(subtitleTrackCount) 条字幕" : nil }
+
+  var waitingForReadings: Self {
+    var info = self
+    if bitrate != nil { info.bitrate = "—" }
+    if downloadSpeed != nil { info.downloadSpeed = "—" }
+    if localThroughput != nil { info.localThroughput = "—" }
+    return info
+  }
+
+  /// 按引擎每秒发布的累计字节算速率。取样跟随数据到达，打开面板或重复读取不会改变采样间隔。
+  struct Transfer {
+    private var previous: (time: ContinuousClock.Instant, route: VideoRoute, source: Int64?, local: Int64?)?
+    private var download: Double?
+    private var local: Double?
+
+    func bytesFetched(for route: VideoRoute) -> Int64? {
+      previous?.route == route ? previous?.source : nil
+    }
+
+    mutating func record(
+      route: VideoRoute, sourceBytes: Int64?, playerBytes: Int64?, at time: ContinuousClock.Instant = .now
+    ) {
+      // 只有系统直接播放远端 HLS 时，AVPlayer 拉取的才是片源。
+      let source = route == .remoteBypass ? playerBytes : sourceBytes
+      let loopback = route == .loopback ? playerBytes : nil
+      defer { previous = (time, route, source, loopback) }
+      func rate(_ total: Int64?, since old: Int64?) -> Double? {
+        guard let previous, previous.route == route, let total, let old, old >= 0, total > old else { return nil }
+        let elapsed = previous.time.duration(to: time).seconds
+        guard elapsed > 0, elapsed < 2 else { return nil }
+        return Double(total - old) * 8 / elapsed
+      }
+      download = rate(source, since: previous?.source)
+      local = rate(loopback, since: previous?.local)
+    }
+
+    func rates(for route: VideoRoute, at time: ContinuousClock.Instant = .now) -> (download: Double?, local: Double?) {
+      guard let previous, previous.route == route, previous.time.duration(to: time) < .seconds(2) else { return (nil, nil) }
+      return (download, local)
+    }
+  }
 }
 
 // MARK: - 文字
 
 nonisolated extension PlaybackMediaInfo {
-  /// 原生回环的传输速率来自 AVPlayer 的本机访问记录，片源读取量才来自解封装器。
   @MainActor mutating func setTransfer(
-    route: VideoRoute, throughputMbps: Double?, bytesFetched: Int64, cachedBytes: Int64?,
-    hits: UInt64?, misses: UInt64?
+    route: VideoRoute, isNetworkSource: Bool, transfer: Transfer, readerBytes: Int64? = nil,
+    cachedBytes: Int64?, hits: UInt64?, misses: UInt64?, at time: ContinuousClock.Instant = .now
   ) {
-    // 按取流路径决定行是否存在。读满后网络会暂时空闲，缺少样本时不沿用上次速度。
-    let rate = Self.bitrate(throughputMbps.map { $0 * 1_000_000 }) ?? "—"
-    networkThroughput = route == .remoteBypass || route == .software ? rate : nil
-    localThroughput = route == .loopback ? rate : nil
-    sourceBytes = bytesFetched > 0 ? bytesFetched.formattedBytes() : nil
-    cacheSize = cachedBytes.flatMap { $0 >= 0 ? $0.formattedBytes() : nil }
+    // 引擎就绪和首份采样可以分开发生，按取流方式决定哪些行适用。
+    let hasCache = route == .loopback || route == .software
+    let hasDownload = isNetworkSource && (hasCache || route == .remoteBypass)
+    let rates = transfer.rates(for: route, at: time)
+    let readerTotal = route == .remoteBypass ? nil : readerBytes
+    let bytesFetched = readerTotal ?? transfer.bytesFetched(for: route)
+    downloadSpeed = hasDownload ? Self.bitrate(rates.download) ?? "—" : nil
+    localThroughput = route == .loopback ? Self.bitrate(rates.local) ?? "—" : nil
+    sourceBytes = hasDownload ? bytesFetched.flatMap { $0 > 0 ? $0.formattedBytes() : nil } ?? "—" : nil
+    cacheSize = hasCache ? cachedBytes.flatMap { $0 >= 0 ? $0.formattedBytes() : nil } ?? "—" : nil
     cacheHits = nil
     if route == .software, let hits, let misses, hits <= UInt64.max - misses, hits + misses > 0 {
       cacheHits = "跳转命中 \(hits)/\(hits + misses)"
@@ -261,8 +333,10 @@ nonisolated extension PlaybackMediaInfo {
   }
 
   static func buffered(until end: Double, from position: Double) -> String? {
-    guard end.isFinite, position.isFinite else { return nil }
-    return "\(Int(max(0, end - position))) 秒"
+    guard let duration = Int(exactly: (end - position).rounded(.towardZero)) else { return nil }
+    if duration >= 3600 { return "\(duration / 3600) 小时 \(duration / 60 % 60) 分" }
+    if duration >= 60 { return "\(duration / 60) 分 \(duration % 60) 秒" }
+    return "\(max(0, duration)) 秒"
   }
 
   static func memory(_ bytes: UInt64?) -> String? {

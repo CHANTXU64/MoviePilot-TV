@@ -149,6 +149,9 @@ final class PlaybackMediaInfoTests: XCTestCase {
 
   func testLiveReadingsText() {
     XCTAssertEqual(Info.buffered(until: 148.7, from: 100), "48 秒")
+    XCTAssertEqual(Info.buffered(until: 238.9, from: 100), "2 分 18 秒")
+    XCTAssertEqual(Info.buffered(until: 3850, from: 100), "1 小时 2 分")
+    XCTAssertNil(Info.buffered(until: .greatestFiniteMagnitude, from: 0))
     XCTAssertEqual(Info.buffered(until: 90, from: 100), "0 秒", "刚跳转完缓冲终点还没跟上时不出负数")
     XCTAssertNil(Info.buffered(until: .infinity, from: 100))
     XCTAssertEqual(Info.memory(432_013_312), "412 MB")
@@ -172,41 +175,123 @@ final class PlaybackMediaInfoTests: XCTestCase {
 
   // MARK: 界面
 
-  func testTransferRowsDistinguishLocalPlaybackFromSourceAndHideMissingCounters() {
+  func testDetailsDistinguishConversionFromConfirmedDisplayAndFEL() {
     var info = Info()
+    info.video.setDynamicRange(.unconfirmedSent(.dolbyVision), conversion: .hdr10PlusToProfile81, fold: nil)
+    XCTAssertEqual(rows(MediaDetailsFullContent.videoRows(info)), [
+      "格式转换 HDR10+ → 杜比视界 P8.1", "画面输出 杜比视界（待确认）",
+    ])
+    info.video.setDynamicRange(.confirmed(.sdr), conversion: .hdr10PlusToProfile81, fold: nil)
+    XCTAssertEqual(info.video.output, "SDR")
+    XCTAssertEqual(info.video.conversion, "HDR10+ → 杜比视界 P8.1")
+    let states: [(DolbyVisionFoldState?, String)] = [
+      (nil, ""), (.notBuilt, " · FEL 不可用"), (.notApplicable, " · FEL 不适用"),
+      (.off(.loadOption), " · FEL 已关闭"), (.off(.separateAudioSource), " · FEL 未启用"),
+      (.active, " · FEL 增强中"), (.paused(.displayWithoutDolbyVision), " · FEL 已暂停"),
+      (.failed, " · FEL 增强失败"),
+    ]
+    for (state, suffix) in states {
+      info.video.setDynamicRange(.confirmed(.dolbyVision), conversion: .profile7ToProfile81, fold: state)
+      XCTAssertEqual(info.video.conversion, "P7 → P8.1" + suffix)
+      XCTAssertEqual(info.video.output, "杜比视界")
+    }
+    info.video.setDynamicRange(.confirmed(.hdr10Plus), conversion: nil, fold: .active)
+    XCTAssertEqual(rows(MediaDetailsFullContent.videoRows(info)), ["画面输出 HDR10+"], "没有转换时不能残留上一条目的增强状态")
+  }
+
+  func testTransferRowsDistinguishNetworkAndLocalReadingsByRoute() {
+    var info = Info()
+    var transfer = Info.Transfer()
+    let time = ContinuousClock.now
+    transfer.record(route: .loopback, sourceBytes: 62_534_725_632 - 10_000_000, playerBytes: 0,
+      at: time.advanced(by: .seconds(-1)))
+    transfer.record(route: .loopback, sourceBytes: 62_534_725_632, playerBytes: 7_280_000, at: time)
     info.setTransfer(
-      route: .loopback, throughputMbps: 58.24, bytesFetched: 62_534_725_632, cachedBytes: 0, hits: nil, misses: nil)
-    XCTAssertEqual(rows(MediaDetailsFullContent.liveRows(info)), ["本机传输 58.2 Mbps", "片源读取 58.24 GB"])
+      route: .loopback, isNetworkSource: true, transfer: transfer, cachedBytes: 0, hits: nil, misses: nil, at: time)
+    XCTAssertEqual(rows(MediaDetailsFullContent.liveRows(info)), [
+      "下载速度 80 Mbps", "本机传输 58.2 Mbps", "片源读取 58.24 GB",
+    ])
+    XCTAssertEqual(rows(MediaDetailsFullContent.liveRows(info.waitingForReadings)), [
+      "下载速度 —", "本机传输 —", "片源读取 58.24 GB",
+    ])
     XCTAssertEqual(rows(MediaDetailsFullContent.audioRows(info)), ["缓存 0 B"])
+    transfer.record(route: .software, sourceBytes: 0, playerBytes: 8000, at: time.advanced(by: .seconds(-1)))
+    transfer.record(route: .software, sourceBytes: 80_000, playerBytes: 8000, at: time)
     info.setTransfer(
-      route: .software, throughputMbps: 0.64, bytesFetched: 0, cachedBytes: 512, hits: 2, misses: 1)
-    XCTAssertEqual(rows(MediaDetailsFullContent.liveRows(info)), ["网络吞吐 640 kbps"])
+      route: .software, isNetworkSource: true, transfer: transfer, cachedBytes: 512, hits: 2, misses: 1, at: time)
+    XCTAssertEqual(rows(MediaDetailsFullContent.liveRows(info)).first, "下载速度 640 kbps")
+    XCTAssertNil(info.localThroughput)
     XCTAssertEqual(rows(MediaDetailsFullContent.audioRows(info)), ["缓存 512 B · 跳转命中 2/3"])
+    transfer.record(route: .software, sourceBytes: -1, playerBytes: nil, at: time)
     info.setTransfer(
-      route: .software, throughputMbps: .infinity, bytesFetched: -1, cachedBytes: -1, hits: 0, misses: 0)
-    XCTAssertEqual(rows(MediaDetailsFullContent.liveRows(info)), ["网络吞吐 —"])
+      route: .software, isNetworkSource: true, transfer: transfer, cachedBytes: -1, hits: 0, misses: 0, at: time)
+    XCTAssertEqual(rows(MediaDetailsFullContent.liveRows(info)), ["下载速度 —", "片源读取 —"])
+    XCTAssertEqual(rows(MediaDetailsFullContent.audioRows(info)), ["缓存 —"])
+    transfer.record(route: .remoteBypass, sourceBytes: 0, playerBytes: 0, at: time.advanced(by: .seconds(-1)))
+    transfer.record(route: .remoteBypass, sourceBytes: 0, playerBytes: 7_280_000, at: time)
+    info.setTransfer(
+      route: .remoteBypass, isNetworkSource: true, transfer: transfer, readerBytes: 42,
+      cachedBytes: nil, hits: nil, misses: nil, at: time)
+    XCTAssertEqual(rows(MediaDetailsFullContent.liveRows(info)), ["下载速度 58.2 Mbps", "片源读取 " + Int64(7_280_000).formattedBytes()])
     XCTAssertTrue(MediaDetailsFullContent.audioRows(info).isEmpty)
+    transfer.record(route: .loopback, sourceBytes: 400, playerBytes: 1000, at: time)
     info.setTransfer(
-      route: .remoteBypass, throughputMbps: 58.24, bytesFetched: 0, cachedBytes: nil, hits: nil, misses: nil)
-    XCTAssertEqual(rows(MediaDetailsFullContent.liveRows(info)), ["网络吞吐 58.2 Mbps"])
+      route: .loopback, isNetworkSource: false, transfer: transfer, cachedBytes: nil, hits: nil, misses: nil, at: time)
+    XCTAssertEqual(rows(MediaDetailsFullContent.liveRows(info)), ["本机传输 —"], "本地文件不显示网络下载")
+    for route: VideoRoute in [.none, .audio] {
+      info.setTransfer(
+        route: route, isNetworkSource: true, transfer: transfer, readerBytes: 0,
+        cachedBytes: nil, hits: nil, misses: nil, at: time)
+      XCTAssertTrue(MediaDetailsFullContent.liveRows(info).isEmpty)
+      XCTAssertTrue(MediaDetailsFullContent.audioRows(info).isEmpty)
+    }
   }
 
   func testMissingThroughputKeepsTheSameRowsWithoutReusingOldSpeed() {
-    for route: VideoRoute in [.software, .remoteBypass, .loopback] {
-      var info = Info()
-      info.source = "直连 Emby"
-      info.bitrate = "20 Mbps"
-      info.buffered = "16 秒"
-      info.memory = "520 MB"
-      let title = route == .loopback ? "本机传输" : "网络吞吐"
-      for rate in [nil, 12.0, nil, 8.0] {
-        info.setTransfer(
-          route: route, throughputMbps: rate, bytesFetched: 512, cachedBytes: nil, hits: nil, misses: nil)
-        let current = MediaDetailsFullContent.liveRows(info)
-        XCTAssertEqual(current.map(\.title), ["来源", "实时码率", title, "片源读取", "缓冲", "内存"])
-        XCTAssertEqual(current.first(where: { $0.title == title })?.value, Info.bitrate(rate.map { $0 * 1_000_000 }) ?? "—")
-      }
+    var info = Info()
+    info.source = "直连 Emby"
+    info.bitrate = "—"
+    info.buffered = "16 秒"
+    info.memory = "520 MB"
+    var transfer = Info.Transfer()
+    var tick = ContinuousClock.now
+    let titles = ["来源", "实时码率", "下载速度", "本机传输", "片源读取", "缓冲", "内存"]
+    info.setTransfer(
+      route: .loopback, isNetworkSource: true, transfer: transfer, cachedBytes: nil, hits: nil, misses: nil, at: tick)
+    XCTAssertEqual(MediaDetailsFullContent.liveRows(info).map(\.title), titles)
+    XCTAssertEqual(MediaDetailsFullContent.liveRows(info).map(\.value), ["直连 Emby", "—", "—", "—", "—", "16 秒", "520 MB"])
+    info.bitrate = "20 Mbps"
+    let totals: [Int64] = [512, 1_500_512, 1_500_512, 2_500_512]
+    for (i, total) in totals.enumerated() {
+      tick = tick.advanced(by: .seconds(1))
+      transfer.record(route: .loopback, sourceBytes: total, playerBytes: Int64(i) * 1_000_000, at: tick)
+      let sample = transfer.rates(for: .loopback, at: tick)
+      XCTAssertEqual(sample.download, [nil, 12_000_000, nil, 8_000_000][i])
+      XCTAssertEqual(sample.local, i > 0 ? 8_000_000 : nil)
+      info.setTransfer(
+        route: .loopback, isNetworkSource: true, transfer: transfer, cachedBytes: nil, hits: nil, misses: nil, at: tick)
+      XCTAssertEqual(MediaDetailsFullContent.liveRows(info).map(\.title), titles)
+      XCTAssertEqual(MediaDetailsFullContent.liveRows(info).map(\.value), [
+        "直连 Emby", "20 Mbps", ["—", "12 Mbps", "—", "8 Mbps"][i], i > 0 ? "8 Mbps" : "—",
+        total.formattedBytes(), "16 秒", "520 MB",
+      ])
     }
+    XCTAssertEqual(MediaDetailsFullContent.liveRows(info.waitingForReadings).map(\.value), [
+      "直连 Emby", "—", "—", "—", totals[3].formattedBytes(), "16 秒", "520 MB",
+    ])
+    let expired = tick.advanced(by: .seconds(2))
+    info.setTransfer(
+      route: .loopback, isNetworkSource: true, transfer: transfer, cachedBytes: nil, hits: nil, misses: nil, at: expired)
+    XCTAssertEqual(info.downloadSpeed, "—")
+    XCTAssertEqual(info.localThroughput, "—")
+    XCTAssertEqual(info.sourceBytes, totals[3].formattedBytes())
+    XCTAssertNil(transfer.rates(for: .software, at: tick).download)
+    tick = tick.advanced(by: .seconds(1))
+    transfer.record(route: .loopback, sourceBytes: 1, playerBytes: nil, at: tick)
+    XCTAssertNil(transfer.rates(for: .loopback, at: tick).download)
+    tick = tick.advanced(by: .seconds(3))
+    transfer.record(route: .loopback, sourceBytes: 1000, playerBytes: 1000, at: tick)
+    XCTAssertNil(transfer.rates(for: .loopback, at: tick).download)
   }
 
   func testMissingReadingsDropLinesAndSections() {
@@ -282,11 +367,20 @@ final class PlaybackMediaInfoTests: XCTestCase {
     info.memory = "650 MB"
     info.droppedFrames = "2"
     info.setTransfer(
-      route: .software, throughputMbps: 135.4, bytesFetched: 62_534_725_632,
+      route: .software, isNetworkSource: true, transfer: .init(), readerBytes: 62_534_725_632,
       cachedBytes: 128 * 1_048_576, hits: 13, misses: 1)
-    let view = MediaDetailsFullContent(info: info).padding(.vertical, 8).fixedSize(horizontal: false, vertical: true)
-    let size = UIHostingController(rootView: view).sizeThatFits(in: CGSize(width: 1440, height: 1080))
-    XCTAssertLessThanOrEqual(size.height, PlayerPanelLayout.infoPosterHeight)
+    func check(_ info: Info) {
+      let view = MediaDetailsFullContent(info: info).padding(.vertical, 8).fixedSize(horizontal: false, vertical: true)
+      let size = UIHostingController(rootView: view).sizeThatFits(in: CGSize(width: 1440, height: 1080))
+      XCTAssertLessThanOrEqual(size.height, PlayerPanelLayout.infoPosterHeight)
+    }
+    check(info)
+    info.video.title = "4K 杜比视界 P7"
+    info.video.setDynamicRange(.unconfirmedSent(.dolbyVision), conversion: .profile7ToProfile81, fold: .failed)
+    info.buffered = "2 小时 18 分"
+    info.setTransfer(route: .loopback, isNetworkSource: true, transfer: .init(), readerBytes: 62_534_725_632,
+      cachedBytes: 1_500_000_000, hits: nil, misses: nil)
+    check(info)
   }
 
   func testDetailsTabComesLastAndStartsBrief() {
@@ -296,13 +390,57 @@ final class PlaybackMediaInfoTests: XCTestCase {
 
   // MARK: 播放器读数
 
+  func testDirectHTTPReservesReadingsBeforeFirstSampleAndAfterReload() async throws {
+    let signals = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: signals.signals, openStream: signals.openStream)
+    defer { player.stop() }
+    player.load(.init(media: .url(try XCTUnwrap(URL(string: "https://example.invalid/movie.mkv")))),
+      startTime: nil, selection: .init())
+    try await signals.waitUntilEngineTakesOver(player)
+    signals.finishReading(chapters: [])
+    var info = try XCTUnwrap(player.readMediaInfo())
+    let titles = ["实时码率", "下载速度", "本机传输", "片源读取", "缓冲", "内存"]
+    XCTAssertEqual(MediaDetailsFullContent.liveRows(info).map(\.title), titles)
+    XCTAssertEqual(info.downloadSpeed, "—")
+    XCTAssertEqual(info.bitrate, "—")
+    XCTAssertEqual(info.localThroughput, "—")
+    XCTAssertEqual(info.sourceBytes, "—")
+    signals.beginAudioReload()
+    XCTAssertNil(player.readMediaInfo())
+    signals.finishReopen(chapters: [])
+    let reopened = try XCTUnwrap(player.readMediaInfo())
+    XCTAssertEqual(MediaDetailsFullContent.liveRows(reopened).map(\.title), titles)
+    XCTAssertEqual(reopened.downloadSpeed, "—")
+    signals.beginReloadAfterBackgroundTeardown()
+    XCTAssertNil(player.readMediaInfo())
+    signals.becomeReadyPaused()
+    XCTAssertNil(player.readMediaInfo(), "播放路径尚未确定时保留原面板")
+    signals.settleRoute(chapters: [], route: .loopback)
+    info = try XCTUnwrap(player.readMediaInfo())
+    XCTAssertEqual(MediaDetailsFullContent.liveRows(info).map(\.title), titles)
+    XCTAssertEqual(info.downloadSpeed, "—")
+    for route: VideoRoute in [.software, .remoteBypass] {
+      signals.settleRoute(chapters: [], route: route)
+      info = try XCTUnwrap(player.readMediaInfo())
+      XCTAssertEqual(MediaDetailsFullContent.liveRows(info).map(\.title), titles.filter { $0 != "本机传输" })
+      XCTAssertEqual(info.downloadSpeed, "—")
+    }
+  }
+
   func testOpenedFormatIsReadFromEngine() async throws {
     let video = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "track-selection", withExtension: "mkv"))
     let player = AetherPlayer()
     defer { player.stop() }
     player.load(PlaybackPayload(media: .url(video)), startTime: nil, selection: TrackSelectionPolicy())
-    for _ in 0..<500 where !player.isPlaybackReady { try await Task.sleep(for: .milliseconds(20)) }
-    XCTAssertEqual(player.readMediaInfo()?.container, "MKV")
+    for _ in 0..<500 where !player.isPlaybackReady || !player.hasTelemetryForTesting {
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    XCTAssertTrue(player.hasTelemetryForTesting)
+    let info = try XCTUnwrap(player.readMediaInfo())
+    XCTAssertEqual(info.container, "MKV")
+    XCTAssertNil(info.downloadSpeed)
+    XCTAssertNil(info.sourceBytes)
+    XCTAssertNil(player.sampledSourceBytesForTesting)
   }
 
   /// 引擎还停在上一条目时读到的属于上一条目，新条目就绪前不能显示。

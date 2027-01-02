@@ -335,7 +335,7 @@ final class PlaybackSession: Identifiable {
   private func registerSecrets(_ payload: PlaybackPayload) {
     let previous = registeredLogSecrets
     registeredLogSecrets = PlaybackEngineLog.register(
-      secretsIn: payload, routeKind: currentRoute.kind, redactPath: connection is TrailerConnection)
+      secretsIn: payload, routeKind: currentRoute.kind, redactPath: prepared.isTrailer)
     PlaybackEngineLog.unregister(previous)
   }
 
@@ -436,7 +436,7 @@ final class PlaybackSession: Identifiable {
 
   var trackSettings: TrackSettings {
     var settings = trackStore.settings
-    if connection is TrailerConnection { settings.audio = .automatic }
+    if prepared.isTrailer { settings.audio = .automatic }
     return settings
   }
 

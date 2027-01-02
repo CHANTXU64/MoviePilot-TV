@@ -494,10 +494,28 @@ final class TrailerTests: XCTestCase {
       engine.hasFirstFrame = true
       for _ in 0..<200 where TrailerProtocol.requests.count < 3 { try await Task.sleep(for: .milliseconds(10)) }
       XCTAssertEqual(TrailerProtocol.requests.count, 3)
+      @MainActor func findPlayer(_ controller: UIViewController) -> VideoPlayer.UIContainerViewController? {
+        if let player = controller as? VideoPlayer.UIContainerViewController { return player }
+        for child in controller.children {
+          if let found = findPlayer(child) { return found }
+        }
+        return nil
+      }
+      // 字幕请求可能早于播放器挂载。等画面已揭开再模拟播放到 35 秒并暂停。
+      let root = try XCTUnwrap(window.rootViewController)
+      for _ in 0..<200 where findPlayer(root)?.viewState.mediaSession?.isPlayerCovered != false || player.loadReturnedAt == nil {
+        try await Task.sleep(for: .milliseconds(10))
+      }
+      let controls = try XCTUnwrap(findPlayer(root)).viewState
+      let screen = try XCTUnwrap(controls.mediaSession)
+      XCTAssertFalse(screen.isPlayerCovered)
+      XCTAssertNotNil(player.loadReturnedAt)
       player.clockDidChange(35, status: .playing, hasFirstFrame: true, isSeeking: false, isBuffering: false)
       player.sourceTimeDidChange(35)
       engine.pause()
-      try await Task.sleep(for: .milliseconds(400))
+      for _ in 0..<200 where screen.playbackRequestStatus != .paused || !controls.isPresentingControls {
+        try await Task.sleep(for: .milliseconds(10))
+      }
       let format = UIGraphicsImageRendererFormat()
       format.scale = 1
       format.preferredRange = .standard
@@ -510,16 +528,6 @@ final class TrailerTests: XCTestCase {
         self.add(attachment)
         return try XCTUnwrap(image.cgImage)
       }
-      @MainActor func findPlayer(_ controller: UIViewController) -> VideoPlayer.UIContainerViewController? {
-        if let player = controller as? VideoPlayer.UIContainerViewController { return player }
-        for child in controller.children {
-          if let found = findPlayer(child) { return found }
-        }
-        return nil
-      }
-      let container = try XCTUnwrap(findPlayer(try XCTUnwrap(window.rootViewController)))
-      let controls = container.viewState
-      let screen = try XCTUnwrap(controls.mediaSession)
       XCTAssertTrue(screen.enginePlayer === player)
       XCTAssertTrue(screen.session.isPlayingExtra)
       XCTAssertNil(screen.session.trackKey)
@@ -534,6 +542,7 @@ final class TrailerTests: XCTestCase {
       XCTAssertEqual(screen.timelineSeconds, .seconds(35))
       XCTAssertEqual(screen.timelineRuntime, .seconds(123))
       XCTAssertTrue(controls.isPresentingControls)
+      try await Task.sleep(for: .milliseconds(400))  // 等控制条动画结束再取图。
       let paused = try snapshot("TrailerPaused")
       let data = try XCTUnwrap(paused.dataProvider?.data)
       let bytes = try XCTUnwrap(CFDataGetBytePtr(data))
@@ -677,6 +686,27 @@ final class TrailerTests: XCTestCase {
     XCTAssertFalse(player.wantsPlayback)
     engine.publishTransport(.playing)
     XCTAssertTrue(player.wantsPlayback)
+  }
+
+  func testLocalTrailerKeepsAutomaticReadAheadInSharedPlayer() async throws {
+    let saved = UserDefaults.standard.object(forKey: "playbackTuning")
+    defer { UserDefaults.standard.set(saved, forKey: "playbackTuning") }
+    PlaybackTuning(readAhead: .maximum).save()
+    let api = viewer()
+    let request = try XCTUnwrap(TrailerRequest(
+      media: MediaInfo(tmdb_id: 42, type: "电影"), season: nil, target: nil))
+    let route = PlaybackRoute(payload: .init(media: .url(mp4)))
+    let plan = TrailerPlan(request: request, source: .local(fallback: { _ in nil }) {
+      ([route], nil)
+    }, snapshot: api.sessionSnapshot())
+    let session = api.sessionScope.playbackCoordinator.trailerSession(for: plan, route: route, origin: .local(nil))
+    defer { session.stop() }
+    let signals = EngineSignalsStandIn()
+    let player = AetherPlayer(signalsForTesting: signals.signals, openStream: signals.openStream)
+    session.usePlayerForTesting(player)
+    session.start()
+    try await signals.waitUntilEngineTakesOver(player)
+    XCTAssertEqual(signals.requestedForwardBufferSegments, [nil], "同为 HTTP 文件，预告片不使用正片的最大预读窗口")
   }
 
   func testPresentedTrailerPlaysFixtureToEndAndDoesNotOpenYouTube() async throws {

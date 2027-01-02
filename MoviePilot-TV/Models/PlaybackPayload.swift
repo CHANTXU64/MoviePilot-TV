@@ -10,7 +10,14 @@ nonisolated struct PlaybackPayload: Sendable, Equatable {
     case discDirectory(BluRayDisc)
   }
 
+  /// 选轨来源只对正片有效。网络预读按本次播放入口和原始容器判断，独立进度和盘内切标题也保留。
+  enum Origin: Sendable, Equatable {
+    case standalone
+    case library(container: String?)
+  }
+
   var media: Media
+  var origin: Origin = .standalone
   /// 仅供多版本代理使用。与所选版本等大的文件、未知大小均不参与判断。
   var otherVersionSizes: Set<Int64> = []
   /// HTTP 点播打开片源时等待首字节的秒数，nil 沿用引擎默认值。
@@ -37,6 +44,20 @@ nonisolated struct PlaybackPayload: Sendable, Equatable {
   var disc: BluRayDisc? {
     if case .discDirectory(let value) = media { return value }
     return nil
+  }
+
+  /// MoviePilot 蓝光目录经网络分段读取，没有单一的视频 URL。
+  var isNetworkSource: Bool {
+    switch media {
+    case .url(let url, _): ["http", "https"].contains(url.scheme?.lowercased() ?? "")
+    case .discDirectory: true
+    }
+  }
+
+  /// 服务器可能只在容器或最终选中的线路地址上标明播放列表。
+  static func isPlaylist(container: String?, url: URL? = nil) -> Bool {
+    ["m3u8", "m3u", "hls"].contains(container?.lowercased() ?? "")
+      || ["m3u8", "m3u"].contains(url?.pathExtension.lowercased() ?? "")
   }
 }
 

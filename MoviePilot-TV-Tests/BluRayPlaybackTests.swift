@@ -2,6 +2,7 @@ import AetherEngine
 import Foundation
 import Network
 import XCTest
+import os
 
 @testable import MoviePilot_TV
 
@@ -918,6 +919,37 @@ extension BluRayPlaybackTests {
     XCTAssertEqual(result.2, 7)
     XCTAssertEqual(preview.failure.error, .http(403))
     XCTAssertNil(main.failure.error)
+    XCTAssertEqual(preview.sourceBytesFetched, 0)
+    XCTAssertEqual(main.sourceBytesFetched, 1)
+  }
+
+  func testDiscDownloadCountsClipsButNotCachedReadsOrPreviews() async throws {
+    let paths = ["bdmv/stream/00001.m2ts", "bdmv/stream/00002.m2ts"]
+    let files = Dictionary(uniqueKeysWithValues: paths.map { path in
+      (path, DiscEntry(file: DiscFileItem(storage: "local", path: "/film/" + path, type: "file",
+        name: (path as NSString).lastPathComponent, size: 2)))
+    })
+    let snapshot = DiscSnapshot(files: files, lifetime: DiscLifetime()) { _, video in
+      let task = URLSession.shared.dataTask(with: URL(string: "https://mp.invalid")!)
+      defer { task.cancel() }
+      XCTAssertTrue(video.receive(Data([7, 8]), task))
+    }
+    let main = MoviePilotDiscDirectoryReader(snapshot)
+    let preview = try XCTUnwrap(main.makeIndependentReader() as? MoviePilotDiscDirectoryReader)
+    defer { preview.close(); main.close() }
+    try await Task.detached {
+      var byte: UInt8 = 0
+      for path in paths {
+        let file = try XCTUnwrap(main.openDiscFile(path))
+        XCTAssertEqual(file.read(&byte, size: 1), 1)
+        XCTAssertEqual(file.seek(offset: 0, whence: SEEK_SET), 0)
+        XCTAssertEqual(file.read(&byte, size: 1), 1)
+        file.close()
+      }
+      XCTAssertEqual(preview.openDiscFile(paths[0])?.read(&byte, size: 1), 1)
+    }.value
+    XCTAssertEqual(main.sourceBytesFetched, 4)
+    XCTAssertEqual(preview.sourceBytesFetched, 2)
   }
 
   func testDiscReadHonorsAuthenticationRecoveryBudget() {
@@ -1066,14 +1098,16 @@ extension BluRayPlaybackTests {
     let failure = DiscReadFailure()
     let size = 15 * unit
     var starts = [Int64]()
+    let received = OSAllocatedUnfairLock(initialState: 0)
     let reader = MPStorageRangeReader(size: Int64(size), revision: DiscRevision(), lifetime: DiscLifetime(),
-      failure: failure) { video in
+      failure: failure, onReceive: { count in received.withLock { $0 += count } }) { video in
       starts.append(video.start)
       let task = URLSession.shared.dataTask(with: URL(string: "https://mp.invalid")!)
       defer { task.cancel() }
       XCTAssertEqual(video.continuesWindow, video.start == Int64(8 * unit))
       if video.start == 0 {
         XCTAssertFalse(video.receive(Data(repeating: 0, count: 9 * unit), task))
+        XCTAssertEqual(received.withLock { $0 }, 9 * unit, "首包已收到 9 MiB，窗口只保留 8 MiB")
         throw URLError(.cancelled)
       }
       XCTAssertTrue(video.receive(Data(repeating: UInt8(video.start / Int64(unit)), count: unit), task))
@@ -1090,6 +1124,7 @@ extension BluRayPlaybackTests {
       }
     }.value
     XCTAssertEqual(starts, [0, 8, 9, 10, 11, 12, 13, 14].map { Int64($0 * unit) })
+    XCTAssertEqual(received.withLock { $0 }, 16 * unit, "15 MiB 文件另有 1 MiB 实际重复下载")
     XCTAssertNil(failure.error)
   }
 

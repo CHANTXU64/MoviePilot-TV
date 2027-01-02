@@ -2,7 +2,7 @@ import SwiftUI
 
 /// 播放界面底部的「媒体信息」显示当前视频、音轨、字幕和文件信息。
 /// 面板右侧的按钮可切换简要和详细视图。详细视图还显示解码、输出、实时码率、丢帧、缓冲和内存，
-/// 并根据播放路径和可用数据展示传输速率（网络吞吐或本机传输）、片源读取量和缓存情况。
+/// 并根据播放路径和可用数据分别展示下载速度、本机传输、片源读取量和缓存情况。
 @MainActor
 struct MediaDetailsSupplement {
   static let title = "媒体信息"
@@ -29,7 +29,7 @@ extension MediaDetailsSupplement: @MainActor VideoPlayerSupplement {
 }
 
 /// 显示期间每秒读一次媒体信息，视图撤下就停。
-/// 换音轨、回前台重建时播放器会短暂读不到，沿用上一份，不闪一下；换条目、换版本从头读，不留旧片的。
+/// 换音轨、回前台重建时短暂保留原面板，清掉已失效的速率；换条目、换版本从头读。
 private struct MediaDetailsPanel: View {
   @Environment(MediaSession.self) private var mediaSession
   @Environment(VideoPlayer.ViewState.self) private var viewState
@@ -68,7 +68,8 @@ private struct MediaDetailsPanel: View {
     .task(id: mediaSession.playbackItem.map(ObjectIdentifier.init)) {
       info = nil
       while !Task.isCancelled {
-        if let next = mediaSession.readMediaInfo(), next != info { info = next }
+        let next = mediaSession.readMediaInfo() ?? info?.waitingForReadings
+        if next != info { info = next }
         try? await Task.sleep(for: .seconds(1))
       }
     }
@@ -162,6 +163,7 @@ struct MediaDetailsFullContent: View {
       Row("尺寸", info.video.size, info.video.scan),
       Row("编码", info.video.codec, info.video.bitrate),
       Row("解码", info.video.decoding),
+      Row("格式转换", info.video.conversion),
       Row("画面输出", info.video.output, info.video.upscale),
       Row("丢帧", info.droppedFrames),
     ].compactMap { $0 }
@@ -182,7 +184,7 @@ struct MediaDetailsFullContent: View {
     [
       Row("来源", info.source),
       Row("实时码率", info.bitrate),
-      Row("网络吞吐", info.networkThroughput),
+      Row("下载速度", info.downloadSpeed),
       Row("本机传输", info.localThroughput),
       Row("片源读取", info.sourceBytes),
       Row("缓冲", info.buffered),
@@ -203,7 +205,8 @@ struct MediaDetailsFullContent: View {
   }
 
   private func column(_ rows: [Row]) -> some View {
-    Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 20, verticalSpacing: 4) {
+    // 三栏都按七行预留的空间排版，某一栏增加读数时不移动其他栏。
+    Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 20, verticalSpacing: 0) {
       ForEach(rows) { row in
         GridRow {
           Text(row.title)

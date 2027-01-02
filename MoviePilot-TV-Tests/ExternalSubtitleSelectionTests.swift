@@ -596,7 +596,9 @@ final class PlaybackHTTPFixture: @unchecked Sendable {
   /// 本机 HTTP 替身，播放器的 FFmpeg 请求不会经过 XCTest 的 URLProtocol。
   /// 响应不完整时要用 `beforeClosing` 等客户端收到数据：发完立刻断开，URLSession 可能丢掉已收到、还没交付的字节。
   static func start(
-    responseForRequest: (@Sendable (String) -> Data)? = nil, beforeClosing: (@Sendable () async -> Void)? = nil
+    responseForRequest: (@Sendable (String) -> Data)? = nil,
+    heldTail: (count: Int, wait: @Sendable () async -> Void)? = nil,
+    beforeClosing: (@Sendable () async -> Void)? = nil
   ) async throws -> PlaybackHTTPFixture {
     let parameters = NWParameters.tcp
     parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
@@ -609,7 +611,18 @@ final class PlaybackHTTPFixture: @unchecked Sendable {
       connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { data, _, _, _ in
         let request = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
         if let responseForRequest {
-          connection.send(content: responseForRequest(request), completion: .contentProcessed { _ in
+          let response = responseForRequest(request)
+          let tail = heldTail.flatMap { response.count > $0.count ? $0 : nil }
+          connection.send(content: response.dropLast(tail?.count ?? 0), completion: .contentProcessed { error in
+            if let tail, error == nil {
+              Task {
+                await tail.wait()
+                connection.send(content: response.suffix(tail.count), completion: .contentProcessed { _ in
+                  connection.cancel()
+                })
+              }
+              return
+            }
             guard let beforeClosing else { return connection.cancel() }
             Task {
               await beforeClosing()

@@ -69,7 +69,6 @@ extension MoviePilotServerConnection {
     private func routes(strmOmission: inout STRMOmission?) throws -> [PlaybackRoute] {
       let multi = version.sources.count > 1
       // 已知 HLS 不接收凭据。其他带凭据的路由由 ProtectedVideoReader 提供字节。
-      let hls = ["m3u8", "m3u", "hls"].contains(version.source.container?.lowercased() ?? "")
       let raw = info.playback_routes ?? []
       let candidates = raw.isEmpty
         ? [MoviePilotStreamInfo.Route(kind: "mp_proxy", url: info.content_url, priority: 100, requires_same_origin_auth: true, headers: nil)]
@@ -87,7 +86,8 @@ extension MoviePilotServerConnection {
         switch route.kind {
         case "mp_proxy":
           kind = .moviePilotProxy
-          guard !multi || version.uniqueSourceID != nil, !hls, route.requires_same_origin_auth == true else { return nil }
+          guard !multi || version.uniqueSourceID != nil, !PlaybackPayload.isPlaylist(container: version.source.container),
+            route.requires_same_origin_auth == true else { return nil }
           var params: [String: String] = [:]
           if !target.isMoviePilotLocal {
             params["media_source_id"] = version.uniqueSourceID
@@ -130,7 +130,7 @@ extension MoviePilotServerConnection {
             else { return nil }
             headers[key] = value
           }
-          if !headers.isEmpty && (hls || ["m3u", "m3u8"].contains(url.pathExtension.lowercased())) { return nil }
+          if !headers.isEmpty && PlaybackPayload.isPlaylist(container: version.source.container, url: url) { return nil }
         default: return nil
         }
         guard seen.insert(url).inserted else { return nil }
