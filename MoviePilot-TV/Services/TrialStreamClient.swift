@@ -9,7 +9,12 @@ final class TrialStreamClient {
     case capabilities, installed, status, open, handoff
 
     var endpoint: String {
-      self == .installed ? "/plugin/?state=installed" : "/plugin/TrialStream/\(rawValue)"
+      switch self {
+      case .installed: "/plugin/?state=installed"
+      // 老插件忽略未知查询参数。只有能在首帧前验证跳过的客户端才允许这项预测。
+      case .status, .open: "/plugin/TrialStream/\(rawValue)?startup_skip=true"
+      case .capabilities, .handoff: "/plugin/TrialStream/\(rawValue)"
+      }
     }
 
     var semantics: RequestSemantics {

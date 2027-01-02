@@ -34,6 +34,10 @@ private nonisolated final class TrialFixture: Sendable {
   var hole: Range<Int>? { state.withLock { $0.hole } }
   func fill() { state.withLock { $0.hole = nil } }
 
+  static func isOpen(_ request: String) -> Bool {
+    request.hasPrefix("POST /prefix/api/v1/plugin/TrialStream/open?startup_skip=true ")
+  }
+
   func respond(_ request: String) -> Data {
     let hole = state.withLock { $0.requests.append(request); return $0.hole }
     func response(_ status: String, _ fields: String = "", _ body: Data = Data()) -> Data {
@@ -44,7 +48,7 @@ private nonisolated final class TrialFixture: Sendable {
       guard request.lowercased().contains("authorization: bearer fixture-login"),
         !request.lowercased().contains("x-trial-ticket") else { return response("403 Forbidden") }
       let json = "Content-Type: application/json\r\n"
-      if request.hasPrefix("POST \(api)plugin/TrialStream/open ") {
+      if Self.isOpen(request) {
         let receipt = #"{"source_id":"sample","session_id":"session","ticket":"fixture-ticket","video_stream_index":0,"size_bytes":\#(data.count),"expires_at":\#(Int(Date().timeIntervalSince1970)+ttl),"handoff":true}"#
         return response("200 OK", json, Data(receipt.utf8))
       }
@@ -821,6 +825,12 @@ extension TrialStreamTests {
     return try movies.map { ($0, try Data(contentsOf: dir.appendingPathComponent($0.name))) }
   }
 
+  /// 先抛出 `XCTSkip` 再解包，避免 `XCTUnwrap` 把缺少离线样本的跳过变成失败。
+  private func sample(_ name: String) throws -> (Movie, Data) {
+    let all = try samples()
+    return try XCTUnwrap(all.first { $0.0.name == name })
+  }
+
   func testReadAheadDoesNotSkipOrStallOnDistantHole() async throws {
     try await checkDistantHole(pause: false)
   }
@@ -913,7 +923,7 @@ extension TrialStreamTests {
   }
 
   func testRealPlayerRetriesGapOnceOnTicketRotation() async throws {
-    let (movie, data) = try XCTUnwrap(samples().first { $0.0.name == "head.mp4" })
+    let (movie, data) = try sample("head.mp4")
     let fixture = TrialFixture(data, missing: movie.offset..<(movie.offset + movie.length), resumeMS: movie.resumeMS)
     let server = try await PlaybackHTTPFixture.start { request in
       // 已发出的主读取都正常返回，只有缺口查询在换票后才抵达。
@@ -947,7 +957,7 @@ extension TrialStreamTests {
   }
 
   func testPausedGapCheckIsRepeatedAfterResume() async throws {
-    let (movie, data) = try XCTUnwrap(samples().first { $0.0.name == "head.mp4" })
+    let (movie, data) = try sample("head.mp4")
     let fixture = TrialFixture(data, missing: movie.offset..<(movie.offset + movie.length), resumeMS: movie.resumeMS)
     let server = try await PlaybackHTTPFixture.start(responseForRequest: fixture.respond)
     defer { server.cancel() }
@@ -980,8 +990,108 @@ extension TrialStreamTests {
     }
   }
 
+  func testSkipBeforeFirstFrameChargesFromZeroAndVerifiesTheLanding() async throws {
+    let (_, data) = try sample("head.mp4")
+    let fixture = TrialFixture(data, missing: 32_768..<65_536, resumeMS: 4000)
+    let server = try await PlaybackHTTPFixture.start { request in
+      let reply = fixture.respond(request)
+      // 缺口探测返回时尚未出画。模拟重开时首包已到，解封装器可以重读文件头。
+      if request.hasPrefix("POST /trial/gap ") { fixture.fill() }
+      return reply
+    }
+    defer { server.cancel() }
+    let playback = try TrialPlayback(stream: source(server, size: Int64(data.count)))
+    let close = try presentTrial(playback)
+    defer { close() }
+    let deadline = ContinuousClock.now.advanced(by: .seconds(13))
+    while playback.state != .playing, playback.state != .failed, ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(50))
+    }
+    XCTAssertEqual(playback.state, .playing)
+    XCTAssertEqual(playback.attempts, 1)
+    XCTAssertEqual(playback.budget.count, 1)
+    XCTAssertTrue((4000...5000).contains(playback.budget.totalMS))
+    XCTAssertGreaterThan(playback.player.position, 4)
+  }
+
+  func testMissingBeforeFirstFrameAsksForLandingAndWaitsIfOverBudget() async throws {
+    let (_, data) = try sample("head.mp4")
+    let fixture = TrialFixture(data, missing: 32_768..<65_536, resumeMS: 10_001)
+    let server = try await PlaybackHTTPFixture.start(responseForRequest: fixture.respond)
+    defer { server.cancel() }
+    let playback = try TrialPlayback(stream: source(server, size: Int64(data.count)))
+    let close = try presentTrial(playback)
+    defer { close() }
+    let deadline = ContinuousClock.now.advanced(by: .seconds(19))
+    while playback.state == .opening, ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(50))
+    }
+    XCTAssertFalse(playback.player.hasFirstFrame)
+    XCTAssertEqual(fixture.requests.filter { $0.hasPrefix("POST /trial/gap ") }.count, 1)
+    XCTAssertEqual(playback.state, .waiting)
+    XCTAssertEqual(playback.attempts, 0)
+    fixture.fill()
+    let resume = ContinuousClock.now.advanced(by: .seconds(9))
+    while playback.state != .playing, ContinuousClock.now < resume {
+      try await Task.sleep(for: .milliseconds(50))
+    }
+    XCTAssertEqual(playback.state, .playing)
+    XCTAssertEqual(playback.budget.count, 0)
+  }
+
+  func testEarlyMissingPacketCanResumeWithoutSkippingTheRestOfTheOpening() async throws {
+    let (_, data) = try sample("head.mp4")
+    // 第一个 GOP 的视频数据缺失，后续 4 秒的独立帧及音频仍然可读。
+    let fixture = TrialFixture(data, missing: 262_144..<327_680, resumeMS: 4000)
+    let server = try await PlaybackHTTPFixture.start(responseForRequest: fixture.respond)
+    defer { server.cancel() }
+    let playback = try TrialPlayback(stream: source(server, size: Int64(data.count)))
+    let close = try presentTrial(playback)
+    defer { close() }
+    let deadline = ContinuousClock.now.advanced(by: .seconds(18))
+    while playback.budget.count == 0, playback.state != .failed, ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(50))
+    }
+    XCTAssertEqual(playback.state, .playing)
+    XCTAssertEqual(playback.budget.count, 1)
+    XCTAssertLessThanOrEqual(playback.budget.totalMS, 10_000)
+    XCTAssertTrue(fixture.requests.contains { $0.hasPrefix("POST /trial/gap ") })
+    XCTAssertNotNil(fixture.hole)
+  }
+
+  func testPausingEarlyVerificationRetriesSkipEvenWhenReloadStallsBeforeFirstFrame() async throws {
+    let (_, data) = try sample("head.mp4")
+    let fixture = TrialFixture(data, missing: 262_144..<327_680, resumeMS: 4000)
+    let server = try await PlaybackHTTPFixture.start(responseForRequest: fixture.respond)
+    defer { server.cancel() }
+    let playback = try TrialPlayback(stream: source(server, size: Int64(data.count)))
+    let close = try presentTrial(playback)
+    defer { close() }
+    let verifyDeadline = ContinuousClock.now.advanced(by: .seconds(12))
+    while playback.state != .verifying, playback.state != .failed, ContinuousClock.now < verifyDeadline {
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    XCTAssertEqual(playback.state, .verifying)
+    playback.setPaused(true)
+    let waitDeadline = ContinuousClock.now.advanced(by: .seconds(5))
+    while playback.state != .waiting, ContinuousClock.now < waitDeadline {
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    XCTAssertEqual(playback.state, .waiting)
+    XCTAssertEqual(playback.budget.count, 0)
+    playback.setPaused(false)
+    let resumeDeadline = ContinuousClock.now.advanced(by: .seconds(18))
+    while playback.budget.count == 0, playback.state != .failed, ContinuousClock.now < resumeDeadline {
+      try await Task.sleep(for: .milliseconds(50))
+    }
+    XCTAssertEqual(playback.state, .playing)
+    XCTAssertEqual(playback.budget.count, 1)
+    XCTAssertGreaterThanOrEqual(playback.attempts, 2)
+    XCTAssertNotNil(fixture.hole)
+  }
+
   func testMissingWholePieceKeepsOriginalFileOffsets() async throws {
-    let (movie, data) = try XCTUnwrap(samples().first { $0.0.name == "head.mp4" })
+    let (movie, data) = try sample("head.mp4")
     let size = 1 << 20
     let aligned = movie.offset / size * size
     let missing = Movie(name: movie.name, offset: aligned, length: size, resumeMS: movie.resumeMS)
@@ -997,7 +1107,7 @@ extension TrialStreamTests {
   }
 
   private func playMovedFile(initiallyMissing: Bool) async throws {
-    let (movie, data) = try XCTUnwrap(samples().first { $0.0.name == "head.mp4" })
+    let (movie, data) = try sample("head.mp4")
     let fixture = TrialFixture(data, missing: movie.offset..<(movie.offset + movie.length), reason: "gone")
     let attempts = OSAllocatedUnfairLock(initialState: 0)
     let server = try await PlaybackHTTPFixture.start(responseForRequest: { request in
@@ -1220,7 +1330,7 @@ extension TrialStreamTests {
       let opens = OSAllocatedUnfairLock(initialState: 0)
       let gate = DispatchSemaphore(value: 0)
       let server = try await PlaybackHTTPFixture.start(responseForRequest: { request in
-        if request.contains("/open "), opens.withLock({ $0 += 1; return $0 == 3 }) {
+        if TrialFixture.isOpen(request), opens.withLock({ $0 += 1; return $0 == 3 }) {
           _ = gate.wait(timeout: .now() + 4)
         }
         return fixture.respond(request)
@@ -1263,7 +1373,7 @@ extension TrialStreamTests {
     let fixture = TrialFixture(Data(repeating: 1, count: 64), missing: 0..<64)
     let opens = OSAllocatedUnfairLock(initialState: 0)
     let server = try await PlaybackHTTPFixture.start { request in
-      if request.contains("/open "), opens.withLock({ $0 += 1; return $0 == 2 }) {
+      if TrialFixture.isOpen(request), opens.withLock({ $0 += 1; return $0 == 2 }) {
         return Data("HTTP/1.1 503 Unavailable\r\nRetry-After: 1e100\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
       }
       return fixture.respond(request)
@@ -1290,7 +1400,7 @@ extension TrialStreamTests {
       let fixture = TrialFixture(Data(0...63), missing: 0..<1)
       let opens = OSAllocatedUnfairLock(initialState: 0)
       let server = try await PlaybackHTTPFixture.start { request in
-        if request.contains("/open "), opens.withLock({ $0 += 1; return $0 == 1 }) {
+        if TrialFixture.isOpen(request), opens.withLock({ $0 += 1; return $0 == 1 }) {
           let hint = retry ? "Retry-After: 1\r\n" : ""
           return Data("HTTP/1.1 409 Conflict\r\n\(hint)Content-Length: 0\r\nConnection: close\r\n\r\n".utf8)
         }
@@ -1314,11 +1424,11 @@ extension TrialStreamTests {
   func testUnauthorizedRangeWithGoneRenewalWaitsForHandoff() async throws {
     let persistence = APIServicePersistenceSnapshot.capture()
     defer { persistence.restore() }
-    let (_, data) = try XCTUnwrap(samples().first { $0.0.name == "head.mp4" })
+    let (_, data) = try sample("head.mp4")
     let fixture = TrialFixture(data, missing: 0..<data.count)
     let opens = OSAllocatedUnfairLock(initialState: 0)
     let server = try await PlaybackHTTPFixture.start { request in
-      if request.contains("/open "), opens.withLock({ $0 += 1; return $0 > 1 }) {
+      if TrialFixture.isOpen(request), opens.withLock({ $0 += 1; return $0 > 1 }) {
         return Data("HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
       }
       if request.contains("/stream ") {
@@ -1351,7 +1461,7 @@ extension TrialStreamTests {
     let opens = OSAllocatedUnfairLock(initialState: 0)
     let slow = ProcessInfo.processInfo.environment["MPTV_TRIAL_SLOW_RENEWAL"] == "1"
     return try await PlaybackHTTPFixture.start(responseForRequest: { request in
-      if request.hasPrefix("POST /prefix/api/v1/plugin/TrialStream/open "),
+      if TrialFixture.isOpen(request),
         opens.withLock({ $0 += 1; return $0 > 1 }) {
         return Data("HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
       }
@@ -1368,7 +1478,7 @@ extension TrialStreamTests {
     let original = UserDefaults.standard.object(forKey: "playbackTuning")
     defer { UserDefaults.standard.set(original, forKey: "playbackTuning") }
     PlaybackTuning(readAhead: .fiveMinutes).save()
-    let (_, data) = try XCTUnwrap(samples().first { $0.0.name == "head.mp4" })
+    let (_, data) = try sample("head.mp4")
     let fixture = TrialFixture(data, missing: 0..<0)
     let server = try await renewalConflictServer(fixture)
     defer { server.cancel() }
@@ -1423,7 +1533,7 @@ extension TrialStreamTests {
   func testRenewalDetectsMoveBeforeNextRangeAndKeepsPause() async throws {
     let persistence = APIServicePersistenceSnapshot.capture()
     defer { persistence.restore() }
-    let (_, data) = try XCTUnwrap(samples().first { $0.0.name == "head.mp4" })
+    let (_, data) = try sample("head.mp4")
     let fixture = TrialFixture(data, missing: 0..<data.count)
     let server = try await renewalConflictServer(fixture)
     defer { server.cancel() }
@@ -1514,7 +1624,7 @@ extension TrialStreamTests {
       guard ProcessInfo.processInfo.environment["MPTV_TRIAL_LONG"] == "1" else {
         throw XCTSkip("设置 MPTV_TRIAL_LONG=1 实测缺口前长暂停")
       }
-      let (movie, data) = try XCTUnwrap(samples().first { $0.0.name == "head.mp4" })
+      let (movie, data) = try sample("head.mp4")
       let fixture = TrialFixture(data, missing: movie.offset..<(movie.offset + movie.length), resumeMS: 21_500)
       let server = try await PlaybackHTTPFixture.start(responseForRequest: fixture.respond)
       defer { server.cancel() }
@@ -1582,7 +1692,7 @@ extension TrialStreamTests {
     guard ProcessInfo.processInfo.environment["MPTV_TRIAL_LONG"] == "1" else {
       throw XCTSkip("设置 MPTV_TRIAL_LONG=1 实测缺块时暂停")
     }
-    let (movie, data) = try XCTUnwrap(samples().first { $0.0.name == "head.mp4" })
+    let (movie, data) = try sample("head.mp4")
     let fixture = TrialFixture(data, missing: movie.offset..<(movie.offset + movie.length), resumeMS: 21_500)
     let server = try await PlaybackHTTPFixture.start(responseForRequest: fixture.respond)
     defer { server.cancel() }
@@ -1624,7 +1734,7 @@ extension TrialStreamTests {
     guard ProcessInfo.processInfo.environment["MPTV_TRIAL_LONG"] == "1" else {
       throw XCTSkip("设置 MPTV_TRIAL_LONG=1 实测整理后断网")
     }
-    let (movie, data) = try XCTUnwrap(samples().first { $0.0.name == "head.mp4" })
+    let (movie, data) = try sample("head.mp4")
     let fixture = TrialFixture(data, missing: movie.offset..<(movie.offset + movie.length))
     let server = try await PlaybackHTTPFixture.start(responseForRequest: fixture.respond)
     defer { server.cancel() }
@@ -1649,7 +1759,7 @@ extension TrialStreamTests {
     guard ProcessInfo.processInfo.environment["MPTV_TRIAL_LONG"] == "1" else {
       throw XCTSkip("设置 MPTV_TRIAL_LONG=1 实测播放中持续 503")
     }
-    let (movie, data) = try XCTUnwrap(samples().first { $0.0.name == "head.mp4" })
+    let (movie, data) = try sample("head.mp4")
     let fixture = TrialFixture(data, missing: movie.offset..<(movie.offset + movie.length))
     let server = try await PlaybackHTTPFixture.start { request in
       let reply = fixture.respond(request)
@@ -1668,7 +1778,7 @@ extension TrialStreamTests {
   }
 
   func testOverBudgetCandidateWaitsAndDoesNotOverridePause() async throws {
-    let (movie, data) = try XCTUnwrap(samples().first { $0.0.name == "head.mp4" })
+    let (movie, data) = try sample("head.mp4")
     try await exercise(movie, data: data, hold: 2, checkPause: true)
   }
 
@@ -1676,7 +1786,7 @@ extension TrialStreamTests {
     guard ProcessInfo.processInfo.environment["MPTV_TRIAL_LONG"] == "1" else {
       throw XCTSkip("设置 MPTV_TRIAL_LONG=1 实测重开后的再次断供")
     }
-    let (movie, data) = try XCTUnwrap(samples().first { $0.0.name == "head.mp4" })
+    let (movie, data) = try sample("head.mp4")
     let fixture = TrialFixture(data, missing: movie.offset..<(movie.offset + movie.length))
     struct Progress {
       var initialProbes = 0
@@ -1741,20 +1851,41 @@ extension TrialStreamTests {
     guard ProcessInfo.processInfo.environment["MPTV_TRIAL_LONG"] == "1" else {
       throw XCTSkip("设置 MPTV_TRIAL_LONG=1 实测长时间断供")
     }
-    let (movie, data) = try XCTUnwrap(samples().first { $0.0.name == name })
+    let (movie, data) = try sample(name)
     for hold in [10, 30, 45] {
       try await exercise(movie, data: data, hold: hold)
     }
   }
 
+  func testTrialUsesDetailEpisodeAndDoesNotInventALibraryIdentity() {
+    let episode = MoviePilotEpisode(.init(id: 31, episodeNumber: 3, seasonNumber: 7,
+      name: "风起 · 上", overview: "剧集简介", airDate: "2025-04-05"), season: 2, index: 1)
+    var metadata = episode.playbackMetadata(seriesName: "四月", stillURL: nil)
+    let item = BaseItemDto(trial: metadata)
+    XCTAssertEqual(item.parentTitle, "四月")
+    XCTAssertEqual(item.displayTitle, "风起 · 上")
+    XCTAssertEqual(item.seasonEpisodeLabel, "第 2 季第 3 集")
+    XCTAssertEqual(item.overview, "剧集简介")
+    XCTAssertNil(item.id)
+    XCTAssertNil(item.queuedEpisode)
+    metadata.title = "EP03"
+    XCTAssertNil(BaseItemDto(trial: metadata).name)
+    metadata.seriesName = nil
+    XCTAssertEqual(BaseItemDto(trial: metadata).displayTitle, "第 2 季第 3 集")
+  }
+
   func testTrialControlsShowRuntimeButNeverSeekOrCreateLibraryPlayback() async throws {
-    let (_, data) = try XCTUnwrap(samples().first { $0.0.name == "head.mp4" })
+    let (_, data) = try sample("head.mp4")
     let fixture = TrialFixture(data, missing: data.count..<(data.count + 1), resumeMS: nil)
     let server = try await PlaybackHTTPFixture.start(responseForRequest: fixture.respond)
     defer { server.cancel() }
     let playback = try TrialPlayback(stream: source(server, size: Int64(data.count)))
     var exits = 0
-    let screen = MediaSession(trial: playback, title: "试看") { _ in exits += 1 }
+    let screen = MediaSession(trial: playback, metadata: .init(title: "初见", seriesName: "青之箱",
+      seasonNumber: 1, episodeNumber: 3)) { _ in exits += 1 }
+    XCTAssertEqual(screen.item.parentTitle, "青之箱")
+    XCTAssertEqual(screen.item.name, "初见")
+    XCTAssertEqual(screen.item.seasonEpisodeLabel, "第 1 季第 3 集")
     let close = try presentTrial(playback, screen: screen)
     defer { close() }
     let deadline = ContinuousClock.now.advanced(by: .seconds(15))
@@ -1918,7 +2049,7 @@ extension TrialStreamTests {
     let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.first as? UIWindowScene)
     let previous = scene.windows.first(where: \.isKeyWindow)
     let window = UIWindow(windowScene: scene)
-    let controls = screen ?? MediaSession(trial: playback, title: "试看") { _ in }
+    let controls = screen ?? MediaSession(trial: playback, metadata: .init(title: "试播样本")) { _ in }
     window.rootViewController = UIHostingController(rootView:
       TrialPlaybackScreen(api: APIService.isolatedTestingInstance(), controls: controls, cancel: { controls.stop() }))
     window.makeKeyAndVisible()
@@ -1939,7 +2070,7 @@ extension TrialStreamTests {
     let playback = TrialPlayback(stream: stream, trackStore: trackStore ?? .disabled)
     playback.player.trialRead = organized
     session?.bind(playback)
-    let screen = MediaSession(trial: playback, title: "缺块恢复") { _ in }
+    let screen = MediaSession(trial: playback, metadata: .init(title: "缺块恢复")) { _ in }
     let close = try presentTrial(playback, screen: screen)
     defer { close() }
     let began = ContinuousClock.now

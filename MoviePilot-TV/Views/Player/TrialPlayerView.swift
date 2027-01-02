@@ -5,6 +5,7 @@ struct TrialPlayerView: View {
   let api: APIService
   let service: EpisodeTrialService
   let offer: TrialStreamClient.Offer
+  let metadata: PlaybackMetadata
   let finish: (Bool) -> Void
   @Environment(\.scenePhase) private var phase
   @State private var playback: TrialPlayback?
@@ -58,7 +59,7 @@ struct TrialPlayerView: View {
       guard active, service.isOpening(offer) else { end(failed: true); return }
       let current = TrialPlayback(stream: first.stream, trackStore: TrackMemoryStore(accountData: api.accountData))
       playback = current
-      controls = MediaSession(trial: current, title: "第 \(offer.target.episode) 集 · 边下边播") { _ in end() }
+      controls = MediaSession(trial: current, metadata: metadata) { _ in end() }
       let session = TrialTicketSession(api: api, offer: offer, lease: first)
       tickets = session
       session.bind(current)

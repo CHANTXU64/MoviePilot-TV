@@ -135,19 +135,29 @@ final class TrialPlayback {
         if !player.hasFirstFrame {
           if let wait = player.trialWait, player.trialRead == nil || wait.reason == .network {
             let elapsed = wait.began.duration(to: .now)
-            if let reopening, elapsed >= .seconds(6) {
+            let openingAnchor = reopening?.anchor ?? 0
+            if !paused, relocation == nil, wait.reason == .pending, wait.offset > 0,
+              budget.remainingMS > 0, elapsed >= .seconds(1), gapAttempts[wait.offset] != .finished {
+              // 尚未出画（含暂停重开后直接撞上缺口）时，按已确认锚点核实跳过。
+              try await consider(wait, bufferedMS: openingAnchor, openingAnchor: openingAnchor)
+            } else if let reopening, elapsed >= .seconds(6) {
               // 重开时解封装可能需要另一片，始终回到上一次真实出画的位置。
               try await waitOutsidePlayer(at: wait.offset, anchor: reopening.anchor, settings: reopening.settings)
-            } else if !paused, reopening == nil, relocation == nil,
-              wait.reason == .pending || wait.reason == .network, elapsed > .seconds(12) {
-              state = .failed
-              return
+            } else if !paused, reopening == nil, relocation == nil, elapsed > .seconds(12) {
+              if wait.reason == .pending {
+                try await waitOutsidePlayer(at: wait.offset, anchor: 0, settings: player.restartSettings)
+              } else if wait.reason == .network {
+                state = .failed
+                return
+              }
             }
           }
           continue
         }
         if player.duration.isFinite, player.duration > 0 { duration = player.duration }
         if state == .opening {
+          // 首帧前从零算超出额度的缺口，实际播到时可能已经能安全跳过。
+          if reopening == nil { gapAttempts.removeAll() }
           reopening = nil
           state = .playing
         }
@@ -207,16 +217,23 @@ final class TrialPlayback {
     }
   }
 
-  private func consider(_ wait: ProtectedVideoReader.TrialWait, bufferedMS: Int64) async throws {
+  private func consider(_ wait: ProtectedVideoReader.TrialWait, bufferedMS: Int64,
+    openingAnchor: Int64? = nil) async throws {
+    let beforeFirstFrame = openingAnchor != nil
+    let allowsAnyAudio = openingAnchor == 0
     let generation = player.generation
-    let audio = player.selectedAudioTrackID
-    guard player.audioTracks.isEmpty || audio != nil else {
-      gapAttempts[wait.offset] = .finished
+    // 首次开播选轨尚未确认时不猜音轨，插件必须验证所有音轨。
+    let audio = allowsAnyAudio && !player.didConfirmInitialTracks ? nil : player.selectedAudioTrackID
+    guard allowsAnyAudio || player.audioTracks.isEmpty || audio != nil else {
+      if !beforeFirstFrame { gapAttempts[wait.offset] = .finished }
       return
     }
+    func sameAudio() -> Bool {
+      (allowsAnyAudio && audio == nil) || player.selectedAudioTrackID == audio
+    }
     func stillWaiting() -> Bool {
-      !stopped && !paused && player.generation == generation && player.trialWait == wait
-        && player.selectedAudioTrackID == audio && !player.isSeeking && relocation == nil && player.trialRead == nil
+      !stopped && !paused && player.generation == generation && player.trialWait == wait && sameAudio()
+        && (beforeFirstFrame ? !player.hasFirstFrame : !player.isSeeking) && relocation == nil && player.trialRead == nil
     }
     let sent = stream.ticket
     if gapAttempts[wait.offset] == .retryWithNewTicket { gapAttempts[wait.offset] = .finished }
@@ -244,8 +261,14 @@ final class TrialPlayback {
       gapAttempts[wait.offset] = .finished
       return
     }
-    guard let clock = player.trialClock, let anchor = lastPicture,
-      Int64((clock.picture * 1000).rounded(.down)) == anchor else { return }
+    let anchor: Int64
+    if let openingAnchor {
+      anchor = openingAnchor
+    } else {
+      guard let clock = player.trialClock, let picture = lastPicture,
+        Int64((clock.picture * 1000).rounded(.down)) == picture else { return }
+      anchor = picture
+    }
     gapAttempts[wait.offset] = .finished
     guard budget.allows(from: anchor, to: target) else { return }
     let settings = player.restartSettings
@@ -268,7 +291,7 @@ final class TrialPlayback {
       }
       if player.status == .failed || player.status == .ended || player.trialWait?.offset == wait.offset { break }
       guard player.isPlaybackReady, !player.isSeeking, player.didConfirmInitialTracks,
-        player.selectedAudioTrackID == audio, let clock = player.trialClock else { continue }
+        sameAudio(), let clock = player.trialClock else { continue }
       let landed = Int64((clock.picture * 1000).rounded(.up))
       guard landed >= target else { continue }
       // 首个真实落点决定少看了多久。确认之后又有新画面才解除静音，不能把静帧算作恢复。
@@ -279,6 +302,7 @@ final class TrialPlayback {
       }
       guard landed > firstLanded else { continue }
       guard landed - firstLanded <= 500, budget.commit(from: anchor, to: firstLanded) else { break }
+      reopening = nil
       lastPicture = landed
       lastAdvance = .now
       state = .playing

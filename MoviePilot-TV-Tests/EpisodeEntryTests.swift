@@ -299,14 +299,23 @@ final class EpisodeEntryTests: XCTestCase {
     XCTAssertEqual(entry(.notOnServer, trial: snapshot).panel.detail, "正在下载 42%，可提前播放时会显示「边下边播」")
   }
 
-  func testDownloadHidesETAOnCardAndPanel() {
+  func testDownloadShowsETAOnCardAndPanelWithoutPromisingPlayback() {
     let downloading = entry(.notOnServer, trial: trial(.downloading(progress: 42, remainingSeconds: 725), subscriptionID: 81))
     XCTAssertEqual(
       downloading.cardStatus,
-      .trialInProgress(EpisodeEntry.TrialIndicator(label: "下载中", percentage: 42, stage: .download)),
-      "不把下载预计剩余时间当作可播时间")
-    XCTAssertEqual(downloading.panel.detail, "正在下载 42%，下完还要整理和入库才能播放")
-    XCTAssertEqual(downloading.accessibilityStatus, "试看中，下载中，42%")
+      .trialInProgress(EpisodeEntry.TrialIndicator(label: "下载还需约 13 分钟", percentage: 42, stage: .download)))
+    XCTAssertEqual(downloading.panel.detail, "正在下载 42%，还需约 13 分钟，下完还要整理和入库才能播放")
+    XCTAssertEqual(downloading.accessibilityStatus, "试看中，下载还需约 13 分钟，42%")
+    var snapshot = trial(.downloadingResource(progress: 42, remainingSeconds: 59), followingDownload: true)
+    snapshot.hasEpisodeProgress = true
+    snapshot.canStreamEarly = true
+    let waiting = entry(.notOnServer, trial: snapshot)
+    XCTAssertEqual(waiting.panel.detail, "本集已下载 42%，还需不到 1 分钟，这一集可提前播放时会显示「边下边播」")
+    snapshot.streamID = UUID()
+    let ready = entry(.notOnServer, trial: snapshot)
+    XCTAssertTrue(ready.panel.detail?.contains("下载还需不到 1 分钟") == true)
+    XCTAssertTrue(ready.accessibilityStatus?.contains("可以边下边播") == true)
+    XCTAssertNil(trial(.downloading(progress: 100, remainingSeconds: 99)).downloadEstimate)
   }
 
   func testRemainingTimeUsesRecentDownloadProgress() {
@@ -400,8 +409,8 @@ final class EpisodeEntryTests: XCTestCase {
 
   func testResourceProgressReaches100PercentOnlyWhenDownloaderReports100() {
     let downloading = entry(.notOnServer, trial: trial(.downloadingResource(progress: 99.6, remainingSeconds: 8)))
-    XCTAssertEqual(downloading.panel.detail, "资源包已下载 99%，下完还要整理和入库才能播放")
-    XCTAssertEqual(downloading.accessibilityStatus, "试看中，资源包下载中，99%")
+    XCTAssertEqual(downloading.panel.detail, "资源包已下载 99%，还需不到 1 分钟，下完还要整理和入库才能播放")
+    XCTAssertEqual(downloading.accessibilityStatus, "试看中，资源包下载还需不到 1 分钟，99%")
 
     let complete = entry(.notOnServer, trial: trial(.downloadingResource(progress: 100)))
     XCTAssertEqual(complete.panel.detail, "资源包已下载 100%，下完还要整理和入库才能播放")

@@ -1,6 +1,7 @@
 import Combine
 import CryptoKit
 import Foundation
+import os
 import SwiftUI
 import XCTest
 
@@ -736,8 +737,110 @@ final class EpisodeTrialServiceTests: XCTestCase {
       try await waitUntil { service.streamOffer(request.key) != nil }
       let snapshot = service.snapshot(key: request.key, seasonKey: request.seasonKey)
       XCTAssertEqual(snapshot.progress, .downloadingResource(progress: 27))
+      XCTAssertTrue(snapshot.hasEpisodeProgress)
+      XCTAssertNil(snapshot.downloadEstimate)
       XCTAssertEqual(service.streamOffer(request.key)?.target.episode, request.target.episodeNumber)
       XCTAssertNotNil(snapshot.streamID)
+    }
+  }
+
+  func testEpisodeProgressSurvivesPendingAndPausesETAWhileStalled() async throws {
+    let clock = ClockBox()
+    let gate = OSAllocatedUnfairLock(initialState: (permits: 0, waiting: [CheckedContinuation<Void, Never>]()))
+    @Sendable func waitNextPoll() async {
+      await withTaskCancellationHandler {
+        await withCheckedContinuation { continuation in
+          let ready = gate.withLock { state -> Bool in
+            if state.permits > 0 {
+              state.permits -= 1
+              return true
+            }
+            state.waiting.append(continuation)
+            return false
+          }
+          if ready { continuation.resume() }
+        }
+      } onCancel: {
+        let pending = gate.withLock { state -> [CheckedContinuation<Void, Never>] in
+          defer { state.waiting.removeAll() }
+          return state.waiting
+        }
+        for continuation in pending { continuation.resume() }
+      }
+    }
+    func releaseNextPoll() {
+      let continuation = gate.withLock { state -> CheckedContinuation<Void, Never>? in
+        if !state.waiting.isEmpty { return state.waiting.removeFirst() }
+        state.permits += 1
+        return nil
+      }
+      continuation?.resume()
+    }
+    let sleeper = ScriptedSleeper(polls: [
+      .run {
+        FakeMoviePilot.shared.finishSearch(submitted: true, seasonEpisode: "S02", selectedFiles: [[0, 1]])
+        FakeMoviePilot.shared.setProgress("target-hash", 63.5)
+      },
+      .run(waitNextPoll), .run(waitNextPoll), .run(waitNextPoll), .run(waitNextPoll), .run(waitNextPoll), .suspend,
+    ])
+    try await withService(sleep: sleeper.sleep, now: { clock.now }) { api, service, _, request in
+      api.settingsForTesting?.BACKEND_VERSION = "v3.4.1"
+      backend.enableSeasonPacks(true)
+      backend.setTrialStatusOverride([
+        "state": "waiting", "reason": "sampling", "retry_after_s": 2,
+        "source_id": "fixture-src", "size_bytes": 9000, "completed_bytes": 1800,
+      ])
+      await service.detectStreaming()
+      let page = try await openPage(service, request)
+      defer { page.cancel() }
+      _ = await service.start(request)
+      try await waitUntil { service.snapshot(key: request.key, seasonKey: request.seasonKey).hasEpisodeProgress }
+      XCTAssertEqual(service.snapshot(key: request.key, seasonKey: request.seasonKey).progress,
+        .downloadingResource(progress: 20))
+
+      @MainActor func pollStatus(_ payload: [String: Any], advance seconds: TimeInterval) async throws {
+        let before = backend.requestLog.filter { $0 == "POST plugin/TrialStream/status" }.count
+        clock.advance(by: seconds)
+        backend.setTrialStatusOverride(payload)
+        releaseNextPoll()
+        try await waitUntil { self.backend.requestLog.filter { $0 == "POST plugin/TrialStream/status" }.count > before }
+        try await Task.sleep(for: .milliseconds(50))
+      }
+
+      try await pollStatus([
+        "state": "waiting", "reason": "sampling", "retry_after_s": 2,
+        "source_id": "fixture-src", "size_bytes": 9000, "completed_bytes": 4500,
+      ], advance: 35)
+      XCTAssertEqual(service.snapshot(key: request.key, seasonKey: request.seasonKey).progress,
+        .downloadingResource(progress: 50, remainingSeconds: 59))
+
+      // 瞬时 pending 不带本集进度时，不闪烁成空进度也不清掉已有估算样本。
+      try await pollStatus(["state": "waiting", "reason": "pending", "retry_after_s": 2], advance: 5)
+      XCTAssertEqual(service.snapshot(key: request.key, seasonKey: request.seasonKey).progress,
+        .downloadingResource(progress: 50, remainingSeconds: 59))
+
+      // 停滞时保留进度并隐藏预计剩余时间，同时记录停顿区间。
+      try await pollStatus([
+        "state": "waiting", "reason": "stalled", "retry_after_s": 2,
+        "source_id": "fixture-src", "size_bytes": 9000, "completed_bytes": 4500,
+      ], advance: 5)
+      XCTAssertEqual(service.snapshot(key: request.key, seasonKey: request.seasonKey).progress,
+        .downloadingResource(progress: 50, remainingSeconds: nil))
+
+      try await pollStatus([
+        "state": "waiting", "reason": "stalled", "retry_after_s": 2,
+        "source_id": "fixture-src", "size_bytes": 9000, "completed_bytes": 4500,
+      ], advance: 20)
+      XCTAssertEqual(service.snapshot(key: request.key, seasonKey: request.seasonKey).progress,
+        .downloadingResource(progress: 50, remainingSeconds: nil))
+
+      // 恢复下载后扣除停顿 30 秒，直接按实际活跃下载 40 秒推算剩余时间。
+      try await pollStatus([
+        "state": "waiting", "reason": "buffering", "retry_after_s": 2,
+        "source_id": "fixture-src", "size_bytes": 9000, "completed_bytes": 5400,
+      ], advance: 5)
+      XCTAssertEqual(service.snapshot(key: request.key, seasonKey: request.seasonKey).progress,
+        .downloadingResource(progress: 60, remainingSeconds: 40))
     }
   }
 
@@ -3183,9 +3286,9 @@ final class EpisodeTrialServiceTests: XCTestCase {
       XCTAssertEqual(
         EpisodeEntry.trialIndicator(downloading),
         EpisodeEntry.TrialIndicator(
-          label: "下载中", percentage: 52, stage: .download, accessibilityLabel: "资源包下载中"))
+          label: "下载还需约 5 分钟", percentage: 52, stage: .download, accessibilityLabel: "资源包下载还需约 5 分钟"))
       XCTAssertEqual(
-        EpisodeEntry.inProgressMessage(downloading), "资源包已下载 52%，下完还要整理和入库才能播放")
+        EpisodeEntry.inProgressMessage(downloading), "资源包已下载 52%，还需约 5 分钟，下完还要整理和入库才能播放")
 
       clock.advance(by: 10)
       backend.setDownloadMetrics("target-hash", speed: "0.0B")
@@ -3205,7 +3308,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
       backend.setProgress("target-hash", 62)
       _ = await service.refresh(request)
       let resumed = service.snapshot(key: request.key, seasonKey: request.seasonKey)
-      XCTAssertEqual(EpisodeEntry.trialIndicator(resumed)?.label, "下载中")
+      XCTAssertEqual(EpisodeEntry.trialIndicator(resumed)?.label, "下载还需约 4 分钟")
 
       clock.advance(by: 10)
       backend.setDownloadMetrics("target-hash", selectedSize: 2_000)
@@ -5103,7 +5206,7 @@ final class EpisodeTrialServiceTests: XCTestCase {
       defer { window.isHidden = true; window.rootViewController = nil }
       var results = [Bool]()
       @MainActor func show(_ offer: TrialStreamClient.Offer, _ phase: ScenePhase) -> some View {
-        TrialPlayerView(api: api, service: service, offer: offer) { results.append($0) }
+        TrialPlayerView(api: api, service: service, offer: offer, metadata: .init(title: "夏天")) { results.append($0) }
           .environment(\.scenePhase, phase).environmentObject(api)
       }
       window.rootViewController = UIHostingController(rootView: show(expired, .active))
@@ -5889,6 +5992,8 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   func delaySelectionOnce() { lock.withLock { selectionPending = true } }
   private var completedBytes: Int?
   func reportFileProgress(_ value: Int) { lock.withLock { completedBytes = value } }
+  private var trialStatusOverride: [String: Any]?
+  func setTrialStatusOverride(_ payload: [String: Any]?) { lock.withLock { trialStatusOverride = payload } }
   private var seasonPacks = false
   func enableSeasonPacks(_ enabled: Bool) { lock.withLock { seasonPacks = enabled } }
   private var deniesTrialPlugin = false
@@ -6029,6 +6134,7 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       allRequests = []
       seasonPacks = false
       completedBytes = nil
+      trialStatusOverride = nil
       selectionPending = false
       statusFailures = []
       rangeFailure = nil
@@ -6345,6 +6451,7 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
         selectionPending = false
         return ["state": "unsupported", "reason": "live_selection", "retryable": true, "retry_after_s": 10] as [String: Any]
       }
+      if let trialStatusOverride { return trialStatusOverride }
       var status: [String: Any] = ["state": "startable", "minimum_duration_s": 0,
         "retry_after_s": 2, "source_id": "fixture-src", "size_bytes": 9000]
       status["completed_bytes"] = completedBytes

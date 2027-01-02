@@ -1054,10 +1054,13 @@ private struct EpisodeBrowser: View {
       notificationManager.show(message: TrialStreamClient.unavailableMessage, type: .info)
     }
     guard let offer = confirmed else { return }
+    let metadata = PlaybackMetadataLookup.metadata(
+      for: episode, seriesName: trimmedNonEmpty([media.title, media.original_name, media.original_title]),
+      poster: media.poster_path, originalLanguage: media.original_language, api: apiService)
     let coordinator = apiService.sessionScope.playbackCoordinator
     playbackFocusHandoff.play(
       returningTo: .episode(ownerID: focusOwnerID, seriesID: tmdbID, id: episode.id), on: coordinator
-    ) { coordinator.playTrial(offer) }
+    ) { coordinator.playTrial(offer, metadata: metadata) }
   }
 
   private func runAfterPanelDismiss() {

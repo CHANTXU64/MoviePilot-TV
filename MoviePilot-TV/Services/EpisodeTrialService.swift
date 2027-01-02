@@ -89,11 +89,17 @@ final class EpisodeTrialService: ObservableObject {
       checkedAt = date
       percent = status.filePercent
       guard let percent, let bytes = status.size_bytes, percent < 100 else { return }
-      if let prior, prior.target == target, prior.source == source, prior.estimator?.selectedSize == Double(bytes) {
-        estimator = prior.estimator
-      } else {
-        estimator = EpisodeTrialDownloadETA(source: .qbittorrent, selectedSize: Double(bytes))
+      let reusable = prior.flatMap {
+        $0.target == target && $0.source == source && $0.estimator?.selectedSize == Double(bytes) ? $0.estimator : nil
       }
+      if status.state == "waiting" && status.reason == "stalled" {
+        if var previous = reusable, previous.lastProgress == percent {
+          previous.notePaused(now: date)
+          estimator = previous
+        }
+        return
+      }
+      estimator = reusable ?? EpisodeTrialDownloadETA(source: .qbittorrent, selectedSize: Double(bytes))
       remaining = estimator?.record(progress: percent, now: date)
     }
   }
@@ -640,7 +646,7 @@ final class EpisodeTrialService: ObservableObject {
         self.streamTarget(key) == target else { return }
       let prior = self.streamCandidates[key]
       if let status {
-        if status.filePercent != nil || prior?.target != target || prior?.percent != nil {
+        if status.filePercent != nil || prior?.target != target {
           self.streamCandidates[key] = StreamCandidate(status, target: target, at: checkedAt, prior: prior)
         }
       } else if prior != nil {
@@ -795,6 +801,7 @@ final class EpisodeTrialService: ObservableObject {
         if let percent = candidate.percent, (0..<15).contains(now().timeIntervalSince(candidate.checkedAt)) {
           switch snapshot.progress {
           case .downloadingResource:
+            snapshot.hasEpisodeProgress = true
             snapshot.progress = .downloadingResource(progress: percent, remainingSeconds: candidate.remaining)
           case .downloading where observations[key]?.receipt?.multipleFiles == true:
             snapshot.progress = .downloading(progress: percent, remainingSeconds: candidate.remaining)
