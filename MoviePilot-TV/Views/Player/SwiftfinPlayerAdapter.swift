@@ -369,7 +369,7 @@ final class MediaSession {
     }
   }
 
-  init(trial: TrialPlayback, title: String, onExit: @escaping Exit) {
+  init(trial: TrialPlayback, metadata: PlaybackMetadata, onExit: @escaping Exit) {
     self.trial = trial
     librarySession = nil
     self.onExit = onExit
@@ -377,8 +377,7 @@ final class MediaSession {
     enginePlayer = trial.player
     playerAdapter = AetherPlayerAdapter(player: trial.player)
     userSession = UserSession(session: nil)
-    var item = BaseItemDto(id: nil)
-    item.name = title
+    let item = BaseItemDto(trial: metadata)
     playbackItem = MediaPlayerItem(baseItem: item, source: ServerMediaSource(id: "trial", fileSize: trial.fileSize),
       player: trial.player, startSeconds: 0, trial: trial)
   }

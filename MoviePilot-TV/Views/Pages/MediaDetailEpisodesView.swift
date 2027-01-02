@@ -1031,7 +1031,8 @@ private struct EpisodeBrowser: View {
       }
       panelEpisode = nil
     case .stream(let id):
-      afterPanelDismiss = { presentStream(episode, id: id) }
+      let snapshot = apiService.sessionSnapshot()
+      afterPanelDismiss = { presentStream(episode, id: id, from: snapshot) }
       panelEpisode = nil
     case .startTrial:
       // 进度显示在卡片正中，不用开着面板等：关掉面板，焦点回到这张卡。
@@ -1046,14 +1047,20 @@ private struct EpisodeBrowser: View {
     }
   }
 
-  private func presentStream(_ episode: MoviePilotEpisode, id: UUID) {
-    guard allowsRequests, entry(for: episode)?.primaryAction == .stream(id),
-      let key = trialKey(for: episode), let offer = trial.streamOffer(key), offer.id == id,
-      apiService.isSessionUnchanged(from: offer.snapshot) else { return }
+  private func presentStream(_ episode: MoviePilotEpisode, id: UUID, from snapshot: APIServiceSessionSnapshot? = nil) {
+    guard allowsRequests else { return }
+    let confirmed = trial.confirmStreamOffer(id, key: trialKey(for: episode),
+      from: snapshot ?? apiService.sessionSnapshot(), entry: entry(for: episode)) {
+      notificationManager.show(message: TrialStreamClient.unavailableMessage, type: .info)
+    }
+    guard let offer = confirmed else { return }
+    let metadata = PlaybackMetadataLookup.metadata(
+      for: episode, seriesName: trimmedNonEmpty([media.title, media.original_name, media.original_title]),
+      poster: media.poster_path, originalLanguage: media.original_language, api: apiService)
     let coordinator = apiService.sessionScope.playbackCoordinator
     playbackFocusHandoff.play(
       returningTo: .episode(ownerID: focusOwnerID, seriesID: tmdbID, id: episode.id), on: coordinator
-    ) { coordinator.playTrial(offer) }
+    ) { coordinator.playTrial(offer, metadata: metadata) }
   }
 
   private func runAfterPanelDismiss() {

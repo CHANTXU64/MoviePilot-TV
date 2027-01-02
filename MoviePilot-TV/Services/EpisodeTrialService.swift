@@ -71,9 +71,40 @@ final class EpisodeTrialService: ObservableObject {
   @Published private(set) var streamDetection: TrialStreamClient.Detection = .unknown
   private var detection: (credential: UUID, refreshVersion: Bool, task: Task<Void, Never>)?
   private var detectedCredential: UUID?
+  /// 检测暂时失败后，到这个时间再由页面轮询重试。
+  private var detectionRetry: Date?
   private var detectedDownloaders: [String] = []
   private var supportsSeasonPacks = false
-  @Published private var streamCandidates: [String: TrialStreamClient.Target] = [:]
+  private struct StreamCandidate {
+    let target: TrialStreamClient.Target
+    let source: String?
+    let checkedAt: Date
+    let percent: Double?
+    var estimator: EpisodeTrialDownloadETA?
+    var remaining: Int?
+
+    init(_ status: TrialStreamClient.Status, target: TrialStreamClient.Target, at date: Date, prior: Self?) {
+      self.target = target
+      source = status.source_id
+      checkedAt = date
+      percent = status.filePercent
+      guard let percent, let bytes = status.size_bytes, percent < 100 else { return }
+      let reusable = prior.flatMap {
+        $0.target == target && $0.source == source && $0.estimator?.selectedSize == Double(bytes) ? $0.estimator : nil
+      }
+      if status.state == "waiting" && status.reason == "stalled" {
+        if var previous = reusable, previous.lastProgress == percent {
+          previous.notePaused(now: date)
+          estimator = previous
+        }
+        return
+      }
+      estimator = reusable ?? EpisodeTrialDownloadETA(source: .qbittorrent, selectedSize: Double(bytes))
+      remaining = estimator?.record(progress: percent, now: date)
+    }
+  }
+
+  @Published private var streamCandidates: [String: StreamCandidate] = [:]
   private var episodeMinutes: [String: Int] = [:]
   // 插件超过 20 秒没有采样会重新观察。给状态请求和打开留出余量，短暂切换卡片和面板时复用入口。
   private final class CheckedStreamOffer {
@@ -225,6 +256,8 @@ final class EpisodeTrialService: ObservableObject {
     /// 下载记录里确认记录列出的下载器，本次提交的下载器一定在其中；没有确认记录时为 nil。
     /// 列了多台时说明这个 hash 在多台下载器上受理过，认不出本次是哪台。
     let confirmedDownloaders: [String]?
+    /// MP 会把之前已选的集也记在新回执里。此时 qB 任务百分比和剩余时间都不代表这一集。
+    let multipleFiles: Bool?
     var matchingDownloaders: [String]? = nil
 
     init?(_ record: EpisodeTrialHistoryRecord) {
@@ -238,6 +271,11 @@ final class EpisodeTrialService: ObservableObject {
       let confirmed = record.note?.confirmed_selection?.downloaderNames
       confirmedDownloaders = confirmed?.isEmpty == false ? confirmed : nil
       downloader = confirmedDownloaders?.count == 1 ? confirmedDownloaders?.first : nil
+      if let downloader, let ranges = record.note?.confirmed_selection?.downloaders[downloader] {
+        multipleFiles = ranges.count > 1 || ranges.contains { $0.count == 2 && $0[0] != $0[1] }
+      } else {
+        multipleFiles = nil
+      }
     }
 
     /// 本次的任务可能在哪些下载器上；nil 表示不知道，每台都可能。
@@ -482,6 +520,7 @@ final class EpisodeTrialService: ObservableObject {
       return
     }
     detection?.task.cancel()
+    detectionRetry = nil
     if detectedCredential != credential {
       detectedDownloaders = []
       supportsSeasonPacks = false
@@ -503,17 +542,23 @@ final class EpisodeTrialService: ObservableObject {
         streamDetection = .unknown
         return
       }
-      let checked = TrialStreamClient.restriction(api) ?? result
-      let (names, packs): ([String], Bool) = if case .available(let names, let packs) = checked {
-        (names, packs)
-      } else { ([], false) }
-      let unchanged = detectedCredential == credential && detectedDownloaders == names && supportsSeasonPacks == packs
-      streamClient.reset(keepingUnsupported: unchanged && !refreshVersion)
-      if !unchanged { streamCandidates.removeAll() }
-      detectedCredential = credential
-      detectedDownloaders = names
-      supportsSeasonPacks = packs
-      streamDetection = checked
+      let restriction = TrialStreamClient.restriction(api)
+      if let checked = restriction == .unknown ? nil : restriction ?? result {
+        let (names, packs): ([String], Bool) = if case .available(let names, let packs) = checked {
+          (names, packs)
+        } else { ([], false) }
+        let unchanged = detectedCredential == credential && detectedDownloaders == names && supportsSeasonPacks == packs
+        streamClient.reset(keepingUnsupported: unchanged && !refreshVersion)
+        if !unchanged { streamCandidates.removeAll() }
+        detectedCredential = credential
+        detectedDownloaders = names
+        supportsSeasonPacks = packs
+        streamDetection = checked
+      } else {
+        // 暂时没有结论不代表插件停用，保留这份凭据上次确认的下载器和季包支持。
+        detectionRetry = now().addingTimeInterval(15)
+        streamDetection = .unknown
+      }
       for key in Array(streamOffers.keys) where key != streamingKey && streamOffer(key) == nil {
         streamOffers[key] = nil
       }
@@ -521,6 +566,12 @@ final class EpisodeTrialService: ObservableObject {
     }
     detection = (credential, refreshVersion, task)
     await task.value
+  }
+
+  /// 页面还在跟踪试看时自动再查一次，不用等用户回到前台或打开设置。
+  private func retryDetectionIfNeeded() {
+    guard detection == nil, let detectionRetry, detectionRetry <= now() else { return }
+    Task { await detectStreaming() }
   }
 
   private func streamTarget(_ key: String, opening original: TrialStreamClient.Target? = nil) -> TrialStreamClient.Target? {
@@ -567,6 +618,20 @@ final class EpisodeTrialService: ObservableObject {
     return current.offer
   }
 
+  /// 面板收起后只响应原账号刚才选中的入口。已能正式播放时留在卡片上，
+  /// 不把旧按键改成正式播放，也不再提示等待入库。
+  func confirmStreamOffer(_ id: UUID, key: String?, from snapshot: APIServiceSessionSnapshot,
+    entry: EpisodeEntry?, unavailable: () -> Void) -> TrialStreamClient.Offer? {
+    guard let api, api.isSessionUnchanged(from: snapshot), let entry,
+      !entry.offersPlayback, entry.trial.isInProgress else { return nil }
+    guard entry.primaryAction == .stream(id), let key, let offer = streamOffer(key),
+      offer.id == id, offer.snapshot == snapshot else {
+      unavailable()
+      return nil
+    }
+    return offer
+  }
+
   private func updateStreamOffer(_ key: String) {
     guard streamingKey != key, visiblePages[key]?.isEmpty == false else { return }
     guard let api, let target = streamTarget(key) else {
@@ -575,11 +640,18 @@ final class EpisodeTrialService: ObservableObject {
       return
     }
     let checkedAt = now()
-    streamClient.poll(api, key: key, target: target, episodeMinutes: episodeMinutes[key]) { [weak self] offer, supported in
+    streamClient.poll(api, key: key, target: target, episodeMinutes: episodeMinutes[key], checkedAt: checkedAt) {
+      [weak self] offer, status in
       guard let self, self.streamingKey != key, self.visiblePages[key]?.isEmpty == false,
         self.streamTarget(key) == target else { return }
-      let candidate = supported ? target : nil
-      if self.streamCandidates[key] != candidate { self.streamCandidates[key] = candidate }
+      let prior = self.streamCandidates[key]
+      if let status {
+        if status.filePercent != nil || prior?.target != target {
+          self.streamCandidates[key] = StreamCandidate(status, target: target, at: checkedAt, prior: prior)
+        }
+      } else if prior != nil {
+        self.streamCandidates[key] = nil
+      }
       guard let offer else {
         if self.streamOffers[key] != nil { self.streamOffers[key] = nil }
         return
@@ -664,7 +736,10 @@ final class EpisodeTrialService: ObservableObject {
       let before = progress[key]
       let wasTracked = isTracked(key)
       let current = await update(request, kind: .poll)
-      if !Task.isCancelled { updateStreamOffer(key) }
+      if !Task.isCancelled {
+        retryDetectionIfNeeded()
+        updateStreamOffer(key)
+      }
       // 刷新途中页面离开了，这次变成可以播放已经没人看到，照样通知。从没试看过、本来就在库里的不算。
       if Task.isCancelled, wasTracked, visiblePages[key]?.count == 1 {
         announceIfReady(request.target, from: before, to: current)
@@ -721,7 +796,19 @@ final class EpisodeTrialService: ObservableObject {
       followedDownloads: followedDownloads)
     if !snapshot.isCancelRequested {
       snapshot.streamID = streamOffer(key)?.id
-      if let candidate = streamCandidates[key] { snapshot.canStreamEarly = streamTarget(key) == candidate }
+      if let candidate = streamCandidates[key], streamTarget(key) == candidate.target {
+        snapshot.canStreamEarly = true
+        if let percent = candidate.percent, (0..<15).contains(now().timeIntervalSince(candidate.checkedAt)) {
+          switch snapshot.progress {
+          case .downloadingResource:
+            snapshot.hasEpisodeProgress = true
+            snapshot.progress = .downloadingResource(progress: percent, remainingSeconds: candidate.remaining)
+          case .downloading where observations[key]?.receipt?.multipleFiles == true:
+            snapshot.progress = .downloading(progress: percent, remainingSeconds: candidate.remaining)
+          default: break
+          }
+        }
+      }
     }
     return snapshot
   }
@@ -2226,6 +2313,10 @@ final class EpisodeTrialService: ObservableObject {
     _ key: String, active: ActiveDownload, operation: Operation
   ) -> EpisodeTrialProgress {
     let task = active.task
+    if observations[key]?.receipt?.multipleFiles == true {
+      observations[key]?.downloadETA = nil
+      return active.isSingleEpisode ? .downloading(progress: nil) : .downloadingResource(progress: nil)
+    }
     guard let percent = task.progress, (0...100).contains(percent) else {
       observations[key]?.downloadETA = nil
       let speed = task.state == "downloading" ? EpisodeTrialDownloadETA.positiveSpeed(task.dlspeed) : nil

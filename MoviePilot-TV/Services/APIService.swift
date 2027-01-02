@@ -1035,7 +1035,8 @@ class APIService: ObservableObject {
   func readTrialRange(_ file: TrialFile, range: Range<Int64>, credential: UUID) async throws -> Data {
     try Task.checkCancellation()
     guard TrialStreamClient.eligible(self), session.credentialID == credential,
-      range.lowerBound >= 0, range.upperBound <= file.size, !range.isEmpty, range.count <= 32 << 20
+      range.lowerBound >= 0, range.upperBound <= file.size, !range.isEmpty,
+      Int64(range.count) <= TrialFile.maximumChunkBytes
     else { throw CancellationError() }
     let lease = currentLease()
     try validate(lease)

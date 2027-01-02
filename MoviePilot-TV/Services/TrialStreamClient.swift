@@ -3,11 +3,18 @@ import Foundation
 /// 只保留当前会话可用的资格和临时片源，不把播放票据写入下载回执。
 @MainActor
 final class TrialStreamClient {
+  static let unavailableMessage = "暂时无法边下边播，仍会继续跟踪入库"
+
   enum Route: String {
     case capabilities, installed, status, open, handoff
 
     var endpoint: String {
-      self == .installed ? "/plugin/?state=installed" : "/plugin/TrialStream/\(rawValue)"
+      switch self {
+      case .installed: "/plugin/?state=installed"
+      // 老插件忽略未知查询参数。只有能在首帧前验证跳过的客户端才允许这项预测。
+      case .status, .open: "/plugin/TrialStream/\(rawValue)?startup_skip=true"
+      case .capabilities, .handoff: "/plugin/TrialStream/\(rawValue)"
+      }
     }
 
     var semantics: RequestSemantics {
@@ -68,6 +75,48 @@ final class TrialStreamClient {
     let source_id: String?
     let size_bytes: Int64?
     let minimum_duration_s: Int?
+    var completed_bytes: Int64? = nil
+    var retryable: Bool? = nil
+    var reason: String? = nil
+
+    var filePercent: Double? {
+      guard let size_bytes, size_bytes > 0, let completed_bytes, (0...size_bytes).contains(completed_bytes) else {
+        return nil
+      }
+      return Double(completed_bytes) * 100 / Double(size_bytes)
+    }
+
+    func nextCheck(after now: Date) -> Date {
+      let rejected = state == "unsupported" || state == "gone"
+      if rejected && retryable == false { return .distantFuture }
+      // 旧插件未区分临时读不到文件和永久不支持。降低频率继续确认，避免一次拒绝挡住整集。
+      let delay = max(rejected && retryable == nil ? 15 : 1, min(30, retry_after_s))
+      return now.addingTimeInterval(Double(delay))
+    }
+
+    // 只允许协议内的固定代号进入日志，不记录服务器原文、路径、下载标识或票据。
+    private static let knownReasons: Set<String> = [
+      "download_identity", "episode_receipt", "receipt_time", "history_missing", "task_owner",
+      "append_identity", "append_ambiguous", "append_previous", "append_layout", "selection_version",
+      "selection_ranges", "selection_missing", "selection_multiple", "pack_client", "downloader",
+      "torrent_format", "torrent_size", "container", "file_path", "duplicate_path", "file_index",
+      "file_order", "file_priority", "file_size", "piece_layout", "piece_size", "piece_count",
+      "piece_hashes", "hash_count", "content_path", "content_root", "mount_path", "mount_configuration",
+      "file_access", "task_time", "task_missing", "task_replaced", "layout_changed", "live_selection",
+      "startup_probe", "shared_piece", "head_missing", "corrupt", "moving", "pending", "unavailable",
+      "missing", "mismatch", "duration", "stalled", "availability", "sampling", "blocked", "fragmented",
+      "buffering", "unsupported", "gone"
+    ]
+
+    func diagnostic(episodeMinutes: Int?) -> String {
+      let code = reason.flatMap { Self.knownReasons.contains($0) ? $0 : nil } ?? "unspecified"
+      switch state {
+      case "startable": return fits(episodeMinutes: episodeMinutes) ? "startable" : "episode_duration"
+      case "waiting": return "waiting / " + code
+      case "gone", "unsupported": return state + " / " + code + (retryable == false ? "，停止轮询" : "，稍后重试")
+      default: return "unknown_status"
+      }
+    }
 
     static func durationLimit(_ episodeMinutes: Int?) -> Int? {
       guard let episodeMinutes, (1...1440).contains(episodeMinutes) else { return nil }
@@ -123,7 +172,7 @@ final class TrialStreamClient {
       case .upgrade: "请将 MoviePilot 的「边下边播」插件升级到 0.1.9 或更高版本。"
       case .configuration: "请打开 MoviePilot 的「边下边播」插件，按提示设置 qBittorrent 和目录映射。"
       case .available(_, let packs):
-        "仅限自己新发起的 qBittorrent 单集试看。" + (packs ? "支持季包中仅选一集。" : "季包内单集需要插件 0.1.12 或更高版本。")
+        "仅限自己新发起的 qBittorrent 单集试看。" + (packs ? "支持季包内单集。向原任务追加一集需要插件 0.1.13 或更高版本。" : "季包内单集需要插件 0.1.12 或更高版本。")
           + "预计下载跟得上时可提前播放。小段缺失会自动跳过，缺失较多时等待下载。"
       }
     }
@@ -136,6 +185,13 @@ final class TrialStreamClient {
   }
 
   private var retryAfter: [Target: Date] = [:]
+  private var lastDiagnostic: [Target: String] = [:]
+
+  private func report(_ message: String, target: Target) {
+    guard lastDiagnostic[target] != message else { return }
+    lastDiagnostic[target] = message
+    Logger.info("[边下边播] S\(target.season)E\(target.episode) \(message)")
+  }
   private var requests: [String: Task<Void, Never>] = [:]
   private var generation = UUID()
 
@@ -151,6 +207,7 @@ final class TrialStreamClient {
 
   func reset(keepingUnsupported: Bool = false) {
     generation = UUID()
+    lastDiagnostic.removeAll()
     retryAfter = keepingUnsupported ? retryAfter.filter { $0.value == .distantFuture } : [:]
     for task in requests.values { task.cancel() }
     requests.removeAll()
@@ -168,8 +225,9 @@ final class TrialStreamClient {
     return .available(caps.downloaders, seasonPacks: caps.season_packs == true)
   }
 
-  static func detect(_ api: APIService, credential: UUID) async -> Detection {
-    if let reason = restriction(api) { return reason }
+  /// nil 表示请求暂时失败，或账号、版本还在核实，没有新结论。
+  static func detect(_ api: APIService, credential: UUID) async -> Detection? {
+    if let reason = restriction(api) { return reason == .unknown ? nil : reason }
     do {
       do {
         return try capability(await api.trialPluginRequest(.capabilities, credential: credential))
@@ -181,36 +239,50 @@ final class TrialStreamClient {
           plugin.is_enabled != false else { return .install }
         let version = BackendVersion(plugin.plugin_version)
         if version.confirmed != nil, !version.confirmedSupports("0.1.9") { return .upgrade }
-        return .unknown
+        // 服务器刚重启时，已启用的插件可能还没载入。
+        return nil
       }
-    } catch { return .unknown }
+    } catch let error as APIError where error.isTemporary { return nil }
+    catch { return .unknown }
   }
 
-  func poll(_ api: APIService, key: String, target: Target, episodeMinutes: Int?, update: @escaping @MainActor (Offer?, Bool) -> Void) {
-    guard requests[key] == nil, retryAfter[target] ?? .distantPast <= Date() else { return }
+  func poll(
+    _ api: APIService, key: String, target: Target, episodeMinutes: Int?, checkedAt: Date,
+    update: @escaping @MainActor (Offer?, Status?) -> Void
+  ) {
+    guard requests[key] == nil, retryAfter[target] ?? .distantPast <= checkedAt else { return }
     let current = api.session.credentialID
     let epoch = generation
     requests[key] = Task { [weak self] in
       guard let self else { return }
       defer { if generation == epoch { requests[key] = nil } }
       do {
-        let data = try await api.trialPluginRequest(.status, body: JSONEncoder().encode(target), credential: current)
+        // 偶尔一次超时或断线不撤下入口。入口另有有效期，连续失败时会自行过期。
+        let body = try JSONEncoder().encode(target)
+        let data = try await TrialStream.retry(for: 10) { timeout in
+          try await api.trialPluginRequest(.status, body: body, credential: current, timeout: timeout)
+        }
         guard generation == epoch, !Task.isCancelled else { return }
         let status = try JSONDecoder().decode(Status.self, from: data)
-        retryAfter[target] = ["gone", "unsupported"].contains(status.state) ? .distantFuture
-          : Date().addingTimeInterval(Double(max(1, status.retry_after_s)))
+        retryAfter[target] = status.nextCheck(after: checkedAt)
+        report(status.diagnostic(episodeMinutes: episodeMinutes), target: target)
         guard status.state == "startable", status.fits(episodeMinutes: episodeMinutes),
           let source = status.source_id, !source.isEmpty,
           let size = status.size_bytes, size > 0 else {
-          update(nil, status.state == "waiting" || status.state == "startable")
+          update(nil, status.state == "waiting" || status.state == "startable" ? status : nil)
           return
         }
         update(Offer(key: key, target: target, source: source, size: size,
-          credential: current, snapshot: api.sessionSnapshot(), durationLimit: Status.durationLimit(episodeMinutes)), true)
+          credential: current, snapshot: api.sessionSnapshot(), durationLimit: Status.durationLimit(episodeMinutes)), status)
       } catch {
         guard generation == epoch, !Task.isCancelled else { return }
-        retryAfter[target] = Date().addingTimeInterval(10)
-        update(nil, false)
+        retryAfter[target] = checkedAt.addingTimeInterval(10)
+        if case APIError.httpStatus(let code, _, _) = error {
+          report("查询失败 HTTP \(code)", target: target)
+        } else {
+          report(error is DecodingError ? "状态响应格式异常" : "查询失败，稍后重试", target: target)
+        }
+        update(nil, nil)
       }
     }
   }
@@ -224,8 +296,9 @@ final class TrialStreamClient {
     let data: Data
     if let previous {
       data = try await TrialStream.retry(for: min(TrialStream.renewalLead, previous.expires.timeIntervalSinceNow)) { timeout in
-        guard api.isSessionUnchanged(from: offer.snapshot) else { throw CancellationError() }
-        return try await api.trialPluginRequest(.open, body: body, credential: offer.credential, timeout: timeout)
+        try await withPlaybackCredential(api, offer) { credential in
+          try await api.trialPluginRequest(.open, body: body, credential: credential, timeout: timeout)
+        }
       }
     } else {
       // 只有明确标记为预测暂未通过且尚未签票的 409 才重试。失效的片源和其他拒绝立即退出。
@@ -258,6 +331,38 @@ final class TrialStreamClient {
       supportsHandoff: receipt.handoff == true)
   }
 
+  /// 播放期间每次发请求和交付数据前核对。同账号自动续期后要重新核实账号和版本，这时按暂时断线等待。
+  static func checkPlaying(_ api: APIService, _ offer: Offer) throws {
+    guard api.isSessionUnchanged(from: offer.snapshot) else { throw CancellationError() }
+    switch restriction(api) {
+    case nil: return
+    case .unknown?: throw DiscError.interrupted
+    default: throw CancellationError()
+    }
+  }
+
+  /// 续票和整理后的文件读取都可能跨过同账号自动续期。旧请求回来的时候，
+  /// 新凭据可能已经核实完成。仅重试旧凭据的取消或认证失败，不掩盖校验错误。
+  private static func withPlaybackCredential<T>(_ api: APIService, _ offer: Offer,
+    request: (UUID) async throws -> T) async throws -> T {
+    try Task.checkCancellation()
+    try checkPlaying(api, offer)
+    let credential = api.session.credentialID
+    do {
+      let result = try await request(credential)
+      try Task.checkCancellation()
+      try checkPlaying(api, offer)
+      return result
+    } catch {
+      try Task.checkCancellation()
+      guard error is CancellationError || (error as? URLError)?.code == .cancelled
+        || (error as? DiscError) == .http(401) else { throw error }
+      try checkPlaying(api, offer)
+      guard api.session.credentialID != credential else { throw error }
+      throw DiscError.interrupted
+    }
+  }
+
   static func handoff(_ api: APIService, offer: Offer, lease: Lease,
     at offset: Int64) async throws -> ProtectedVideoReader.TrialRead? {
     struct Query: Encodable {
@@ -265,23 +370,27 @@ final class TrialStreamClient {
       let source_id: String
       let session_id: String
     }
-    guard lease.supportsHandoff, api.isSessionUnchanged(from: offer.snapshot) else { throw CancellationError() }
+    guard lease.supportsHandoff else { throw CancellationError() }
     let query = Query(target: offer.target, source_id: offer.source, session_id: lease.sessionID)
-    let data = try await api.trialPluginRequest(.handoff, body: JSONEncoder().encode(query), credential: offer.credential)
+    let data = try await withPlaybackCredential(api, offer) { credential in
+      try await api.trialPluginRequest(.handoff, body: JSONEncoder().encode(query), credential: credential)
+    }
     guard let file = try await TrialFile.decode(data, source: offer.source, session: lease.sessionID, size: offer.size)
     else { return nil }
     try Task.checkCancellation()
-    guard api.isSessionUnchanged(from: offer.snapshot), offer.credential == api.session.credentialID,
-      eligible(api) else { throw CancellationError() }
+    try checkPlaying(api, offer)
     let read: ProtectedVideoReader.TrialRead = { [weak api] offset in
-      guard let api, api.isSessionUnchanged(from: offer.snapshot) else { throw CancellationError() }
-      let data = try await DiscError.readingDisc(window: .seconds(10)) {
-        try await file.read(at: offset) { range in
-          try await api.readTrialRange(file, range: range, credential: offer.credential)
+      guard let api else { throw CancellationError() }
+      try checkPlaying(api, offer)
+      let data = try await file.read(at: offset) { range in
+        try await DiscError.readingDisc(window: .seconds(10)) {
+          try await withPlaybackCredential(api, offer) { credential in
+            try await api.readTrialRange(file, range: range, credential: credential)
+          }
         }
       }
-      guard api.isSessionUnchanged(from: offer.snapshot), offer.credential == api.session.credentialID,
-        eligible(api) else { throw CancellationError() }
+      try Task.checkCancellation()
+      try checkPlaying(api, offer)
       return data
     }
     // 先读断点所在分片并校验。原下载读取器在这期间仍能从临时搬移中自行恢复。
@@ -295,8 +404,8 @@ final class TrialStreamClient {
     }
     return { [weak api] next in
       try Task.checkCancellation()
-      guard let api, api.isSessionUnchanged(from: offer.snapshot), offer.credential == api.session.credentialID,
-        eligible(api) else { throw CancellationError() }
+      guard let api else { throw CancellationError() }
+      try checkPlaying(api, offer)
       if let data = first {
         first = nil
         if next >= offset, next - offset < data.count { return data.dropFirst(Int(next - offset)) }
@@ -399,12 +508,14 @@ final class TrialTicketSession {
 
   /// 和原来的一秒续期检查共用生命周期。正常下载和普通缺块不查整理历史。
   func maintain(_ playback: TrialPlayback, now: ContinuousClock.Instant = .now) async throws {
-    guard !stopped, playback.player.trialRead == nil else { return }
+    guard !stopped else { return }
+    if !isVerifyingAccount { try TrialStreamClient.checkPlaying(api, offer) }
+    guard playback.player.trialRead == nil else { return }
     let start = ContinuousClock.now
     let renew = lease.expires.timeIntervalSinceNow < TrialStream.renewalLead
       && (playback.renewalRetry.map({ $0 <= now }) ?? true)
     try checkTransfer(playback, at: now)
-    guard renew || playback.relocation != nil else { return }
+    guard !isVerifyingAccount, renew || playback.relocation != nil else { return }
 
     // 从续期开始到新文件校验完成共用一个时钟，期间暂停、恢复或 qB 搬移状态都可能变化。
     try await withThrowingTaskGroup(of: Void.self) { group in
@@ -419,6 +530,11 @@ final class TrialTicketSession {
         throw error
       }
     }
+  }
+
+  /// 同账号自动续期后，新凭据核实前不能发请求，已有票据仍可继续读数据。
+  private var isVerifyingAccount: Bool {
+    api.isSessionUnchanged(from: offer.snapshot) && TrialStreamClient.restriction(api) == .unknown
   }
 
   private func updateSource(_ playback: TrialPlayback, renew: Bool, from start: ContinuousClock.Instant,
@@ -441,8 +557,7 @@ final class TrialTicketSession {
       try Task.checkCancellation()
       guard let read = prepared, stillNeeded() else { return }
       try checkTransfer(playback, at: now.advanced(by: start.duration(to: .now)))
-      guard api.isSessionUnchanged(from: offer.snapshot), offer.credential == api.session.credentialID,
-        TrialStreamClient.eligible(api) else { throw CancellationError() }
+      try TrialStreamClient.checkPlaying(api, offer)
       playback.useTrialFile(read)
     } catch {
       try Task.checkCancellation()

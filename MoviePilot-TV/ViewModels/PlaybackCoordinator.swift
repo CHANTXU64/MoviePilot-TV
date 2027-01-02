@@ -534,7 +534,7 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   /// 一次被接受的播放请求只呈现一次。解析、确认绑定、自动换版和最终报错共享这个身份。
   struct Presentation: Identifiable {
     let id = UUID()
-    var trial: TrialStreamClient.Offer? = nil
+    var trial: (offer: TrialStreamClient.Offer, metadata: PlaybackMetadata)? = nil
 
     func log(_ event: String) {
       Logger.info("[Playback] 起播界面 \(id.uuidString.prefix(8)) \(event)")
@@ -697,14 +697,14 @@ final class PlaybackCoordinator: ObservableObject, EpisodeQueueProviding {
   }
 
   // 试看复用同一个全屏呈现和焦点交接，不创建媒体库会话。
-  func playTrial(_ offer: TrialStreamClient.Offer) {
+  func playTrial(_ offer: TrialStreamClient.Offer, metadata: PlaybackMetadata) {
     guard !isBusy, scope.canContinue, let apiService,
       apiService.isSessionUnchanged(from: offer.snapshot),
       apiService.sessionScope.episodeTrial.streamOffer(offer.key) == offer else { return }
     cardFocus.cancel()
     dismissPlayback()
     objectWillChange.send()
-    presentation = Presentation(trial: offer)
+    presentation = Presentation(trial: (offer, metadata))
   }
 
   var trialAPI: APIService? { scope.apiService }
