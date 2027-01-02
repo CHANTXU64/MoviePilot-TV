@@ -85,11 +85,9 @@ nonisolated final class MPStorageRangeReader: IOReader, @unchecked Sendable {
   private var end: Int64 { offset + Int64(window.count) }
   private var generation: UInt64 = 0
   private var worker: Task<Void, Never>?
-  private var suspended: URLSessionDataTask?
   private var retryStarted: ContinuousClock.Instant?
   private var retries = 0
   private var deliveredSinceRetry = 0
-  private var stoppedAtWindow = false
   private var continuesWindow = false
 
   init(size: Int64, revision: DiscRevision, lifetime: DiscLifetime, failure: DiscReadFailure,
@@ -114,13 +112,11 @@ nonisolated final class MPStorageRangeReader: IOReader, @unchecked Sendable {
     generation &+= 1
     worker?.cancel()
     worker = nil
-    suspended = nil
     window = Data()
     offset = position
     retryStarted = nil
     retries = 0
     deliveredSinceRetry = 0
-    stoppedAtWindow = false
     continuesWindow = false
     condition.broadcast()
   }
@@ -142,10 +138,13 @@ nonisolated final class MPStorageRangeReader: IOReader, @unchecked Sendable {
   private func start() {
     let id = generation
     let retry = retries
-    let video = MPStorageTransfer.Video(start: end, revision: revision, continuesWindow: continuesWindow) { [weak self] bytes, task in
-      self?.append(bytes, task: task, id: id) == true
+    // MP 可能在客户端断开后继续读完请求区间。一次只取一段，暂停也能让当前响应自然结束。
+    let limit = end + min(size - end, MPStorageTransfer.Video.maximumLength)
+    let video = MPStorageTransfer.Video(range: end..<limit, revision: revision, continuesWindow: continuesWindow) { [weak self] bytes in
+      self?.append(bytes, limit: limit, id: id) == true
     }
-    continuesWindow = false
+    // 仅下一次顺读可复用文件复核，期间的 seek、取消或错误都会清除它。
+    continuesWindow = true
     worker = Task { @MainActor [weak self, load] in
       do {
         if retry > 0 { try await Task.sleep(for: DiscError.retryDelay(retry)) }
@@ -158,39 +157,21 @@ nonisolated final class MPStorageRangeReader: IOReader, @unchecked Sendable {
     }
   }
 
-  private func append(_ bytes: Data, task: URLSessionDataTask, id: UInt64) -> Bool {
+  private func append(_ bytes: Data, limit: Int64, id: UInt64) -> Bool {
     condition.withLock {
-      guard generation == id, !closed, lifetime.valid, failure.error == nil, !stoppedAtWindow else { return false }
-      guard Int64(bytes.count) <= size - end else {
+      guard generation == id, !closed, lifetime.valid, failure.error == nil else { return false }
+      guard Int64(bytes.count) <= limit - end else {
         failure.record(.range)
         condition.broadcast()
         return false
       }
-      // 已校验的响应正文都已下载。suspend 前排队的数据可能超出窗口，只有保留的前缀推进续读位置。
       onReceive(bytes.count)
-      let room = max(0, 8 * 1024 * 1024 - Int(end - position))
-      let count = min(room, bytes.count)
-      window.append(bytes.prefix(count))
-      deliveredSinceRetry += count
+      window.append(bytes)
+      deliveredSinceRetry += bytes.count
       if deliveredSinceRetry >= 1024 * 1024 {
         retryStarted = nil
         retries = 0
         deliveredSinceRetry = 0
-      }
-      if count < bytes.count {
-        stoppedAtWindow = true
-        continuesWindow = true
-        suspended = nil
-        condition.broadcast()
-        return false
-      }
-      if end == size {
-        // 全部文件字节都进了窗口时，只剩响应结束回调。即使播放器已暂停也要允许校验完成。
-        suspended?.resume()
-        suspended = nil
-      } else if end - position >= 2 * 1024 * 1024, suspended == nil {
-        task.suspend()
-        suspended = task
       }
       condition.broadcast()
       return true
@@ -201,13 +182,9 @@ nonisolated final class MPStorageRangeReader: IOReader, @unchecked Sendable {
     condition.withLock {
       guard generation == id else { return }
       worker = nil
-      let paused = suspended != nil
-      suspended = nil
-      defer { stoppedAtWindow = false; condition.broadcast() }
+      defer { condition.broadcast() }
       if let error {
-        if stoppedAtWindow, end < size, (error as? URLError)?.code == .cancelled { return }
         continuesWindow = false
-        if paused, end < size, (error as? URLError)?.code == .timedOut { return }
         if end == size, DiscError.transientNetwork(error) { return }
         let cause = DiscError.sanitized(error)
         // 复核文件和读取数据共用一段恢复时间。缓冲中的数据仍可播放，撤权和文件变化立即失败。
@@ -243,10 +220,6 @@ nonisolated final class MPStorageRangeReader: IOReader, @unchecked Sendable {
       window = Data(window.dropFirst(drop))
       offset += Int64(drop)
     }
-    if let task = suspended, end - position < 512 * 1024 {
-      suspended = nil
-      task.resume()
-    }
   }
 
   func read(_ pointer: UnsafeMutablePointer<UInt8>?, size count: Int32) -> Int32 {
@@ -263,8 +236,6 @@ nonisolated final class MPStorageRangeReader: IOReader, @unchecked Sendable {
         let amount = min(Int64(count), end - position)
         // 末批数据在响应完成且长度核对通过后再交付，避免引擎先宣布正常片尾。
         if position + amount == size, worker != nil {
-          suspended?.resume()
-          suspended = nil
           condition.wait()
           continue
         }
@@ -272,6 +243,8 @@ nonisolated final class MPStorageRangeReader: IOReader, @unchecked Sendable {
         window.copyBytes(to: pointer, from: begin..<(begin + Int(amount)))
         position += amount
         trim()
+        // 只由消费触发预取，暂停或探测期间不会连续拉取后续区间。
+        if worker == nil, continuesWindow, end < size, end - position <= 1 << 20 { start() }
         return Int32(amount)
       }
       if worker == nil { start() }

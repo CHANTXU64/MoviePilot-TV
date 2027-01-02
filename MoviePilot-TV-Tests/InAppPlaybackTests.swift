@@ -31111,10 +31111,9 @@ private final class PlaybackURLProtocol: URLProtocol {
       } else if url.path == "/api/v1/storage/download" {
         let file = try? JSONDecoder().decode(DiscFileItem.Input.self, from: recorded.body)
         if let file, let bytes = scenario.discBytes[file.path] {
-          if let range = request.value(forHTTPHeaderField: "Range"), range.hasPrefix("bytes="),
-            let start = Int(range.dropFirst(6).dropLast()), bytes.indices.contains(start) {
-            respond(206, bytes.subdata(in: start..<bytes.count), contentType: "video/mp2t",
-              headers: ["Content-Range": "bytes \(start)-\(bytes.count - 1)/\(bytes.count)", "ETag": "\"sample\""])
+          if let range = request.discRangeForTesting(size: bytes.count) {
+            respond(206, bytes.subdata(in: range), contentType: "video/mp2t",
+              headers: ["Content-Range": "bytes \(range.lowerBound)-\(range.upperBound - 1)/\(bytes.count)", "ETag": "\"sample\""])
           } else {
             respond(200, bytes, contentType: "application/octet-stream")
           }

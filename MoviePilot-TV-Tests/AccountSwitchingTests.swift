@@ -3660,11 +3660,11 @@ extension AccountSwitchingTests {
     let requests = await stub.calls(under: "/storage/").dropFirst(start)
     XCTAssertEqual(requests.filter { $0.hasSuffix("/directories") }.count, 0)
     XCTAssertEqual(requests.filter { $0.hasSuffix("/storage/list") }.count, 1)
-    XCTAssertEqual(requests.filter { $0.hasSuffix("/download") }.count, 2)
+    XCTAssertEqual(requests.filter { $0.hasSuffix("/download") }.count, 3)
     let ifRange = await stub.header(named: "If-Range", forPath: "/api/v1/storage/download")
     let range = await stub.header(named: "Range", forPath: "/api/v1/storage/download")
-    XCTAssertEqual(ifRange, "\"disc-1\"")
-    XCTAssertEqual(range, "bytes=8388608-")
+    XCTAssertNil(ifRange)
+    XCTAssertEqual(range, "bytes=8388608-\(data.count - 1)")
     // 跳回已退窗的位置要重新核对文件。和管理员自己播放一样，媒体库目录改了不影响正在播的盘。
     await stub.respond("/storage/directories", json: "[]")
     let count = await Task.detached {

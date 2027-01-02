@@ -1058,6 +1058,7 @@ class APIService: ObservableObject {
     authorize: @MainActor (_ renewed: Bool) async throws -> Void = { _ in }) async throws -> Data {
     guard file.isReadable, let size = file.size, video != nil || size <= DiscFileItem.metadataLimit,
       video == nil || file.name.lowercased().hasSuffix(".m2ts") else { throw DiscError.malformed }
+    try video?.validate(size: size)
     let body = try file.storageRequestBody()
     let credential = session.credentialID
     return try await performMPRequest(authentication: .bearer, semantics: .queryPost, preserveRecoveryFailure: true) {
@@ -1073,8 +1074,8 @@ class APIService: ObservableObject {
       request.cachePolicy = .reloadIgnoringLocalCacheData
       request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
       if let video {
-        request.setValue("bytes=\(video.start)-", forHTTPHeaderField: "Range")
-        request.setValue(video.revision.ifRange, forHTTPHeaderField: "If-Range")
+        // If-Range 失配会让 MP 返回整个文件。始终请求有限区间，交付前由 DiscRevision 核对版本。
+        request.setValue("bytes=\(video.start)-\(video.range.upperBound - 1)", forHTTPHeaderField: "Range")
       }
       let transfer = MPStorageTransfer(size: size, video: video,
         redirect: redirectDelegate(for: request, lease: lease, semantics: .queryPost))

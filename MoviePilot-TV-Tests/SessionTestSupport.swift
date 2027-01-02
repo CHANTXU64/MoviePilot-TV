@@ -458,6 +458,13 @@ struct SystemSessionServiceSnapshot {
 }
 
 extension URLRequest {
+  nonisolated func discRangeForTesting(size: Int) -> Range<Int>? {
+    guard let value = value(forHTTPHeaderField: "Range"),
+      let match = value.wholeMatch(of: /bytes=([0-9]+)-([0-9]+)/),
+      let start = Int(match.output.1), let last = Int(match.output.2), start <= last, last < size else { return nil }
+    return start..<(last + 1)
+  }
+
   /// URLSession 可能把正文转换为一次性流。替身收到请求时立即读取，避免等到断言时流已关闭。
   nonisolated func readBodyForTesting() -> Data? {
     if let body = httpBody {
@@ -704,13 +711,11 @@ actor SessionRefreshURLProtocolStub {
     if url.path == "/api/v1/storage/download", !discFiles.isEmpty, let body = request.readBodyForTesting() {
       let path = try JSONDecoder().decode(DiscFileItem.Input.self, from: body).path
       if let bytes = discFiles[path] {
-        let start = request.value(forHTTPHeaderField: "Range").flatMap { Int($0.dropFirst(6).dropLast()) }
-        let offset = start ?? 0
-        guard bytes.indices.contains(offset) else { throw URLError(.badServerResponse) }
-        var headers = ["Content-Length": String(bytes.count - offset), "ETag": "\"disc-1\""]
-        if start != nil { headers["Content-Range"] = "bytes \(offset)-\(bytes.count - 1)/\(bytes.count)" }
-        if let http = HTTPURLResponse(url: url, statusCode: start == nil ? 200 : 206, httpVersion: nil, headerFields: headers) {
-          return (http, Data(bytes.dropFirst(offset)))
+        let range = request.discRangeForTesting(size: bytes.count)
+        var headers = ["Content-Length": String(range?.count ?? bytes.count), "ETag": "\"disc-1\""]
+        if let range { headers["Content-Range"] = "bytes \(range.lowerBound)-\(range.upperBound - 1)/\(bytes.count)" }
+        if let http = HTTPURLResponse(url: url, statusCode: range == nil ? 200 : 206, httpVersion: nil, headerFields: headers) {
+          return (http, range.map { bytes.subdata(in: $0) } ?? bytes)
         }
       }
     }
