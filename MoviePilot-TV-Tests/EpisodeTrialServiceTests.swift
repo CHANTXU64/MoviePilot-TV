@@ -719,6 +719,39 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }
   }
 
+  func testAppendedEpisodeUsesOnlyItsOwnProgress() async throws {
+    let sleeper = ScriptedSleeper(polls: [.run {
+      FakeMoviePilot.shared.finishSearch(submitted: true, seasonEpisode: "S02", selectedFiles: [[0, 1]])
+      FakeMoviePilot.shared.setProgress("target-hash", 63.5)
+    }, .suspend])
+    try await withService(sleep: sleeper.sleep) { api, service, _, request in
+      api.settingsForTesting?.BACKEND_VERSION = "v3.4.1"
+      backend.enableSeasonPacks(true)
+      backend.reportFileProgress(2430)
+      await service.detectStreaming()
+      let page = try await openPage(service, request)
+      defer { page.cancel() }
+      _ = await service.start(request)
+      try await waitUntil { service.streamOffer(request.key) != nil }
+      let snapshot = service.snapshot(key: request.key, seasonKey: request.seasonKey)
+      XCTAssertEqual(snapshot.progress, .downloadingResource(progress: 27))
+      XCTAssertEqual(service.streamOffer(request.key)?.target.episode, request.target.episodeNumber)
+      XCTAssertNotNil(snapshot.streamID)
+    }
+  }
+
+  func testAppendWithoutFileProgressDoesNotShowCombinedPercentage() async throws {
+    try await withService { _, service, _, request in
+      _ = await service.start(request)
+      backend.finishSearch(submitted: true, seasonEpisode: "S02", selectedFiles: [[0, 0], [4, 4]])
+      backend.setProgress("target-hash", 50)
+      _ = await service.refresh(request)
+      let snapshot = service.snapshot(key: request.key, seasonKey: request.seasonKey)
+      XCTAssertEqual(snapshot.progress, .downloadingResource(progress: nil))
+      XCTAssertNil(snapshot.streamID)
+    }
+  }
+
   func testSeasonPackOffersOnlyTheRequestedEpisodeWithPluginSupport() async throws {
     let sleeper = ScriptedSleeper(polls: [.run {
       FakeMoviePilot.shared.finishSearch(submitted: true, seasonEpisode: "S02 E01-E24")
@@ -4744,6 +4777,50 @@ final class EpisodeTrialServiceTests: XCTestCase {
     }
   }
 
+  func testTemporarySelectionMismatchCanRecoverWithoutReopeningPage() async throws {
+    try await withService { api, _, _, _ in
+      api.settingsForTesting?.BACKEND_VERSION = "v3.4.1"
+      let target = TrialStreamClient.Target(history_id: 2, subscription_id: 81, created_at: FakeMoviePilot.subscribedAt,
+        media_source: "themoviedb", media_id: "91", season: 2, episode: 5, episode_group: nil,
+        downloader: "fixture-client", season_packs: true)
+      let client = TrialStreamClient()
+      let now = Date()
+      var offered = [Bool]()
+      @MainActor func poll(after seconds: TimeInterval) {
+        client.poll(api, key: "episode", target: target, episodeMinutes: 20, checkedAt: now.addingTimeInterval(seconds)) {
+          offer, _ in offered.append(offer != nil)
+        }
+      }
+      backend.delaySelectionOnce()
+      poll(after: 0)
+      try await waitUntil { offered.count == 1 }
+      poll(after: 5)
+      poll(after: 10)
+      try await waitUntil { offered.count == 2 }
+      XCTAssertEqual(offered, [false, true])
+      XCTAssertEqual(backend.requestLog.filter { $0 == "POST plugin/TrialStream/status" }.count, 2)
+    }
+  }
+
+  func testTrialStatusBackoffIsBoundedAndDoesNotLogUnknownServerText() throws {
+    let now = Date()
+    func decode(_ fields: String) throws -> TrialStreamClient.Status {
+      try JSONDecoder().decode(TrialStreamClient.Status.self, from: Data(fields.utf8))
+    }
+    let legacy = try decode(#"{"state":"unsupported","retry_after_s":2}"#)
+    XCTAssertEqual(legacy.nextCheck(after: now), now.addingTimeInterval(15))
+    let transient = try decode(#"{"state":"gone","reason":"task_missing","retryable":true,"retry_after_s":9999}"#)
+    XCTAssertEqual(transient.nextCheck(after: now), now.addingTimeInterval(30))
+    XCTAssertTrue(transient.diagnostic(episodeMinutes: nil).contains("task_missing"))
+    let blocked = try decode(#"{"state":"unsupported","reason":"container","retryable":false,"retry_after_s":2}"#)
+    XCTAssertEqual(blocked.nextCheck(after: now), .distantFuture)
+    let unknown = try decode(#"{"state":"waiting","reason":"/private/secret","size_bytes":10,"completed_bytes":11,"retry_after_s":1}"#)
+    XCTAssertFalse(unknown.diagnostic(episodeMinutes: nil).contains("secret"))
+    XCTAssertNil(unknown.filePercent)
+    let waiting = try decode(#"{"state":"waiting","size_bytes":100,"completed_bytes":0,"retry_after_s":2}"#)
+    XCTAssertEqual(waiting.filePercent, 0)
+  }
+
   func testTrialCapabilityContract() throws {
     func result(_ version: String?, _ reason: String? = nil) throws -> TrialStreamClient.Detection {
       var data: [String: Any] = ["protocol_version": 1, "enabled": reason == nil,
@@ -5667,6 +5744,10 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   func setTrialCapabilityStatus(_ status: Int) { lock.withLock { trialCapabilityStatus = status } }
   private var statusFailures: [Int] = []
   func failTrialStatus(_ errors: [Int]) { lock.withLock { statusFailures = errors } }
+  private var selectionPending = false
+  func delaySelectionOnce() { lock.withLock { selectionPending = true } }
+  private var completedBytes: Int?
+  func reportFileProgress(_ value: Int) { lock.withLock { completedBytes = value } }
   private var seasonPacks = false
   func enableSeasonPacks(_ enabled: Bool) { lock.withLock { seasonPacks = enabled } }
   private var deniesTrialPlugin = false
@@ -5806,6 +5887,9 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       requests = []
       allRequests = []
       seasonPacks = false
+      completedBytes = nil
+      selectionPending = false
+      statusFailures = []
       deniesTrialPlugin = false
       globalVersion = "v3.3.5"
       trialCapabilityStatus = 200
@@ -5944,7 +6028,8 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
   func finishSearch(
     submitted: Bool, state: String = "completed", recordsHistory: Bool = true,
     season: Int = 2, episodeNumber: Int = 5, seasonEpisode: String = "S02 E05",
-    confirmedDownloaders: [String]? = ["fixture-client"], mediaSource: String = "tmdb", mediaID: String = "91"
+    confirmedDownloaders: [String]? = ["fixture-client"], mediaSource: String = "tmdb", mediaID: String = "91",
+    selectedFiles: [[Int]] = [[1, 1]]
   ) {
     lock.withLock {
       batchState = state
@@ -5957,7 +6042,7 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       var note: [String: Any] = ["subscription_download": ["subscription_id": 81]]
       if let confirmedDownloaders {
         note["confirmed_selection"] = [
-          "version": 3, "downloaders": Dictionary(uniqueKeysWithValues: confirmedDownloaders.map { ($0, [[1, 1]]) }),
+          "version": 3, "downloaders": Dictionary(uniqueKeysWithValues: confirmedDownloaders.map { ($0, selectedFiles) }),
         ]
       }
       history.insert([
@@ -6106,7 +6191,14 @@ nonisolated private final class FakeMoviePilot: @unchecked Sendable {
       if seasonPacks, try body(request)["season_packs"] as? Bool != true {
         throw FakeHTTPStatus(code: 400, detail: "客户端未声明季包支持")
       }
-      return ["state": "startable", "minimum_duration_s": 0, "retry_after_s": 2, "source_id": "fixture-src", "size_bytes": 9000] as [String: Any]
+      if selectionPending {
+        selectionPending = false
+        return ["state": "unsupported", "reason": "live_selection", "retryable": true, "retry_after_s": 10] as [String: Any]
+      }
+      var status: [String: Any] = ["state": "startable", "minimum_duration_s": 0,
+        "retry_after_s": 2, "source_id": "fixture-src", "size_bytes": 9000]
+      status["completed_bytes"] = completedBytes
+      return status
     case ("POST", "plugin/TrialStream/open"):
       let value = try body(request)
       openLimits.append(value["duration_limit_s"] as? Int)

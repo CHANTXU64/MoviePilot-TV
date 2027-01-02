@@ -1877,10 +1877,11 @@ extension TrialStreamTests {
         let size_bytes: Int64
         let created_at: String
         let pack_episode: Int?
+        let history_id: Int?
       }
       let data = try Data(contentsOf: URL(fileURLWithPath: path))
       let sample = try JSONDecoder().decode(Sample.self, from: data)
-      let target = TrialStreamClient.Target(history_id: 1, subscription_id: 9, created_at: sample.created_at,
+      let target = TrialStreamClient.Target(history_id: sample.history_id ?? 1, subscription_id: 9, created_at: sample.created_at,
         media_source: "themoviedb", media_id: "123", season: 1, episode: sample.pack_episode ?? 1,
         episode_group: nil, downloader: "local", season_packs: sample.pack_episode == nil ? nil : true)
       let movie = Movie(name: "tail.mp4", offset: 2 << 20, length: 1 << 20, resumeMS: 12_000)
