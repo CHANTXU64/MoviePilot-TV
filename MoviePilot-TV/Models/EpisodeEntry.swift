@@ -210,13 +210,22 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     let accessibilityLabel: String
     private let percentage: Double?
     let stage: EpisodeTrialStage?
-    var canStream = false
+    let canStream: Bool
 
     init(label: String, percentage: Double?, stage: EpisodeTrialStage?, accessibilityLabel: String? = nil) {
       self.label = label
       self.accessibilityLabel = accessibilityLabel ?? label
       self.percentage = percentage.flatMap { $0.isFinite ? min(max($0, 0), 100) : nil }
       self.stage = stage
+      self.canStream = false
+    }
+
+    init(streaming progress: TrialIndicator) {
+      label = "边下边播"
+      accessibilityLabel = "可以边下边播，按下播放"
+      percentage = progress.percentage
+      stage = progress.stage
+      canStream = true
     }
 
     var fraction: Double? { percentage.map { $0 / 100 } }
@@ -228,7 +237,9 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
   var cardStatus: CardStatus? {
     if uncertainMatch?.match.requiresManualConfirmation == true { return .attention }
     if offersPlayback { return .playable }
-    if trial.isInProgress, let indicator = Self.trialIndicator(trial) { return .trialInProgress(indicator) }
+    if trial.isInProgress, let progress = Self.trialIndicator(trial) {
+      return .trialInProgress(earlyStream == nil ? progress : TrialIndicator(streaming: progress))
+    }
     if let stoppedEnding { return .trialStopped(stoppedEnding) }
     switch availability {
     case .cached(_, let checking): return checking ? .playable : .attention
@@ -240,17 +251,6 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
   static func trialIndicator(_ trial: EpisodeTrialSnapshot) -> TrialIndicator? {
     if trial.isStarting { return TrialIndicator(label: "正在发起试看", percentage: nil, stage: nil) }
     if trial.isCancelRequested { return TrialIndicator(label: "正在取消试看", percentage: nil, stage: nil) }
-    if trial.streamID != nil {
-      let percentage: Double? = switch trial.progress {
-      case .downloading(let value, _, _): value
-      case .waitingForOrganization, .organizing, .waitingForLibrary: 100
-      default: nil
-      }
-      var indicator = TrialIndicator(label: "边下边播", percentage: percentage, stage: trial.progress?.stage,
-        accessibilityLabel: "可以边下边播，按下播放")
-      indicator.canStream = true
-      return indicator
-    }
     switch trial.progress {
     case .searching: return TrialIndicator(label: "搜索资源中", percentage: nil, stage: .search)
     case .downloading(let progress, _, _):
@@ -298,9 +298,9 @@ nonisolated struct EpisodeEntry: Equatable, Sendable {
     return isPlayable || uncertainMatch?.match.acceptsCardPlayback == true
   }
 
+  /// 已有媒体库播放入口时优先用它。仅有待核实的缓存候选时保留本次试看的播放资格。
   private var earlyStream: UUID? {
-    guard trial.isInProgress, !trial.isStarting, !trial.isCancelRequested,
-      !canPlayFromCard, !offersPlayback, !hasCachedCandidate else { return nil }
+    guard trial.isInProgress, !trial.isStarting, !trial.isCancelRequested, !offersPlayback else { return nil }
     return trial.streamID
   }
 

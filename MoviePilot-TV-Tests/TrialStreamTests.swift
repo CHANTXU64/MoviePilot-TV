@@ -164,6 +164,26 @@ final class TrialStreamTests: XCTestCase {
     }
   }
 
+  func testTrialReaderProbesLastByteAtEOFWithoutRewinding() async throws {
+    let fixture = TrialFixture(Data(0...15), missing: 0..<0)
+    let server = try await PlaybackHTTPFixture.start(responseForRequest: fixture.respond)
+    defer { server.cancel() }
+    let reader = try reader(source(server, size: 16))
+    defer { reader.retire() }
+    let received = await Task.detached { Self.readToEnd(reader) }.value
+    XCTAssertEqual(received, fixture.data)
+    XCTAssertEqual(reader.nextTrialOffset, 15)
+    reader.useTrialFile { offset in fixture.data.dropFirst(Int(offset)) }
+    await Task.detached {
+      var byte: UInt8 = 0
+      XCTAssertEqual(reader.read(&byte, size: 1), 0)
+      XCTAssertEqual(reader.seek(offset: -2, whence: SEEK_END), 14)
+      XCTAssertEqual(Self.readToEnd(reader), Data([14, 15]))
+    }.value
+    reader.close()
+    XCTAssertNil(reader.nextTrialOffset)
+  }
+
   func testHandoffContinuesAtEachReadersExactOffset() async throws {
     let fixture = TrialFixture(Data(0...15), missing: 3..<16, reason: "gone")
     let server = try await PlaybackHTTPFixture.start(responseForRequest: fixture.respond)
@@ -1263,14 +1283,10 @@ extension TrialStreamTests {
     XCTAssertEqual(playback.state, .playing)
   }
 
-  func testRenewalDetectsMoveBeforeNextRangeAndKeepsPause() async throws {
-    let persistence = APIServicePersistenceSnapshot.capture()
-    defer { persistence.restore() }
-    let (_, data) = try XCTUnwrap(samples().first { $0.0.name == "head.mp4" })
-    let fixture = TrialFixture(data, missing: 0..<data.count)
+  private func renewalConflictServer(_ fixture: TrialFixture) async throws -> PlaybackHTTPFixture {
     let opens = OSAllocatedUnfairLock(initialState: 0)
     let slow = ProcessInfo.processInfo.environment["MPTV_TRIAL_SLOW_RENEWAL"] == "1"
-    let server = try await PlaybackHTTPFixture.start(responseForRequest: { request in
+    return try await PlaybackHTTPFixture.start(responseForRequest: { request in
       if request.hasPrefix("POST /prefix/api/v1/plugin/TrialStream/open "),
         opens.withLock({ $0 += 1; return $0 > 1 }) {
         return Data("HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
@@ -1280,6 +1296,72 @@ extension TrialStreamTests {
       }
       return fixture.respond(request)
     }, beforeClosing: { try? await Task.sleep(for: .milliseconds(100)) })
+  }
+
+  func testPausedReadAheadAtEOFHandsOffLastPieceAndResumes() async throws {
+    let persistence = APIServicePersistenceSnapshot.capture()
+    defer { persistence.restore() }
+    let original = UserDefaults.standard.object(forKey: "playbackTuning")
+    defer { UserDefaults.standard.set(original, forKey: "playbackTuning") }
+    PlaybackTuning(readAhead: .fiveMinutes).save()
+    let (_, data) = try XCTUnwrap(samples().first { $0.0.name == "head.mp4" })
+    let fixture = TrialFixture(data, missing: 0..<0)
+    let server = try await renewalConflictServer(fixture)
+    defer { server.cancel() }
+    let target = TrialStreamClient.Target(history_id: 8, subscription_id: 9, created_at: "2026-01-01 10:00:00",
+      media_source: "themoviedb", media_id: "1", season: 1, episode: 4, episode_group: nil, downloader: "fixture")
+    let session = try await openTransfer(port: XCTUnwrap(server.port?.rawValue), target: target,
+      source: "sample", size: Int64(data.count))
+    defer { session.cancel() }
+    let playback = TrialPlayback(stream: session.lease.stream)
+    let close = try presentTrial(playback)
+    defer { close() }
+    let player = playback.player
+    let deadline = ContinuousClock.now.advanced(by: .seconds(15))
+    while ContinuousClock.now < deadline, playback.state != .failed {
+      if playback.state == .playing, player.position > 1, player.nextTrialOffset == Int64(data.count - 1) { break }
+      try await Task.sleep(for: .milliseconds(100))
+    }
+    XCTAssertEqual(playback.state, .playing)
+    XCTAssertEqual(player.nextTrialOffset, Int64(data.count - 1))
+    XCTAssertNil(player.trialWait)
+    playback.setPaused(true)
+    let generation = player.generation
+    try await session.refresh(playback)
+    XCTAssertEqual(playback.relocation, .moving)
+    try await session.maintain(playback)
+    XCTAssertNil(player.trialRead)
+    // 第一次查询还在等整理记录。按正常轮询间隔等引擎发布暂停位置，再比较交接前后的时钟。
+    try await Task.sleep(for: .seconds(1))
+    XCTAssertEqual(player.status, .paused)
+    let position = player.position
+    XCTAssertGreaterThan(position, 0)
+    try await session.maintain(playback)
+    XCTAssertNotNil(player.trialRead)
+    let request = try XCTUnwrap(fixture.requests.first { $0.contains("/storage/download ") })
+    let piece = 1 << 20
+    let start = (data.count - 1) / piece * piece
+    XCTAssertTrue(request.lowercased().contains("range: bytes=\(start)-\(data.count - 1)\r\n"))
+    XCTAssertNil(playback.relocation)
+    XCTAssertTrue(playback.paused)
+    XCTAssertEqual(player.status, .paused)
+    XCTAssertEqual(player.position, position, accuracy: 0.3)
+    playback.setPaused(false)
+    let resume = ContinuousClock.now.advanced(by: .seconds(5))
+    while player.position < position + 1, ContinuousClock.now < resume {
+      try await Task.sleep(for: .milliseconds(100))
+    }
+    XCTAssertGreaterThanOrEqual(player.position, position + 1)
+    XCTAssertEqual(player.generation, generation)
+    XCTAssertEqual(playback.budget.count, 0)
+  }
+
+  func testRenewalDetectsMoveBeforeNextRangeAndKeepsPause() async throws {
+    let persistence = APIServicePersistenceSnapshot.capture()
+    defer { persistence.restore() }
+    let (_, data) = try XCTUnwrap(samples().first { $0.0.name == "head.mp4" })
+    let fixture = TrialFixture(data, missing: 0..<data.count)
+    let server = try await renewalConflictServer(fixture)
     defer { server.cancel() }
     let target = TrialStreamClient.Target(history_id: 8, subscription_id: 9, created_at: "2026-01-01 10:00:00",
       media_source: "themoviedb", media_id: "1", season: 1, episode: 4, episode_group: nil, downloader: "fixture")

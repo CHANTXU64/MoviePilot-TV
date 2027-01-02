@@ -297,9 +297,10 @@ nonisolated final class ProtectedVideoReader: NSObject, IOReader, URLSessionData
 
   private var waiting: TrialWait?
   var trialWait: TrialWait? { condition.withLock { waiting } }
+  /// 整理接续用的校验位置。预读到末尾时仍可核对最后一片，实际读取游标保持在 EOF。
   var nextTrialOffset: Int64? {
     condition.withLock {
-      guard !closed, let size = source.trialLength, position < size else { return nil }
+      guard !closed, source.headers != nil, let size = source.trialLength, size > 0, position <= size else { return nil }
       return min(position + Int64(buffer.count), size - 1)
     }
   }

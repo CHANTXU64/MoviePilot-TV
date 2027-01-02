@@ -40,19 +40,53 @@ final class EpisodeEntryTests: XCTestCase {
     XCTAssertEqual(entry(.notOnServer, trial: snapshot).primaryAction, .openPanel)
   }
 
+  func testCachedLibraryCandidateKeepsCurrentTrialOfferUntilLibraryPlaybackIsConfirmed() {
+    var snapshot = trial(.downloading(progress: 42), followingDownload: true)
+    let id = UUID()
+    snapshot.streamID = id
+    for checking in [true, false] {
+      let candidate = EpisodeAvailability.cached(server: "客厅", checking: checking)
+      let item = entry(candidate, trial: snapshot)
+      guard case .trialInProgress(let indicator) = item.cardStatus else { return XCTFail("应显示试看进度") }
+      XCTAssertTrue(indicator.canStream)
+      XCTAssertEqual(indicator.fraction, 0.42)
+      XCTAssertEqual(item.accessibilityStatus, "试看中，可以边下边播，按下播放，42%")
+      XCTAssertEqual(item.primaryAction, .stream(id))
+      XCTAssertEqual(item.playPauseAction, .stream(id))
+      XCTAssertEqual(item.panel.buttons, [.stream(id)])
+
+      var expired = snapshot
+      expired.streamID = nil
+      let waiting = entry(candidate, trial: expired)
+      XCTAssertEqual(waiting.accessibilityStatus, "试看中，下载中，42%")
+      XCTAssertEqual(waiting.primaryAction, .openPanel)
+      XCTAssertEqual(waiting.playPauseAction, .openPanel)
+      XCTAssertTrue(waiting.panel.buttons.isEmpty)
+    }
+    let confirmed = entry(.playable(server: "客厅"), trial: snapshot)
+    XCTAssertEqual(confirmed.cardStatus, .playable)
+    XCTAssertEqual(confirmed.primaryAction, .play)
+    XCTAssertEqual(confirmed.playPauseAction, .play)
+    XCTAssertEqual(confirmed.panel.buttons, [.play])
+  }
+
   func testReadyRingKeepsDownloadFractionAndFillsDuringOrganization() {
+    func indicator(_ snapshot: EpisodeTrialSnapshot) -> EpisodeEntry.TrialIndicator? {
+      guard case .trialInProgress(let progress) = entry(.notOnServer, trial: snapshot).cardStatus else { return nil }
+      return progress
+    }
     for progress in [EpisodeTrialProgress.waitingForOrganization, .organizing, .waitingForLibrary] {
       var snapshot = trial(progress, followingDownload: true)
-      XCTAssertEqual(EpisodeEntry.trialIndicator(snapshot)?.fraction, 1)
-      XCTAssertFalse(EpisodeEntry.trialIndicator(snapshot)?.canStream == true)
+      XCTAssertEqual(indicator(snapshot)?.fraction, 1)
+      XCTAssertEqual(indicator(snapshot)?.canStream, false)
       snapshot.streamID = UUID()
-      XCTAssertEqual(EpisodeEntry.trialIndicator(snapshot)?.fraction, 1)
-      XCTAssertTrue(EpisodeEntry.trialIndicator(snapshot)?.canStream == true)
+      XCTAssertEqual(indicator(snapshot)?.fraction, 1)
+      XCTAssertEqual(indicator(snapshot)?.canStream, true)
     }
     var active = trial(.downloading(progress: 32, remainingSeconds: 800, speed: "2 MB/s"))
     active.streamID = UUID()
-    XCTAssertEqual(EpisodeEntry.trialIndicator(active)?.fraction, 0.32)
-    XCTAssertEqual(EpisodeEntry.trialIndicator(active)?.label, "边下边播")
+    XCTAssertEqual(indicator(active)?.fraction, 0.32)
+    XCTAssertEqual(indicator(active)?.label, "边下边播")
   }
 
   func testPlayableEpisodePlaysOnSelectAndOffersPlayInThePanel() {
