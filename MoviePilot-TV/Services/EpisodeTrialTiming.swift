@@ -4,6 +4,7 @@ import UIKit
 /// 只测本次前台主动发起的试看。阶段取 TV 首次观察时间，不能据此推断下载器的精确完成时间。
 @MainActor
 final class EpisodeTrialTiming {
+  nonisolated deinit {}
   enum Step: String {
     case start, authorized, libraryLookup, historyLookup, duplicateCheck
     case created, rulesReady, searchSubmitted, newReceipt, existingReceipt

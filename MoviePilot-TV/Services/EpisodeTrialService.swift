@@ -108,6 +108,7 @@ final class EpisodeTrialService: ObservableObject {
   private var episodeMinutes: [String: Int] = [:]
   // 插件超过 20 秒没有采样会重新观察。给状态请求和打开留出余量，短暂切换卡片和面板时复用入口。
   private final class CheckedStreamOffer {
+    nonisolated deinit {}
     let offer: TrialStreamClient.Offer
     var checkedAt: Date
 

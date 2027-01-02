@@ -3,6 +3,7 @@ import Foundation
 /// 只保留当前会话可用的资格和临时片源，不把播放票据写入下载回执。
 @MainActor
 final class TrialStreamClient {
+  nonisolated deinit {}
   static let unavailableMessage = "暂时无法边下边播，仍会继续跟踪入库"
 
   enum Route: String {
@@ -418,6 +419,7 @@ final class TrialStreamClient {
 /// 主读取的 401 和提前续期共享一项任务，重载或退出时不允许旧回调替换新票。
 @MainActor
 final class TrialTicketSession {
+  nonisolated deinit {}
   private let api: APIService
   private let offer: TrialStreamClient.Offer
   private(set) var lease: TrialStreamClient.Lease

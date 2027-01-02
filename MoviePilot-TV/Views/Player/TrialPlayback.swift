@@ -5,6 +5,7 @@ import SwiftUI
 @MainActor
 @Observable
 final class TrialPlayback {
+  nonisolated deinit {}
   enum State: Equatable {
     case opening, playing, waiting, verifying, ended, failed
   }
