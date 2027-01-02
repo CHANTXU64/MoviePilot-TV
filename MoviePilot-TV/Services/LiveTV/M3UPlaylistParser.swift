@@ -26,10 +26,18 @@ nonisolated enum M3UPlaylistParser {
         let values = attributes(in: rest).values
         replayDefaults = values.filter { $0.key.hasPrefix("catchup") }
         let addresses = ["x-tvg-url", "url-tvg", "tvg-url"].compactMap { values[$0] }.first ?? ""
-        guideURLs += addresses.split(separator: ",").compactMap { LiveTVPlaylistAddress.url(from: String($0)) }
+        guideURLs += addresses.split(separator: ",").compactMap { address in
+          guard let value = nonEmpty(String(address)) else { return nil }
+          // 旧列表有省略协议的「主机/路径」写法，独立文件名和相对路径按列表地址解析。
+          if value.firstMatch(of: #/^(?:[a-zA-Z0-9-]+\.)+[a-zA-Z0-9-]+(?::\d+)?\//#) != nil
+            || value.firstMatch(of: #/^[a-zA-Z0-9-]+:\d+\//#) != nil {
+            return LiveTVPlaylistAddress.url(from: value)
+          }
+          return resourceURL(value, baseURL: baseURL)
+        }
       } else if let rest = line.removingTag("#EXTINF:") {
         let (values, name) = attributes(in: rest)
-        entry = Entry(values: values, name: name)
+        entry = Entry(values: values, name: name, baseURL: baseURL)
         entry?.replay = LiveTVReplay(attributes: replayDefaults.merging(values) { _, own in own })
       } else if let rest = line.removingTag("#EXTGRP:") {
         if entry?.group == nil { entry?.group = nonEmpty(String(rest)) }
@@ -44,9 +52,12 @@ nonisolated enum M3UPlaylistParser {
         if current.group?.contains("更新时间") == true,
           name.wholeMatch(of: #/\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(:\d{2})?/#) != nil { continue }
         stream.replay = current.replay
-        let id = "\(current.group ?? "")\u{1F}\(LiveTVNameMatching.keys(for: name).exact)"
+        let key = LiveTVNameMatching.keys(for: name).exact
+        let id = "\(current.group ?? "")\u{1F}\(key.isEmpty ? name : key)"
         if let position = positions[id] {
-          if !channels[position].streams.contains(where: { $0.url == stream.url }) {
+          if !channels[position].streams.contains(where: {
+            $0.url == stream.url && $0.headers == stream.headers && $0.replay == stream.replay
+          }) {
             channels[position].streams.append(stream)
           }
         } else {
@@ -61,6 +72,11 @@ nonisolated enum M3UPlaylistParser {
     return LiveTVPlaylist(channels: channels, guideURLs: guideURLs)
   }
 
+  private static func resourceURL(_ text: String, baseURL: URL) -> URL? {
+    guard let value = nonEmpty(text), let url = URL(string: value, relativeTo: baseURL)?.absoluteURL else { return nil }
+    return MediaServerBaseURL.httpURL(url.absoluteString)
+  }
+
   private struct Entry {
     var name: String?
     var group: String?
@@ -70,12 +86,12 @@ nonisolated enum M3UPlaylistParser {
     var headers: [String: String] = [:]
     var replay: LiveTVReplay?
 
-    init(values: [String: String], name: String) {
+    init(values: [String: String], name: String, baseURL: URL) {
       guideID = values["tvg-id"].flatMap(nonEmpty)
       guideName = values["tvg-name"].flatMap(nonEmpty)
       self.name = nonEmpty(name) ?? guideName
       group = values["group-title"].flatMap(nonEmpty)
-      logo = values["tvg-logo"].flatMap(nonEmpty).flatMap { URL(string: $0) }
+      logo = values["tvg-logo"].flatMap { resourceURL($0, baseURL: baseURL) }
       for key in ["http-user-agent", "http-referrer"] {
         if let value = values[key] { setHeader(key, value) }
       }
@@ -118,7 +134,13 @@ nonisolated enum M3UPlaylistParser {
     var label: String?
     if let dollar = address.lastIndex(of: "$") {
       let suffix = address[address.index(after: dollar)...]
-      if !suffix.isEmpty, !suffix.contains(where: { "/?&=".contains($0) }) {
+      // $ 也是合法 URL 字符。只有中文线路名或明确跟在媒体文件名后面的标记才拆出。
+      let prefix = address[..<dollar]
+      let followsFile = !prefix.contains("?") && !prefix.contains("#")
+        && [".m3u8", ".ts", ".mp4", ".flv"].contains(where: prefix.lowercased().hasSuffix)
+      if !suffix.isEmpty, !suffix.contains(where: { "/?&=.#%".contains($0) }),
+        followsFile || suffix.unicodeScalars.contains(where: { $0.properties.isIdeographic })
+      {
         label = String(suffix)
         address = String(address[..<dollar])
       }

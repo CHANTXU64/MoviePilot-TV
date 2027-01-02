@@ -94,7 +94,7 @@ nonisolated struct LiveTVRecording: Hashable, Identifiable, Sendable {
 
   /// 服务器上的编号。没录完的是预约的编号，录好的是文件的编号。
   let id: String
-  let status: Status
+  var status: Status
   let title: String
   let subtitle: String?
   let overview: String?
@@ -109,6 +109,12 @@ nonisolated struct LiveTVRecording: Hashable, Identifiable, Sendable {
   /// 节目原定的起止时间。`start`、`end` 会按服务器的设置提前和推迟。
   var programStart: Date? = nil
   var programEnd: Date? = nil
+
+  func matchesTarget(_ other: Self) -> Bool {
+    id == other.id && status == other.status && channelID == other.channelID && title == other.title
+      && start == other.start && end == other.end && programID == other.programID
+      && programStart == other.programStart && programEnd == other.programEnd
+  }
 
   /// 正在录或等着录这个节目。
   func covers(_ program: LiveTVProgram, on channel: LiveTVChannel) -> Bool {

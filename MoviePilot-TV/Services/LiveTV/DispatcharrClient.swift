@@ -84,10 +84,12 @@ struct DispatcharrClient {
 /// 数组里坏掉的单条丢掉，不影响其他的。
 nonisolated struct DispatcharrList<Element: Decodable & Sendable>: Decodable, Sendable {
   let items: [Element]
+  let isComplete: Bool
 
   init(from decoder: Decoder) throws {
     let entries = try decoder.singleValueContainer().decode([LossyDecodable<Element>].self)
     items = try LossyDecodable<Element>.validValues(entries)
+    isComplete = items.count == entries.count
   }
 }
 

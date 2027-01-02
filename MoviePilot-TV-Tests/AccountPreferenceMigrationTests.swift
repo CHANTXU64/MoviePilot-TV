@@ -313,6 +313,16 @@ final class AccountPreferenceMigrationTests: XCTestCase {
     func progress(_ id: String, _ seconds: Double, completed: Bool = false) -> WatchProgress {
       WatchProgress(itemID: id, completed: completed, positionSeconds: seconds, durationSeconds: 2000, playedAt: Date())
     }
+    let live = LocalWatchPositions(account: account, server: dvr.server, storage: .liveTVRecordingPositions)
+    let previous = Dictionary(uniqueKeysWithValues: (1...LocalWatchPositions.maximumPositions).map {
+      (String($0), LocalWatchPositions.Position(seconds: 600, duration: 2000, updatedAt: Date(timeIntervalSince1970: Double($0))))
+    })
+    XCTAssertTrue(account.save([live.server: previous], for: .liveTVRecordingPositions))
+    XCTAssertTrue(live.record(progress("new", 450)))
+    XCTAssertEqual(live.all.count, LocalWatchPositions.maximumPositions)
+    XCTAssertNil(live.all["1"])
+    XCTAssertEqual(live.all["new"]?.seconds, 450)
+    XCTAssertEqual(dvr.all["12"]?.seconds, 200)
     XCTAssertTrue(dvr.record(progress("13", 300)))
     XCTAssertTrue(other.record(progress("13", 220)))
     XCTAssertFalse(dvr.record(progress("13", .nan)))

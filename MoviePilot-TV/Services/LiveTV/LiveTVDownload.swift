@@ -59,8 +59,8 @@ nonisolated enum LiveTVDownload {
   /// 节目单常压缩成 `.gz`；是压缩文件就解开，不是就原样返回。
   static func unpackingIfNeeded(_ file: URL) throws -> URL {
     let input = try FileHandle(forReadingFrom: file)
+    defer { try? input.close() }
     let compressed = try input.read(upToCount: 2) == Data([0x1F, 0x8B])
-    try input.close()
     guard compressed else { return file }
     let destination = file.appendingPathExtension("xml")
     FileManager.default.createFile(atPath: destination.path(percentEncoded: false), contents: nil)
@@ -104,6 +104,7 @@ nonisolated enum LiveTVDownload {
     private var continuation: CheckedContinuation<Void, Error>?
     private let lock = NSLock()
     private var pending: URLSessionDataTask?
+    private var cancelled = false
     private var received = 0
     private var failure: LiveTVSourceError?
 
@@ -115,11 +116,20 @@ nonisolated enum LiveTVDownload {
     /// 在任务启动之前交出续体，之后只有回调队列碰它。
     func start(_ task: URLSessionDataTask, _ continuation: CheckedContinuation<Void, Error>) {
       self.continuation = continuation
-      lock.withLock { pending = task }
-      if Task.isCancelled { task.cancel() } else { task.resume() }
+      let shouldCancel = lock.withLock {
+        pending = task
+        return cancelled
+      }
+      if shouldCancel { task.cancel() } else { task.resume() }
     }
 
-    func cancel() { lock.withLock { pending }?.cancel() }
+    func cancel() {
+      let task = lock.withLock {
+        cancelled = true
+        return pending
+      }
+      task?.cancel()
+    }
 
     func urlSession(
       _ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,

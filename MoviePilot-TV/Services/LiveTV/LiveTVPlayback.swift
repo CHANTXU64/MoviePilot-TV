@@ -46,7 +46,8 @@ protocol LiveTVPlayback: AnyObject {
 /// 用 AetherEngine 播直播。m3u8 由引擎按内容认出来并走直播读取，不用自己区分地址。
 @MainActor
 final class LiveTVEnginePlayback: LiveTVPlayback {
-  nonisolated deinit {}
+  private var registeredSecrets: [String] = []
+  nonisolated deinit { PlaybackEngineLog.unregister(registeredSecrets) }
 
   var onEvent: ((LiveTVPlaybackEvent) -> Void)?
   let engine = AetherEngine()
@@ -147,11 +148,17 @@ final class LiveTVEnginePlayback: LiveTVPlayback {
     loadTask?.cancel()
     // 新频道接上之前引擎还留着旧的，不先暂停会一直有声音。
     engine.pause()
+    // 等待下一次开流时旧条目仍在引擎里，日志继续遮盖它的地址和凭据。
     engine.prepareForItemReplacement()
   }
 
   func load(_ lease: LiveTVLease, audioTrackID: Int?) {
     clear()
+    // IPTV 账号和口令也可能是路径的一部分。
+    let previous = registeredSecrets
+    registeredSecrets = PlaybackEngineLog.register(
+      secretsIn: PlaybackPayload(media: .url(lease.url), headers: lease.headers), routeKind: .mediaServer, redactPath: true)
+    PlaybackEngineLog.unregister(previous)
     // 一些频道提供的是完整的 MP4 文件，索引可能在文件尾，必须允许播放器做 Range 定位。
     let isLive = lease.url.pathExtension.lowercased() != "mp4"
     var options = LoadOptions(
@@ -201,5 +208,7 @@ final class LiveTVEnginePlayback: LiveTVPlayback {
     loadTask?.cancel()
     loadTask = nil
     engine.stop()
+    PlaybackEngineLog.unregister(registeredSecrets)
+    registeredSecrets = []
   }
 }

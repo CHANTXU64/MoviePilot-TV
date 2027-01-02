@@ -74,8 +74,13 @@ final class AccountEmbyLiveTVAccess: EmbyLiveTVAccess {
 }
 
 @MainActor
-struct EmbyLiveTVProvider: LiveTVProvider {
+final class EmbyLiveTVProvider: LiveTVProvider {
+  nonisolated deinit {}
+
   let access: any EmbyLiveTVAccess
+  private var returning: SharedAttempt<Void>?
+
+  init(access: any EmbyLiveTVAccess) { self.access = access }
 
   var isAccountBound: Bool { true }
   var recorder: (any LiveTVRecorder)? { EmbyLiveTVRecorder(access: access) }
@@ -154,21 +159,31 @@ struct EmbyLiveTVProvider: LiveTVProvider {
 
     if source.requiresOpening == true, source.liveStreamID == nil {
       guard let token = source.openToken else { throw Self.unplayable }
+      try await waitForPreviousTuner()
       try Task.checkCancellation()
+      try connection.validateForReading()
       // 中途取消会丢掉服务器给的编号，调谐器就一直占着。等它打开，再马上归还。
-      let opening = Task {
+      let opening = SharedAttempt<EmbyLiveTVSource> { _ in
         try await EmbyServerConnection.perform(.openLiveTV, on: connection.serverName) {
           try await client.openLiveStream(
             channelID: channel.id, userID: connection.userID, openToken: token, playSessionID: info.playSessionID)
         }
       }
-      source = try await opening.value
+      do {
+        source = try await opening.value()
+      } catch is CancellationError {
+        // 退出或换台立即结束原调用。迟到的编号仍由原连接归还。
+        returning = SharedAttempt<Void> { _ in
+          if let opened = try? await opening.value(), let id = opened.liveStreamID?.nilIfBlank {
+            await Self.release(id, using: client)
+          }
+        }
+        throw CancellationError()
+      }
     }
 
     let close: (@Sendable () async -> Void)? = source.liveStreamID?.nilIfBlank.map { id in
-      { @Sendable in
-        do { try await client.closeLiveStream(id: id) } catch { Logger.warning("[直播] Emby 频道没有归还：\(error)") }
-      }
+      { @Sendable in await Self.release(id, using: client) }
     }
     do {
       try Task.checkCancellation()
@@ -189,6 +204,25 @@ struct EmbyLiveTVProvider: LiveTVProvider {
     }
   }
 
+  /// 优先腾出上一台的调谐器。只在下一台也需要调谐器时短暂等待，超时不取消后台归还。
+  private func waitForPreviousTuner() async throws {
+    guard let returning else { return }
+    if returning.completion.result == nil {
+      try await withThrowingTaskGroup(of: Void.self) { group in
+        group.addTask { try await returning.value() }
+        group.addTask { try await Task.sleep(for: .seconds(2)) }
+        defer { group.cancelAll() }
+        _ = try await group.next()
+      }
+    }
+    if self.returning === returning { self.returning = nil }
+  }
+
+  private static func release(_ id: String, using client: EmbyClient) async {
+    do { try await client.closeLiveStream(id: id) }
+    catch { Logger.warning("[直播] Emby 频道没有归还：\(PlaybackLog.redacted(String(describing: error)))") }
+  }
+
   private static let unplayable = LiveTVSourceError.server("Emby 没有提供能直接播放的地址")
 }
 
@@ -198,11 +232,17 @@ struct EmbyLiveTVProvider: LiveTVProvider {
 struct EmbyLiveTVRecorder: LiveTVRecorder {
   let access: any EmbyLiveTVAccess
 
+  // 与播放使用同一 Emby 用户，包括未绑定时的回退用户。管理权限由该用户的直播策略决定。
+  static func canManage(_ connection: EmbyServerConnection, _ permissions: EmbyLiveTVPermissions) -> Bool {
+    connection.usesUserData && permissions.canRecord
+  }
+
   func recordings() async throws -> [LiveTVRecording] {
     try await access.read(.readLiveTV) { connection in
       let permissions = try await connection.client.liveTVPermissions(userID: connection.userID)
       guard permissions.canWatch else { throw LiveTVSourceError.server("当前 Emby 用户没有观看直播的权限") }
-      let timers = permissions.canRecord ? try await connection.client.liveTVItems("Timers") : []
+      let canManage = Self.canManage(connection, permissions)
+      let timers = canManage ? try await connection.client.liveTVItems("Timers") : []
       let files = try await connection.client.liveTVItems(
         "Recordings",
         query: [
@@ -221,13 +261,9 @@ struct EmbyLiveTVRecorder: LiveTVRecorder {
           }
         } catch EmbyClientError.http(404) {
           // 不支持用户视图的服务器只使用直播接口。
-        } catch {
-          try Task.checkCancellation()
-          guard !result.isEmpty else { throw error }
-          Logger.warning("[直播] Emby 暂时无法读取录像媒体库")
         }
       } else {
-        result += finished.map { Self.recording($0, status: .completed, canDelete: permissions.canRecord) }
+        result += finished.map { Self.recording($0, status: .completed, canDelete: canManage) }
       }
       return result
     }
@@ -255,11 +291,15 @@ struct EmbyLiveTVRecorder: LiveTVRecorder {
   }
 
   func seriesRules() async throws -> [LiveTVSeriesRule] {
-    let rules: [EmbyLiveTVItem] = try await access.read(.readLiveTV) { connection in
-      guard try await connection.client.liveTVPermissions(userID: connection.userID).canRecord else { return [] }
-      return try await connection.client.liveTVItems("SeriesTimers")
+    try await access.read(.readLiveTV) { connection in
+      let permissions = try await connection.client.liveTVPermissions(userID: connection.userID)
+      guard Self.canManage(connection, permissions) else { return [] }
+      return try await Self.rules(on: connection)
     }
-    return rules.map { item in
+  }
+
+  private static func rules(on connection: EmbyServerConnection) async throws -> [LiveTVSeriesRule] {
+    try await connection.client.liveTVItems("SeriesTimers").map { item in
       LiveTVSeriesRule(
         id: item.id, title: item.name ?? "",
         channelID: item.recordsAnyChannel == true || (item.channelIDs?.count ?? 0) > 1
@@ -282,8 +322,13 @@ struct EmbyLiveTVRecorder: LiveTVRecorder {
 
   func recordSeries(_ program: LiveTVProgram, on channel: LiveTVChannel) async throws {
     let title = LiveTVSeriesTitle.name(in: program.title)
-    if try await seriesRules().contains(where: { $0.title == title && $0.channelID == channel.id }) { return }
-    try await change(preparing: { try await Self.defaults(for: program, on: channel, $0) }) { connection, defaults in
+    try await change(preparing: { connection -> [String: JSONValue]? in
+      if try await Self.rules(on: connection).contains(where: { $0.title == title && $0.channelID == channel.id }) {
+        return nil
+      }
+      return try await Self.defaults(for: program, on: channel, connection)
+    }) { connection, defaults in
+      guard let defaults else { return }
       let rule: [String: JSONValue] = [
         "Name": .string(title), "TimerType": .string("Keyword"),
         "Keywords": .array([.object(["KeywordType": .string("Name"), "Keyword": .string(title)])]),
@@ -310,7 +355,15 @@ struct EmbyLiveTVRecorder: LiveTVRecorder {
   }
 
   func cancel(_ recording: LiveTVRecording) async throws {
-    try await remove { try await $0.deleteTimer(id: recording.id, series: false) }
+    try await remove(check: { connection in
+      let timers = try await connection.client.liveTVItems("Timers")
+      guard let item = timers.first(where: { $0.id == recording.id }) else { return false }
+      guard let status = Self.status(ofTimer: item.status),
+        Self.recording(item, status: status).matchesTarget(recording),
+        status != .scheduled || (recording.start ?? .distantPast).timeIntervalSinceNow > 5
+      else { throw LiveTVSourceError.recordingChanged }
+      return true
+    }) { try await $0.deleteTimer(id: recording.id, series: false) }
   }
 
   func delete(_ recording: LiveTVRecording) async throws {
@@ -321,7 +374,11 @@ struct EmbyLiveTVRecorder: LiveTVRecorder {
   }
 
   func cancelSeries(_ rule: LiveTVSeriesRule) async throws {
-    try await remove { try await $0.deleteTimer(id: rule.id, series: true) }
+    try await remove(check: { connection in
+      guard let current = try await Self.rules(on: connection).first(where: { $0.id == rule.id }) else { return false }
+      guard current == rule else { throw LiveTVSourceError.recordingChanged }
+      return true
+    }) { try await $0.deleteTimer(id: rule.id, series: true) }
   }
 
   private static func defaults(
@@ -336,8 +393,12 @@ struct EmbyLiveTVRecorder: LiveTVRecorder {
   }
 
   /// 已经不在了也算删掉。
-  private func remove(_ body: (EmbyClient) async throws -> Void) async throws {
-    try await change(preparing: { _ in }) { connection, _ in
+  private func remove(
+    check: (EmbyServerConnection) async throws -> Bool = { _ in true },
+    _ body: (EmbyClient) async throws -> Void
+  ) async throws {
+    try await change(preparing: check) { connection, exists in
+      guard exists else { return }
       do { try await body(connection.client) } catch EmbyClientError.http(404) {}
     }
   }
@@ -348,7 +409,8 @@ struct EmbyLiveTVRecorder: LiveTVRecorder {
     _ body: (EmbyServerConnection, T) async throws -> Void
   ) async throws {
     let (connection, prepared) = try await access.read(.changeRecording) { connection in
-      guard try await connection.client.liveTVPermissions(userID: connection.userID).canRecord else {
+      let permissions = try await connection.client.liveTVPermissions(userID: connection.userID)
+      guard Self.canManage(connection, permissions) else {
         throw LiveTVSourceError.server("当前 Emby 用户没有管理录制的权限")
       }
       return (connection, try await prepare(connection))

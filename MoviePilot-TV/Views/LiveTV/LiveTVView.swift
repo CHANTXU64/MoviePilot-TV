@@ -77,6 +77,11 @@ private struct LiveTVGuidePage: View {
   private var isActive: Bool { isSelected && scenePhase == .active && player == nil }
   private var isShowing: Bool { isActive && page == nil }
 
+  private var visibleRecordingError: String? {
+    guard isActive, details == nil, channelAfterDetails == nil else { return nil }
+    return store.recordings?.changeError
+  }
+
   private struct RecordingsLoad: Equatable {
     let isShowing: Bool
     let recordings: ObjectIdentifier?
@@ -101,9 +106,8 @@ private struct LiveTVGuidePage: View {
         try? await Task.sleep(for: .seconds(600))
       }
     }
-    .onChange(of: store.recordings?.changeError) { _, message in
-      // 详情和播放界面开着时由它们自己提示，这里的提示会被挡住。
-      guard details == nil, player == nil, let message else { return }
+    .onChange(of: visibleRecordingError, initial: true) { _, message in
+      guard let message else { return }
       notifications.show(message: message, type: .error)
       store.recordings?.changeError = nil
     }

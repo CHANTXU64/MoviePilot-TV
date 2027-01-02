@@ -47,7 +47,6 @@ struct LocalWatchPositions {
   /// 按账号限制所有来源的未完成记录，避免失效分区留下无界书签。
   static let maximumPositions = 512
   private func save(_ library: Library, newestKey: String) -> Bool {
-    guard storage == .localWatchPositions else { return account.save(library, for: storage) }
     let count = library.values.reduce(0) { $0 + $1.count }
     var kept = library
     if count > Self.maximumPositions {

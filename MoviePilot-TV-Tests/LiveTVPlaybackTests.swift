@@ -291,14 +291,14 @@ final class LiveTVPlaybackTests: XCTestCase {
   }
 
   func testFailedRefreshKeepsChannelsAndRemovalClearsEverything() async throws {
-    nonisolated(unsafe) var fails = false
+    let fails = OSAllocatedUnfairLock(initialState: false)
     let store = store(playlist: { _ in
-      if fails { throw LiveTVSourceError.unreachable }
+      if fails.withLock({ $0 }) { throw LiveTVSourceError.unreachable }
       return LiveTVPlaylist(channels: Self.lineup, guideURLs: [])
     })
     _ = try await store.connect(source)
     await store.refresh()
-    fails = true
+    fails.withLock { $0 = true }
     await store.refresh()
     XCTAssertEqual(store.channels.count, 4)
     XCTAssertEqual(store.playlistError, LiveTVSourceError.unreachable.message)
@@ -543,6 +543,13 @@ final class LiveTVPlaybackTests: XCTestCase {
     changed.anchorToLastWatched()
     XCTAssertNil(changed.anchorChannelID)
     XCTAssertEqual(changed.category, .favorites)
+
+    let unreadable = Data("corrupt".utf8)
+    for key in keys { XCTAssertTrue(service.accountData.setData(unreadable, for: key)) }
+    let damaged = guide()
+    damaged.favorites.toggle(Self.lineup[0])
+    damaged.favorites.recordWatched(Self.lineup[0])
+    for key in keys { XCTAssertEqual(try service.accountData.readData(for: key), unreadable) }
   }
 
   // MARK: 播放
@@ -553,7 +560,9 @@ final class LiveTVPlaybackTests: XCTestCase {
     let exits: () -> Int
   }
 
-  private func player(channel index: Int = 0, category: LiveTVCategory = .all) async throws -> Player {
+  private func player(
+    channel index: Int = 0, category: LiveTVCategory = .all, controlsDuration: Duration = .milliseconds(80)
+  ) async throws -> Player {
     let store = store()
     _ = try await store.connect(source)
     let guide = LiveGuideModel(store: store, favorites: LiveTVFavorites(apiService: manager.current))
@@ -562,7 +571,7 @@ final class LiveTVPlaybackTests: XCTestCase {
     var timing = LiveTVPlayerModel.Timing()
     timing.zapSettle = .milliseconds(80)
     timing.bannerDuration = .milliseconds(80)
-    timing.controlsDuration = .milliseconds(80)
+    timing.controlsDuration = controlsDuration
     timing.hintDuration = .milliseconds(80)
     timing.audioOnly = .milliseconds(80)
     timing.startup = .milliseconds(300)
@@ -575,6 +584,103 @@ final class LiveTVPlaybackTests: XCTestCase {
     model.start()
     await wait("开始播放") { !playback.loads.isEmpty }
     return Player(model: model, playback: playback, exits: { exits })
+  }
+
+  func testLiveEngineHidesCredentialsUntilStopped() throws {
+    let playback = LiveTVEnginePlayback()
+    let url = try XCTUnwrap(URL(string: "https://source.test/live/customer_123/password_456/1?sign=secret_789"))
+    playback.load(LiveTVLease(url: url, headers: ["Cookie": "key=livecookie_456"]), audioTrackID: nil)
+    let line = "\(url) secret_789 livecookie_456"
+    let message = PlaybackEngineLog.redacted(line)
+    for value in ["source.test", "password_456", "secret_789", "livecookie_456"] {
+      XCTAssertFalse(message.contains(value))
+    }
+    playback.clear()
+    let between = PlaybackEngineLog.redacted(line)
+    for value in ["source.test", "password_456", "secret_789", "livecookie_456"] {
+      XCTAssertFalse(between.contains(value), "等待下一个频道时旧流仍可能写日志")
+    }
+    let next = try XCTUnwrap(URL(string: "https://source.test/live/next/path/2?sign=next_secret"))
+    playback.load(LiveTVLease(url: next, headers: ["Cookie": "key=livecookie_456"]), audioTrackID: nil)
+    let replacement = PlaybackEngineLog.redacted("\(next) livecookie_456")
+    for value in ["source.test", "next_secret", "livecookie_456"] { XCTAssertFalse(replacement.contains(value)) }
+    XCTAssertEqual(PlaybackEngineLog.redacted("secret_789"), "secret_789")
+    playback.stop()
+    XCTAssertEqual(PlaybackEngineLog.redacted("livecookie_456"), "livecookie_456")
+    XCTAssertEqual(PlaybackEngineLog.redacted("next_secret"), "next_secret")
+  }
+
+  func testChannelPanelFocusFromVideoAndControls() async throws {
+    for row in [3, 42] { try await checkPanelFocus(row: row) }
+  }
+
+  private func checkPanelFocus(row: Int) async throws {
+    let lineup = (0..<64).map { Self.channel("频道 \($0)") }
+    let store = store(playlist: { _ in LiveTVPlaylist(channels: lineup, guideURLs: []) })
+    _ = try await store.connect(source)
+    let guide = LiveGuideModel(store: store, favorites: LiveTVFavorites(apiService: manager.current))
+    let playback = FakeLivePlayback()
+    let model = LiveTVPlayerModel(guide: guide, channel: lineup[row], playback: playback, onExit: {})
+    model.start()
+    await wait("开始播放") { !playback.loads.isEmpty }
+    playback.onEvent?(.ready)
+    model.show(.none)
+    let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+    let previous = scene.keyWindow
+    let window = CardFocusWindow(windowScene: scene)
+    let controller = LiveTVPlayerController(model: model, emphasizesFocus: true)
+    let host = UIViewController()
+    window.rootViewController = host
+    window.makeKeyAndVisible()
+    try await Task.sleep(for: .milliseconds(80))
+    controller.modalPresentationStyle = .fullScreen
+    await withCheckedContinuation { done in
+      host.present(controller, animated: false) { done.resume() }
+    }
+    defer {
+      model.close()
+      window.isHidden = true
+      window.rootViewController = nil
+      previous?.makeKeyAndVisible()
+    }
+    let focus = try XCTUnwrap(UIFocusSystem.focusSystem(for: window))
+    func list(in view: UIView) -> UIScrollView? {
+      if let scroll = view as? UIScrollView, scroll.contentSize.height > 3000 { return scroll }
+      for child in view.subviews { if let result = list(in: child) { return result } }
+      return nil
+    }
+    func channelRow(_ candidate: (any UIFocusItem)?) -> Int? {
+      guard let scroll = list(in: window), let item = candidate,
+        let frame = HorizontalFocusVisibility.frame(of: item, in: scroll),
+        scroll.bounds.contains(CGPoint(x: frame.midX, y: frame.midY)), frame.width > 400 else { return nil }
+      // 每行有 60pt 台标、上下各 12pt，行间 4pt，列表上下各 8pt。
+      return Int(((frame.midY - 50) / 88).rounded())
+    }
+    for entry in ["画面", "信息条", "按钮"] {
+      if entry == "按钮" {
+        model.show(.controls)
+        await wait("焦点进入控制条") { focus.focusedItem != nil && focus.focusedItem !== controller.view }
+        model.show(.channels)
+      } else {
+        model.show(entry == "画面" ? .none : .banner)
+        await wait("焦点交给播放器") { focus.focusedItem === controller.view }
+        XCTAssertTrue(model.handle(.left))
+      }
+      await wait("从\(entry)打开列表，落在当前频道") { channelRow(focus.focusedItem) == row }
+      try await Task.sleep(for: .milliseconds(400))
+      XCTAssertEqual(channelRow(focus.focusedItem), row, "从\(entry)转场后仍在当前频道")
+      XCTAssertFalse(model.handle(.down), "交给列表移动焦点")
+      let scroll = try XCTUnwrap(list(in: window))
+      let next = try XCTUnwrap(CardFocusWindow.cards(in: scroll).first { $0.canBecomeFocused && channelRow($0) == row + 1 })
+      window.focus(next)
+      await wait("下一行可接收焦点") { channelRow(focus.focusedItem) == row + 1 }
+      try await Task.sleep(for: .milliseconds(120))
+      XCTAssertEqual(channelRow(focus.focusedItem), row + 1, "不把焦点拉回正在播放的频道")
+      XCTAssertTrue(model.handle(.menu))
+      await wait("列表关闭后重新接管按键") { focus.focusedItem === controller.view }
+      try await Task.sleep(for: .milliseconds(300))
+    }
+    XCTAssertEqual(playback.loads.count, 1)
   }
 
   func testPreviousStreamIsReturnedBeforeOpeningNext() async throws {
@@ -748,6 +854,49 @@ final class LiveTVPlaybackTests: XCTestCase {
     player.model.close()
   }
 
+  func testRetriesLastWorkingStreamAfterAllAlternativesFailed() async throws {
+    let player = try await player(channel: 1)
+    defer { player.model.close() }
+    player.playback.onEvent?(.ready)
+    for count in 2...5 {
+      player.playback.onEvent?(.stopped(nil))
+      await wait("第 \(count) 次开流") { player.playback.loads.count == count }
+    }
+    XCTAssertEqual(player.playback.loads, ["乙-1", "乙-1", "乙-2", "乙-3", "乙-1"])
+  }
+
+  func testSelectingCurrentChannelPreservesPauseAndLiveEdgeResumes() async throws {
+    let player = try await player()
+    defer { player.model.close() }
+    player.playback.onEvent?(.ready)
+    player.playback.onEvent?(.timeshift(.init(behind: 0, depth: 600)))
+    XCTAssertTrue(player.model.handle(.playPause))
+    player.model.show(.channels)
+    player.model.selectChannel(Self.lineup[0], in: .group("央视"))
+    XCTAssertEqual(player.model.category, .group("央视"))
+    XCTAssertEqual(player.model.overlay, .none)
+    XCTAssertTrue(player.model.isPaused)
+    player.model.returnToLive()
+    XCTAssertFalse(player.model.isPaused)
+    XCTAssertEqual(player.playback.loads, ["甲-1"])
+    XCTAssertTrue(player.playback.seeks.isEmpty)
+  }
+
+  func testLeavingTimelineOrHidingControlsStopsHold() async throws {
+    for hide in [false, true] {
+      let player = try await player(controlsDuration: .seconds(2))
+      defer { player.model.close() }
+      player.playback.onEvent?(.ready)
+      player.playback.onEvent?(.timeshift(.init(behind: 0, depth: 600)))
+      player.model.show(.controls)
+      XCTAssertTrue(player.model.handle(.left))
+      if hide { player.model.show(.none) }
+      else { player.model.controlsFocusDidChange(isOnControls: true, isOnTimeline: false) }
+      try await Task.sleep(for: .milliseconds(270))
+      XCTAssertEqual(player.playback.seeks, [10])
+    }
+  }
+
   func testKeepsRetryingOnlyAfterPicture() async throws {
     let player = try await player()
     player.playback.onEvent?(.ready)
@@ -846,7 +995,8 @@ final class LiveTVPlaybackTests: XCTestCase {
   }
 
   func testRewindsOnTimelineAndReturnsToLive() async throws {
-    let player = try await player()
+    // 长按重复间隔为 100ms，控制条须保持可见。
+    let player = try await player(controlsDuration: .seconds(2))
     let model = player.model, playback = player.playback
     playback.onEvent?(.ready)
     XCTAssertTrue(model.handle(.select))

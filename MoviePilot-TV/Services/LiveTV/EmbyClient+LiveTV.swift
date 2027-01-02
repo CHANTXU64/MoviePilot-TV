@@ -236,7 +236,10 @@ extension EmbyClient {
   }
 
   func closeLiveStream(id: String) async throws {
-    _ = try await send(
+    // 只归还原连接已打开的调谐器。用户或连接目录切换后不再向连接池申请读取权限。
+    var original = self
+    original.validateRequest = nil
+    _ = try await original.send(
       url(["LiveStreams", "Close"], query: ["LiveStreamId": id]), semantics: .mutation(method: "POST"),
       timeout: Self.quickTimeout)
   }

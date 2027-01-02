@@ -15,7 +15,7 @@ private final class LiveTVServerStub: URLProtocol {
   nonisolated struct Reply: Sendable {
     var status = 200
     var body = "{}"
-    var delay: TimeInterval = 0
+    var gate: DispatchSemaphore?
     var error: URLError.Code?
   }
 
@@ -47,9 +47,13 @@ private final class LiveTVServerStub: URLProtocol {
       headers: request.allHTTPHeaderFields ?? [:], body: Self.body(of: request))
     let reply = Self.lock.withLock {
       Self.recorded.append(call)
+      if let channel = call.query["channel_id"], let reply = Self.replies[line + "?channel_id=" + channel] {
+        return reply
+      }
+      if let page = call.query["page"], let reply = Self.replies[line + "?page=" + page] { return reply }
       return Self.replies[line] ?? Reply(status: 404)
     }
-    if reply.delay > 0 { Thread.sleep(forTimeInterval: reply.delay) }
+    if let gate = reply.gate { _ = gate.wait(timeout: .now() + 3) }
     if let error = reply.error {
       client?.urlProtocol(self, didFailWithError: URLError(error))
       return
@@ -213,7 +217,7 @@ final class LiveTVProviderTests: XCTestCase {
     XCTAssertEqual(refused, .server("当前 Emby 用户没有观看直播的权限"))
   }
 
-  private func replyOpenedStream(container: String, path: String, delay: TimeInterval = 0) {
+  private func replyOpenedStream(container: String, path: String, gate: DispatchSemaphore? = nil) {
     reply("POST /proxy/Items/301/PlaybackInfo", """
       {"MediaSources":[{"Id":"s1","RequiresOpening":true,"OpenToken":"token","SupportsDirectStream":false}],"PlaySessionId":"p1"}
       """)
@@ -221,7 +225,7 @@ final class LiveTVProviderTests: XCTestCase {
       body: """
         {"MediaSource":{"Id":"s1","Container":"\(container)","Protocol":"Http","Path":"\(path)","LiveStreamId":"live1",
         "SupportsDirectPlay":true,"SupportsDirectStream":true,"RequiredHttpHeaders":{"User-Agent":"UA"},"MediaStreams":[{"Type":"Video"}]}}
-        """, delay: delay)
+        """, gate: gate)
     reply("POST /proxy/LiveStreams/Close", status: 204)
   }
 
@@ -285,15 +289,79 @@ final class LiveTVProviderTests: XCTestCase {
     XCTAssertEqual(lease.headers, ["User-Agent": "UA"], "Emby 的密钥不能交给直播源")
   }
 
+  func testEmbyNewTunerWaitsForLateReturnButNotIndefinitely() async throws {
+    let stub = SessionRefreshURLProtocol.stub
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.protocolClasses = [SessionRefreshURLProtocol.self]
+    let session = URLSession(configuration: configuration)
+    defer { session.finishTasksAndInvalidate() }
+    let baseURL = try XCTUnwrap(URL(string: "https://session-refresh-tests.local/api/v1"))
+    let client = EmbyClient(baseURL: baseURL, apiKey: "test-key", deviceID: "tv", session: session)
+    let provider = EmbyLiveTVProvider(access: DirectAccess(connection: EmbyServerConnection(
+      serverName: "家里", client: client, userID: "u1")))
+    let open = "/LiveStreams/Open", close = "/LiveStreams/Close"
+    for delayed in [false, true] {
+      await stub.reset()
+      await stub.respond("/Users/u1", json: #"{"Policy":{"EnableLiveTvAccess":true}}"#)
+      for id in ["301", "302"] {
+        await stub.respond("/Items/\(id)/PlaybackInfo", json:
+          #"{"MediaSources":[{"Id":"s1","RequiresOpening":true,"OpenToken":"open"}]}"#)
+      }
+      await stub.respond(open, json:
+        #"{"MediaSource":{"Id":"s1","LiveStreamId":"old","Container":"ts","SupportsDirectStream":true}}"#)
+      await stub.respond(close, status: 204, json: "")
+      await stub.holdNext(open)
+      let first = Task { try await provider.open(channel("301"), streamAt: 0) }
+      await stub.waitForRequest(path: "/api/v1" + open)
+      first.cancel()
+      do { _ = try await first.value; XCTFail("第一路已取消") } catch is CancellationError {}
+      await stub.respond(open, json:
+        #"{"MediaSource":{"Id":"s2","LiveStreamId":"new","Container":"ts","SupportsDirectStream":true}}"#)
+      let second = Task { try await provider.open(channel("302"), streamAt: 0) }
+      await stub.waitForRequest(path: "/api/v1/Items/302/PlaybackInfo")
+      if delayed {
+        // 旧的开流一直没有返回，新请求仍能发出。
+        await stub.waitForRequest(path: "/api/v1" + open, count: 2)
+      } else {
+        try await Task.sleep(for: .milliseconds(100))
+      }
+      await stub.resumeHeld()
+      let lease = try await second.value
+      await stub.waitForRequest(path: "/api/v1" + close)
+      let calls = await stub.calls(under: "/LiveStreams")
+      let opened = "POST /api/v1" + open, closed = "POST /api/v1" + close
+      XCTAssertEqual(calls, delayed ? [opened, opened, closed] : [opened, closed, opened])
+      let returned = await stub.queries(close)
+      XCTAssertEqual(returned.map { $0["LiveStreamId"] }, ["old"])
+      await lease.close()
+    }
+    await stub.reset()
+  }
+
   func testEmbyReturnsStreamOpenedAfterCancellation() async throws {
-    replyOpenedStream(container: "ts", path: "http://up.test/1.ts", delay: 0.3)
-    let opening = Task { try await emby.open(channel("301"), streamAt: 0) }
+    let gate = DispatchSemaphore(value: 0)
+    replyOpenedStream(container: "ts", path: "http://up.test/1.ts", gate: gate)
+    let expired = SharedResult<Void>()
+    var client = EmbyClient(
+      baseURL: URL(string: "http://emby.test/proxy")!, apiKey: "original", deviceID: "tv", session: LiveTVServerStub.session)
+    client.validateRequest = { if expired.result != nil { throw CancellationError() } }
+    let provider = EmbyLiveTVProvider(access: DirectAccess(connection: EmbyServerConnection(
+      serverName: "原账号", client: client, userID: "u1")))
+    let opening = Task { try await provider.open(channel("301"), streamAt: 0) }
     for _ in 0..<200 where LiveTVServerStub.calls(to: "POST /proxy/LiveStreams/Open").isEmpty {
       try await Task.sleep(for: .milliseconds(5))
     }
+    XCTAssertEqual(LiveTVServerStub.calls(to: "POST /proxy/LiveStreams/Open").count, 1)
+    expired.complete(with: .success(()))
+    let before = ContinuousClock.now
     opening.cancel()
     do { _ = try await opening.value; XCTFail("应当取消") } catch { XCTAssertTrue(error is CancellationError) }
-    XCTAssertEqual(LiveTVServerStub.calls(to: "POST /proxy/LiveStreams/Close").count, 1)
+    gate.signal()
+    XCTAssertLessThan(before.duration(to: .now), .seconds(1), "取消不能等待开流响应")
+    let close = "POST /proxy/LiveStreams/Close"
+    for _ in 0..<200 where LiveTVServerStub.calls(to: close).isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+    XCTAssertEqual(LiveTVServerStub.calls(to: close).count, 1)
+    XCTAssertEqual(LiveTVServerStub.calls(to: close).first?.query["LiveStreamId"], "live1")
   }
 
   private func replyTimers(_ timers: String = "", series: String = "") {
@@ -320,6 +388,19 @@ final class LiveTVProviderTests: XCTestCase {
     XCTAssertEqual(unknown, .unconfirmed)
     XCTAssertEqual(LiveTVServerStub.calls(to: post).count, 1)
     XCTAssertTrue(LiveTVServerStub.calls(to: "GET /proxy/LiveTv/Recordings").isEmpty)
+  }
+
+  func testEmbyFallbackLibraryFailureAndStaleTimer() async throws {
+    replyTimers(#"{"Id":"a","Status":"New","StartDate":"2099-12-25T08:00:00Z"}"#)
+    let recorder = try XCTUnwrap(emby.recorder)
+    let items = try await recorder.recordings()
+    reply("GET /proxy/LiveTv/Recordings", #"{"Items":[]}"#)
+    reply("GET /proxy/Users/u1/Views", status: 500)
+    do { _ = try await recorder.recordings(); XCTFail("不能只返回预约") } catch {}
+    replyTimers(#"{"Id":"a","Status":"InProgress","StartDate":"2099-12-25T08:00:00Z"}"#)
+    let error = await failure { try await recorder.cancel(items[0]) }
+    XCTAssertEqual(error, .recordingChanged)
+    XCTAssertTrue(LiveTVServerStub.calls(to: "DELETE /proxy/LiveTv/Timers/a").isEmpty)
   }
 
   func testEmbyRecordings() async throws {
@@ -415,6 +496,22 @@ final class LiveTVProviderTests: XCTestCase {
     XCTAssertTrue(LiveTVServerStub.calls.allSatisfy { $0.headers["X-API-Key"] == "dvr-key" })
   }
 
+  func testDispatcharrKeepsIdenticalTVGIDsInDifferentSourcesSeparate() async throws {
+    reply("GET /api/epg/epgdata/", #"[{"id":3,"tvg_id":"a","epg_source":1},{"id":4,"tvg_id":"a","epg_source":2}]"#)
+    reply("GET /api/epg/grid/", #"{"data":[]}"#)
+    let list = LiveTVPlaylist(channels: [channel("10", guideID: "3"), channel("11", guideID: "4")], guideURLs: [])
+    let search = "GET /api/epg/programs/search/"
+    for id in ["10", "11"] {
+      reply(search + "?channel_id=" + id, """
+        {"next":null,"results":[{"id":\(id),"start_time":"2026-12-25T07:00:00Z","end_time":"2026-12-25T08:00:00Z","title":"节目\(id)"}]}
+        """)
+    }
+    let guide = try await dispatcharr.guide(for: list, now: now)
+    XCTAssertEqual(guide?["10"]?.map(\.title), ["节目10"])
+    XCTAssertEqual(guide?["11"]?.map(\.title), ["节目11"])
+    XCTAssertEqual(LiveTVServerStub.calls(to: search).first?.query["end_after"], "2026-12-25T05:40:00Z")
+  }
+
   func testDispatcharrReplay() async throws {
     let list = "GET /api/channels/channels/"
     reply("GET /api/channels/channels/summary/", """
@@ -436,11 +533,20 @@ final class LiveTVProviderTests: XCTestCase {
 
     let search = "GET /api/epg/programs/search/"
     reply(search, """
-      {"count":2,"next":null,"results":[
+      {"count":3,"next":"page2","results":[
       {"id":2,"start_time":"2026-12-25T07:30:00Z","end_time":"2026-12-25T08:00:00Z","title":"正在播","sub_title":""},
       {"id":1,"start_time":"2026-12-23T08:00:00Z","end_time":"2026-12-23T08:30:00Z","title":"前天的"}]}
       """)
+    reply(search + "?page=2", """
+      {"count":3,"next":"","results":[
+      {"id":3,"start_time":"2026-12-25T07:30:00Z","end_time":"2026-12-25T08:00:00Z","title":"重复"}]}
+      """)
     let programs = try await dispatcharr.replayPrograms(on: playlist.channels[0], now: now)
+    XCTAssertEqual(LiveTVServerStub.calls(to: search).count, 2)
+    reply(search + "?page=2", #"{"next":"page2","results":[]}"#)
+    let cycle = await failure { try await self.dispatcharr.replayPrograms(on: playlist.channels[0], now: self.now) }
+    XCTAssertNotNil(cycle)
+    XCTAssertEqual(LiveTVServerStub.calls(to: search).count, 4)
     XCTAssertEqual(programs.map(\.title), ["前天的", "正在播"])
     let asked = LiveTVServerStub.calls(to: search).first?.query
     XCTAssertEqual(asked?["channel_id"], "10")
@@ -461,6 +567,7 @@ final class LiveTVProviderTests: XCTestCase {
     XCTAssertEqual(query.first { $0.name == "duration" }?.value, "30")
     XCTAssertNotNil(query.first { $0.name == "session_id" }?.value?.nilIfBlank, "不带编号可能跳转到直播源")
     XCTAssertEqual(finished.headers, ["X-API-Key": "dvr-key"])
+    XCTAssertFalse(finished.isM3UReplay)
     let airing = try await open(from: -595, to: 1200)
     XCTAssertTrue(airing.url?.query()?.contains("duration=10") == true, "正在播的只能看到现在")
     do { _ = try await open(from: -4 * 86400, to: -4 * 86400 + 60); XCTFail("超过保留天数") } catch {}
@@ -527,6 +634,9 @@ final class LiveTVProviderTests: XCTestCase {
     try await recorder.cancel(recordings[0])
     XCTAssertEqual(LiveTVServerStub.calls(to: "POST /api/channels/recordings/3/stop/").count, 1, "停止录制保留已录的部分")
     XCTAssertTrue(LiveTVServerStub.calls(to: "DELETE /api/channels/recordings/3/").isEmpty)
+    reply("GET /api/channels/recordings/6/", """
+      {"id":6,"start_time":"2099-12-26T12:15:00Z","end_time":"2099-12-26T12:35:00Z","channel":10,"custom_properties":{"program":{"id":114,"title":"狂飙(33)"}}}
+      """)
     try await recorder.cancel(recordings[1])
     XCTAssertEqual(LiveTVServerStub.calls(to: "DELETE /api/channels/recordings/6/").count, 1)
   }
@@ -636,6 +746,7 @@ final class LiveTVProviderTests: XCTestCase {
     reply(list, #"[{"id":5,"channel":10,"start_time":"2099-12-26T12:15:00Z","end_time":"2099-12-26T12:40:00Z"}]"#)
     let scheduled = try await recorder.recordings()[0]
     reply(list, #"[{"id":5,"channel":10,"custom_properties":{"status":"recording"}}]"#)
+    reply("GET /api/channels/recordings/5/", #"{"id":5,"channel":10,"custom_properties":{"status":"recording"}}"#)
     let changed = await failure { try await recorder.cancel(scheduled) }
     XCTAssertNotNil(changed)
     XCTAssertTrue(LiveTVServerStub.calls(to: "DELETE /api/channels/recordings/5/").isEmpty)
@@ -645,6 +756,42 @@ final class LiveTVProviderTests: XCTestCase {
     reply("POST /api/channels/recordings/", "<html>login</html>")
     let unknown = await failure { try await recorder.record(self.program("新闻"), on: self.channel("10")) }
     XCTAssertEqual(unknown, .unconfirmed)
+  }
+
+  func testDispatcharrSeriesCancellationProtectsFilesAndSingleBookings() async throws {
+    let rules = "GET /api/channels/series-rules/"
+    let remove = "DELETE /api/channels/series-rules/"
+    let files = "GET /api/channels/recordings/"
+    reply(rules, #"{"rules":[{"title":"狂飙","tvg_id":"2","channel_id":10,"title_mode":"contains"}]}"#)
+    reply(remove, #"{"success":true}"#)
+    let recorder = try XCTUnwrap(dispatcharr.recorder)
+    let rule = try await recorder.seriesRules()[0]
+    func booking(_ id: Int, _ name: String, after seconds: Double, single: Bool = false, channel: Int = 10) -> String {
+      let start = Date().addingTimeInterval(seconds).ISO8601Format()
+      let end = Date().addingTimeInterval(seconds + 1800).ISO8601Format()
+      return """
+        {"id":\(id),"start_time":"\(start)","end_time":"\(end)","channel":\(channel),
+        "custom_properties":{"tv_single":\(single),"program":{"title":"\(name)","tvg_id":"2"}}}
+        """
+    }
+    for unsafe in [booking(1, "狂飙", after: 4), booking(2, "狂飙", after: 180, single: true),
+      booking(3, "狂飙", after: 180, channel: 11)] {
+      reply(files, "[\(unsafe)]")
+      let blocked = await failure { try await recorder.cancelSeries(rule) }
+      XCTAssertNotNil(blocked)
+    }
+    XCTAssertTrue(LiveTVServerStub.calls(to: remove).isEmpty, "服务器删除规则时会直接删除同名预约")
+    let episodes = [booking(4, "狂飙(1)", after: -5), booking(5, "狂飙(2)", after: 4),
+      booking(6, "狂飙(3)", after: 3600)]
+    reply(files, "[\(episodes.joined(separator: ","))]")
+    reply("GET /api/channels/recordings/5/", episodes[1])
+    reply("GET /api/channels/recordings/6/", episodes[2])
+    reply("DELETE /api/channels/recordings/6/", status: 500)
+    let result = await failure { try await recorder.cancelSeries(rule) }
+    XCTAssertEqual(result, .seriesPartiallyCancelled)
+    XCTAssertEqual(LiveTVServerStub.calls(to: remove).count, 1)
+    XCTAssertEqual(LiveTVServerStub.calls.map(\.line).filter { $0.hasPrefix("DELETE /api/channels/recordings/") },
+      ["DELETE /api/channels/recordings/6/"])
   }
 
   func testDispatcharrSeriesRules() async throws {
@@ -679,6 +826,7 @@ final class LiveTVProviderTests: XCTestCase {
     ]
     reply("GET /api/channels/recordings/", "[\(bookings.joined(separator: ","))]")
     reply("DELETE /api/channels/recordings/1/", status: 204)
+    reply("GET /api/channels/recordings/1/", bookings[0])
     try await recorder.cancelSeries(rules[0])
     XCTAssertEqual(LiveTVServerStub.calls(to: "DELETE /api/channels/series-rules/").first?.query, ["tvg_id": "2", "title": "狂飙"])
     XCTAssertEqual(

@@ -320,7 +320,9 @@ struct MainContentView: View {
 
       if viewModel.visibleTabs.contains(.liveTV) {
         Tab("直播", systemImage: AppSymbol.tabLiveTV, value: ContentViewModel.Tab.liveTV) {
-          LiveTVView(apiService: apiService, isSelected: selectedTab == .liveTV, store: viewModel.liveTV)
+          if allowsRequests {
+            LiveTVView(apiService: apiService, isSelected: selectedTab == .liveTV, store: viewModel.liveTV)
+          }
         }
       }
 

@@ -8,6 +8,7 @@ struct LiveTVFileConnection: MediaServerConnection {
   let url: URL
   let headers: [String: String]
   var container: String?
+  var isM3UReplay = false
   /// 看到哪里存在本机。nil 表示不记。
   var recordProgress: (@MainActor (WatchProgress) -> Void)?
 
@@ -28,7 +29,7 @@ struct LiveTVFileConnection: MediaServerConnection {
 
   func playbackVersions(for item: ServerMediaItem, isPlayback: Bool) async throws -> PlaybackVersions {
     let source = ServerMediaSource(id: file.id, itemID: file.id, container: container, supportsDirectPlay: true)
-    return PlaybackVersions(sources: [source]) { [serverName, url, headers, recordsProgress = recordProgress != nil] preference in
+    return PlaybackVersions(sources: [source]) { [serverName, url, headers, isM3UReplay, recordsProgress = recordProgress != nil] preference in
       let version = PlaybackVersion(
         item: item, sources: [source], choice: .init(index: 0, role: .regular, reason: .serverOrder),
         preference: preference, firstFile: .primary)
@@ -37,7 +38,7 @@ struct LiveTVFileConnection: MediaServerConnection {
           version: version,
           reporting: .independent(sessionID: nil, capabilities: recordsProgress ? .writesProgress : []),
           primary: PlaybackRoute(
-            payload: PlaybackPayload(media: .url(url), headers: headers), sourceDescription: serverName),
+            payload: PlaybackPayload(media: .url(url), headers: headers, isM3UReplay: isM3UReplay), sourceDescription: serverName),
           fallbacks: [])
       }
     }
@@ -69,7 +70,7 @@ extension LiveTVFile {
     let item = ServerMediaItem(id: id, kind: .movie, name: program.title, overview: program.overview)
     return LiveTVFile(
       connection: LiveTVFileConnection(
-        serverName: channel.name, server: url, file: item, url: url, headers: headers),
+        serverName: channel.name, server: url, file: item, url: url, headers: headers, isM3UReplay: true),
       item: item)
   }
 }

@@ -61,11 +61,15 @@ struct LiveTVRecordingsView: View {
     content
       .frame(maxWidth: .infinity, maxHeight: .infinity)
       .background(AppBackground())
+      .task(id: isActive) {
+        if isActive { await store.recordings?.load() }
+      }
       .task(id: refreshInterval) {
+        // 整理开始或结束时已有一次即时读取，切换轮询频率只调整下一次的时间。
         let interval = refreshInterval
         while interval > 0, !Task.isCancelled {
+          do { try await Task.sleep(for: .seconds(interval)) } catch { return }
           await store.recordings?.load()
-          try? await Task.sleep(for: .seconds(interval))
         }
       }
       .onReceive(apiService.sessionScope.playbackCoordinator.watchStateUpdates) { _ in
@@ -176,7 +180,7 @@ struct LiveTVRecordingsView: View {
   // MARK: 行
 
   private func row(_ recording: LiveTVRecording, in recordings: LiveTVRecordings) -> some View {
-    let channel = store.channels.first { $0.id == recording.channelID }
+    let channel = recording.channelID.flatMap { store.channelsByID[$0] }
     let time = recording.start.map { LiveTVTimeText.date($0, to: recording.end) }
     let title = recording.title.nilIfBlank ?? channel?.name ?? "手动录制"
     let detail = [recording.subtitle, recording.channelName ?? channel?.name, time].compactMap { $0 }.joined(separator: " · ")
@@ -223,7 +227,7 @@ struct LiveTVRecordingsView: View {
   }
 
   private func ruleRow(_ rule: LiveTVSeriesRule, in recordings: LiveTVRecordings) -> some View {
-    let channel = store.channels.first { $0.id == rule.channelID }
+    let channel = rule.channelID.flatMap { store.channelsByID[$0] }
     let title = rule.title.nilIfBlank ?? "自定义录制规则"
     let scope = channel?.name ?? "按服务器设置的频道范围录制"
     return ActionRow(

@@ -19,6 +19,7 @@ struct M3ULiveTVProvider: LiveTVProvider {
   }
 
   func open(_ channel: LiveTVChannel, streamAt index: Int) async throws -> LiveTVLease {
+    guard channel.streams.indices.contains(index) else { throw LiveTVSourceError.invalidAddress }
     let stream = channel.streams[index]
     guard let url = stream.url else { throw LiveTVSourceError.invalidAddress }
     return LiveTVLease(url: url, headers: stream.headers)

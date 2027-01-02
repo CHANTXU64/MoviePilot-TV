@@ -95,7 +95,7 @@ final class LiveTVPlayerModel: Identifiable {
   @ObservationIgnored private var playingSince: Date?
   @ObservationIgnored private var lastPress = Date()
   /// 换到这个频道之后出过画面。
-  @ObservationIgnored private var hasPlayed = false
+  @ObservationIgnored private var lastPlayingStream: Int?
   /// 自己选过的音轨，重新连接时接着用。
   @ObservationIgnored private var chosenAudioID: Int?
   @ObservationIgnored private var isSuspended = false
@@ -139,6 +139,15 @@ final class LiveTVPlayerModel: Identifiable {
 
   func start() { tune(to: channel) }
 
+  func selectChannel(_ next: LiveTVChannel, in category: LiveTVCategory) {
+    if next.id == channel.id, phase == .playing {
+      self.category = category
+      show(.none)
+    } else {
+      tune(to: next, category: category)
+    }
+  }
+
   func tune(to next: LiveTVChannel, category nextCategory: LiveTVCategory? = nil) {
     settleTask?.cancel()
     pendingChannel = nil
@@ -146,7 +155,7 @@ final class LiveTVPlayerModel: Identifiable {
     channel = next
     failedStreams = []
     reconnects = 0
-    hasPlayed = false
+    lastPlayingStream = nil
     chosenAudioID = nil
     notice = nil
     open(streamAt: 0)
@@ -189,18 +198,18 @@ final class LiveTVPlayerModel: Identifiable {
     release()
     let previous = streamQueue
     let channel = channel
-    let opening = Task { [self] in
+    let opening = Task { [weak self, store = guide.store] in
       await previous?.value
       guard !Task.isCancelled else { return }
       do {
-        let next = try await guide.store.open(channel, streamAt: index)
-        guard !Task.isCancelled else { return await next.close() }
+        let next = try await store.open(channel, streamAt: index)
+        guard let self, !Task.isCancelled else { return await next.close() }
         lease = next
         playback.onEvent = { [weak self] in self?.receive($0) }
         playback.load(next, audioTrackID: audioTrackID)
         watchStartup()
       } catch {
-        guard !Task.isCancelled else { return }
+        guard let self, !Task.isCancelled else { return }
         Logger.warning("[直播] 频道没有打开：\(PlaybackLog.redacted(String(describing: error)))")
         streamDidStop(message: LiveTVSourceError.message(for: error))
       }
@@ -222,16 +231,16 @@ final class LiveTVPlayerModel: Identifiable {
   }
 
   private func watchStartup() {
-    startupTask = Task { [timing] in
+    startupTask = Task { [weak self, timing] in
       for delay in [timing.audioOnly, timing.startup - timing.audioOnly] {
         try? await Task.sleep(for: delay)
-        guard !Task.isCancelled, phase == .loading else { return }
+        guard let self, !Task.isCancelled, phase == .loading else { return }
         if playback.isPlayingWithoutPicture {
           receive(.ready)
           return
         }
       }
-      streamDidStop(message: "这个频道一直没有画面")
+      self?.streamDidStop(message: "这个频道一直没有画面")
     }
   }
 
@@ -244,7 +253,7 @@ final class LiveTVPlayerModel: Identifiable {
       phase = .playing
       notice = nil
       playingSince = Date()
-      hasPlayed = true
+      lastPlayingStream = streamIndex
       guide.favorites.recordWatched(channel)
       if overlay == .banner { refreshHide() }
     case .paused(let paused):
@@ -270,11 +279,12 @@ final class LiveTVPlayerModel: Identifiable {
       failedStreams = []
     }
     let next = channel.streams.indices.first { $0 != streamIndex && !failedStreams.contains($0) }
-    if playingSince != nil || (hasPlayed && next == nil), reconnects < Self.reconnectLimit {
+    if let lastPlayingStream, playingSince != nil || next == nil, reconnects < Self.reconnectLimit {
       if playingSince == nil { failedStreams = [] }
       reconnects += 1
       notice = "直播断开，正在重新连接"
-      reopen(streamIndex, after: timing.reconnectDelay * reconnects)
+      if lastPlayingStream != streamIndex { chosenAudioID = nil }
+      reopen(lastPlayingStream, after: timing.reconnectDelay * reconnects)
       return
     }
     failedStreams.insert(streamIndex)
@@ -296,10 +306,10 @@ final class LiveTVPlayerModel: Identifiable {
     cancelSeek()
     playback.clear()
     phase = .loading
-    startupTask = Task {
+    startupTask = Task { [weak self] in
       if delay > .zero { try? await Task.sleep(for: delay) }
       guard !Task.isCancelled else { return }
-      open(streamAt: index)
+      self?.open(streamAt: index)
     }
   }
 
@@ -353,19 +363,24 @@ final class LiveTVPlayerModel: Identifiable {
   }
 
   func returnToLive() {
+    guard phase == .playing else { return }
+    if !isBehindLive, seekTarget == nil {
+      if isPaused { playback.play() }
+      return
+    }
     seek(to: .distantFuture)
     if seekTarget != nil { commitSeek(thenPlay: true) }
   }
 
   private func commitSeek(after delay: Duration = .zero, thenPlay: Bool = false) {
     seekTask?.cancel()
-    seekTask = Task {
+    seekTask = Task { [weak self] in
       if delay > .zero { try? await Task.sleep(for: delay) }
-      guard !Task.isCancelled, let target = seekTarget else { return }
-      await playback.seek(behindLive: max(0, Date().timeIntervalSince(target)))
+      guard !Task.isCancelled, let target = self?.seekTarget else { return }
+      await self?.playback.seek(behindLive: max(0, Date().timeIntervalSince(target)))
       guard !Task.isCancelled else { return }
-      seekTarget = nil
-      if thenPlay { playback.play() }
+      self?.seekTarget = nil
+      if thenPlay { self?.playback.play() }
     }
   }
 
@@ -393,19 +408,19 @@ final class LiveTVPlayerModel: Identifiable {
     hintTask?.cancel()
     if hint != text { hint = text }
     guard text != nil else { return }
-    hintTask = Task { [timing] in
+    hintTask = Task { [weak self, timing] in
       try? await Task.sleep(for: timing.hintDuration)
-      if !Task.isCancelled { hint = nil }
+      if !Task.isCancelled { self?.hint = nil }
     }
   }
 
   private func startSkipping(by seconds: TimeInterval) {
     skip(by: seconds)
     holdTask?.cancel()
-    holdTask = Task { [timing] in
+    holdTask = Task { [weak self, timing] in
       try? await Task.sleep(for: timing.holdDelay)
-      while !Task.isCancelled {
-        skip(by: seconds)
+      while !Task.isCancelled, self?.isTimelineFocused == true {
+        self?.skip(by: seconds)
         try? await Task.sleep(for: .milliseconds(100))
       }
     }
@@ -440,10 +455,10 @@ final class LiveTVPlayerModel: Identifiable {
     lastZapStep = step
     show(.banner)
     settleTask?.cancel()
-    settleTask = Task { [timing] in
+    settleTask = Task { [weak self, timing] in
       try? await Task.sleep(for: timing.zapSettle)
       guard !Task.isCancelled else { return }
-      commitZap()
+      self?.commitZap()
     }
   }
 
@@ -468,7 +483,7 @@ final class LiveTVPlayerModel: Identifiable {
       // 按钮和进度条出来时焦点就在进度条上。界面还没画好时，接着按左右键也要有反应。
       isTimelineFocused = next == .controls
       overlay = next
-      if next != .controls { showHint(nil) }
+      if next != .controls { keyDidEnd(); showHint(nil) }
     }
     refreshHide()
   }
@@ -476,6 +491,7 @@ final class LiveTVPlayerModel: Identifiable {
   /// 焦点在按钮之间移动时重新计时；按钮的菜单打开后焦点不在按钮上，先不收起。
   func controlsFocusDidChange(isOnControls: Bool, isOnTimeline: Bool = false) {
     isTimelineFocused = isOnTimeline
+    if !isOnTimeline { keyDidEnd() }
     guard overlay == .controls else { return }
     if isOnControls { refreshHide() } else { hideTask?.cancel() }
   }
@@ -489,10 +505,10 @@ final class LiveTVPlayerModel: Identifiable {
     case .controls: delay = timing.controlsDuration
     default: return
     }
-    hideTask = Task {
+    hideTask = Task { [weak self] in
       try? await Task.sleep(for: delay)
       guard !Task.isCancelled else { return }
-      show(.none)
+      self?.show(.none)
     }
   }
 

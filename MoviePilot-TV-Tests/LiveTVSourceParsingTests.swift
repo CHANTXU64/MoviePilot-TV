@@ -85,6 +85,33 @@ final class LiveTVSourceParsingTests: XCTestCase {
     XCTAssertEqual(list[1].streams.first?.label, "线路1", "带参数的地址后面也常写线路名")
   }
 
+  func testRelativeResourcesAndSignedStreams() throws {
+    let playlist = try M3UPlaylistParser.parse("""
+      #EXTM3U x-tvg-url="/epg.xml,guide.xml.gz,file:///bad,epg.test/xml"
+      #EXTINF:-1 tvg-logo="logos/one.png",台一
+      stream$hd.m3u8
+      #EXTINF:-1,台一
+      stream$hd.m3u8|Cookie=session
+      #EXTINF:-1 catchup="append" catchup-source="?start={utc}",台一
+      stream$hd.m3u8
+      #EXTINF:-1 tvg-logo="file:///bad",!!!
+      /stream?sign=abc$123
+      #EXTINF:-1,???
+      /second.m3u8$HD
+      """, baseURL: base)
+    XCTAssertEqual(playlist.guideURLs.map(\.absoluteString), [
+      "http://example.test/epg.xml", "http://example.test/list/guide.xml.gz", "http://epg.test/xml",
+    ])
+    XCTAssertEqual(playlist.channels.map(\.name), ["台一", "!!!", "???"])
+    let first = try XCTUnwrap(playlist.channels.first)
+    XCTAssertEqual(first.logo?.absoluteString, "http://example.test/list/logos/one.png")
+    XCTAssertEqual(first.streams.count, 3)
+    XCTAssertEqual(first.streams.first?.url?.lastPathComponent, "stream$hd.m3u8")
+    XCTAssertNil(playlist.channels[1].logo)
+    XCTAssertEqual(playlist.channels[2].streams.first?.label, "HD")
+    XCTAssertEqual(playlist.channels[1].streams.first?.url?.query, "sign=abc$123")
+  }
+
   @MainActor
   func testReplaySendsCookieOnlyToSameOrigin() async throws {
     let program = LiveTVProgram(
@@ -100,6 +127,10 @@ final class LiveTVSourceParsingTests: XCTestCase {
     }
     for host in ["https://live.test", "https://other.test", "http://live.test"] {
       let connection = try XCTUnwrap(try file(host).connection as? LiveTVFileConnection)
+      let stream = try await connection.prepareStream(for: connection.file, version: .automatic)
+      XCTAssertTrue(stream.primary.payload.isM3UReplay)
+      XCTAssertFalse(stream.primary.payload.supportsNetworkReadAhead)
+      XCTAssertEqual(stream.primary.payload.headers, connection.headers)
       XCTAssertEqual(connection.headers["User-Agent"], "TV")
       XCTAssertEqual(connection.headers["Cookie"], host == "https://live.test" ? "session" : nil)
     }
@@ -189,7 +220,30 @@ final class LiveTVSourceParsingTests: XCTestCase {
     XCTAssertEqual(try date("20261225190000 +0800"), try date("20261225110000"))
     XCTAssertEqual(try date("202612251100 -0330"), try date("20261225143000 +0000"))
     XCTAssertEqual(try date("20240229000000 +0000").timeIntervalSince1970, 1_709_164_800)
-    XCTAssertNil(XMLTVGuideParser.date("2026-12-25"))
+    XCTAssertEqual(try date("20261225190000 +08"), try date("20261225110000"))
+    for invalid in ["2026-12-25", "20260229000000", "20261225240000", "20261225116000", "20261225110060",
+      "20261225110000 +0860", "20261225110000 +24"] {
+      XCTAssertNil(XMLTVGuideParser.date(invalid), invalid)
+    }
+  }
+
+  func testMissingStopAcrossBothWindowEdges() throws {
+    let file = try write(Data("""
+      <tv>
+      <programme channel="1" start="20261225200000"><title>晚间</title></programme>
+      <programme channel="1" start="20261225080000"><title>长节目</title></programme>
+      <programme channel="1" start="20261225190000"><title>新闻</title></programme>
+      <programme channel="1" start="20261225070000"><title>更早</title></programme>
+      <programme channel="2" start="20261225070000"><title>已过期</title></programme>
+      <programme channel="2" start="20261225080000" stop="20261225090000"><title>已结束</title></programme>
+      <programme channel="2" start="20261225190000"><title>下一个</title></programme>
+      </tv>
+      """.utf8))
+    let window = try date("20261225120000")..<date("20261225193000")
+    let guide = try XMLTVGuideParser.parse(contentsOf: file, window: window) { _ in true }
+    XCTAssertEqual(guide.programs["1"]?.map(\.title), ["长节目", "新闻"])
+    XCTAssertEqual(guide.programs["1"]?.last?.end, try date("20261225200000"))
+    XCTAssertTrue(guide.programs["2", default: []].isEmpty)
   }
 
   func testGuideKeepsWantedProgramsAndPrefersChinese() throws {
@@ -226,7 +280,7 @@ final class LiveTVSourceParsingTests: XCTestCase {
       http://a.test/1.m3u8
       #EXTINF:-1,乙
       http://a.test/2.m3u8?token=x
-      #EXTINF:-1 catchup="default" catchup-days="30" catchup-source="http://b.test/${start}/{utcend}/{duration}?b=${(b)yyyyMMddHHmmss|UTC}",丙
+      #EXTINF:-1 catchup="default" catchup-days="30" catchup-source="http://b.test/${start}/{utcend}/{duration}?b=${(b)yyyyMMddHHmmss|utc}",丙
       http://a.test/3.m3u8
       #EXTINF:-1 catchup="shift",丁
       http://a.test/4.m3u8

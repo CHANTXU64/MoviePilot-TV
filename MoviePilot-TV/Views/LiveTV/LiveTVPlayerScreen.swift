@@ -96,7 +96,7 @@ final class LiveTVPlayerController: UIViewController, UIGestureRecognizerDelegat
 
   func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
     // 线路、音轨等系统菜单打开时，返回键留给上层处理。
-    guard presentedViewController == nil, content.presentedViewController == nil else { return false }
+    guard canHandlePresses else { return false }
     guard let focused = UIFocusSystem.focusSystem(for: view)?.focusedItem else { return true }
     return contains(focused)
   }
@@ -119,9 +119,17 @@ final class LiveTVPlayerController: UIViewController, UIGestureRecognizerDelegat
     }
   }
 
+  private var canHandlePresses: Bool {
+    presentedViewController == nil && content.presentedViewController == nil
+  }
+
   private var handledPresses: Set<UIPress> = []
 
   override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+    guard canHandlePresses else {
+      super.pressesBegan(presses, with: event)
+      return
+    }
     var remaining = presses
     for press in presses {
       if let key = Self.key(for: press), model.handle(key) {
@@ -200,7 +208,7 @@ private struct LiveTVPlayerContent: View {
           .padding(.horizontal, ViewLayout.horizontalSafeInset)
           .padding(.vertical, ViewLayout.platformDefault.edgePadding)
           .ignoresSafeArea()
-          .transition(.move(edge: .leading).combined(with: .opacity))
+          .transition(.identity)
       }
     }
     .animation(.easeOut(duration: 0.25), value: model.phase)

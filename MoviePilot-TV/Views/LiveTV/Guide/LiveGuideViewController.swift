@@ -415,6 +415,7 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
       channelView.reconfigureItems(at: renamed.map { IndexPath(item: $0, section: 0) })
     }
     guard isSameLineup, !axisChanged else {
+      awaitedReloadLanding = nil
       let restoreGrid = gridView.visibleCells.contains(where: \.isFocused)
       UIView.performWithoutAnimation {
         gridView.reloadData()
@@ -437,9 +438,14 @@ final class LiveGuideViewController: UIViewController, UICollectionViewDataSourc
     let changed = IndexSet(rows.indices.filter { previous[$0].cells != rows[$0].cells })
     guard !changed.isEmpty else { return }
     noteFocusedRowReloading(changed)
+    let category = shownCategory
+    let channels = changed.map { rows[$0].channel.id }
     UIView.performWithoutAnimation {
       gridView.performBatchUpdates { gridView.reloadSections(changed) } completion: { [weak self] _ in
-        self?.refocusAfterReload(of: changed)
+        guard let self, runsClock, category == shownCategory,
+          zip(changed, channels).allSatisfy({ rows.indices.contains($0) && rows[$0].channel.id == $1 })
+        else { return }
+        refocusAfterReload(of: changed)
       }
     }
   }
@@ -672,7 +678,8 @@ private final class LiveGuideEdgeFadeView: UIView {
     CATransaction.setDisableActions(true)
     fade.frame = bounds
     fade.colors = [edge(above), UIColor.black.cgColor, UIColor.black.cgColor, edge(below)]
-    fade.locations = [0, height / bounds.height, 1 - height / bounds.height, 1].map { NSNumber(value: Double($0)) }
+    let fraction = min(0.5, height / bounds.height)
+    fade.locations = [0, fraction, 1 - fraction, 1].map { NSNumber(value: Double($0)) }
     CATransaction.commit()
   }
 }
@@ -698,6 +705,11 @@ struct LiveGuideContainer: UIViewControllerRepresentable {
   }
 
   func makeCoordinator() -> Coordinator { Coordinator() }
+
+  static func dismantleUIViewController(_ controller: LiveGuideViewController, coordinator: Coordinator) {
+    controller.runsClock = false
+    controller.cancelCategoryChange()
+  }
 
   func makeUIViewController(context: UIViewControllerRepresentableContext<Self>) -> LiveGuideViewController {
     let coordinator = context.coordinator

@@ -29,6 +29,8 @@ final class LiveTVGuideTests: XCTestCase {
   func testLogoFallbackKeepsChannelNumberAndLocalName() {
     XCTAssertEqual(LiveTVLogo.initials("CCTV-5+ 体育赛事"), "5+")
     XCTAssertEqual(LiveTVLogo.initials("CCTV4K"), "4K")
+    XCTAssertEqual(LiveTVLogo.initials("cctv-4k"), "4K")
+    XCTAssertEqual(LiveTVLogo.initials("cetv1"), "1")
     XCTAssertEqual(LiveTVLogo.initials("广东卫视"), "广东")
     XCTAssertNil(LiveTVLogo.initials("  "))
   }

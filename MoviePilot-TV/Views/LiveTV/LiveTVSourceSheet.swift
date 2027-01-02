@@ -86,11 +86,11 @@ struct LiveTVSourceSheet: View {
         case .dispatcharr:
           SheetInlineTextField(title: "地址", text: $dispatcharr.address, keyboardType: .URL)
           SecureField(
-            dispatcharr.resolved(using: store.source).apiKey.isEmpty ? "API Key" : "API Key（已保存，留空保留）",
+            dispatcharr.apiKey.isEmpty && !dispatcharr.resolved(using: store.source).apiKey.isEmpty
+              ? "API Key（已保存，留空保留）" : "API Key",
             text: $dispatcharr.apiKey)
             .textInputAutocapitalization(.never)
             .autocorrectionDisabled()
-            .onChange(of: dispatcharr.baseURL) { _, _ in dispatcharr.apiKey = "" }
         }
       }
       .disabled(saving != nil)
@@ -128,8 +128,8 @@ struct LiveTVSourceSheet: View {
     .onDisappear { saving?.cancel() }
     .alert("移除直播源？", isPresented: $confirmsRemoval) {
       Button("移除", role: .destructive) {
-        store.removeSource()
-        dismiss()
+        if store.removeSource() { dismiss() }
+        else { saveError = "未能清除 API Key，直播源未移除" }
       }
       Button("取消", role: .cancel) {}
     } message: {

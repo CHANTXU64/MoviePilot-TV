@@ -491,7 +491,7 @@ final class ProtectedVideoReaderTests: XCTestCase {
     defer { origin.cancel() }
     let reader = ProtectedVideoReader(url: try self.url(origin),
       headers: ["Cookie": "only-here", "Authorization": "Bearer only-here", "X-Plex-Token": "only-here",
-        "X-Emby-Token": "only-here", "X-Other": "only-here", "uSeR-AgEnT": "PlaybackFixture/1"],
+        "X-Emby-Token": "only-here", "X-Other": "only-here", "X-API-Key": "only-here", "uSeR-AgEnT": "PlaybackFixture/1"],
       probeDisc: false) { _ in
         XCTFail("不能用其他站点的 401 刷新 MoviePilot 凭据")
       }
@@ -502,6 +502,7 @@ final class ProtectedVideoReaderTests: XCTestCase {
     }.value
     XCTAssertEqual(requests.all.count, 2)
     XCTAssertTrue(try XCTUnwrap(requests.all.first).contains("cookie: only-here"))
+    XCTAssertTrue(try XCTUnwrap(requests.all.first).contains("x-api-key: only-here"))
     let last = try XCTUnwrap(requests.all.last)
     XCTAssertTrue(last.contains("range: bytes=0-"))
     XCTAssertTrue(last.contains("user-agent: playbackfixture/1"))

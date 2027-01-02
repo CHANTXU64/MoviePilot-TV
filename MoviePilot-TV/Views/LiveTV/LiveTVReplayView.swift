@@ -15,6 +15,7 @@ struct LiveTVReplayView: View {
   /// 向服务器要来的节目。播放列表的直接用节目单里的。
   @State private var loaded: [LiveTVProgram]?
   @State private var loadError: String?
+  @State private var retry = 0
 
   private var isFromServer: Bool { channel.replay?.rule.isFromServer == true }
   private var programs: [LiveTVProgram]? { isFromServer ? loaded : store.programs[channel.id] ?? [] }
@@ -47,7 +48,11 @@ struct LiveTVReplayView: View {
       } else if let loadError {
         EmptyDataView(
           title: "没有载入节目", systemImage: AppSymbol.warning, description: loadError, actionTitle: "重试",
-          action: { Task { await load() } })
+          action: {
+            guard self.loadError != nil else { return }
+            self.loadError = nil
+            retry += 1
+          })
       } else if programs == nil {
         ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity).focusable().focusEffectDisabled()
       } else {
@@ -59,13 +64,16 @@ struct LiveTVReplayView: View {
     .background(AppBackground())
     .background(focusReturn(day?.programs.map(id) ?? []))
     .providesInitialFocusClaim()
-    .task { if isFromServer, loaded == nil { await load() } }
+    .task(id: isActive ? retry : nil) {
+      if isActive, isFromServer, loaded == nil { await load() }
+    }
   }
 
   private func load() async {
     loadError = nil
     do {
       let programs = try await store.replayPrograms(on: channel)
+      try Task.checkCancellation()
       loaded = programs
       // 刚才焦点在转圈上，节目出来后移到第一行。
       if isActive, let first = days(in: programs).first?.programs.first {
@@ -84,7 +92,9 @@ struct LiveTVReplayView: View {
   private func days(in programs: [LiveTVProgram]) -> [Day] {
     guard let rule = channel.replay?.rule else { return [] }
     let now = Date()
-    return Dictionary(grouping: programs.filter { rule.covers($0, at: now) }) { Calendar.current.startOfDay(for: $0.start) }
+    var seen = Set<Date>()
+    let available = programs.filter { rule.covers($0, at: now) && seen.insert($0.start).inserted }
+    return Dictionary(grouping: available) { Calendar.current.startOfDay(for: $0.start) }
       .map { Day(date: $0.key, programs: $0.value.reversed()) }
       .sorted { $0.date > $1.date }
   }

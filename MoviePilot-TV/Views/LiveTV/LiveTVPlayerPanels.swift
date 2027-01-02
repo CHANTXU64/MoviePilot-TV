@@ -11,6 +11,7 @@ struct LiveTVChannelPanel: View {
 
   @State private var category: LiveTVCategory
   @State private var didFocusCurrentChannel = false
+  @Namespace private var panel
   @FocusState private var focused: Item?
 
   init(model: LiveTVPlayerModel) {
@@ -33,7 +34,7 @@ struct LiveTVChannelPanel: View {
               .buttonStyle(LiveTVPanelRowStyle(isCurrent: item == category))
               .focused($focused, equals: .category(item))
               // 从频道往左要回到当前分类。不拦的话会落在同一高度的分类上，频道列表跟着换掉。
-              .disabled(!isInCategories && item != category)
+              .disabled(!didFocusCurrentChannel || (!isInCategories && item != category))
             }
           }
           .padding(8)
@@ -48,6 +49,7 @@ struct LiveTVChannelPanel: View {
       channelList
         .focusSection()
     }
+    .focusScope(panel)
     .scrollIndicators(.hidden)
     .padding(.vertical, 24)
     .frame(width: 980)
@@ -55,8 +57,8 @@ struct LiveTVChannelPanel: View {
     .onChange(of: model.guide.categories) { _, items in
       if !items.contains(category) { category = .all }
     }
-    .onChange(of: focused) { previous, item in
-      if item == .channel(model.channel.id) || (previous != nil && item != nil) { didFocusCurrentChannel = true }
+    .onChange(of: focused) { _, item in
+      if item == .channel(model.channel.id) { didFocusCurrentChannel = true }
       if case .category(let item) = item { category = item }
     }
   }
@@ -67,26 +69,36 @@ struct LiveTVChannelPanel: View {
       ScrollView {
         LazyVStack(spacing: 4) {
           ForEach(channels) { channel in
-            Button { model.tune(to: channel, category: category) } label: {
+            Button { model.selectChannel(channel, in: category) } label: {
               TimelineView(.everyMinute) { context in
                 ChannelRow(channel: channel, program: model.guide.store.program(on: channel.id, at: context.date))
               }
             }
             .buttonStyle(LiveTVPanelRowStyle(isCurrent: channel.id == model.channel.id))
             .focused($focused, equals: .channel(channel.id))
-            .onAppear {
-              // 长列表滚动后这一行才会创建。用户已经移过焦点时不再把它拉回来。
-              guard !didFocusCurrentChannel, channel.id == model.channel.id, model.overlay == .channels else { return }
-              focused = .channel(channel.id)
-            }
+            .prefersDefaultFocus(!didFocusCurrentChannel && channel.id == model.channel.id, in: panel)
+            .disabled(!didFocusCurrentChannel && channel.id != model.channel.id)
           }
         }
         .padding(8)
       }
       .id(category)
       .onAppear {
-        if channels.contains(where: { $0.id == model.channel.id }) { proxy.scrollTo(model.channel.id, anchor: .center) }
+        if channels.contains(where: { $0.id == model.channel.id }) {
+          proxy.scrollTo(model.channel.id, anchor: .center)
+        } else {
+          didFocusCurrentChannel = true
+        }
       }
+      // 先滚到当前频道，再等系统确认焦点。转场期间目标行可能还没有挂载。
+      .background(PresentationReadyAction(
+        isEnabled: !didFocusCurrentChannel && model.overlay == .channels,
+        maximumAttempts: 60, onAttemptsExhausted: { didFocusCurrentChannel = true }
+      ) {
+        guard !didFocusCurrentChannel, model.overlay == .channels else { return }
+        proxy.scrollTo(model.channel.id, anchor: .center)
+        focused = .channel(model.channel.id)
+      })
     }
   }
 

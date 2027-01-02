@@ -13,8 +13,8 @@ struct LiveTVLogo: View {
   /// 远端台标缺失时仍能区分频道，保留央视的台号和加号。
   nonisolated static func initials(_ name: String?) -> String? {
     guard let name = name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else { return nil }
-    if let match = name.firstMatch(of: #/^(?:CCTV|CETV)[\s-]*([0-9]{1,2}[+K]?)/#) {
-      return String(match.1)
+    if let match = name.firstMatch(of: #/^(?:CCTV|CETV)[\s-]*([0-9]{1,2}[+K]?)/#.ignoresCase()) {
+      return String(match.1).uppercased()
     }
     return String(name.prefix(2))
   }

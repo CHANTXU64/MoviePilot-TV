@@ -10,6 +10,7 @@ final class LiveTVStore {
   private(set) var source: LiveTVSource?
   private(set) var sourceID = UUID()
   private(set) var channels: [LiveTVChannel] = []
+  private(set) var channelsByID: [String: LiveTVChannel] = [:]
   /// 按频道列表里第一次出现的先后。
   private(set) var groups: [String] = []
   private(set) var programs: [String: [LiveTVProgram]] = [:]
@@ -82,8 +83,8 @@ final class LiveTVStore {
       guard KeychainHelper.shared.save(server.apiKey, service: keychainService, account: Self.apiKeyAccount) else {
         throw LiveTVSourceError.server("没有保存成功，请重试")
       }
-    } else {
-      removeAPIKey()
+    } else if !removeAPIKey() {
+      throw LiveTVSourceError.server("未能清除原直播源的 API Key，直播源未切换")
     }
     clear()
     defaults.set(data, forKey: Self.sourceKey)
@@ -95,13 +96,15 @@ final class LiveTVStore {
     return playlist.channels.count
   }
 
-  func removeSource() {
+  @discardableResult
+  func removeSource() -> Bool {
+    guard removeAPIKey() else { return false }
     clear()
     defaults.removeObject(forKey: Self.sourceKey)
-    removeAPIKey()
     source = nil
     provider = nil
     resetRecordings()
+    return true
   }
 
   /// 录像看到哪里，以及有些来源的频道，都跟着账号走。换账号后要重新读，不能把上一个人的留在画面上。
@@ -123,8 +126,7 @@ final class LiveTVStore {
     restoreTask?.cancel()
     restoreTask = nil
     isRefreshing = false
-    channels = []
-    groups = []
+    setChannels([])
     programs = [:]
     updatedAt = nil
     lastRefresh = nil
@@ -134,10 +136,9 @@ final class LiveTVStore {
     if let cacheURL { try? FileManager.default.removeItem(at: cacheURL) }
   }
 
-  private func removeAPIKey() {
-    if !KeychainHelper.shared.delete(service: keychainService, account: Self.apiKeyAccount) {
-      Logger.warning("[直播] 旧的 API Key 没有删除")
-    }
+  private func removeAPIKey() -> Bool {
+    guard case .dispatcharr = source else { return true }
+    return KeychainHelper.shared.delete(service: keychainService, account: Self.apiKeyAccount)
   }
 
   // MARK: 播放
@@ -254,6 +255,7 @@ final class LiveTVStore {
   private func setChannels(_ next: [LiveTVChannel]) {
     guard next != channels else { return }
     channels = next
+    channelsByID = Dictionary(next.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
     var seen: Set<String> = []
     groups = next.flatMap(\.groups).filter { seen.insert($0).inserted }
   }
@@ -348,18 +350,28 @@ final class LiveTVFavorites {
   func contains(_ channel: LiveTVChannel) -> Bool { ids.contains(channel.id) }
 
   func toggle(_ channel: LiveTVChannel) {
-    if ids.remove(channel.id) == nil { ids.insert(channel.id) }
-    var saved = apiService.accountData.decoded([String: [String]].self, for: .liveTVFavorites) ?? [:]
-    saved[sourceKey] = ids.isEmpty ? nil : ids.sorted()
-    apiService.accountData.save(saved, for: .liveTVFavorites)
+    let account = apiService.accountData
+    do {
+      var saved = try account.readDecoded([String: [String]].self, for: .liveTVFavorites) ?? [:]
+      var next = !account.hasPreferenceAccount ? ids : Set(saved[sourceKey] ?? [])
+      if next.remove(channel.id) == nil { next.insert(channel.id) }
+      saved[sourceKey] = next.isEmpty ? nil : next.sorted()
+      if !account.hasPreferenceAccount || account.save(saved, for: .liveTVFavorites) { ids = next }
+    } catch {
+      Logger.warning("[直播] 无法读取频道收藏，已保留原记录")
+    }
   }
 
   /// 出了画面才记，路过和播不了的频道不算。
   func recordWatched(_ channel: LiveTVChannel) {
     guard channel.id != lastWatchedID else { return }
-    lastWatchedID = channel.id
-    var saved = apiService.accountData.decoded([String: String].self, for: .liveTVLastChannel) ?? [:]
-    saved[sourceKey] = channel.id
-    apiService.accountData.save(saved, for: .liveTVLastChannel)
+    let account = apiService.accountData
+    do {
+      var saved = try account.readDecoded([String: String].self, for: .liveTVLastChannel) ?? [:]
+      saved[sourceKey] = channel.id
+      if !account.hasPreferenceAccount || account.save(saved, for: .liveTVLastChannel) { lastWatchedID = channel.id }
+    } catch {
+      Logger.warning("[直播] 无法读取上次观看的频道，已保留原记录")
+    }
   }
 }

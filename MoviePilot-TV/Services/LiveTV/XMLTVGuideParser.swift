@@ -25,6 +25,9 @@ nonisolated final class XMLTVGuideParser: NSObject, XMLParserDelegate {
   private var channels: [LiveTVGuideChannel] = []
   private var decisions: [String: Bool] = [:]
   private var drafts: [String: [Draft]] = [:]
+  // 节目单可能乱序。两端各保留一个相邻开播点，用来补足没有 stop 的节目。
+  private var previous: [String: Draft] = [:]
+  private var following: [String: Date] = [:]
 
   private var channelID: String?
   private var channelNames: [String] = []
@@ -48,18 +51,22 @@ nonisolated final class XMLTVGuideParser: NSObject, XMLParserDelegate {
     let succeeded = parser.parse()
     try Task.checkCancellation()
     // 有的节目单中途夹着没转义的符号。前面读到的照样能用，一条都没有才算读不出来。
-    guard succeeded || !handler.drafts.isEmpty else { throw LiveTVSourceError.unreadableGuide }
-    return handler.result()
+    let guide = handler.result()
+    guard succeeded || guide.programs.values.contains(where: { !$0.isEmpty }) else { throw LiveTVSourceError.unreadableGuide }
+    return guide
   }
 
   private func result() -> LiveTVGuide {
+    for (channel, first) in previous where first.end == nil && !first.title.isEmpty {
+      drafts[channel, default: []].append(first)
+    }
     let programs = drafts.mapValues { drafts in
       let sorted = drafts.sorted { $0.start < $1.start }
       return sorted.indices.compactMap { index -> LiveTVProgram? in
         let draft = sorted[index]
         // 没写结束时间的，到下一个节目开始为止。
-        guard let end = draft.end ?? (index + 1 < sorted.count ? sorted[index + 1].start : nil),
-          end > draft.start
+        guard let end = draft.end ?? (index + 1 < sorted.count ? sorted[index + 1].start : following[draft.channel]),
+          end > draft.start, end > window.lowerBound
         else { return nil }
         func optional(_ text: String) -> String? { text.isEmpty ? nil : text }
         return LiveTVProgram(
@@ -81,10 +88,19 @@ nonisolated final class XMLTVGuideParser: NSObject, XMLParserDelegate {
     case "programme":
       if Task.isCancelled { parser.abortParsing(); return }
       guard let channel = attributes["channel"], isWanted(channel),
-        let start = attributes["start"].flatMap(Self.date), start < window.upperBound
+        let start = attributes["start"].flatMap(Self.date)
       else { return }
+      guard start < window.upperBound else {
+        following[channel] = min(start, following[channel] ?? start)
+        return
+      }
       let end = attributes["stop"].flatMap(Self.date)
-      guard (end ?? start) > window.lowerBound else { return }
+      if start < window.lowerBound {
+        if start > (previous[channel]?.start ?? .distantPast) {
+          previous[channel] = Draft(channel: channel, start: start, end: end)
+        } else if end == nil { return }
+        if let end, end <= window.lowerBound { return }
+      }
       draft = Draft(channel: channel, start: start, end: end)
     case "display-name" where channelID != nil, "title" where draft != nil, "sub-title" where draft != nil,
       "desc" where draft != nil, "category" where draft != nil:
@@ -128,7 +144,13 @@ nonisolated final class XMLTVGuideParser: NSObject, XMLParserDelegate {
     case "category":
       if draft?.category.isEmpty == true { draft?.category = value }
     case "programme":
-      if let draft, !draft.title.isEmpty { drafts[draft.channel, default: []].append(draft) }
+      if let draft, !draft.title.isEmpty {
+        if draft.start < window.lowerBound && draft.end == nil {
+          previous[draft.channel] = draft
+        } else {
+          drafts[draft.channel, default: []].append(draft)
+        }
+      }
       draft = nil
     default:
       break
@@ -156,17 +178,22 @@ nonisolated final class XMLTVGuideParser: NSObject, XMLParserDelegate {
   static func date(_ text: String) -> Date? {
     let bytes = Array(text.utf8)
     let digits = bytes.prefix { (48...57).contains($0) }.map { Int($0) - 48 }
-    guard digits.count >= 12 else { return nil }
+    guard digits.count == 12 || digits.count == 14 else { return nil }
     func number(_ range: Range<Int>) -> Int { digits[range].reduce(0) { $0 * 10 + $1 } }
     let year = number(0..<4), month = number(4..<6), day = number(6..<8)
     let hour = number(8..<10), minute = number(10..<12), second = digits.count >= 14 ? number(12..<14) : 0
-    guard (1...12).contains(month), (1...31).contains(day) else { return nil }
+    guard year > 0, (1...12).contains(month), hour < 24, minute < 60, second < 60 else { return nil }
+    let leap = year.isMultiple(of: 4) && (!year.isMultiple(of: 100) || year.isMultiple(of: 400))
+    let monthLengths = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    guard (1...monthLengths[month - 1]).contains(day) else { return nil }
 
     var offset = 0
     if let sign = bytes.dropFirst(digits.count).firstIndex(where: { $0 == 43 || $0 == 45 }) {
       let zone = bytes[(sign + 1)...].filter { (48...57).contains($0) }.map { Int($0) - 48 }
-      guard zone.count >= 4 else { return nil }
-      offset = ((zone[0] * 10 + zone[1]) * 60 + zone[2] * 10 + zone[3]) * (bytes[sign] == 45 ? -60 : 60)
+      guard zone.count == 2 || zone.count == 4 else { return nil }
+      let hours = zone[0] * 10 + zone[1], minutes = zone.count == 4 ? zone[2] * 10 + zone[3] : 0
+      guard hours < 24, minutes < 60 else { return nil }
+      offset = (hours * 60 + minutes) * (bytes[sign] == 45 ? -60 : 60)
     }
 
     // 公历日期换算成 1970-01-01 起的天数（Howard Hinnant 的 days_from_civil）。

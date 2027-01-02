@@ -243,6 +243,15 @@ final class LiveGuideChannelCell: LiveGuideFocusCell {
     contentView.addSubview(favoriteView)
   }
 
+  override func prepareForReuse() {
+    super.prepareForReuse()
+    logoURL = nil
+    logoView.kf.cancelDownloadTask()
+    logoView.image = nil
+    fallback.isHidden = false
+    fallback.text = nil
+  }
+
   func configure(_ channel: LiveTVChannel, isFavorite: Bool) {
     titleLabel.text = channel.name
     favoriteView.isHidden = !isFavorite

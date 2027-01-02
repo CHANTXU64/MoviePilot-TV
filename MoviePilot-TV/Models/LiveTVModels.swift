@@ -169,6 +169,8 @@ nonisolated enum LiveTVSourceError: Error, Equatable {
   case server(String)
   /// 改动已经发出，但没有收到答复。
   case unconfirmed
+  case recordingChanged
+  case seriesPartiallyCancelled
   case notFound
 
   var message: String {
@@ -182,6 +184,8 @@ nonisolated enum LiveTVSourceError: Error, Equatable {
     case .emptyPlaylist: "播放列表里没有频道"
     case .unreadableGuide: "节目单格式无法识别，请使用 XMLTV 节目单"
     case .server(let message): message
+    case .recordingChanged: "录制状态已变化，请确认最新的预约后再操作"
+    case .seriesPartiallyCancelled: "整剧规则已取消，部分预约未能确认取消，请在录像列表中查看"
     case .unconfirmed: "没有收到服务器的答复，不确定有没有成功，请查看录像列表"
     case .notFound: "服务器上找不到这一项，请更新后重试"
     }

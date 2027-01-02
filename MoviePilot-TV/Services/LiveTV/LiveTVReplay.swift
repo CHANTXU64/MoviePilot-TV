@@ -100,7 +100,7 @@ nonisolated struct LiveTVReplay: Codable, Hashable, Sendable {
       let formatter = DateFormatter()
       formatter.locale = Locale(identifier: "en_US_POSIX")
       // 只有国内的列表这样写，不带 `|UTC` 的都是北京时间，和 Apple TV 在哪个时区无关。
-      formatter.timeZone = parts.last == "UTC" ? .gmt : TimeZone(identifier: "Asia/Shanghai")
+      formatter.timeZone = parts.dropFirst().last?.uppercased() == "UTC" ? .gmt : TimeZone(identifier: "Asia/Shanghai")
       formatter.dateFormat = String(format)
       return formatter.string(from: name.hasPrefix("(b)") ? start : end)
     }

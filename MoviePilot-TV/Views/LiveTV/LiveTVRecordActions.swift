@@ -15,12 +15,12 @@ struct LiveTVRecordAction: Identifiable {
   let isLoading: Bool
   /// 不为 nil 时先确认再停。
   let stop: LiveTVRecordingStop?
-  private let toggle: () -> Void
+  private let run: () -> Void
 
   var id: String { loadingTitle }
 
   func perform(onStop: (LiveTVRecordingStop) -> Void) {
-    if let stop { onStop(stop) } else { toggle() }
+    if let stop { onStop(stop) } else { run() }
   }
 
   /// 来源不能录制，或者节目已经播完时没有按钮。
@@ -36,19 +36,35 @@ struct LiveTVRecordAction: Identifiable {
         title: inProgress != nil ? "停止录制" : isOn ? "取消录制" : "录制",
         systemImage: isOn ? AppSymbol.stopRecording : AppSymbol.record, loadingTitle: "正在更新录制",
         isLoading: recordings.isChanging(program, on: channel), stop: inProgress.map { .program($0) },
-        toggle: { recordings.toggle(program, on: channel) })
+        run: {
+          if let current { recordings.cancel(current) }
+          else if !isOn { recordings.record(program, on: channel) }
+        })
     ]
+    if isOn && current == nil && !recordings.isChanging(program, on: channel) {
+      actions = [manageInLibrary(recordings, series: false)]
+    }
     if LiveTVSeriesTitle.isEpisode(program) {
       let isOn = recordings.isRecordingSeries(program, on: channel)
       let rule = isOn ? recordings.rule(for: program, on: channel) : nil
+      if isOn && rule == nil && !recordings.isChangingSeries(program, on: channel) {
+        return actions + [manageInLibrary(recordings, series: true)]
+      }
       actions.append(
         LiveTVRecordAction(
           title: isOn ? "取消录制整部剧" : "录制整部剧",
           systemImage: isOn ? AppSymbol.stopRecordingSeries : AppSymbol.recordSeries, loadingTitle: "正在更新整剧录制",
           isLoading: recordings.isChangingSeries(program, on: channel), stop: rule.map { .series($0) },
-          toggle: { recordings.toggleSeries(program, on: channel) }))
+          run: { recordings.recordSeries(program, on: channel) }))
     }
     return actions
+  }
+
+  private static func manageInLibrary(_ recordings: LiveTVRecordings, series: Bool) -> Self {
+    LiveTVRecordAction(
+      title: series ? "已预约整部剧" : "已预约", systemImage: AppSymbol.recordings,
+      loadingTitle: series ? "正在更新整剧录制" : "正在更新录制", isLoading: false, stop: nil,
+      run: { recordings.changeError = "无法确定唯一的预约，请到「录像」中选择具体项目管理" })
   }
 }
 
@@ -84,7 +100,7 @@ private struct LiveTVRecordingAlerts: ViewModifier {
         Text("“\(rule.title)”还没开录的各集会一起取消，已经录下的会保留。")
       }
       .alert(
-        "操作没有成功",
+        "录制提示",
         isPresented: Binding(
           get: { showsFailure && recordings?.changeError != nil }, set: { if !$0 { recordings?.changeError = nil } })
       ) {
